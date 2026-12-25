@@ -4,7 +4,6 @@ Spurt is the [Blood](https://blood-lang.org) port of [FX](https://github.com/ver
 
 - Source: `blood/` (`core`, `cli`, `libfx`), pinned to the latest Blood toolchain in `blood/workspace.blood` and `blood/package.lock`.
 - Port plan, feature inventory, parity status, and evidence: [BLOOD_PORT.md](BLOOD_PORT.md).
-- Site: https://spurt.bloodpkgs.org
 - Upstream: https://github.com/vercel-labs/fx (Apache-2.0)
 
 ## Build
