@@ -1,0 +1,2591 @@
+/// Durable v2 session store: append-only checksummed JSONL logs, index, blobs,
+/// fork/recover, snapshots, single-writer locks, live state tree, and full-text
+/// records under ~/.fx/sessions/v2.
+namespace fx.core.sessions
+
+/// Snapshot embedded in the log once this many bytes were appended since the
+/// previous snapshot (matches FX's default_snapshot_every_bytes).
+pub const SNAPSHOT_EVERY_BYTES: u64 = 65536u64
+/// How long a writer waits for a session's flock before failing busy.
+pub const LOCK_WAIT_MS: u64 = 2000u64
+/// FX's hard cap on one log line, newline included (`src/core/session_manager/log.zig:22`).
+pub const MAX_LINE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// Largest raw JSON feature a single event may carry before it must go to a blob
+/// (`src/core/session_manager/api.zig:67`: max_line_bytes - 64 KiB).
+pub const MAX_VALUE_BYTES: u64 = MAX_LINE_BYTES - 64u64 * 1024u64
+/// Pieces above this size are stored as content-addressed blobs (`session_adapter.zig:160`).
+pub const MAX_INLINE_PIECE_BYTES: u64 = 256u64 * 1024u64
+/// Largest blob accepted, matching upstream `session_manager/session.zig:1324`.
+pub const MAX_BLOB_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+pub struct SessionInfo {
+    pub id: str,
+    pub title: str,
+    pub workspace: str,
+    pub model: str,
+    pub provider: str,
+    pub host: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub turns: u64,
+}
+
+pub fn base_dir() -> str needs { std.sys.Env } {
+    fx.core.config.sessions_dir()
+}
+
+pub fn session_dir(id: str) -> str needs { std.sys.Env } {
+    fx.core.util.join_path(base_dir(), id)
+}
+
+pub fn log_path(id: str) -> str needs { std.sys.Env } {
+    "${session_dir(id)}/log.jsonl"
+}
+
+pub fn lock_path(id: str) -> str needs { std.sys.Env } {
+    "${session_dir(id)}/lock"
+}
+
+pub fn index_path() -> str needs { std.sys.Env } {
+    "${base_dir()}/index.jsonl"
+}
+
+pub fn index_lock_path() -> str needs { std.sys.Env } {
+    "${base_dir()}/index.lock"
+}
+
+pub fn tool_results_dir(id: str) -> str needs { std.sys.Env } {
+    "${session_dir(id)}/tool-results"
+}
+
+pub fn blobs_dir(id: str) -> str needs { std.sys.Env } {
+    "${session_dir(id)}/blobs"
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 255u64 { return false }
+    if id == "index.jsonl" || id == "index.lock" { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Canonical absolute workspace path, as upstream stores in `session_created`
+/// and `index.jsonl` (never `"."` or a bare `$PWD` spelling).
+pub fn canonical_workspace(ws: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = if ws.is_empty() || ws == "." { fx.core.util.cwd() } else { ws.clone() }
+    let expanded = if raw.starts_with("~/") { fx.core.util.expand_home(raw.clone()) } else { raw }
+    let resolved: str = try { std.sys.Fs.resolve(expanded.clone())? } catch { std.sys.IoError { .. } => expanded.clone() }
+    if resolved.starts_with("/") { resolved } else { expanded }
+}
+
+/// Upstream `schema.Host` values. Port-only host names (`fork`, `recover`)
+/// map to `app`, the neutral v2 host.
+pub fn canonical_host(host: str) -> str {
+    if host == "app" || host == "ask" || host == "acp" || host == "sdk" || host == "child" { host.clone() } else { "app".clone() }
+}
+
+/// Upstream `schema.SetKey` values. Port-only keys are folded into
+/// `tool_identities` (a canonical raw-JSON setting) while their legacy
+/// top-level fields stay on the line so Blood readers keep working.
+pub fn canonical_set_key(key: str) -> str {
+    if key == "prefs" || key == "title" || key == "permissions" || key == "usage" || key == "workspace" || key == "language" || key == "client_prompt" || key == "tool_identities" || key == "moved_files" || key == "compaction_records" || key == "v1_source" { return key.clone() }
+    if key == "model" || key == "provider" || key == "effort" || key == "permission_mode" { return "prefs".clone() }
+    if key == "session_title" { return "title".clone() }
+    if key == "permission_rules" { return "permissions".clone() }
+    "tool_identities".clone()
+}
+
+fn invalid_format_msg(id: str, reason: str) -> str {
+    "InvalidSessionFormat: session ${id} ${reason}; run `fx session recover ${id}` for recovery guidance".clone()
+}
+
+fn valid_kind(kind: str) -> bool {
+    kind == "session_created" || kind == "turn_started" || kind == "item" || kind == "compacted" || kind == "turn_committed" || kind == "turn_interrupted" || kind == "set" || kind == "child_spawned" || kind == "child_finished" || kind == "snapshot" || kind == "closed" || kind == "input_accepted" || kind == "input_delivered" || kind == "input_withdrawn" || kind == "turn_cancelling" || kind == "steer"
+}
+
+fn valid_item_type(name: str) -> bool {
+    if name.is_empty() || name.len() > 32u64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn valid_body(kind: str, ev: std.json.Value) -> bool {
+    if kind == "session_created" {
+        let role = fx.core.util.get_str(ev.clone(), "role", "")
+        let host = fx.core.util.get_str(ev.clone(), "host", "")
+        return !fx.core.util.get_str(ev.clone(), "id", "").is_empty() && !fx.core.util.get_str(ev.clone(), "workspace", "").is_empty() && (role == "root" || role == "child") && (host == "app" || host == "ask" || host == "acp" || host == "sdk" || host == "child")
+    }
+    if kind == "turn_started" || kind == "turn_committed" || kind == "turn_cancelling" || kind == "turn_interrupted" {
+        if fx.core.util.get_u64(ev.clone(), "turn", 0u64) == 0u64 { return false }
+        if kind == "turn_interrupted" {
+            let reason = fx.core.util.get_str(ev, "reason", "")
+            return reason == "cancel" || reason == "failed" || reason == "closed" || reason == "crash"
+        }
+        return true
+    }
+    if kind == "item" {
+        return fx.core.util.get_u64(ev.clone(), "turn", 0u64) > 0u64 && valid_item_type(fx.core.util.get_str(ev.clone(), "type", "")) && ev.get_view("data") is .Some
+    }
+    if kind == "compacted" { return ev.get_view("data") is .Some }
+    if kind == "set" {
+        let key = fx.core.util.get_str(ev.clone(), "key", "")
+        return canonical_set_key(key.clone()) == key && ev.get_view("value") is .Some
+    }
+    if kind == "child_spawned" || kind == "child_finished" {
+        if fx.core.util.get_str(ev.clone(), "child", "").is_empty() || fx.core.util.get_str(ev.clone(), "work_id", "").is_empty() { return false }
+        if kind == "child_finished" {
+            let outcome = fx.core.util.get_str(ev, "outcome", "")
+            return outcome == "ok" || outcome == "failed" || outcome == "cancelled" || outcome == "interrupted" || outcome == "lost"
+        }
+        return true
+    }
+    if kind == "snapshot" {
+        if fx.core.util.get_u64(ev.clone(), "covers_seq", 0u64) > 0u64 && ev.get_view("state") is .Some { return true }
+        // Legacy Blood `events` snapshots (format 1 cache) stay readable.
+        return ev.get_view("events") is .Some
+    }
+    if kind == "input_accepted" || kind == "steer" { return ev.get_view("id") is .Some && ev.get_view("text") is .Some }
+    if kind == "input_delivered" || kind == "input_withdrawn" {
+        return ev.get_view("id") is .Some || ev.get_view("for_seq") is .Some || ev.get_view("input_id") is .Some
+    }
+    true
+}
+
+/// Strict upstream line framing + body check. Returns a user-facing
+/// `InvalidSessionFormat` message with recover guidance, or None when the
+/// whole log is valid. Rejects bad CRC, bad seq, bad JSON, blank lines,
+/// missing final newline, unknown kinds and missing required body fields
+/// (`src/core/session_manager/schema.zig:bodyOf`, `log.zig`).
+pub fn log_format_error(text: str, id: str) -> Option<str> {
+    if !text.is_empty() && !text.ends_with("\n") { return Option.Some(invalid_format_msg(id, "log does not end with a newline")) }
+    let lines = text.split("\n")
+    let expected_seq: u64 = 1u64
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        if i == lines.len() - 1u64 && raw.is_empty() { continue }
+        let t = raw.trim()
+        if t.is_empty() || !verify_line(t) { return Option.Some(invalid_format_msg(id, "has a corrupt or checksum-failed line")) }
+        let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { return Option.Some(invalid_format_msg(id, "has unreadable JSON")) }
+        let ver = fx.core.util.get_u64(v.clone(), "v", 0u64)
+        let seq = fx.core.util.get_u64(v.clone(), "seq", 0u64)
+        if ver < 1u64 || ver > 2u64 || seq != expected_seq { return Option.Some(invalid_format_msg(id, "has an invalid version or sequence number")) }
+        expected_seq += 1u64
+        let kind = fx.core.util.get_str(v.clone(), "kind", "")
+        if !valid_kind(kind.clone()) || !valid_body(kind, v) { return Option.Some(invalid_format_msg(id, "has an invalid record body")) }
+    }
+    Option.None
+}
+
+/// Reads the raw log bytes and validates UTF-8 and strict v2 framing.
+/// `(Some(text), None)` when healthy; `(None, Some(error))` when corrupt;
+/// `(None, None)` when the log does not exist.
+pub fn read_log_text_checked(id: str) -> (Option<str>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(log_path(id))?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(data) = data_opt else { return (Option.None, Option.None) }
+    let text_opt: Option<str> = try { Option.Some(std.bytes.to_str(data.view_of())?) } catch { std.Malformed { .. } => Option.None }
+    let .Some(text) = text_opt else { return (Option.None, Option.Some(invalid_format_msg(id, "is not valid UTF-8"))) }
+    match log_format_error(text.clone(), id.clone()) {
+        .Some(err) => (Option.None, Option.Some(err)),
+        .None => (Option.Some(text), Option.None),
+    }
+}
+
+/// Public strictness gate for callers that must refuse a damaged session
+/// (`InvalidSessionFormat` + recover guidance) instead of losing history.
+pub fn validate_session_log(id: str) -> Result<(), fx.core.types.Error> needs { std.sys.Env, std.sys.Fs } {
+    let (_text, problem) = read_log_text_checked(id)
+    match problem {
+        .Some(msg) => .Err(fx.core.types.err(msg)),
+        .None => .Ok(()),
+    }
+}
+
+pub fn merge_obj(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let out = a.clone()
+    match b {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out = fx.core.config.json_obj_set(out, keys[i], values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn count_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Checksums, framing, folding and torn-tail repair
+
+pub fn encode_log_line(seq: u64, ts: i64, kind: str, payload: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("v", fx.core.util.ju64(1u64))
+    o.push("seq", fx.core.util.ju64(seq))
+    o.push("ts", fx.core.util.ji64(ts))
+    o.push("kind", fx.core.util.jstr(kind))
+    let base = o.finish()
+    let body = merge_obj(base, payload)
+    let prefix = body.encode()
+    let without_brace = if prefix.len() > 0u64 { prefix[0..prefix.len() - 1u64].clone() } else { prefix.clone() }
+    let crc: u32 = std.hash.crc32c(std.bytes.of_str(without_brace))
+    let hex = fx.core.util.hex_u32(crc)
+    "${without_brace},\"crc\":\"${hex}\"}\n"
+}
+
+pub fn verify_line(line: str) -> bool {
+    // FX rejects any line longer than 4 MiB, newline included.
+    if line.len() == 0u64 || line.len() > MAX_LINE_BYTES { return false }
+    // Verify trailing crc field against the rest of the line.
+    let .Some(crc_pos) = fx.core.util.rfind_opt(line, ",\"crc\":\"") else { return false }
+    let prefix = line[0..crc_pos]
+    let rest = line[crc_pos + 8u64..]
+    let .Some(endq) = fx.core.util.find_opt(rest, "\"") else { return false }
+    let want = rest[0..endq]
+    let crc: u32 = std.hash.crc32c(std.bytes.of_str(prefix))
+    let have = fx.core.util.hex_u32(crc)
+    want == have
+}
+
+fn line_is_valid(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    if !verify_line(t) { return false }
+    fx.core.util.parse_json_opt(t.clone()) is .Some
+}
+
+/// The valid prefix of a session log: every complete checksummed line from
+/// the start up to the first torn or corrupt line. Rebuilt with `\n` endings.
+pub fn valid_prefix(text: str) -> str {
+    let out: str = ""
+    for raw in text.split("\n") {
+        if raw.len() == 0u64 { continue }
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if !line_is_valid(raw) { break }
+        out.push(raw)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn valid_line_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for raw in text.split("\n") {
+        if raw.len() == 0u64 { continue }
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if !line_is_valid(raw) { break }
+        n += 1u64
+    }
+    n
+}
+
+/// Byte offset just past the newest snapshot line in `text`, or 0.
+fn last_snapshot_end(text: str) -> u64 {
+    let out: u64 = 0u64
+    let offset: u64 = 0u64
+    for raw in text.split("\n") {
+        let line_len = raw.len()
+        if line_len == 0u64 { continue }
+        let t = raw.trim()
+        if !t.is_empty() && verify_line(t) {
+            match fx.core.util.parse_json_opt(t.clone()) {
+                .Some(v) => {
+                    if fx.core.util.get_str(v, "kind", "") == "snapshot" { out = offset + line_len + 1u64 }
+                },
+                .None => (),
+            }
+        }
+        offset += line_len + 1u64
+    }
+    out
+}
+
+/// Fold log lines into logical events. A legacy snapshot (`events` array)
+/// replaces the events folded so far; a compact snapshot (format 2, `state`
+/// object) is only a folded-state cache and leaves the event history intact.
+/// Snapshot lines themselves are internal cache and not returned.
+pub fn fold_events_text(text: str) -> Vec<std.json.Value> {
+    // Never silently skip a corrupt line: refusing the whole log prevents
+    // partial-history resumes. `read_log_text_checked` surfaces the exact
+    // `InvalidSessionFormat` + recover guidance for this session.
+    if log_format_error(text.clone(), "") is .Some { return [] }
+    let out: Vec<std.json.Value> = []
+    for raw in text.split("\n") {
+        if raw.len() == 0u64 { continue }
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if !verify_line(t) { continue }
+        let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+        let kind = fx.core.util.get_str(v.clone(), "kind", "")
+        if kind == "snapshot" {
+            match v.get_view("events") {
+                .Some(ev) => match ev.clone() {
+                    .List { items } => {
+                        out.clear()
+                        for i in 0..items.len() { out.push(std.buf.get(items, i).clone()) }
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+        } else {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// The folded state a compact snapshot stores (upstream `fold.State`): turn
+/// counters, the open turn/cancel flags, created header, newest settings,
+/// child sessions and item count. It never carries the event list.
+pub struct FoldedState {
+    pub last_seq: u64,
+    pub last_ts: i64,
+    pub created: std.json.Value,
+    pub settings: std.json.Value,
+    pub children: std.json.Value,
+    pub turns: u64,
+    pub open_turn: bool,
+    pub closed: bool,
+    pub cancel_requested: bool,
+    pub item_count: u64,
+}
+
+pub fn empty_folded_state() -> FoldedState {
+    FoldedState {
+        last_seq: 0u64,
+        last_ts: 0i64,
+        created: .Null,
+        settings: fx.core.config.empty_obj(),
+        children: .List { items: fx.core.util.jarr() },
+        turns: 0u64,
+        open_turn: false,
+        closed: false,
+        cancel_requested: false,
+        item_count: 0u64,
+    }
+}
+
+fn upsert_child_state(children_in: std.json.Value, name: str, child: str) -> std.json.Value {
+    let out = fx.core.util.jarr()
+    let found = false
+    match children_in {
+        .List { items } => {
+            for i in 0..items.len() {
+                let c = std.buf.get(items, i).clone()
+                if fx.core.util.get_str(c.clone(), "name", "") == name {
+                    let o = std.json.object()
+                    o.push("name", fx.core.util.jstr(name))
+                    o.push("child_session", fx.core.util.jstr(child))
+                    out.push(o.finish())
+                    found = true
+                } else {
+                    out.push(c)
+                }
+            }
+        },
+        _ => (),
+    }
+    if !found {
+        let o = std.json.object()
+        o.push("name", fx.core.util.jstr(name))
+        o.push("child_session", fx.core.util.jstr(child))
+        out.push(o.finish())
+    }
+    .List { items: out }
+}
+
+fn apply_event_to_state(mut st: FoldedState, ev: std.json.Value) {
+    let kind = fx.core.util.get_str(ev.clone(), "kind", "")
+    let ts = fx.core.util.get_i64(ev.clone(), "ts", 0i64)
+    let seq = fx.core.util.get_u64(ev.clone(), "seq", 0u64)
+    if seq > 0u64 { st.last_seq = seq }
+    if ts > 0i64 { st.last_ts = ts }
+    if kind == "session_created" {
+        if st.created is .Null { st.created = ev.clone() }
+    } else if kind == "item" {
+        st.item_count += 1u64
+    } else if kind == "set" {
+        // Upstream `set` carries `{key, value}`; the port also writes legacy
+        // top-level keys for backward compatibility. Fold both, without
+        // polluting the settings map with the `key`/`value`/`blobs` envelope.
+        let kv_key = fx.core.util.get_str(ev.clone(), "key", "")
+        if !kv_key.is_empty() {
+            match ev.get_view("value") {
+                .Some(kv) => {
+                    let val = kv.to_owned()
+                    // Upstream writes `prefs` as an object; recovered/forked
+                    // logs and older Blood logs use a JSON-encoded string.
+                    // Fold both to an object so readers see the same shape.
+                    let val = if kv_key == "prefs" {
+                        match val {
+                            .Str { value } => fx.core.util.parse_json_opt(value) ?? val,
+                            _ => val,
+                        }
+                    } else { val }
+                    st.settings = fx.core.config.json_obj_set(st.settings.clone(), kv_key.clone(), val.clone())
+                    if kv_key == "cancel_requested" {
+                        match val {
+                            .Bool { value } => st.cancel_requested = value,
+                            _ => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            let legacy = strip_header(ev.clone())
+            let legacy = fx.core.config.json_obj_del(legacy, "key")
+            let legacy = fx.core.config.json_obj_del(legacy, "value")
+            let legacy = fx.core.config.json_obj_del(legacy, "blobs")
+            st.settings = merge_obj(st.settings.clone(), legacy)
+        } else {
+            st.settings = merge_obj(st.settings.clone(), strip_header(ev.clone()))
+        }
+        match ev.get_view("cancel_requested") {
+            .Some(v) => match v.clone() {
+                .Bool { value } => st.cancel_requested = value,
+                _ => (),
+            },
+            .None => (),
+        }
+    } else if kind == "turn_started" {
+        st.turns += 1u64
+        st.open_turn = true
+        st.cancel_requested = false
+    } else if kind == "turn_committed" || kind == "turn_interrupted" {
+        st.open_turn = false
+        st.cancel_requested = false
+    } else if kind == "closed" {
+        st.closed = true
+        st.open_turn = false
+        st.cancel_requested = false
+    } else if kind == "child_spawned" {
+        let name = fx.core.util.get_str(ev.clone(), "name", "")
+        let child = fx.core.util.get_str(ev.clone(), "child_session", "")
+        if !name.is_empty() && !child.is_empty() {
+            st.children = upsert_child_state(st.children.clone(), name, child)
+        }
+    }
+}
+
+fn fold_state_from_events(events: Vec<std.json.Value>) -> FoldedState {
+    let st = empty_folded_state()
+    for e in events {
+        let kind = fx.core.util.get_str(e.clone(), "kind", "")
+        if kind == "snapshot" { continue }
+        apply_event_to_state(mut st, e.clone())
+    }
+    st
+}
+
+fn state_to_json(st: FoldedState) -> std.json.Value {
+    let o = std.json.object()
+    o.push("last_seq", fx.core.util.ju64(st.last_seq))
+    o.push("last_ts", fx.core.util.ji64(st.last_ts))
+    o.push("created", st.created.clone())
+    o.push("settings", st.settings.clone())
+    o.push("children", st.children.clone())
+    o.push("turns", fx.core.util.ju64(st.turns))
+    o.push("open_turn", fx.core.util.jbool(st.open_turn))
+    o.push("closed", fx.core.util.jbool(st.closed))
+    o.push("cancel_requested", fx.core.util.jbool(st.cancel_requested))
+    o.push("item_count", fx.core.util.ju64(st.item_count))
+    o.finish()
+}
+
+fn state_from_json(v: std.json.Value) -> FoldedState {
+    let st = empty_folded_state()
+    st.last_seq = fx.core.util.get_u64(v.clone(), "last_seq", 0u64)
+    st.last_ts = fx.core.util.get_i64(v.clone(), "last_ts", 0i64)
+    match v.get_view("created") { .Some(c) => st.created = c.to_owned(), .None => () }
+    match v.get_view("settings") { .Some(s) => st.settings = s.to_owned(), .None => () }
+    match v.get_view("children") { .Some(c) => st.children = c.to_owned(), .None => () }
+    st.turns = fx.core.util.get_u64(v.clone(), "turns", 0u64)
+    st.open_turn = fx.core.util.get_bool(v.clone(), "open_turn", false)
+    st.closed = fx.core.util.get_bool(v.clone(), "closed", false)
+    st.cancel_requested = fx.core.util.get_bool(v.clone(), "cancel_requested", false)
+    st.item_count = fx.core.util.get_u64(v.clone(), "item_count", 0u64)
+    st
+}
+
+/// Compact snapshot payload written as a `snapshot` line: covers_seq plus the
+/// folded `state` object (mirrors upstream `schema.Body.Snapshot`).
+pub fn snapshot_payload(covers_seq: u64, st: FoldedState) -> std.json.Value {
+    let o = std.json.object()
+    o.push("covers_seq", fx.core.util.ju64(covers_seq))
+    o.push("state", state_to_json(st))
+    o.finish()
+}
+
+/// Fold the log into its compact state, starting at the newest snapshot (a
+/// legacy snapshot's `events` array still works as a base).
+pub fn fold_state_text(text: str) -> FoldedState {
+    let st = empty_folded_state()
+    if log_format_error(text.clone(), "") is .Some { return st }
+    for raw in text.split("\n") {
+        if raw.len() == 0u64 { continue }
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if !verify_line(t) { continue }
+        let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+        let kind = fx.core.util.get_str(v.clone(), "kind", "")
+        if kind == "snapshot" {
+            match v.get_view("state") {
+                .Some(sv) => {
+                    st = state_from_json(sv.to_owned())
+                    st.last_seq = fx.core.util.get_u64(v.clone(), "seq", st.last_seq)
+                },
+                .None => match v.get_view("events") {
+                    .Some(ev) => match ev.clone() {
+                        .List { items } => {
+                            let evs: Vec<std.json.Value> = []
+                            for i in 0..items.len() { evs.push(std.buf.get(items, i).clone()) }
+                            st = fold_state_from_events(evs)
+                            st.last_seq = fx.core.util.get_u64(v.clone(), "seq", st.last_seq)
+                            let ts = fx.core.util.get_i64(v.clone(), "ts", 0i64)
+                            if ts > 0i64 { st.last_ts = ts }
+                        },
+                        _ => (),
+                    },
+                    .None => (),
+                },
+            }
+        } else {
+            apply_event_to_state(mut st, v)
+        }
+    }
+    st
+}
+
+fn is_turn_boundary(kind: str) -> bool {
+    kind == "turn_started" || kind == "turn_committed" || kind == "turn_interrupted" || kind == "closed"
+}
+
+/// Cancel requests apply to the turn that was running when they were written.
+/// Stale `cancel_requested` sets before the newest turn boundary are hidden so
+/// a later turn on the same session is not cancelled by an old flag.
+fn filter_stale_cancels(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if events.len() == 0u64 { return events.clone() }
+    let last_boundary: i64 = -1i64
+    for i in 0..events.len() {
+        let kind = fx.core.util.get_str(events[i], "kind", "")
+        if is_turn_boundary(kind) { last_boundary = i.to_i64() }
+    }
+    if last_boundary <= 0i64 { return events.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        let is_cancel = fx.core.util.get_bool(e.clone(), "cancel_requested", false) || fx.core.util.get_str(e.clone(), "key", "") == "cancel_requested"
+        let stale = i.to_i64() < last_boundary && fx.core.util.get_str(e, "kind", "") == "set" && is_cancel
+        if !stale { out.push(e.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Single-writer flock
+
+fn close_lock_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+}
+
+fn acquire_file_lock(path: str, wait_ms: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return Option.None }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock { false } else { false },
+    }
+    if locked { return Option.Some(move fd) }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    if wait_ms == 0u64 { return Option.None }
+    fx.core.util.sleep_ms(5i64)
+    let left = if wait_ms > 5u64 { wait_ms - 5u64 } else { 0u64 }
+    acquire_file_lock(path.clone(), left)
+}
+
+pub fn acquire_session_lock(id: str, wait_ms: u64) -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    acquire_file_lock(lock_path(id), wait_ms)
+}
+
+/// Whether a writer currently holds the session's lock (does not wait).
+pub fn is_session_locked(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = lock_path(id)
+    if !fx.core.util.exists(path) { return false }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return false }
+    let held: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    held
+}
+
+fn append_into_log(id: str, line: str) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    if line.len() == 0u64 || line.len() > MAX_LINE_BYTES { fail fx.core.types.err("session log line exceeds ${MAX_LINE_BYTES} bytes") }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(log_path(id), std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { fail fx.core.types.err("cannot open session log") }
+    let raw = std.bytes.of_str(line)
+    let failed: bool = try {
+        std.sys.Fs.write_all(fd, raw.view_of())?
+        let _ = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? } catch { std.sys.IoError { .. } => () }
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    if failed { fail fx.core.types.err("cannot append session log") }
+}
+
+fn repair_log_unlocked(id: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let p = log_path(id)
+    let .Some(text) = fx.core.util.read_text_opt(p) else { return 0u64 }
+    let valid = valid_prefix(text)
+    if valid == text { return 0u64 }
+    let raw = std.bytes.of_str(valid)
+    let ok: bool = try { std.sys.Fs.write_atomic(p, raw.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        let _ = try { fx.core.util.write_text(p, valid.clone())? } catch { _ => () }
+    }
+    if text.len() > valid.len() { text.len() - valid.len() } else { 0u64 }
+}
+
+/// Cut a torn/corrupt tail from the session log, keeping the valid prefix
+/// atomically rewritten via temp+rename. Returns bytes removed.
+pub fn repair_session_log(id: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let lock_opt = acquire_session_lock(id, LOCK_WAIT_MS)
+    let .Some(lock_fd) = lock_opt else { return 0u64 }
+    let cut = repair_log_unlocked(id)
+    close_lock_fd(move lock_fd)
+    cut
+}
+
+/// The newest valid log cursor `(byte_length, last_seq)` for history pages.
+pub fn log_cursor(id: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt(log_path(id)) {
+        .None => (0u64, 0u64),
+        .Some(text) => {
+            let valid = valid_prefix(text)
+            (valid.len(), valid_line_count(valid))
+        },
+    }
+}
+
+pub fn next_seq(id: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let p = log_path(id)
+    match fx.core.util.read_text_opt(p) {
+        .None => 1u64,
+        .Some(text) => valid_line_count(text) + 1u64,
+    }
+}
+
+/// Resolve one event's `item` blob reference (`{"$$blob":"<sha256>"}` plus a
+/// matching `blobs` entry) back to its stored JSON, verifying the digest.
+pub fn resolve_event_blobs(id: str, ev: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    if fx.core.util.get_str(ev.clone(), "kind", "") != "item" { return ev.clone() }
+    let out = ev.clone()
+    // Upstream puts the piece in `data`; the port also keeps `item` for
+    // backward compatibility. Resolve either field when it carries a blob ref.
+    let fields: Vec<str> = ["data".clone(), "item".clone()]
+    for field in fields {
+        let item_v: std.json.Value = match out.get_view(field.clone()) {
+            .Some(iv) => iv.to_owned(),
+            .None => continue,
+        }
+        let hash = fx.core.util.get_str(item_v.clone(), "$$blob", "")
+        if hash.is_empty() || hash.len() != 64u64 { continue }
+        let listed = false
+        match out.get_view("blobs") {
+            .Some(bv) => match bv.clone() {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let entry = std.buf.get(items, i).clone()
+                        match entry {
+                            .Str { value } => if value == hash { listed = true },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        if !listed { continue }
+        let bp = "${blobs_dir(id)}/${hash}"
+        let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bp)?) } catch { _ => Option.None }
+        let .Some(data) = data_opt else { continue }
+        let digest = std.crypto.sha256(data.view_of())
+        let hex = std.enc.hex_str(digest)
+        if hex != hash { continue }
+        let text_opt: Option<str> = try { Option.Some(std.bytes.to_str(data)?) } catch { _ => Option.None }
+        let .Some(text) = text_opt else { continue }
+        let .Some(parsed) = fx.core.util.parse_json_opt(text) else { continue }
+        out = fx.core.config.json_obj_set(out, field.clone(), parsed)
+    }
+    out
+}
+
+/// Decode one upstream v2 `item` piece (`type`, `data`) into Blood's
+/// `{"type":"message","message":...}` shape so `session --tail` and
+/// `load_messages_from_session` preserve the full upstream conversation.
+fn upstream_piece_to_blood(id: str, itype: str, data: std.json.Value) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    if itype == "user" || itype == "assistant" || itype == "steering" {
+        let role = if itype == "assistant" { "assistant".clone() } else { "user".clone() }
+        let msg = std.json.object()
+        msg.push("role", fx.core.util.jstr(role))
+        msg.push("content", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "text", "")))
+        match data.get_view("images") {
+            .Some(iv) => match iv.clone() {
+                .List { items } => {
+                    let imgs = fx.core.util.jarr()
+                    for i in 0..items.len() {
+                        let im = std.buf.get(items, i).clone()
+                        let o = std.json.object()
+                        o.push("path", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "snapshot_path", fx.core.util.get_str(im.clone(), "path", ""))))
+                        o.push("mime_type", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "media_type", "image/png")))
+                        o.push("data", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "inline_data", "")))
+                        imgs.push(o.finish())
+                    }
+                    msg.push("images", .List { items: imgs })
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+        let piece = std.json.object()
+        piece.push("type", fx.core.util.jstr("message"))
+        piece.push("message", msg.finish())
+        return Option.Some(piece.finish())
+    }
+    if itype == "tool_call" {
+        let tc = std.json.object()
+        tc.push("id", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "call_id", "")))
+        tc.push("name", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "tool_name", "")))
+        tc.push("arguments", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "arguments_json", "{}")))
+        let arr = fx.core.util.jarr()
+        arr.push(tc.finish())
+        let msg = std.json.object()
+        msg.push("role", fx.core.util.jstr("assistant"))
+        msg.push("content", fx.core.util.jstr(""))
+        msg.push("tool_calls", .List { items: arr })
+        let piece = std.json.object()
+        piece.push("type", fx.core.util.jstr("message"))
+        piece.push("message", msg.finish())
+        return Option.Some(piece.finish())
+    }
+    if itype == "tool_result" {
+        let content = fx.core.util.get_str(data.clone(), "preview", "")
+        let handle = fx.core.util.get_str(data.clone(), "artifact_ref", "")
+        let content = if content.is_empty() && !handle.is_empty() {
+            fx.core.util.read_text_opt(tool_result_path(id.clone(), handle.clone())) ?? "".clone()
+        } else { content }
+        let content = if content.is_empty() && !handle.is_empty() {
+            fx.core.util.read_text_opt("${blobs_dir(id)}/${handle}") ?? content
+        } else { content }
+        let msg = std.json.object()
+        msg.push("role", fx.core.util.jstr("tool"))
+        msg.push("tool_call_id", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "call_id", "")))
+        msg.push("name", fx.core.util.jstr(fx.core.util.get_str(data.clone(), "tool_name", "tool")))
+        msg.push("content", fx.core.util.jstr(content))
+        msg.push("is_error", fx.core.util.jbool(fx.core.util.get_str(data, "status", "") == "failed"))
+        let piece = std.json.object()
+        piece.push("type", fx.core.util.jstr("message"))
+        piece.push("message", msg.finish())
+        return Option.Some(piece.finish())
+    }
+    Option.None
+}
+
+/// Adapt one stored event to Blood's reader shape without altering its
+/// upstream-canonical log representation.
+fn normalize_read_event(id: str, ev: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let mut_out = ev.clone()
+    let kind = fx.core.util.get_str(ev.clone(), "kind", "")
+    if kind == "item" && ev.get_view("item") is .None {
+        let data = match ev.get_view("data") {
+            .Some(d) => d.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        match upstream_piece_to_blood(id, fx.core.util.get_str(ev.clone(), "type", ""), data) {
+            .Some(piece) => mut_out = fx.core.config.json_obj_set(mut_out, "item", piece),
+            .None => (),
+        }
+    } else if kind == "compacted" {
+        match ev.get_view("data") {
+            .Some(d) => match d.clone() {
+                .Object { .. } => match d.clone().get_view("kept") {
+                    .Some(k) => {
+                        mut_out = fx.core.config.json_obj_set(mut_out, "kind", fx.core.util.jstr("context_compacted"))
+                        mut_out = fx.core.config.json_obj_set(mut_out, "kept", k.to_owned())
+                    },
+                    .None => (),
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    mut_out
+}
+
+/// Read the session's logical events. A corrupt log is refused (empty events,
+/// with `InvalidSessionFormat` + recover guidance available from
+/// `session_json`/`validate_session_log`) instead of silently losing history.
+/// Legacy `events` snapshots still replace prior events; compact snapshots are
+/// only state caches. Blob-backed and upstream item bodies are resolved, and
+/// stale cancel flags are hidden.
+pub fn read_events(id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let (text_opt, _problem) = read_log_text_checked(id.clone())
+    let .Some(text) = text_opt else { return [] }
+    let raw_events = fold_events_text(text)
+    let resolved: Vec<std.json.Value> = []
+    for e in raw_events {
+        let adapted = normalize_read_event(id.clone(), e.clone())
+        resolved.push(resolve_event_blobs(id.clone(), adapted))
+    }
+    filter_stale_cancels(resolved)
+}
+
+/// Read only the valid checksummed prefix of a damaged log, for `fork` and
+/// `recover` which intentionally copy the good turns out of a broken session.
+pub fn read_events_valid_prefix(id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt(log_path(id.clone())) {
+        .None => [],
+        .Some(text) => {
+            let prefix = valid_prefix(text)
+            let resolved: Vec<std.json.Value> = []
+            for e in fold_events_text(prefix) {
+                resolved.push(resolve_event_blobs(id.clone(), e.clone()))
+            }
+            filter_stale_cancels(resolved)
+        },
+    }
+}
+
+/// Prepare an event payload for the log: large item pieces (over 256 KiB)
+/// are stored in `blobs/<sha256>` with a `{"$$blob":...}` reference, and any
+/// value over FX's `max_value_bytes` is refused. Never mutates the log.
+fn prepare_event_payload(id: str, kind: str, payload: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let out = payload.clone()
+    if kind == "item" {
+        let fields: Vec<str> = ["data".clone(), "item".clone()]
+        let blob_hash: Option<str> = Option.None
+        for field in fields {
+            match out.get_view(field.clone()) {
+                .Some(iv) => {
+                    let item = iv.to_owned()
+                    let item_text = item.encode()
+                    if item_text.len() > MAX_INLINE_PIECE_BYTES {
+                        if blob_hash is .None {
+                            let bytes = std.bytes.of_str(item_text)
+                            if bytes.len() > MAX_BLOB_BYTES { fail fx.core.types.err("session item exceeds 512 MiB blob cap") }
+                            blob_hash = Option.Some(save_blob(id.clone(), bytes)?)
+                        }
+                        let cur_hash = match blob_hash.clone() { .Some(h) => h, .None => "" }
+                        let ref = std.json.object()
+                        ref.push("$$blob", fx.core.util.jstr(cur_hash))
+                        out = fx.core.config.json_obj_set(out, field.clone(), ref.finish())
+                    }
+                },
+                .None => (),
+            }
+        }
+        match blob_hash {
+            .Some(hash) => {
+                let bl = fx.core.util.jarr()
+                bl.push(fx.core.util.jstr(hash))
+                out = fx.core.config.json_obj_set(out, "blobs", .List { items: bl })
+            },
+            .None => (),
+        }
+    }
+    let enc = out.encode()
+    if enc.len() > MAX_VALUE_BYTES {
+        fail fx.core.types.err("session event value exceeds ${MAX_VALUE_BYTES} bytes")
+    }
+    out
+}
+
+/// Upstream `src/core/config/configured_provider.zig:223` binding_identity:
+/// SHA-256 over `"fx-configured-provider-v1"`, then u64-be length-framed
+/// id, protocol, base_url, auth tag and auth-specific fields.
+fn configured_provider_binding(name: str, p: std.json.Value) -> str {
+    let hs = std.crypto.Sha256.new()
+    let parts: Vec<str> = [
+        "fx-configured-provider-v1".clone(),
+        name.clone(),
+        fx.core.util.get_str(p.clone(), "protocol", ""),
+        fx.core.util.get_str(p.clone(), "base_url", ""),
+    ]
+    let auth = fx.core.util.obj_get(p.clone(), "auth") ?? std.json.Value.Null
+    let auth_type = fx.core.util.get_str(auth.clone(), "type", "none")
+    let auth_tag = if fx.core.util.obj_get(p.clone(), "file") is .Some { "bearer_file".clone() } else { auth_type.clone() }
+    parts.push(auth_tag.clone())
+    hs.update(std.bytes.of_str(parts[0].clone()).view_of())
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let part = parts[i]
+        let lenb = std.bytes.Bytes.new()
+        let shift: u64 = 56u64
+        while true {
+            lenb.push_byte(((part.len >> shift) & 255u64).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+        hs.update(lenb.view_of())
+        hs.update(std.bytes.of_str(part.clone()).view_of())
+        i += 1u64
+    }
+    if auth_tag == "bearer" {
+        let env = fx.core.util.get_str(auth.clone(), "env", "")
+        let lenb = std.bytes.Bytes.new()
+        let shift: u64 = 56u64
+        while true {
+            lenb.push_byte(((env.len >> shift) & 255u64).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+        hs.update(lenb.view_of())
+        hs.update(std.bytes.of_str(env.clone()).view_of())
+    } else if auth_tag == "bearer_file" {
+        let fname = fx.core.util.get_str(p.clone(), "file", "")
+        let lenb = std.bytes.Bytes.new()
+        let shift: u64 = 56u64
+        while true {
+            lenb.push_byte(((fname.len >> shift) & 255u64).to_u8())
+            if shift == 0u64 { break }
+            shift -= 8u64
+        }
+        hs.update(lenb.view_of())
+        hs.update(std.bytes.of_str(fname.clone()).view_of())
+    } else if auth_tag == "command" {
+        let argv: std.json.Value = match auth.get_view("command") {
+            .Some(v) => match v {
+                .List { items } => .List { items: items.clone() },
+                _ => .List { items: fx.core.util.jarr() },
+            },
+            .None => .List { items: fx.core.util.jarr() },
+        }
+        match argv {
+            .List { items } => {
+                let cntb = std.bytes.Bytes.new()
+                let clen = items.len()
+                for b in 0..4u64 { cntb.push_byte(((clen >> (b * 8u64)) & 255u64).to_u8()) }
+                hs.update(cntb.view_of())
+                for j in 0..items.len() {
+                    let arg = std.buf.get(items, j).as_str() ?? ""
+                    let lenb = std.bytes.Bytes.new()
+                    let shift: u64 = 56u64
+                    while true {
+                        lenb.push_byte(((arg.len >> shift) & 255u64).to_u8())
+                        if shift == 0u64 { break }
+                        shift -= 8u64
+                    }
+                    hs.update(lenb.view_of())
+                    hs.update(std.bytes.of_str(arg.clone()).view_of())
+                }
+            },
+            _ => (),
+        }
+    }
+    std.enc.hex_str(hs.finish())
+}
+
+/// Upstream `set prefs` stores an object with provider, model, effort and
+/// fast_mode (`src/core/session_manager/schema.zig:360` rawReq("value"),
+/// `src/core/session/session_codec.zig:574` parse_preferences requires an
+/// object; `model_provider.parse_saved` requires configured providers as
+/// `{"name":...,"binding":"<64hex>"}`). Legacy JSON-encoded strings are
+/// accepted on read.
+fn canonical_prefs_value(v: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let obj: std.json.Value = match v {
+        .Str { value } => fx.core.util.parse_json_opt(value) ?? fx.core.config.empty_obj(),
+        _ => v.clone(),
+    }
+    let pname = fx.core.util.get_str(obj.clone(), "provider", "")
+    let provider = if pname.is_empty() { "gateway".clone() } else { pname.clone() }
+    let saved_provider = if provider == "gateway" || provider == "google" || provider == "codex" || provider == "grok" {
+        fx.core.util.jstr(provider)
+    } else {
+        let binding = ""
+        match fx.core.util.read_text_opt(fx.core.config.settings_path()) {
+            .Some(text) => match fx.core.util.parse_json_opt(text) {
+                .Some(settings) => match fx.core.util.obj_get(settings, "providers") {
+                    .Some(provs) => match provs.get_view(provider.clone()) {
+                        .Some(pv) => binding = configured_provider_binding(provider.clone(), pv.to_owned()),
+                        .None => (),
+                    },
+                    .None => (),
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        let po = std.json.object()
+        po.push("name", fx.core.util.jstr(provider))
+        po.push("binding", fx.core.util.jstr(binding))
+        po.finish()
+    }
+    let o = std.json.object()
+    o.push("provider", saved_provider)
+    o.push("model", fx.core.util.jstr(fx.core.util.get_str(obj.clone(), "model", "")))
+    o.push("effort", fx.core.util.jstr(if fx.core.util.get_str(obj.clone(), "effort", "").is_empty() { "auto".clone() } else { fx.core.util.get_str(obj.clone(), "effort", "auto") }))
+    o.push("fast_mode", fx.core.util.jbool(fx.core.util.get_bool(obj.clone(), "fast_mode", false)))
+    o.finish()
+}
+
+/// Normalize an event payload to upstream's `schema.parseBody` shape while
+/// retaining the port's legacy fields so existing readers keep working:
+///   session_created -> {id, workspace, role, host, ...} (absolute workspace)
+///   item            -> {turn, type, data, item, ...} (`turn` required)
+///   set             -> {key in SetKey, value, <legacy key>, ...}
+fn normalize_event_payload(id: str, kind: str, payload: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let out = payload.clone()
+    if kind == "session_created" {
+        if fx.core.util.get_str(out.clone(), "id", "").is_empty() {
+            out = fx.core.config.json_obj_set(out, "id", fx.core.util.jstr(id.clone()))
+        }
+        let ws = fx.core.util.get_str(out.clone(), "workspace", "")
+        out = fx.core.config.json_obj_set(out, "workspace", fx.core.util.jstr(canonical_workspace(ws)))
+        if fx.core.util.get_str(out.clone(), "role", "").is_empty() {
+            let host = fx.core.util.get_str(out.clone(), "host", "")
+            let role = if host == "child" { "child".clone() } else { "root".clone() }
+            out = fx.core.config.json_obj_set(out, "role", fx.core.util.jstr(role))
+        }
+        let host = fx.core.util.get_str(out.clone(), "host", "")
+        out = fx.core.config.json_obj_set(out, "host", fx.core.util.jstr(if host.is_empty() { "ask".clone() } else { canonical_host(host) }))
+    } else if kind == "item" {
+        let data_opt: Option<std.json.Value> = match out.get_view("data") {
+            .Some(v) => Option.Some(v.to_owned()),
+            .None => match out.get_view("item") {
+                .Some(v) => Option.Some(v.to_owned()),
+                .None => Option.None,
+            },
+        }
+        let data = match data_opt {
+            .Some(v) => v,
+            .None => strip_header(out.clone()),
+        }
+        // Upstream item `data` is the piece payload: {text, images} for user,
+        // {text} for assistant, {call_id, tool_name, arguments_json} for
+        // tool_call, etc. Convert Blood's `{"type":"message","message":...}`
+        // piece while keeping the `item` field for Blood readers.
+        let typ0 = fx.core.util.get_str(out.clone(), "type", "")
+        let typ = if typ0.is_empty() { fx.core.util.get_str(data.clone(), "type", "") } else { typ0 }
+        if typ.is_empty() || typ == "message" {
+            if out.get_view("item") is .None {
+                out = fx.core.config.json_obj_set(out, "item", data.clone())
+            }
+            let msg = match data.get_view("message") {
+                .Some(m) => m.to_owned(),
+                .None => data.clone(),
+            }
+            let role = fx.core.util.get_str(msg.clone(), "role", "")
+            let content = fx.core.util.get_str(msg.clone(), "content", "")
+            if role == "user" {
+                typ = "user".clone()
+                let piece = std.json.object()
+                piece.push("text", fx.core.util.jstr(content))
+                match msg.get_view("images") {
+                    .Some(iv) => piece.push("images", iv.to_owned()),
+                    .None => (),
+                }
+                out = fx.core.config.json_obj_set(out, "data", piece.finish())
+            } else if role == "assistant" || role == "tool" {
+                typ = if role == "assistant" { "assistant".clone() } else { "tool_result".clone() }
+                let piece = std.json.object()
+                piece.push("text", fx.core.util.jstr(content))
+                if role == "tool" {
+                    piece.push("call_id", fx.core.util.jstr(fx.core.util.get_str(msg.clone(), "tool_call_id", "")))
+                    piece.push("tool_name", fx.core.util.jstr(fx.core.util.get_str(msg.clone(), "name", "tool")))
+                }
+                match msg.get_view("tool_calls") {
+                    .Some(tc) => piece.push("tool_calls", tc.to_owned()),
+                    .None => (),
+                }
+                out = fx.core.config.json_obj_set(out, "data", piece.finish())
+            } else {
+                typ = "message".clone()
+                out = fx.core.config.json_obj_set(out, "data", data.clone())
+            }
+        } else {
+            if out.get_view("data") is .None {
+                out = fx.core.config.json_obj_set(out, "data", data.clone())
+            }
+            // A canonical upstream item copied by fork/recover also needs a
+            // Blood-readable `item` field.
+            match upstream_piece_to_blood(id.clone(), typ.clone(), data.clone()) {
+                .Some(piece) => out = fx.core.config.json_obj_set(out, "item", piece),
+                .None => (),
+            }
+        }
+        // Upstream `turn_end` data is an encoded `ConversationTurnCompleted`
+        // piece (`{"files":[],"turn_summary":null}`), not the port's event
+        // envelope. Keep `item` for Blood readers but canonicalize `data`.
+        if typ == "turn_end" {
+            let completed = std.json.object()
+            completed.push("files", .List { items: fx.core.util.jarr() })
+            completed.push("turn_summary", .Null)
+            out = fx.core.config.json_obj_set(out, "data", completed.finish())
+        }
+        if !valid_item_type(typ.clone()) { typ = "message".clone() }
+        out = fx.core.config.json_obj_set(out, "type", fx.core.util.jstr(typ))
+        let turn = fx.core.util.get_u64(out.clone(), "turn", 0u64)
+        if turn == 0u64 || turn > 9007199254740990u64 {
+            out = fx.core.config.json_obj_set(out, "turn", fx.core.util.ju64(current_turn_of(id)))
+        }
+    } else if kind == "set" {
+        let kv_key = fx.core.util.get_str(out.clone(), "key", "")
+        let body = strip_header(out.clone())
+        if kv_key.is_empty() {
+            match body {
+                .Object { keys, values } => {
+                    if keys.len() > 0u64 {
+                        kv_key = keys[0].clone()
+                        if out.get_view("value") is .None {
+                            out = fx.core.config.json_obj_set(out, "value", std.buf.get(values, 0).clone())
+                        }
+                    }
+                },
+                _ => (),
+            }
+        } else if out.get_view("value") is .None {
+            let v = match out.get_view(kv_key.clone()) {
+                .Some(v) => v.to_owned(),
+                .None => fx.core.config.empty_obj(),
+            }
+            out = fx.core.config.json_obj_set(out, "value", v)
+        }
+        let canon = canonical_set_key(kv_key.clone())
+        let val = match out.get_view("value") {
+            .Some(v) => v.to_owned(),
+            .None => fx.core.config.empty_obj(),
+        }
+        if canon == "prefs" {
+            out = fx.core.config.json_obj_set(out, "value", canonical_prefs_value(val))
+        } else if canon != kv_key {
+            // Retain the original setting body under `value` so Blood's
+            // settings fold sees the same fields as before.
+            let clean = fx.core.config.json_obj_del(fx.core.config.json_obj_del(body.clone(), "key"), "value")
+            let clean = fx.core.config.json_obj_del(clean, "blobs")
+            let val = if match clean { .Object { keys, .. } => keys.len() > 0u64, _ => false } { clean } else { val }
+            out = fx.core.config.json_obj_set(out, "value", val)
+        }
+        out = fx.core.config.json_obj_set(out, "key", fx.core.util.jstr(canon))
+    } else if kind == "input_accepted" && out.get_view("id") is .None {
+        // Upstream `input_accepted` requires a numeric `id`, while the port's
+        // steering records carry `request_id`/`input_id` plus `text`. Keep
+        // those extra fields (upstream ignores unknown body fields) and add a
+        // positive numeric id so both Blood and Zig read the log.
+        let rid = fx.core.util.get_str(out.clone(), "request_id", "")
+        let iid = fx.core.util.get_str(out.clone(), "input_id", "")
+        let num = fx.core.util.parse_u64_opt(rid) ?? fx.core.util.parse_u64_opt(iid) ?? (fx.core.util.now_ms().to_u64())
+        let num = if num == 0u64 { 1u64 } else { num }
+        out = fx.core.config.json_obj_set(out, "id", fx.core.util.ju64(num))
+    } else if (kind == "input_delivered" || kind == "input_withdrawn") && out.get_view("id") is .None {
+        // Upstream requires numeric `id`; the port identifies settled inputs
+        // by `for_seq` or `input_id`. Keep those fields for Blood readers.
+        let for_seq = fx.core.util.get_i64(out.clone(), "for_seq", 0i64)
+        let iid = fx.core.util.get_str(out.clone(), "input_id", "")
+        let num = if for_seq > 0i64 { for_seq.to_u64() } else { fx.core.util.parse_u64_opt(iid) ?? (fx.core.util.now_ms().to_u64()) }
+        let num = if num == 0u64 { 1u64 } else { num }
+        out = fx.core.config.json_obj_set(out, "id", fx.core.util.ju64(num))
+    } else if kind == "turn_started" || kind == "turn_committed" || kind == "turn_cancelling" || kind == "turn_interrupted" {
+        if fx.core.util.get_u64(out.clone(), "turn", 0u64) == 0u64 {
+            let turn = if kind == "turn_started" { next_turn_of(id) } else { current_turn_of(id) }
+            out = fx.core.config.json_obj_set(out, "turn", fx.core.util.ju64(turn))
+        }
+    } else if kind == "compacted" && out.get_view("data") is .None {
+        let data = match out.get_view("kept") {
+            .Some(k) => k.to_owned(),
+            .None => fx.core.util.jstr(fx.core.util.get_str(out.clone(), "summary", "")),
+        }
+        out = fx.core.config.json_obj_set(out, "data", data)
+    } else if kind == "context_compacted" {
+        out = fx.core.config.json_obj_set(out, "kind", fx.core.util.jstr("compacted"))
+        if out.get_view("data") is .None {
+            let data = match out.get_view("kept") {
+                .Some(k) => k.to_owned(),
+                .None => fx.core.util.jstr(fx.core.util.get_str(out.clone(), "summary", "")),
+            }
+            out = fx.core.config.json_obj_set(out, "data", data)
+        }
+        if fx.core.util.get_u64(out.clone(), "turn", 0u64) == 0u64 {
+            out = fx.core.config.json_obj_set(out, "turn", fx.core.util.ju64(current_turn_of(id)))
+        }
+    }
+    out
+}
+
+pub fn append_event(id: str, kind: str, payload: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    let lock_opt = acquire_session_lock(id, LOCK_WAIT_MS)
+    let .Some(lock_fd) = lock_opt else { fail fx.core.types.err("session is locked: ${id}") }
+    let p = log_path(id)
+    let text_before: str = match fx.core.util.read_text_opt(p) {
+        .Some(t) => t,
+        .None => "",
+    }
+    let valid_before = valid_prefix(text_before)
+    if valid_before != text_before {
+        let raw = std.bytes.of_str(valid_before)
+        let wrote: bool = try { std.sys.Fs.write_atomic(p, raw.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { close_lock_fd(move lock_fd); fail fx.core.types.err("cannot repair session log") }
+    }
+    // `context_compacted` is the port's legacy name for upstream `compacted`.
+    let out_kind = if kind == "context_compacted" { "compacted".clone() } else { kind.clone() }
+    let norm = normalize_event_payload(id.clone(), out_kind.clone(), payload.clone())
+    let prep: Result<std.json.Value, fx.core.types.Error> = try { prepare_event_payload(id.clone(), out_kind.clone(), norm)? }
+    let prepared = match prep {
+        .Ok(v) => v,
+        .Err(e) => { close_lock_fd(move lock_fd); fail e },
+    }
+    let seq = valid_line_count(valid_before) + 1u64
+    let ts = fx.core.util.now_ms()
+    let line = encode_log_line(seq, ts, out_kind.clone(), prepared)
+    if line.len() > MAX_LINE_BYTES {
+        close_lock_fd(move lock_fd)
+        fail fx.core.types.err("session log line exceeds ${MAX_LINE_BYTES} bytes")
+    }
+    let r: Result<(), fx.core.types.Error> = try { append_into_log(id, line.clone())? }
+    match r {
+        .Err(e) => { close_lock_fd(move lock_fd); fail e },
+        .Ok(_) => (),
+    }
+    // Periodic compact snapshot cache embedded in the log (state only, no
+    // event list). A snapshot that would exceed the 4 MiB line cap is skipped
+    // as upstream does; the appended event and log stay valid.
+    if out_kind != "snapshot" {
+        let after_len = valid_before.len() + line.len()
+        let snap_end = last_snapshot_end(valid_before)
+        let since = if after_len >= snap_end { after_len - snap_end } else { 0u64 }
+        if since >= SNAPSHOT_EVERY_BYTES {
+            let after_text = "${valid_before}${line}"
+            let st = fold_state_text(after_text)
+            let snap_pl = snapshot_payload(seq, st)
+            let snap_line = encode_log_line(seq + 1u64, ts, "snapshot", snap_pl)
+            if snap_line.len() <= MAX_LINE_BYTES {
+                let rs: Result<(), fx.core.types.Error> = try { append_into_log(id, snap_line)? }
+                match rs { .Err(_) => (), .Ok(_) => () }
+            }
+        }
+    }
+    close_lock_fd(move lock_fd)
+}
+
+pub fn create_meta(workspace: str, model: str, provider: str, host: str) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let o = std.json.object()
+    o.push("title", fx.core.util.jstr(""))
+    o.push("workspace", fx.core.util.jstr(canonical_workspace(workspace)))
+    o.push("model", fx.core.util.jstr(model))
+    o.push("provider", fx.core.util.jstr(provider))
+    let canon_host = canonical_host(host)
+    o.push("host", fx.core.util.jstr(canon_host.clone()))
+    o.push("role", fx.core.util.jstr(if canon_host == "child" { "child".clone() } else { "root".clone() }))
+    o.push("created_ms", fx.core.util.ji64(fx.core.util.now_ms()))
+    o.finish()
+}
+
+pub fn create_session(workspace: str, model: str, provider: str, host: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { fx.core.types.Error } {
+    let id = fx.core.util.new_session_id()
+    let dir = session_dir(id)
+    fx.core.util.make_dir_all(dir)?
+    fx.core.util.make_dir_all(blobs_dir(id))?
+    fx.core.util.make_dir_all(tool_results_dir(id))?
+    let meta_base = create_meta(workspace, model, provider, host)
+    let meta_with_id = fx.core.config.json_obj_set(meta_base, "id", fx.core.util.jstr(id.clone()))
+    let meta = fx.core.config.json_obj_set(meta_with_id, "role", fx.core.util.jstr("root"))
+    append_event(id.clone(), "session_created", meta.clone())?
+    // Upstream stores model/provider in `set prefs`, not on session_created.
+    let prefs = std.json.object()
+    prefs.push("provider", fx.core.util.jstr(provider.clone()))
+    prefs.push("model", fx.core.util.jstr(model.clone()))
+    prefs.push("effort", fx.core.util.jstr("auto"))
+    prefs.push("fast_mode", fx.core.util.jbool(false))
+    let sp = std.json.object()
+    sp.push("key", fx.core.util.jstr("prefs"))
+    sp.push("value", prefs.finish())
+    sp.push("model", fx.core.util.jstr(model.clone()))
+    sp.push("provider", fx.core.util.jstr(provider.clone()))
+    let _ = try { append_event(id.clone(), "set", sp.finish())? } catch { _ => () }
+    write_index_put(id.clone(), meta)?
+    id
+}
+
+/// Append one framed index record under the index's own flock, so concurrent
+/// put/del appends from writers and deletes never interleave or tear.
+fn append_index_line(line: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(base_dir())?
+    let lock_opt = acquire_file_lock(index_lock_path(), LOCK_WAIT_MS)
+    let .Some(lock_fd) = lock_opt else { fail fx.core.types.err("session index is locked") }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(index_path(), std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { close_lock_fd(move lock_fd); fail fx.core.types.err("cannot open session index") }
+    let raw = std.bytes.of_str(line)
+    let failed: bool = try {
+        std.sys.Fs.write_all(fd, raw.view_of())?
+        let _ = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? } catch { std.sys.IoError { .. } => () }
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    close_lock_fd(move lock_fd)
+    if failed { fail fx.core.types.err("cannot append session index") }
+}
+
+/// Upstream `catalog.Summary.log`: the byte length and mtime of `log.jsonl`,
+/// which tells the next upstream `fx sessions` whether its cached summary is
+/// current instead of rebuilding (and truncating) `index.jsonl`.
+fn index_log_stamp(id: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(log_path(id))?) } catch { std.sys.IoError { .. } => Option.None }
+    match st_opt {
+        .Some(st) => {
+            let mtime = if st.modified.ns > 0i64 { (st.modified.ns / 1000000i64).to_u64() } else { 0u64 }
+            (st.len, mtime)
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+/// Emit upstream's canonical `index.jsonl` `put` record
+/// (`src/core/session_manager/catalog.zig:encodeRecord`), including `origin`,
+/// `created`, `updated`, `turns`, `opened`, `log`, `log_mtime`,
+/// `updated_key:"message"` and `turns_key:"ended"`.
+pub fn write_index_put(id: str, meta: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    let now = fx.core.util.now_ms()
+    let now_u = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let info_opt = session_info(id.clone())
+    let info = match info_opt {
+        .Some(i) => i,
+        .None => SessionInfo { id: id.clone(), title: "", workspace: "", model: "", provider: "", host: "", created_ms: now, updated_ms: now, turns: 0u64 },
+    }
+    let ws = canonical_workspace(if info.workspace.is_empty() { fx.core.util.get_str(meta.clone(), "workspace", "") } else { info.workspace.clone() })
+    let created = if info.created_ms > 0i64 { info.created_ms.to_u64() } else { now_u }
+    let updated = if info.updated_ms > 0i64 { info.updated_ms.to_u64() } else { created }
+    let (log_len, log_mtime) = index_log_stamp(id.clone())
+    let opened = fx.core.util.jarr()
+    for _i in 0..5 { opened.push(fx.core.util.ju64(0u64)) }
+    let role = fx.core.util.get_str(meta.clone(), "role", "root")
+    let host = canonical_host(if info.host.is_empty() { fx.core.util.get_str(meta.clone(), "host", "app") } else { info.host.clone() })
+    let o = std.json.object()
+    o.push("op", fx.core.util.jstr("put"))
+    o.push("id", fx.core.util.jstr(id.clone()))
+    o.push("role", fx.core.util.jstr(if role == "child" { "child".clone() } else { "root".clone() }))
+    o.push("host", fx.core.util.jstr(host))
+    o.push("workspace", fx.core.util.jstr(ws.clone()))
+    o.push("origin", fx.core.util.jstr(ws))
+    if !info.title.is_empty() { o.push("title", fx.core.util.jstr(info.title.clone())) }
+    o.push("created", fx.core.util.ju64(created))
+    o.push("updated", fx.core.util.ju64(updated))
+    o.push("turns", fx.core.util.ju64(info.turns))
+    o.push("opened", .List { items: opened })
+    o.push("log", fx.core.util.ju64(log_len))
+    o.push("log_mtime", fx.core.util.ju64(log_mtime))
+    o.push("updated_key", fx.core.util.jstr("message"))
+    o.push("turns_key", fx.core.util.jstr("ended"))
+    // Port-only convenience fields; upstream's strict decoder ignores them.
+    o.push("model", fx.core.util.jstr(if info.model.is_empty() { fx.core.util.get_str(meta.clone(), "model", "") } else { info.model.clone() }))
+    o.push("provider", fx.core.util.jstr(if info.provider.is_empty() { fx.core.util.get_str(meta.clone(), "provider", "") } else { info.provider.clone() }))
+    o.push("meta", meta.clone())
+    let prefix = o.finish().encode()
+    let without_brace = if prefix.len() > 0u64 { prefix[0..prefix.len() - 1u64].clone() } else { prefix.clone() }
+    let crc: u32 = std.hash.crc32c(std.bytes.of_str(without_brace))
+    let hex = fx.core.util.hex_u32(crc)
+    append_index_line("${without_brace},\"crc\":\"${hex}\"}\n")?
+}
+
+pub fn write_index_del(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let o = std.json.object()
+    o.push("op", fx.core.util.jstr("del"))
+    o.push("id", fx.core.util.jstr(id))
+    o.push("ts", fx.core.util.ji64(fx.core.util.now_ms()))
+    let prefix = o.finish().encode()
+    let without_brace = if prefix.len() > 0u64 { prefix[0..prefix.len() - 1u64].clone() } else { prefix.clone() }
+    let crc: u32 = std.hash.crc32c(std.bytes.of_str(without_brace))
+    let hex = fx.core.util.hex_u32(crc)
+    let _ = try { append_index_line("${without_brace},\"crc\":\"${hex}\"}\n")? } catch { _ => () }
+}
+
+/// A deleted id stays tombstoned in the index and is never listed again.
+pub fn is_deleted(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = fx.core.util.read_text_opt(index_path()) else { return false }
+    let deleted: bool = false
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+        if fx.core.util.get_str(v, "op", "") == "del" && fx.core.util.get_str(v, "id", "") == id { deleted = true }
+    }
+    deleted
+}
+
+/// The 1-based turn an `item` belongs to, derived from the folded turn count
+/// and any explicit `turn` fields already in the log. Upstream `Body.Piece`
+/// requires `turn` on every item line.
+fn current_turn_of(id: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let highest = match fx.core.util.read_text_opt(log_path(id)) {
+        .Some(text) => fold_state_text(text.clone()).turns,
+        .None => 0u64,
+    }
+    match fx.core.util.read_text_opt(log_path(id)) {
+        .Some(text) => {
+            for raw in text.split("\n") {
+                let t = raw.trim()
+                if t.is_empty() { continue }
+                let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+                let k = fx.core.util.get_str(v.clone(), "kind", "")
+                if k == "item" || k == "turn_started" || k == "turn_committed" || k == "turn_interrupted" || k == "compacted" {
+                    let n = fx.core.util.get_u64(v, "turn", 0u64)
+                    if n > highest { highest = n }
+                }
+            }
+        },
+        .None => (),
+    }
+    if highest == 0u64 { 1u64 } else { highest }
+}
+
+/// The 1-based turn number for the next `turn_started` line, matching
+/// upstream's monotonic turn counter (`turn_started` requires `turn`).
+fn next_turn_of(id: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let started: u64 = 0u64
+    match fx.core.util.read_text_opt(log_path(id)) {
+        .Some(text) => {
+            for raw in text.split("\n") {
+                let t = raw.trim()
+                if t.is_empty() { continue }
+                let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+                if fx.core.util.get_str(v, "kind", "") == "turn_started" { started += 1u64 }
+            }
+        },
+        .None => (),
+    }
+    let highest = current_turn_of(id)
+    if started == 0u64 && highest <= 1u64 { 1u64 } else if highest > started { highest + 1u64 } else { started + 1u64 }
+}
+
+pub fn set_field(id: str, key: str, value: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    let p = std.json.object()
+    p.push("key", fx.core.util.jstr(key.clone()))
+    p.push("value", value.clone())
+    p.push(key, value)
+    append_event(id, "set", p.finish())?
+}
+
+pub fn add_item(id: str, item: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    // A bare chat message is wrapped in the port's `{"type":"message","message":...}`
+    // piece so `load_messages_from_session` reads it back, while the log body
+    // stays upstream's {turn, type, data}.
+    let piece = if item.get_view("type") is .Some || item.get_view("message") is .Some {
+        item.clone()
+    } else {
+        let o = std.json.object()
+        o.push("type", fx.core.util.jstr("message"))
+        o.push("message", item.clone())
+        o.finish()
+    }
+    let p = std.json.object()
+    p.push("turn", fx.core.util.ju64(current_turn_of(id.clone())))
+    p.push("type", fx.core.util.jstr(fx.core.util.get_str(piece.clone(), "type", fx.core.util.get_str(piece.clone(), "role", "message"))))
+    p.push("data", piece.clone())
+    p.push("item", piece)
+    append_event(id, "item", p.finish())?
+}
+
+pub fn close_session(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    if !exists_session(id) { fail fx.core.types.err("session not found: ${id}") }
+    if is_session_closed(id) { return }
+    let p = std.json.object()
+    p.push("reason", fx.core.util.jstr("closed"))
+    append_event(id, "closed", p.finish())?
+}
+
+pub fn is_session_closed(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for e in read_events(id) {
+        if fx.core.util.get_str(e, "kind", "") == "closed" { return true }
+    }
+    false
+}
+
+pub fn session_info(id: str) -> Option<SessionInfo> needs { std.sys.Env, std.sys.Fs } {
+    let (text_opt, _problem) = read_log_text_checked(id.clone())
+    let .Some(text) = text_opt else { return Option.None }
+    let st = fold_state_text(text.clone())
+    if st.created is .Null && st.last_seq == 0u64 && st.turns == 0u64 && st.item_count == 0u64 {
+        return Option.None
+    }
+    let header = st.created.clone()
+    // Upstream stores no `created_ms` on `session_created`: line 1's `ts` is
+    // the session's creation time.
+    let first_ts: i64 = 0i64
+    for raw in text.split("\n") {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let .Some(v) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+        first_ts = fx.core.util.get_i64(v, "ts", 0i64)
+        break
+    }
+    let created_hdr = fx.core.util.get_i64(header.clone(), "created_ms", 0i64)
+    let info = SessionInfo {
+        id: id.clone(),
+        title: fx.core.util.get_str(header.clone(), "title", ""),
+        workspace: canonical_workspace(fx.core.util.get_str(header.clone(), "workspace", "")),
+        model: fx.core.util.get_str(header.clone(), "model", ""),
+        provider: fx.core.util.get_str(header.clone(), "provider", ""),
+        host: canonical_host(fx.core.util.get_str(header, "host", "")),
+        created_ms: if created_hdr > 0i64 { created_hdr } else { first_ts },
+        updated_ms: if st.last_ts > 0i64 { st.last_ts } else { 0i64 },
+        turns: st.turns,
+    }
+    match st.settings.get_view("title") { .Some(v) => info.title = v.as_str() ?? info.title, .None => () }
+    match st.settings.get_view("model") { .Some(v) => info.model = v.as_str() ?? info.model, .None => () }
+    match st.settings.get_view("provider") { .Some(v) => info.provider = v.as_str() ?? info.provider, .None => () }
+    match st.settings.get_view("workspace") { .Some(v) => info.workspace = canonical_workspace(v.as_str() ?? ""), .None => () }
+    // Upstream stores `set prefs` as an object; legacy logs encode it as a
+    // JSON string. Read both.
+    match st.settings.get_view("prefs") {
+        .Some(pv) => {
+            let prefs_opt: Option<std.json.Value> = match pv.clone() {
+                .Str { value } => fx.core.util.parse_json_opt(value),
+                obj => Option.Some(obj.to_owned()),
+            }
+            match prefs_opt {
+                .Some(prefs) => {
+                    let m = fx.core.util.get_str(prefs.clone(), "model", "")
+                    let p = fx.core.util.get_str(prefs.clone(), "provider", "")
+                    if !m.is_empty() { info.model = m }
+                    if !p.is_empty() { info.provider = p }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if info.updated_ms == 0i64 { info.updated_ms = info.created_ms }
+    Option.Some(info)
+}
+
+/// Whether the newest `archived` setting of the session is true.
+pub fn is_archived(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt(log_path(id)) {
+        .None => false,
+        .Some(text) => fx.core.util.get_bool(fold_state_text(text).settings, "archived", false),
+    }
+}
+
+pub fn set_archived(id: str, archived: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    set_field(id, "archived", fx.core.util.jbool(archived))?
+}
+
+pub fn info_to_json(info: SessionInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr(info.id))
+    o.push("title", fx.core.util.jstr(info.title))
+    o.push("workspace", fx.core.util.jstr(info.workspace))
+    o.push("model", fx.core.util.jstr(info.model))
+    o.push("provider", fx.core.util.jstr(info.provider))
+    o.push("host", fx.core.util.jstr(info.host))
+    o.push("created_ms", fx.core.util.ji64(info.created_ms))
+    o.push("updated_ms", fx.core.util.ji64(info.updated_ms))
+    o.push("turns", fx.core.util.ju64(info.turns))
+    o.finish()
+}
+
+pub fn list_ids() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = base_dir()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let name = e.name.clone()
+        if valid_id(name) && fx.core.util.exists("${dir}/${name}/log.jsonl") && !is_deleted(name.clone()) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// List sessions with the upstream `session/list` archive filter:
+/// `exclude` (default), `include`, or `only`.
+pub fn list_sessions_filtered(all_workspaces: bool, limit: u64, archive_filter: str) -> Vec<SessionInfo> needs { std.sys.Env, std.sys.Fs } {
+    let infos: Vec<SessionInfo> = []
+    let ws = canonical_workspace(fx.core.util.cwd())
+    for id in list_ids() {
+        let archived = is_archived(id.clone())
+        if archive_filter == "only" && !archived { continue }
+        if archive_filter != "include" && archive_filter != "only" && archived { continue }
+        match session_info(id) {
+            .Some(info) => {
+                // Upstream stores absolute workspace paths; normalize both
+                // sides so Zig-created sessions are visible in `fx sessions`.
+                let info_ws = canonical_workspace(info.workspace.clone())
+                if all_workspaces || info_ws == ws || info.workspace == fx.core.util.cwd() { infos.push(info) }
+            },
+            .None => (),
+        }
+    }
+    // sort newest updated first
+    infos.sort_by({ a, b => if a.updated_ms > b.updated_ms { .Less } else if a.updated_ms < b.updated_ms { .Greater } else { .Equal } })
+    let out: Vec<SessionInfo> = []
+    for i in 0..infos.len() {
+        if limit > 0u64 && i >= limit { break }
+        match infos.get_view(i) {
+            .Some(v) => out.push(v.to_owned()),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Default listing hides archived sessions, like upstream `fx sessions`.
+pub fn list_sessions(all_workspaces: bool, limit: u64) -> Vec<SessionInfo> needs { std.sys.Env, std.sys.Fs } {
+    list_sessions_filtered(all_workspaces, limit, "exclude".clone())
+}
+
+pub fn list_sessions_json_filtered(all_workspaces: bool, limit: u64, archive_filter: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let arr = fx.core.util.jarr()
+    for info in list_sessions_filtered(all_workspaces, limit, archive_filter) {
+        arr.push(info_to_json(info))
+    }
+    .List { items: arr }
+}
+
+pub fn list_sessions_json(all_workspaces: bool, limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    list_sessions_json_filtered(all_workspaces, limit, "exclude".clone())
+}
+
+pub fn last_session_id() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let list = list_sessions(false, 1u64)
+    if list.len() == 0u64 { return Option.None }
+    match list.get_view(0) {
+        .Some(v) => Option.Some(v.id.clone()),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subagent path resolution and live state tree
+
+fn find_child_session(parent: str, seg: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let found: Option<str> = Option.None
+    for e in read_events(parent) {
+        if fx.core.util.get_str(e, "kind", "") != "child_spawned" { continue }
+        let name = fx.core.util.get_str(e, "name", "")
+        let child = fx.core.util.get_str(e, "child_session", "")
+        if name == seg || child == seg {
+            if valid_id(child.clone()) && exists_session(child.clone()) { found = Option.Some(child) }
+        }
+    }
+    found
+}
+
+pub fn find_session_root(ref: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if ref == "last" || ref.is_empty() { return last_session_id() }
+    if valid_id(ref) && exists_session(ref) && !is_deleted(ref.clone()) { return Option.Some(ref.clone()) }
+    // match by folder basename or workspace path or title substring (archived sessions included)
+    let list = list_sessions_filtered(true, 0u64, "include".clone())
+    for info in list {
+        if info.workspace == ref || fx.core.util.basename(info.workspace) == ref { return Option.Some(info.id.clone()) }
+        if !info.title.is_empty() && fx.core.util.contains_ci(info.title, ref) { return Option.Some(info.id.clone()) }
+    }
+    Option.None
+}
+
+/// Resolve `<ref>` or `<ref>/<agent>` or a nested `<ref>/<a1>/<a2>` chain by
+/// following `child_spawned` events from the parent session to its children.
+pub fn find_session(ref: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if ref == "last" || ref.is_empty() { return last_session_id() }
+    let parts = ref.split("/")
+    if parts.len() == 0u64 { return find_session_root(ref) }
+    let base = parts[0]
+    let .Some(root) = find_session_root(base) else { return Option.None }
+    if parts.len() <= 1u64 { return Option.Some(root) }
+    let cur: str = root.clone()
+    let mut_i: u64 = 1u64
+    while mut_i < parts.len() {
+        let seg = parts[mut_i]
+        mut_i += 1u64
+        if seg.is_empty() { continue }
+        match find_child_session(cur.clone(), seg.clone()) {
+            .Some(child) => cur = child,
+            .None => {
+                // allow the explicit "<id>/subagent/<name>" spelling
+                if seg == "subagent" && mut_i < parts.len() { continue }
+                return Option.None
+            },
+        }
+    }
+    Option.Some(cur)
+}
+
+pub fn exists_session(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    fx.core.util.exists(log_path(id))
+}
+
+pub fn collect_children(id: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for e in read_events(id) {
+        if fx.core.util.get_str(e, "kind", "") != "child_spawned" { continue }
+        let name = fx.core.util.get_str(e, "name", "")
+        let child = fx.core.util.get_str(e, "child_session", "")
+        if name.is_empty() || child.is_empty() { continue }
+        let found: i64 = -1i64
+        for i in 0..out.len() {
+            let (n, _) = out[i]
+            if n == name { found = i.to_i64() }
+        }
+        if found >= 0i64 {
+            out[found.to_u64()] = (name, child)
+        } else {
+            out.push((name, child))
+        }
+    }
+    out
+}
+
+/// "working" when a turn is open or a writer holds the flock, "idle" when the
+/// session has recorded state and is quiescent, "unknown" when no session.
+pub fn session_live_state(id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !valid_id(id) || !exists_session(id) { return "unknown".clone() }
+    let events = read_events(id)
+    if events.len() == 0u64 { return "unknown".clone() }
+    let open: bool = false
+    for e in events {
+        let kind = fx.core.util.get_str(e, "kind", "")
+        if kind == "turn_started" { open = true }
+        else if kind == "turn_committed" || kind == "turn_interrupted" || kind == "closed" { open = false }
+    }
+    if open || is_session_locked(id) { return "working".clone() }
+    "idle".clone()
+}
+
+pub fn live_tree_node(id: str, depth: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr(id))
+    o.push("sessionId", fx.core.util.jstr(id))
+    o.push("state", fx.core.util.jstr(session_live_state(id)))
+    match session_info(id) {
+        .Some(info) => {
+            o.push("title", fx.core.util.jstr(info.title))
+            o.push("workspace", fx.core.util.jstr(info.workspace))
+            o.push("turns", fx.core.util.ju64(info.turns))
+            o.push("updated_ms", fx.core.util.ji64(info.updated_ms))
+        },
+        .None => (),
+    }
+    let kids = fx.core.util.jarr()
+    if depth < 8u64 {
+        for pair in collect_children(id) {
+            let (name, child) = pair
+            let node = live_tree_node(child.clone(), depth + 1u64)
+            kids.push(fx.core.config.json_obj_set(node, "name", fx.core.util.jstr(name.clone())))
+        }
+    }
+    o.push("subagents", .List { items: kids })
+    o.finish()
+}
+
+pub fn session_live_json(all_workspaces: bool, limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let arr = fx.core.util.jarr()
+    for info in list_sessions(all_workspaces, limit) {
+        let node = live_tree_node(info.id.clone(), 0u64)
+        let locked = is_session_locked(info.id.clone())
+        let node2 = fx.core.config.json_obj_set(node, "locked", fx.core.util.jbool(locked))
+        arr.push(node2)
+    }
+    let o = std.json.object()
+    o.push("live", fx.core.util.jbool(true))
+    o.push("sessions", .List { items: arr })
+    o.finish()
+}
+
+pub fn session_live_one_json(ref: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    match find_session(ref) {
+        .Some(id) => {
+            let node = live_tree_node(id.clone(), 0u64)
+            let with_found = fx.core.config.json_obj_set(node, "found", fx.core.util.jbool(true))
+            let with_ref = fx.core.config.json_obj_set(with_found, "ref", fx.core.util.jstr(ref))
+            let locked = is_session_locked(id.clone())
+            let with_lock = fx.core.config.json_obj_set(with_ref, "locked", fx.core.util.jbool(locked))
+            match session_info(id) {
+                .Some(info) => fx.core.config.json_obj_set(with_lock, "session", info_to_json(info)),
+                .None => with_lock,
+            }
+        },
+        .None => {
+            let o = std.json.object()
+            o.push("found", fx.core.util.jbool(false))
+            o.push("ref", fx.core.util.jstr(ref))
+            o.finish()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fork / recover / delete
+
+fn copy_dir_files(src_dir: str, dst_dir: str) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    if !fx.core.util.exists(src_dir.clone()) { return () }
+    fx.core.util.make_dir_all(dst_dir.clone())?
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(src_dir.clone())? } catch { std.sys.IoError { .. } => return () }
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir { continue }
+        let name = e.name.clone()
+        let from = "${src_dir}/${name}"
+        let to = "${dst_dir}/${name}"
+        if fx.core.util.exists(to.clone()) { continue }
+        let data_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(from)?) } catch { _ => Option.None }
+        let .Some(data) = data_opt else { continue }
+        fx.core.util.write_bytes(to, data)?
+    }
+}
+
+pub fn fork_session(src: str, workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { fx.core.types.Error } {
+    let events = read_events_valid_prefix(src.clone())
+    let src_seq: u64 = next_seq(src.clone()) - 1u64
+    let src_info = session_info(src.clone())
+    let src_ws = match src_info.clone() { .Some(i) => i.workspace.clone(), .None => workspace.clone() }
+    let src_model = match src_info.clone() { .Some(i) => i.model.clone(), .None => "".clone() }
+    let src_provider = match src_info.clone() { .Some(i) => i.provider.clone(), .None => "".clone() }
+    let src_title = match src_info { .Some(i) => i.title.clone(), .None => "".clone() }
+    let new_id = fx.core.util.new_session_id()
+    let dir = session_dir(new_id.clone())
+    fx.core.util.make_dir_all(dir)?
+    fx.core.util.make_dir_all(blobs_dir(new_id.clone()))?
+    fx.core.util.make_dir_all(tool_results_dir(new_id.clone()))?
+    let ws_out = if workspace.is_empty() { src_ws.clone() } else { workspace.clone() }
+    let p = std.json.object()
+    let origin = std.json.object()
+    origin.push("id", fx.core.util.jstr(src.clone()))
+    origin.push("seq", fx.core.util.ju64(src_seq))
+    p.push("id", fx.core.util.jstr(new_id.clone()))
+    p.push("role", fx.core.util.jstr("root"))
+    p.push("forked_from", origin.finish())
+    p.push("workspace", fx.core.util.jstr(ws_out.clone()))
+    p.push("model", fx.core.util.jstr(src_model))
+    p.push("provider", fx.core.util.jstr(src_provider))
+    p.push("host", fx.core.util.jstr("app"))
+    p.push("title", fx.core.util.jstr(src_title))
+    p.push("created_ms", fx.core.util.ji64(fx.core.util.now_ms()))
+    append_event(new_id.clone(), "session_created", p.finish())?
+    for e in events {
+        let kind = fx.core.util.get_str(e.clone(), "kind", "")
+        if kind == "session_created" || kind == "closed" || kind == "child_spawned" || kind == "child_finished" { continue }
+        // re-encode payload excluding header keys; a fork does not inherit archive/cancel state
+        let stripped = strip_header(e.clone())
+        let mut_payload = stripped.clone()
+        let out_kind = if kind == "context_compacted" { "compacted".clone() } else { kind.clone() }
+        if kind == "context_compacted" {
+            let cp = std.json.object()
+            cp.push("data", fx.core.util.jstr(fx.core.util.get_str(stripped.clone(), "summary", "")))
+            mut_payload = cp.finish()
+        }
+        if kind == "set" {
+            let kv_key = fx.core.util.get_str(stripped.clone(), "key", "")
+            if kv_key == "archived" || kv_key == "cancel_requested" { continue }
+            let cleaned = fx.core.config.json_obj_del(fx.core.config.json_obj_del(stripped, "archived"), "cancel_requested")
+            // skip a set that only carried forked-away flags
+            let empty = match cleaned { .Object { keys, .. } => keys.len() == 0u64, _ => true }
+            if empty { continue }
+            mut_payload = cleaned
+        }
+        if out_kind == "item" || out_kind == "set" || out_kind == "turn_started" || out_kind == "turn_committed" || out_kind == "turn_interrupted" || out_kind == "compacted" {
+            append_event(new_id.clone(), out_kind, mut_payload)?
+        }
+    }
+    // A fork owns hard-linked/copied blobs and tool-result files its copied items refer to.
+    copy_dir_files(blobs_dir(src.clone()), blobs_dir(new_id.clone()))?
+    copy_dir_files(tool_results_dir(src.clone()), tool_results_dir(new_id.clone()))?
+    match session_info(new_id.clone()) {
+        .Some(info) => write_index_put(new_id.clone(), info_to_json(info))?,
+        .None => write_index_put(new_id.clone(), create_meta(ws_out, "", "", "fork"))?,
+    }
+    new_id
+}
+
+pub fn strip_header(e: std.json.Value) -> std.json.Value {
+    let out = fx.core.config.empty_obj()
+    match e {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "v" || k == "seq" || k == "ts" || k == "kind" || k == "crc" { continue }
+                out = fx.core.config.json_obj_set(out, k, values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn recover_session(id: str, workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { fx.core.types.Error } {
+    if !exists_session(id.clone()) {
+        fail fx.core.types.err("session not found: ${id}")
+    }
+    let new_id = fx.core.util.new_session_id()
+    fx.core.util.make_dir_all(session_dir(new_id))?
+    let p = std.json.object()
+    p.push("id", fx.core.util.jstr(new_id.clone()))
+    p.push("role", fx.core.util.jstr("root"))
+    p.push("recovered_from", fx.core.util.jstr(id.clone()))
+    p.push("workspace", fx.core.util.jstr(canonical_workspace(workspace.clone())))
+    p.push("host", fx.core.util.jstr("app"))
+    append_event(new_id.clone(), "session_created", p.finish())?
+    for e in read_events_valid_prefix(id.clone()) {
+        let kind = fx.core.util.get_str(e, "kind", "")
+        if kind == "session_created" { continue }
+        let copied = if kind == "context_compacted" { "compacted".clone() } else { kind.clone() }
+        if copied == "compacted" {
+            let cp = std.json.object()
+            cp.push("data", fx.core.util.jstr(fx.core.util.get_str(e.clone(), "summary", "")))
+            let _ = try { append_event(new_id.clone(), copied, cp.finish())? } catch { _ => () }
+        } else {
+            let _ = try { append_event(new_id.clone(), copied, strip_header(e))? } catch { _ => () }
+        }
+    }
+    new_id
+}
+
+/// Delete a session only when its writer flock can be taken within `wait_ms`,
+/// returning whether it was deleted. The tombstone is written while the session
+/// lock is held, so an active writer cannot append after deletion.
+pub fn try_delete_session_wait(id: str, wait_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !valid_id(id) { return false }
+    let lock_opt = acquire_session_lock(id.clone(), wait_ms)
+    let .Some(lock_fd) = lock_opt else { return false }
+    write_index_del(id.clone())
+    fx.core.util.remove_tree(session_dir(id.clone()))
+    let gone = !fx.core.util.exists(session_dir(id.clone()))
+    close_lock_fd(move lock_fd)
+    gone
+}
+
+pub fn try_delete_session(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try_delete_session_wait(id, LOCK_WAIT_MS)
+}
+
+/// Coordinated delete: waits up to `LOCK_WAIT_MS` for any active writer. An
+/// ACP caller that needs to report busy should use `try_delete_session`.
+pub fn delete_session(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = try_delete_session_wait(id, LOCK_WAIT_MS)
+}
+
+// ---------------------------------------------------------------------------
+// Blobs and tool-result records
+
+pub fn save_blob(id: str, data: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    if data.len() > MAX_BLOB_BYTES { fail fx.core.types.err("session blob exceeds ${MAX_BLOB_BYTES} bytes") }
+    let digest = std.crypto.sha256(data.view_of())
+    let hex = std.enc.hex_str(digest)
+    fx.core.util.make_dir_all(blobs_dir(id))?
+    fx.core.util.write_bytes("${blobs_dir(id)}/${hex}", data)?
+    hex
+}
+
+pub fn tool_result_path(id: str, handle: str) -> str needs { std.sys.Env } {
+    "${tool_results_dir(id)}/${handle}"
+}
+
+pub fn write_tool_result(id: str, handle: str, content: str) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(tool_results_dir(id))?
+    fx.core.util.write_text(tool_result_path(id, handle), content)?
+}
+
+pub fn write_compacted_record(id: str, handle: str, header_line: str, body: str) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(tool_results_dir(id))?
+    fx.core.util.write_text(tool_result_path(id, handle), "${header_line}\n${body}")?
+}
+
+pub fn read_tool_result_record(id: str, handle: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    fx.core.util.read_text_opt(tool_result_path(id, handle))
+}
+
+pub fn list_compacted_records(id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = tool_results_dir(id)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let n = e.name.clone()
+        if n.starts_with("compacted-") { out.push(n) }
+    }
+    out
+}
+
+pub fn search_records(id: str, phrases: Vec<str>, limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let hits = fx.core.util.jarr()
+    for name in list_compacted_records(id) {
+        match read_tool_result_record(id, name) {
+            .Some(text) => {
+                let score: u64 = 0
+                for ph in phrases {
+                    if !ph.is_empty() && fx.core.util.contains_ci(text, ph) { score += 1u64 }
+                }
+                if phrases.len() == 0u64 || score > 0u64 {
+                    let o = std.json.object()
+                    o.push("handle", fx.core.util.jstr(name))
+                    o.push("score", fx.core.util.ju64(score))
+                    let snippet = if text.len() > 2000u64 { text[0..2000u64].clone() } else { text.clone() }
+                    o.push("text", fx.core.util.jstr(snippet))
+                    hits.push(o.finish())
+                    if limit > 0u64 && hits.len() >= limit { break }
+                }
+            },
+            .None => (),
+        }
+    }
+    .List { items: hits }
+}
+
+pub fn rebuild_index() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(base_dir())?
+    let lock_opt = acquire_file_lock(index_lock_path(), LOCK_WAIT_MS)
+    let .Some(lock_fd) = lock_opt else { fail fx.core.types.err("session index is locked") }
+    let ids = list_ids()
+    let empty = std.bytes.of_str("")
+    let wrote: bool = try { std.sys.Fs.write_atomic(index_path(), empty.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    close_lock_fd(move lock_fd)
+    if !wrote { fail fx.core.types.err("cannot rewrite session index") }
+    // Re-emit every entry in upstream's canonical framed `put` format.
+    for id in ids {
+        match session_info(id.clone()) {
+            .Some(info) => write_index_put(id.clone(), info_to_json(info))?,
+            .None => (),
+        }
+    }
+}
+
+pub fn session_json(ref: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let found_id: Option<str> = find_session(ref)
+    let id: str = match found_id { .Some(x) => x, .None => "" }
+    let o = std.json.object()
+    if id.is_empty() {
+        o.push("found", fx.core.util.jbool(false))
+        o.push("ref", fx.core.util.jstr(ref))
+        return o.finish()
+    }
+    let info = session_info(id.clone())
+    o.push("found", fx.core.util.jbool(true))
+    match info {
+        .Some(i) => o.push("session", info_to_json(i)),
+        .None => o.push("session", .Null),
+    }
+    let (_text, problem) = read_log_text_checked(id.clone())
+    match problem {
+        .Some(msg) => {
+            // Refuse a damaged log with upstream's error code + recover
+            // guidance instead of silently skipping corrupt lines.
+            o.push("code", fx.core.util.jstr("InvalidSessionFormat"))
+            o.push("error", fx.core.util.jstr(msg))
+            o.push("events", .List { items: fx.core.util.jarr() })
+        },
+        .None => o.push("events", .List { items: buf_of_events(read_events(id)) }),
+    }
+    o.finish()
+}
+
+pub fn buf_of_events(events: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in events {
+        b.push(e.clone())
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Legacy v1 conversion (session.json + events.jsonl -> v2 log items)
+
+fn obj_str_any(meta: std.json.Value, keys: Vec<str>, fallback: str) -> str {
+    for k in keys {
+        if meta.get_view(k) is .Some(v) {
+            match v {
+                .Str { value } => if !value.is_empty() { return value.clone() },
+                _ => (),
+            }
+        }
+    }
+    fallback.clone()
+}
+
+fn content_text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                let b = std.buf.get(items, i).clone()
+                let typ = fx.core.util.get_str(b, "type", "")
+                if typ == "text" || typ == "" {
+                    let t = fx.core.util.get_str(b, "text", fx.core.util.get_str(b, "content", ""))
+                    if !t.is_empty() {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(t)
+                    }
+                } else if typ == "image" {
+                    out.push("[image]")
+                } else {
+                    let t = fx.core.util.get_str(b, "text", "")
+                    if !t.is_empty() { out.push(t) }
+                }
+            }
+            out
+        },
+        .Object { .. } => {
+            let t = fx.core.util.get_str(v, "text", "")
+            if !t.is_empty() { return t.clone() }
+            let c = fx.core.util.get_str(v, "content", "")
+            if !c.is_empty() { return c.clone() }
+            v.encode()
+        },
+        _ => "",
+    }
+}
+
+fn legacy_content(ev: std.json.Value) -> str {
+    match ev.get_view("content") {
+        .Some(cv) => {
+            let s = content_text_of(cv.to_owned())
+            if !s.is_empty() { return s }
+        },
+        .None => (),
+    }
+    let t = fx.core.util.get_str(ev, "text", "")
+    if !t.is_empty() { return t.clone() }
+    if ev.get_view("message") is .Some(mv) {
+        match mv {
+            .Object { .. } => {
+                let m = mv.to_owned()
+                let c = fx.core.util.get_str(m, "content", "")
+                if !c.is_empty() { return c.clone() }
+            },
+            .Str { value } => return value.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+fn legacy_image_mime(path: str) -> str {
+    let l = fx.core.util.ascii_lower_str(path.trim().clone())
+    if l.ends_with(".png") { return "image/png".clone() }
+    if l.ends_with(".jpg") || l.ends_with(".jpeg") { return "image/jpeg".clone() }
+    if l.ends_with(".gif") { return "image/gif".clone() }
+    if l.ends_with(".webp") { return "image/webp".clone() }
+    "application/octet-stream".clone()
+}
+
+fn legacy_image_object(path: str, mime: str, data_b64: str) -> std.json.Value {
+    let io = std.json.object()
+    io.push("path", fx.core.util.jstr(path))
+    io.push("mime_type", fx.core.util.jstr(mime))
+    io.push("data", fx.core.util.jstr(data_b64))
+    io.finish()
+}
+
+/// Captures v1 prompt images (inline data, snapshot paths under `<dir>/images/`,
+/// or path-only entries) into the port's inline {path,mime_type,data} shape.
+fn legacy_event_images(ev: std.json.Value, dir: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<std.json.Value> = []
+    let mut_src: std.json.Value = .Null
+    match ev.get_view("images") {
+        .Some(v) => { mut_src = v.to_owned() },
+        .None => {
+            match ev.get_view("message") {
+                .Some(mv) => match mv {
+                    .Object { .. } => match mv.to_owned().get_view("images") {
+                        .Some(v) => { mut_src = v.to_owned() },
+                        .None => (),
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+        },
+    }
+    match mut_src {
+        .List { items } => {
+            for i in 0..items.len() {
+                let it = std.buf.get(items, i).clone()
+                match it {
+                    .Str { value } => {
+                        let raw = value.clone()
+                        let full = if raw.starts_with("/") || raw.starts_with("~/") { fx.core.util.expand_home(raw.clone()) } else if raw.starts_with("images/") { "${dir}/${raw}" } else { "${dir}/images/${raw}" }
+                        let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full.clone())?) } catch { _ => Option.None }
+                        match bytes_opt {
+                            .Some(bytes) => out.push(legacy_image_object(raw, legacy_image_mime(full), std.enc.base64_str(bytes.view_of(), .Standard))),
+                            .None => (),
+                        }
+                    },
+                    .Object { .. } => {
+                        let o = it.clone()
+                        let inline0 = fx.core.util.get_str(o.clone(), "inline_data", "")
+                        let data = if !inline0.is_empty() { inline0 } else { fx.core.util.get_str(o.clone(), "data", "") }
+                        let p0 = fx.core.util.get_str(o.clone(), "snapshot_path", "")
+                        let path = if !p0.is_empty() { p0 } else { fx.core.util.get_str(o.clone(), "path", fx.core.util.get_str(o.clone(), "file", "")) }
+                        let mime0 = fx.core.util.get_str(o.clone(), "mime_type", fx.core.util.get_str(o.clone(), "media_type", fx.core.util.get_str(o.clone(), "mime", "")))
+                        if !data.is_empty() {
+                            let mime = if !mime0.is_empty() { mime0 } else { legacy_image_mime(path.clone()) }
+                            out.push(legacy_image_object(path, mime, data))
+                        } else if !path.is_empty() {
+                            let raw = path.clone()
+                            let full = if raw.starts_with("/") || raw.starts_with("~/") { fx.core.util.expand_home(raw.clone()) } else if raw.starts_with("images/") { "${dir}/${raw}" } else { "${dir}/images/${raw}" }
+                            let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full.clone())?) } catch { _ => Option.None }
+                            match bytes_opt {
+                                .Some(bytes) => {
+                                    let mime = if !mime0.is_empty() { mime0 } else { legacy_image_mime(full.clone()) }
+                                    out.push(legacy_image_object(raw, mime, std.enc.base64_str(bytes.view_of(), .Standard)))
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn legacy_user_message(ev: std.json.Value, dir: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let content = legacy_content(ev.clone())
+    let imgs = legacy_event_images(ev, dir)
+    if imgs.len() == 0u64 { return fx.core.agent.msg_user(content) }
+    let o = std.json.object()
+    o.push("role", fx.core.util.jstr("user"))
+    o.push("content", fx.core.util.jstr(content))
+    let arr = fx.core.util.jarr()
+    for it in imgs { arr.push(it.clone()) }
+    o.push("images", .List { items: arr })
+    o.finish()
+}
+
+fn legacy_role(ev: std.json.Value) -> str {
+    let r = fx.core.util.get_str(ev, "role", "")
+    if !r.is_empty() { return r }
+    let typ = fx.core.util.get_str(ev, "type", fx.core.util.get_str(ev, "kind", ""))
+    if typ == "user_message" || typ == "user" { return "user".clone() }
+    if typ == "assistant_message" || typ == "assistant" { return "assistant".clone() }
+    if typ == "tool_result" || typ == "tool_response" || typ == "tool_message" || typ == "tool" { return "tool".clone() }
+    if typ == "message" {
+        if ev.get_view("message") is .Some(mv) {
+            match mv {
+                .Object { .. } => return fx.core.util.get_str(mv.to_owned(), "role", ""),
+                _ => (),
+            }
+        }
+    }
+    ""
+}
+
+fn legacy_tool_calls(ev: std.json.Value) -> std.json.Value {
+    let arr = fx.core.util.jarr()
+    let src = match ev.get_view("tool_calls") { .Some(v) => v.to_owned(), .None => match ev.get_view("toolCalls") { .Some(v) => v.to_owned(), .None => std.json.Value.Null } }
+    match src {
+        .List { items } => {
+            for i in 0..items.len() {
+                let tc = std.buf.get(items, i).clone()
+                let id0 = fx.core.util.get_str(tc, "id", fx.core.util.get_str(tc, "call_id", ""))
+                let name = fx.core.util.get_str(tc, "name", "")
+                let args = ""
+                match tc.get_view("function") {
+                    .Some(fv) => {
+                        let f = fv.to_owned()
+                        if name.is_empty() { name = fx.core.util.get_str(f, "name", "") }
+                        match f.get_view("arguments") {
+                            .Some(av) => match av {
+                                .Str { value } => args = value.clone(),
+                                _ => args = av.to_owned().encode(),
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                if args.is_empty() {
+                    match tc.get_view("arguments") {
+                        .Some(av) => match av {
+                            .Str { value } => args = value.clone(),
+                            _ => args = av.to_owned().encode(),
+                        },
+                        .None => match tc.get_view("input") {
+                            .Some(iv) => args = iv.to_owned().encode(),
+                            .None => args = "{}".clone(),
+                        },
+                    }
+                }
+                let o = std.json.object()
+                o.push("id", fx.core.util.jstr(id0))
+                o.push("name", fx.core.util.jstr(name))
+                o.push("arguments", fx.core.util.jstr(args))
+                arr.push(o.finish())
+            }
+        },
+        _ => (),
+    }
+    .List { items: arr }
+}
+
+fn save_converted_message(sid: str, msg: std.json.Value, created_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let item = std.json.object()
+    item.push("type", fx.core.util.jstr("message"))
+    item.push("message", msg)
+    let body = item.finish()
+    let p = std.json.object()
+    p.push("turn", fx.core.util.ju64(current_turn_of(sid.clone())))
+    p.push("type", fx.core.util.jstr("message"))
+    p.push("data", body.clone())
+    p.push("item", body)
+    let _ = try { append_event(sid, "item", p.finish())? } catch { _ => () }
+    let _ = created_ms
+}
+
+/// Convert one legacy session folder (`<dir>/session.json` + `events.jsonl`)
+/// into a v2 session, mapping user/assistant/tool messages and metadata.
+pub fn convert_legacy_session(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let meta_path = "${dir}/session.json"
+    let events_path = "${dir}/events.jsonl"
+    let events_text = fx.core.util.read_text_opt(events_path)
+    let meta_text = fx.core.util.read_text_opt(meta_path)
+    if events_text is .None && meta_text is .None { return Option.None }
+    let meta: std.json.Value = match meta_text {
+        .Some(t) => fx.core.util.parse_json_opt(t) ?? fx.core.config.empty_obj(),
+        .None => fx.core.config.empty_obj(),
+    }
+    let workspace = obj_str_any(meta.clone(), ["workspace".clone(), "workspace_root".clone(), "cwd".clone(), "root".clone()], fx.core.util.cwd())
+    let model = obj_str_any(meta.clone(), ["model".clone(), "model_id".clone()], fx.core.config.effective_model())
+    let provider = obj_str_any(meta.clone(), ["provider".clone(), "provider_id".clone()], fx.core.config.effective_provider())
+    let title = obj_str_any(meta.clone(), ["title".clone(), "name".clone(), "summary".clone()], "")
+    let created_ms = fx.core.util.get_i64(meta.clone(), "created_ms", 0i64)
+    let cr: Result<str, fx.core.types.Error> = try { create_session(workspace.clone(), model.clone(), provider.clone(), "app")? }
+    let .Ok(sid) = cr else { return Option.None }
+    if !title.is_empty() {
+        let _ = try { set_field(sid.clone(), "title", fx.core.util.jstr(title.clone()))? } catch { _ => () }
+    }
+    let src_obj = std.json.object()
+    src_obj.push("key", fx.core.util.jstr("v1_source"))
+    src_obj.push("value", fx.core.util.jstr(dir.clone()))
+    src_obj.push("v1_source", fx.core.util.jstr(dir))
+    let _ = try { append_event(sid.clone(), "set", src_obj.finish())? } catch { _ => () }
+    let _ = created_ms
+    match events_text {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let t = line.trim()
+                if t.is_empty() { continue }
+                let .Some(ev) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+                let role = legacy_role(ev.clone())
+                let typ = fx.core.util.get_str(ev.clone(), "type", fx.core.util.get_str(ev.clone(), "kind", ""))
+                if role == "user" {
+                    let content = legacy_content(ev.clone())
+                    let imgs = legacy_event_images(ev.clone(), dir.clone())
+                    if !content.is_empty() || imgs.len() > 0u64 {
+                        let msg = legacy_user_message(ev.clone(), dir.clone())
+                        save_converted_message(sid.clone(), msg, created_ms)
+                    }
+                } else if role == "assistant" {
+                    let content = legacy_content(ev.clone())
+                    let tcs = legacy_tool_calls(ev.clone())
+                    let has_tcs = match tcs { .List { items } => items.len() > 0u64, _ => false }
+                    if !content.is_empty() || has_tcs {
+                        let msg = fx.core.agent.msg_assistant(content, tcs)
+                        save_converted_message(sid.clone(), msg, created_ms)
+                    }
+                } else if role == "tool" {
+                    let content = legacy_content(ev.clone())
+                    let cid = fx.core.util.get_str(ev.clone(), "tool_call_id", fx.core.util.get_str(ev.clone(), "call_id", fx.core.util.get_str(ev.clone(), "id", "")))
+                    let name = fx.core.util.get_str(ev.clone(), "name", fx.core.util.get_str(ev.clone(), "tool", "tool"))
+                    let is_err = fx.core.util.get_bool(ev.clone(), "is_error", fx.core.util.get_bool(ev.clone(), "error", false))
+                    let msg = fx.core.agent.msg_tool(cid, name, content, is_err)
+                    save_converted_message(sid.clone(), msg, created_ms)
+                } else if typ == "tool_call" || typ == "tool_use" {
+                    let content = legacy_content(ev.clone())
+                    let tcs = legacy_tool_calls(ev.clone())
+                    let has_single = match tcs { .List { items } => items.len() > 0u64, _ => false }
+                    let mut_tcs = tcs.clone()
+                    if !has_single {
+                        let tc_o = std.json.object()
+                        let cid = fx.core.util.get_str(ev.clone(), "id", fx.core.util.get_str(ev.clone(), "call_id", ""))
+                        let name = fx.core.util.get_str(ev.clone(), "name", fx.core.util.get_str(ev.clone(), "tool", "tool"))
+                        let args = match ev.get_view("arguments") { .Some(av) => match av { .Str { value } => value.clone(), _ => av.to_owned().encode() }, .None => match ev.get_view("input") { .Some(iv) => iv.to_owned().encode(), .None => "{}".clone() } }
+                        tc_o.push("id", fx.core.util.jstr(cid))
+                        tc_o.push("name", fx.core.util.jstr(name))
+                        tc_o.push("arguments", fx.core.util.jstr(args))
+                        let arr = fx.core.util.jarr()
+                        arr.push(tc_o.finish())
+                        mut_tcs = .List { items: arr }
+                    }
+                    let msg = fx.core.agent.msg_assistant(content, mut_tcs)
+                    save_converted_message(sid.clone(), msg, created_ms)
+                } else if typ == "tool_result" || typ == "tool_response" {
+                    let content = legacy_content(ev.clone())
+                    let cid = fx.core.util.get_str(ev.clone(), "tool_call_id", fx.core.util.get_str(ev.clone(), "call_id", fx.core.util.get_str(ev.clone(), "id", "")))
+                    let name = fx.core.util.get_str(ev.clone(), "name", fx.core.util.get_str(ev.clone(), "tool", "tool"))
+                    let is_err = fx.core.util.get_bool(ev.clone(), "is_error", fx.core.util.get_bool(ev.clone(), "error", false))
+                    let msg = fx.core.agent.msg_tool(cid, name, content, is_err)
+                    save_converted_message(sid.clone(), msg, created_ms)
+                } else if !typ.is_empty() {
+                    let leg = std.json.object()
+                    leg.push("key", fx.core.util.jstr("prefs"))
+                    let leg_val = std.json.object()
+                    leg_val.push("legacy_type", fx.core.util.jstr(typ.clone()))
+                    leg_val.push("legacy_payload", ev.clone())
+                    leg.push("value", leg_val.finish())
+                    leg.push("legacy_type", fx.core.util.jstr(typ))
+                    leg.push("legacy_payload", ev.clone())
+                    let _ = try { append_event(sid.clone(), "set", leg.finish())? } catch { _ => () }
+                }
+            }
+        },
+        .None => (),
+    }
+    Option.Some(sid)
+}
+
+fn legacy_is_child(dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt("${dir}/session.json") {
+        .Some(meta_text) => match fx.core.util.parse_json_opt(meta_text) {
+            .Some(meta) => if fx.core.util.get_bool(meta, "subagent_child", false) { return true },
+            .None => (),
+        },
+        .None => (),
+    }
+    fx.core.util.exists("${dir}/subagent/owner.json") || fx.core.util.exists("${dir}/subagent/control.json")
+}
+
+fn legacy_parent_id(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt("${dir}/session.json") {
+        .Some(meta_text) => match fx.core.util.parse_json_opt(meta_text) {
+            .Some(meta) => {
+                let pid = fx.core.util.get_str(meta, "parent_id", "")
+                if !pid.is_empty() { return pid }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    for name in ["owner.json".clone(), "control.json".clone()] {
+        match fx.core.util.read_text_opt("${dir}/subagent/${name}") {
+            .Some(text) => match fx.core.util.parse_json_opt(text) {
+                .Some(v) => {
+                    let pid = fx.core.util.get_str(v, "parent_id", "")
+                    if !pid.is_empty() { return pid }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    "".clone()
+}
+
+fn legacy_agent_name(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt("${dir}/session.json") {
+        .Some(text) => {
+            let .Some(meta) = fx.core.util.parse_json_opt(text) else { return fx.core.util.basename(dir) }
+            for key in ["agent".clone(), "agent_name".clone(), "name".clone(), "title".clone()] {
+                let v = obj_str_any(meta.clone(), [key.clone()], "")
+                if !v.is_empty() { return v }
+            }
+        },
+        .None => (),
+    }
+    fx.core.util.basename(dir)
+}
+
+/// Moves a converted legacy folder into `trash+v1/` and deletes it there,
+/// matching upstream v1 cleanup (D60). Leaves the folder intact if rename fails.
+fn cleanup_legacy_folder(legacy_root: str, name: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${legacy_root}/${name}"
+    if !fx.core.util.exists(dir.clone()) { return () }
+    let trash = "${legacy_root}/trash+v1"
+    let mk: Result<(), fx.core.types.Error> = try { fx.core.util.make_dir_all(trash.clone())? }
+    match mk { .Err(_) => return (), .Ok(_) => () }
+    let dest = "${trash}/${name}"
+    fx.core.util.remove_tree(dest.clone())
+    let renamed: bool = try { std.sys.Fs.rename(dir.clone(), dest.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if renamed {
+        fx.core.util.remove_tree(dest)
+    }
+}
+
+/// Convert every legacy folder under `<legacy_root>` (skipping `v2` and
+/// `trash+v1`), roots first then subagent children linked to their converted
+/// parents, and clean converted v1 folders. Returns the number converted.
+pub fn convert_legacy_dir(legacy_root: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(legacy_root)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let names: Vec<str> = []
+    for e in entries {
+        let name = e.name.clone()
+        if name == "v2" || name == "trash+v1" { continue }
+        let dir = "${legacy_root}/${name}"
+        if !fx.core.util.exists("${dir}/events.jsonl") && !fx.core.util.exists("${dir}/session.json") { continue }
+        names.push(name)
+    }
+    let old_ids: Vec<str> = []
+    let new_ids: Vec<str> = []
+    let count: u64 = 0u64
+    // Roots first.
+    for name in names.clone() {
+        let dir = "${legacy_root}/${name}"
+        if legacy_is_child(dir.clone()) { continue }
+        match convert_legacy_session(dir) {
+            .Some(sid) => {
+                count += 1u64
+                old_ids.push(name.clone())
+                new_ids.push(sid)
+                cleanup_legacy_folder(legacy_root.clone(), name.clone())
+            },
+            .None => (),
+        }
+    }
+    // Then children, linked to their converted parent's new id.
+    for name in names {
+        let dir = "${legacy_root}/${name}"
+        if !legacy_is_child(dir.clone()) { continue }
+        let parent_old = legacy_parent_id(dir.clone())
+        match convert_legacy_session(dir) {
+            .Some(sid) => {
+                count += 1u64
+                let agent_name = legacy_agent_name(dir.clone())
+                let parent_new = ""
+                for i in 0..old_ids.len() {
+                    if old_ids[i] == parent_old { parent_new = new_ids[i].clone() }
+                }
+                if !parent_new.is_empty() {
+                    let cp = std.json.object()
+                    cp.push("name", fx.core.util.jstr(agent_name.clone()))
+                    cp.push("child_session", fx.core.util.jstr(sid.clone()))
+                    cp.push("child", fx.core.util.jstr(sid.clone()))
+                    cp.push("work_id", fx.core.util.jstr(agent_name))
+                    let _ = try { append_event(parent_new, "child_spawned", cp.finish())? } catch { _ => () }
+                }
+                cleanup_legacy_folder(legacy_root.clone(), name.clone())
+            },
+            .None => (),
+        }
+    }
+    count
+}

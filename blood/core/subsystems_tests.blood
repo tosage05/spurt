@@ -1,0 +1,1064 @@
+/// Tests for fx.core.subsystems: feedback, tape recorder/replay, intercom,
+/// Rex rename/resume rule, Fast Talker, Slack install helpers and sandbox HTTP.
+namespace fx.core.subsystems_tests
+
+fn setup_env(root: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PWD", "${root}/ws".clone())
+    std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+    std.sys.Env.Test.set("VERCEL_TOKEN", "".clone())
+    std.sys.Env.Test.set("FX_DEBUG_RECORD", "".clone())
+    std.sys.Env.Test.set("FX_RECORD", "".clone())
+    std.sys.Env.Test.set("FX_RECORD_INPUT", "".clone())
+}
+
+fn write_text(path: str, content: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(fx.core.util.parent_path(path.clone()))?; () } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(content))?; () } catch { std.sys.IoError { .. } => () }
+}
+
+test "feedback url, notices, redaction and sanitized draft payload" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_sub_feedback"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        assert fx.core.subsystems.feedback_url() == "https://fx.sh/feedback"
+        assert fx.core.subsystems.feedback_notice(true) == "Opened https://fx.sh/feedback."
+        assert fx.core.subsystems.feedback_notice(false) == "Could not open https://fx.sh/feedback. Open it manually."
+        let redacted = fx.core.subsystems.feedback_redact("key API_KEY=sk-secret123\nAuthorization Bearer abcdef\nsafe=ok\nxoxb-123456789")
+        assert !redacted.contains("sk-secret123")
+        assert !redacted.contains("abcdef")
+        assert !redacted.contains("xoxb-123456789")
+        assert redacted.contains("[redacted]")
+        assert redacted.contains("safe=ok")
+        assert fx.core.subsystems.feedback_redact("try sk-abc123 now") == "try [redacted] now"
+
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "super-secret-key".clone())
+        std.sys.Env.Test.set("MY_SECRET_TOKEN", "tok-value".clone())
+        let diag = fx.core.util.parse_json("{\"api_key\":\"SECRET1\",\"token\":\"SECRET2\",\"safe\":\"hello\",\"note\":\"Bearer SECRET3\"}")?
+        let san = fx.core.subsystems.feedback_sanitize_diagnostics(diag)
+        let san_s = san.encode()
+        assert !san_s.contains("SECRET1")
+        assert !san_s.contains("SECRET2")
+        assert !san_s.contains("SECRET3")
+        assert san_s.contains("hello")
+        let p = fx.core.subsystems.feedback_payload("${root}/ws", "sess-1", "Draft with API_KEY=sk-zzz and Bearer topsecret", true, false)
+        let ps = p.encode()
+        assert ps.contains("https://fx.sh/feedback")
+        assert ps.contains("\"workspace\":\"ws\"")
+        assert ps.contains("sess-1")
+        assert !ps.contains("super-secret-key")
+        assert !ps.contains("tok-value")
+        assert !ps.contains("sk-zzz")
+        assert !ps.contains("topsecret")
+        let p2 = fx.core.subsystems.feedback_payload("${root}/ws", "bad id!", "", true, true)
+        assert p2.encode().contains("${root}/ws")
+        assert !p2.encode().contains("sess")
+        let draft_opt = fx.core.subsystems.write_feedback_draft("${root}/ws", "sess_ok", "hello", true)
+        let .Some(draft_path) = draft_opt else { assert false; return }
+        assert fx.core.util.exists(draft_path.clone())
+        let .Some(draft_text) = fx.core.util.read_text_opt(draft_path) else { assert false; return }
+        assert draft_text.contains("\"draft\":\"hello\"")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "tape FXTP v1 binary roundtrip, truncation, JSONL compatibility and env policy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_sub_tape"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        let rec = fx.core.subsystems.tape_recorder_new(100u16, 40u16, 1700000000000i64, "vtest".clone())
+        rec.record_input = true
+        fx.core.subsystems.tape_rec_stdout(mut rec, "hello\n", 1700000000005i64)
+        fx.core.subsystems.tape_rec_resize(mut rec, 80u16, 24u16, 1700000000010i64)
+        fx.core.subsystems.tape_rec_stdin(mut rec, "typed", 1700000000012i64)
+        fx.core.subsystems.tape_rec_sigint(mut rec, 1700000000014i64)
+        fx.core.subsystems.tape_rec_marker(mut rec, "mark".clone(), 1700000000020i64)
+        let path = "${root}/t.fxtape"
+        assert fx.core.subsystems.tape_write_binary(path.clone(), rec.header.clone(), rec.frames.clone())
+        let parsed_opt = fx.core.subsystems.tape_read(path.clone())
+        let .Some(parsed) = parsed_opt else { assert false; return }
+        assert parsed.header.cols == 100u16
+        assert parsed.header.rows == 40u16
+        assert parsed.header.epoch_ms == 1700000000000i64
+        assert parsed.header.version == "vtest"
+        assert parsed.frames.len() == 5u64
+        assert parsed.frames[0].delta_ms == 5i64
+        assert parsed.frames[0].kind == 1u8
+        assert fx.core.subsystems.tape_payload_text(parsed.frames[0].clone()) == "hello\n"
+        assert parsed.frames[1].kind == 3u8
+        assert parsed.frames[1].payload.len() == 4u64
+        assert parsed.frames[2].kind == 2u8
+        assert fx.core.subsystems.tape_payload_text(parsed.frames[2].clone()) == "typed"
+        assert parsed.frames[3].kind == 4u8
+        assert parsed.frames[4].kind == 5u8
+        assert fx.core.subsystems.tape_payload_text(parsed.frames[4].clone()) == "mark"
+        assert !parsed.truncated_tail
+        // header offsets: "FXTP\x01" then cols/rows LE then epoch
+        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+        let .Some(raw) = raw_opt else { assert false; return }
+        assert raw[0] == 70u8 && raw[4] == 1u8
+        assert raw[5] == 100u8 && raw[7] == 40u8
+        // truncated tail
+        let cutb = std.bytes.Bytes.with_capacity(raw.len() - 3u64)
+        cutb.push_bytes(raw[0u64..raw.len() - 3u64])
+        let cut = std.bytes.Bytes.into_vec(move cutb)
+        let .Some(tp) = fx.core.subsystems.tape_parse_bytes(cut) else { assert false; return }
+        assert tp.truncated_tail
+        assert tp.frames.len() == 4u64
+        // bad magic
+        let bad = std.bytes.Bytes.with_capacity(20u64)
+        bad.push_str("NOTATAPE")
+        assert fx.core.subsystems.tape_parse_bytes(std.bytes.Bytes.into_vec(move bad)) is .None
+        // JSONL conversion matches existing replay reader shape
+        let jsonl = fx.core.subsystems.tape_to_jsonl(parsed.clone())
+        assert jsonl.contains("\"type\":\"frame\"")
+        assert jsonl.contains("\"ansi\":\"hello\\n\"")
+        assert jsonl.contains("\"cols\":80,\"rows\":24")
+        let jp = "${root}/t.jsonl"
+        write_text(jp.clone(), jsonl.clone())
+        let summary = fx.core.subsystems.replay_jsonl_parse(jp.clone(), jsonl.clone())
+        assert summary.frames == 5u64
+        assert summary.last_ansi == "mark"
+        let rep_opt = fx.core.subsystems.replay_tape(jp.clone(), false, true, true)
+        let .Some(rep) = rep_opt else { assert false; return }
+        assert rep.0.contains("\"cols\":80")
+        assert rep.0.contains("\"rows\":24")
+        assert rep.0.contains("\"lines\"")
+        assert rep.0.contains("hello")
+        assert rep.1 == 5u64
+        let rep_bin_opt = fx.core.subsystems.replay_tape(path.clone(), true, false, false)
+        let .Some(rep_bin) = rep_bin_opt else { assert false; return }
+        assert rep_bin.0.contains("\n--- frame 1 (stdout, +5ms) ---\n")
+        assert rep_bin.0.contains("|hello")
+        assert rep_bin.0.contains("\n--- frame 2 (resize, +5ms) ---\n")
+        // env policy
+        let auto = fx.core.subsystems.tape_resolve_env_config(Option.Some("true".clone()), Option.None, Option.Some("1".clone()), Option.None, "/home/a/.fx/recordings/x.fxtape".clone())
+        assert auto.active && auto.automatic && auto.record_input && auto.strict_start && auto.show_inline_notice
+        assert auto.path == "/home/a/.fx/recordings/x.fxtape"
+        let explicit = fx.core.subsystems.tape_resolve_env_config(Option.None, Option.Some(" out.fxtape ".clone()), Option.Some("0".clone()), Option.Some("yes".clone()), "auto.fxtape".clone())
+        assert explicit.active && !explicit.automatic && !explicit.record_input && !explicit.show_inline_notice
+        assert explicit.path == "out.fxtape"
+        let off = fx.core.subsystems.tape_resolve_env_config(Option.None, Option.None, Option.None, Option.None, "auto.fxtape".clone())
+        assert !off.active && off.path == ""
+        assert !fx.core.subsystems.tape_recorder_flush(rec.clone())
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "intercom records, discovery scan and local inbox" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_sub_intercom"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        assert fx.core.subsystems.intercom_valid_id("chat-1".clone())
+        assert !fx.core.subsystems.intercom_valid_id(".hidden".clone())
+        assert !fx.core.subsystems.intercom_valid_id("a/b".clone())
+        let c = fx.core.subsystems.IntercomContact {
+            id: "chat-1".clone(), title: "backend".clone(), folder: "/work/api".clone(), mode: "auto".clone(),
+            state: "idle".clone(), activity_ms: 100i64, pid: 1i64, started_ms: 50i64, host: "studio".clone(),
+        }
+        assert fx.core.subsystems.intercom_valid_contact(c.clone())
+        let enc_opt = fx.core.subsystems.intercom_encode_contact(c.clone())
+        let .Some(enc) = enc_opt else { assert false; return }
+        let dec_opt = fx.core.subsystems.intercom_decode_contact(enc.clone())
+        let .Some(dec) = dec_opt else { assert false; return }
+        assert dec.id == "chat-1" && dec.title == "backend" && dec.folder == "/work/api" && dec.mode == "auto" && dec.state == "idle"
+        assert dec.activity_ms == 100i64 && dec.pid == 1i64 && dec.started_ms == 50i64 && dec.host == "studio"
+        assert fx.core.subsystems.intercom_decode_contact("{\"version\":2,\"id\":\"x\"}".clone()) is .None
+        assert fx.core.subsystems.intercom_decode_contact("{\"version\":1}".clone()) is .None
+        let rel = c.clone()
+        rel.folder = "relative/path".clone()
+        assert !fx.core.subsystems.intercom_valid_contact(rel.clone())
+        let ctrl = c.clone()
+        ctrl.title = "bad\x07title".clone()
+        assert !fx.core.subsystems.intercom_valid_contact(ctrl.clone())
+        assert fx.core.subsystems.intercom_record_title("a\x07b\nc".clone()) == "a b c"
+
+        let sleep_cmd = std.sys.command("sleep")
+        std.sys.arg(mut sleep_cmd, "30")
+        let sleeper = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions.piped())?
+        let live_pid = std.sys.IoChild.pid(sleeper).to_i64()
+        c.pid = live_pid
+        assert fx.core.subsystems.intercom_offer_write(c.clone())
+        assert fx.core.util.exists("${root}/fxhome/intercom/chat-1.json")
+        let rec_txt = fx.core.util.read_text_opt("${root}/fxhome/intercom/chat-1.json") ?? ""
+        assert rec_txt.contains("\"version\":1")
+        // held lock makes a second offer fail
+        assert fx.core.subsystems.intercom_offer_locked("chat-1".clone()) == false
+        let scan = fx.core.subsystems.intercom_scan("self".clone(), "studio".clone())
+        assert scan.contacts.len() == 1u64
+        assert scan.contacts[0].id == "chat-1"
+        assert scan.stale.len() == 0u64
+        // other host skipped
+        let scan_other = fx.core.subsystems.intercom_scan("self".clone(), "otherhost".clone())
+        assert scan_other.contacts.len() == 0u64 && scan_other.skipped == 1u64
+        // self omitted
+        let scan_self = fx.core.subsystems.intercom_scan("chat-1".clone(), "studio".clone())
+        assert scan_self.contacts.len() == 0u64
+        assert fx.core.subsystems.intercom_withdraw("chat-1".clone())
+        assert !fx.core.util.exists("${root}/fxhome/intercom/chat-1.json")
+        // stale record with dead pid and no lock is removed
+        let dead = c.clone()
+        dead.id = "dead-1".clone()
+        dead.pid = 9999999i64
+        write_text("${root}/fxhome/intercom/dead-1.json", fx.core.subsystems.intercom_encode_contact(dead.clone()) ?? "")
+        let scan_dead = fx.core.subsystems.intercom_scan("".clone(), "studio".clone())
+        assert scan_dead.stale.len() == 1u64
+        assert !fx.core.util.exists("${root}/fxhome/intercom/dead-1.json")
+
+        // inbox send/list/receive/clear
+        let id_opt = fx.core.subsystems.intercom_send("chat-2".clone(), "chat-1".clone(), "hello there")
+        let .Some(mid) = id_opt else { assert false; return }
+        assert mid.starts_with("m")
+        assert fx.core.subsystems.intercom_send("bad/id".clone(), "x".clone(), "no") is .None
+        assert fx.core.subsystems.intercom_send("chat-2".clone(), "x".clone(), "") is .None
+        let _ = fx.core.subsystems.intercom_send("chat-2".clone(), "chat-1".clone(), "second")
+        let inbox = fx.core.subsystems.intercom_inbox_list("chat-2".clone())
+        assert inbox.len() == 2u64
+        assert inbox[0].from == "chat-1"
+        let received = fx.core.subsystems.intercom_receive("chat-2".clone(), false)
+        assert received.len() == 2u64
+        assert fx.core.subsystems.intercom_inbox_list("chat-2".clone()).len() == 2u64
+        let acked = fx.core.subsystems.intercom_receive("chat-2".clone(), true)
+        assert acked.len() == 2u64
+        assert fx.core.subsystems.intercom_inbox_list("chat-2".clone()).len() == 0u64
+        let _ = fx.core.subsystems.intercom_send("chat-2".clone(), "chat-1".clone(), "third")
+        assert fx.core.subsystems.intercom_clear("chat-2".clone()) == 1u64
+        assert fx.core.subsystems.intercom_inbox_list("chat-2".clone()).len() == 0u64
+        std.sys.IoChild.abort(move sleeper)
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "rex rename helpers, gate, records and CLI flow" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/fx_sub_rex_rename"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/bin")?
+        assert fx.core.subsystems.rex_is_made_up_label("morning-atoll".clone())
+        assert fx.core.subsystems.rex_is_made_up_label("a-b".clone())
+        assert !fx.core.subsystems.rex_is_made_up_label("morning--atoll".clone())
+        assert !fx.core.subsystems.rex_is_made_up_label("morning-atoll-sea".clone())
+        assert !fx.core.subsystems.rex_is_made_up_label("Morning-atoll".clone())
+        assert !fx.core.subsystems.rex_is_made_up_label("Fix login".clone())
+        assert (fx.core.subsystems.rex_label_from_title("  Fix login redirect \t".clone()) ?? "") == "Fix login redirect"
+        assert (fx.core.subsystems.rex_label_from_title("a\x07b\x1b]2;x\x7fc".clone()) ?? "") == "ab]2;xc"
+        assert (fx.core.subsystems.rex_label_from_title("one\ntwo".clone()) ?? "") == "one two"
+        assert fx.core.subsystems.rex_label_from_title(" \x1b\x07 ".clone()) is .None
+        assert fx.core.subsystems.rex_session_naming_on("{\"harnesses\":[{\"id\":\"pi\",\"session_naming\":true}]}".clone())
+        assert !fx.core.subsystems.rex_session_naming_on("{\"harnesses\":[{\"id\":\"pi\",\"session_naming\":false}]}".clone())
+        assert !fx.core.subsystems.rex_session_naming_on("[]".clone())
+        assert !fx.core.subsystems.rex_session_naming_on("not json".clone())
+        let lbl_opt = fx.core.subsystems.rex_session_label("{\"label\":\"morning-atoll\",\"windows\":[{\"label\":\"W\"}]}".clone())
+        assert (lbl_opt ?? "") == "morning-atoll"
+        assert fx.core.subsystems.rex_session_label("{\"windows\":[{\"label\":\"W\"}]}".clone()) is .None
+        assert fx.core.subsystems.rex_session_label("{\"label\":7}".clone()) is .None
+        // decide
+        assert fx.core.subsystems.rex_rename_decide("morning-atoll".clone(), "Fix login".clone(), Option.None) == "rename"
+        assert fx.core.subsystems.rex_rename_decide("Fix login".clone(), "Fix logout".clone(), Option.Some("Fix login".clone())) == "rename"
+        assert fx.core.subsystems.rex_rename_decide("Fix login".clone(), "Fix login".clone(), Option.None) == "already_named"
+        assert fx.core.subsystems.rex_rename_decide("my project".clone(), "Fix login".clone(), Option.None) == "named_by_someone_else"
+        assert fx.core.subsystems.rex_rename_decide("Other chat".clone(), "Fix login".clone(), Option.None) == "named_by_someone_else"
+        // gate
+        let target_opt = fx.core.subsystems.rex_gate_env(Option.Some("/opt/rex/bin".clone()), Option.Some("block:01a2-b3".clone()), Option.Some("unix:///tmp/rex.sock".clone()))
+        let .Some(target) = target_opt else { assert false; return }
+        assert target.rex_bin_dir == "/opt/rex/bin" && target.block == "block:01a2-b3"
+        assert fx.core.subsystems.rex_gate_env(Option.Some("/opt/rex/bin".clone()), Option.Some("-s".clone()), Option.Some("unix:///tmp/x".clone())) is .None
+        assert fx.core.subsystems.rex_gate_env(Option.Some("/opt/rex/bin".clone()), Option.Some("block 1".clone()), Option.Some("unix:///tmp/x".clone())) is .None
+        assert fx.core.subsystems.rex_gate_env(Option.Some("relative/bin".clone()), Option.Some("block:1".clone()), Option.Some("unix:///tmp/x".clone())) is .None
+        assert fx.core.subsystems.rex_gate_env(Option.Some("/opt/rex/bin".clone()), Option.Some("block:1".clone()), Option.Some("tcp://host:1".clone())) is .None
+        // records
+        let trusted = "{\"records\":[{\"owner\":{\"pid\":123},\"trusted\":true}]}"
+        assert fx.core.subsystems.rex_rule_records_state(trusted.clone(), 123i64) == "trusted"
+        let no_rule = "{\"records\":[{\"owner\":{\"pid\":123},\"trusted\":false,\"untrusted_reason\":\"no_rule\"}]}"
+        assert fx.core.subsystems.rex_rule_records_state(no_rule.clone(), 123i64) == "no_rule"
+        let other = "{\"records\":[{\"owner\":{\"pid\":123},\"trusted\":false,\"untrusted_reason\":\"changed\"}]}"
+        assert fx.core.subsystems.rex_rule_records_state(other.clone(), 123i64) == "other"
+        assert fx.core.subsystems.rex_rule_records_state("{\"records\":[]}".clone(), 123i64) == "none"
+        assert fx.core.subsystems.rex_rule_records_state("{\"records\":[{\"owner\":{\"pid\":999},\"trusted\":true}]}".clone(), 123i64) == "none"
+        assert fx.core.subsystems.rex_rule_records_state("{\"records\":[".clone(), 123i64) == "other"
+        // fake rex script
+        let script = r#"#!/bin/sh
+d=$(dirname "$0")
+case "$1 $2" in
+"skill status") cat "$d/status.json" ;;
+"session inspect") [ "$4" = "--" ] && [ "$5" = "block:fx-test" ] || exit 4; printf '{"label":"%s"}' "$(cat "$d/label")" ;;
+"session rename") [ "$3" = "--" ] && [ "$4" = "block:fx-test" ] || exit 4; printf '%s' "$5" > "$d/label" ;;
+*) exit 3 ;;
+esac
+"#
+        let rex_path = "${root}/bin/rex"
+        write_text(rex_path.clone(), script.clone())
+        write_text("${root}/bin/status.json", "{\"harnesses\":[{\"session_naming\":true}]}".clone())
+        write_text("${root}/bin/label", "morning-atoll".clone())
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "755")
+        std.sys.arg(mut chmod, rex_path.clone())
+        let _ = try { std.sys.Process.run_status(chmod)?; () } catch { _ => () }
+        let r1 = fx.core.subsystems.rex_rename_apply(rex_path.clone(), "block:fx-test".clone(), "Fix login redirect".clone(), true, Option.None)
+        assert r1.outcome == "renamed"
+        let r1b = fx.core.subsystems.rex_rename_apply(rex_path.clone(), "block:fx-test".clone(), "Fix login redirect".clone(), true, Option.Some("Fix login redirect".clone()))
+        assert r1b.outcome == "already_named"
+        write_text("${root}/bin/label", "my project".clone())
+        let r2 = fx.core.subsystems.rex_rename_apply(rex_path.clone(), "block:fx-test".clone(), "Second title".clone(), true, Option.Some("Fix login redirect".clone()))
+        assert r2.outcome == "named_by_someone_else"
+        let r3 = fx.core.subsystems.rex_rename_apply(rex_path.clone(), "block:fx-test".clone(), "Second title".clone(), false, Option.None)
+        assert r3.outcome == "skipped" && r3.reason == "setting_off"
+        assert fx.core.subsystems.rex_notice_text("added") == "fx added its Rex resume rule"
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "rex resume rule plan, line edits, fx.lua and file apply/rollback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/fx_sub_rex_rule"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        assert fx.core.subsystems.rex_rule_scan_line("-- mine\n".clone()) == "absent"
+        assert fx.core.subsystems.rex_rule_scan_line("require(\"fx\") -- fx resume rule; turn it off with the rex_resume_rule setting\n".clone()) == "ours"
+        assert fx.core.subsystems.rex_rule_scan_line("require('fx')\n".clone()) == "foreign"
+        assert !fx.core.subsystems.rex_rule_mentions_fx_rule("x".clone())
+        assert fx.core.subsystems.rex_rule_mentions_fx_rule("resume.trust.fx".clone())
+        let base = "-- mine\n"
+        let added = fx.core.subsystems.rex_rule_add_line(base.clone())
+        assert added == "-- mine\n${fx.core.subsystems.REX_REQUIRE_LINE}\n"
+        assert fx.core.subsystems.rex_rule_added_len(base.clone()) == added.len()
+        let removed = fx.core.subsystems.rex_rule_remove_line(added.clone())
+        assert removed == "-- mine\n"
+        let no_nl = "-- mine".clone()
+        let added2 = fx.core.subsystems.rex_rule_add_line(no_nl.clone())
+        assert added2 == "-- mine\n${fx.core.subsystems.REX_REQUIRE_LINE}"
+        assert fx.core.subsystems.rex_rule_remove_line(added2.clone()) == "-- mine"
+        let crlf = "-- mine\r\n".clone()
+        let added3 = fx.core.subsystems.rex_rule_add_line(crlf.clone())
+        assert added3.contains("\r\n${fx.core.subsystems.REX_REQUIRE_LINE}\r\n")
+        assert fx.core.subsystems.rex_rule_remove_line(added3.clone()) == crlf
+        let fresh_only = "${fx.core.subsystems.REX_REQUIRE_LINE}\n".clone()
+        assert fx.core.subsystems.rex_rule_remove_line(fresh_only.clone()) == ""
+        let lua = fx.core.subsystems.rex_rule_fx_lua("".clone(), "/home/x/.fx/sessions/v2".clone())
+        assert lua.starts_with(fx.core.subsystems.REX_FX_LUA_FIRST_LINE)
+        assert lua.contains("rex.set(\"resume.trust.fx\", { command = { \"fx\", \"--resume\", rex.match.under(\"/home/x/.fx/sessions/v2\") } })")
+        assert fx.core.subsystems.rex_rule_is_our_fx_lua(lua.clone())
+        assert !fx.core.subsystems.rex_rule_is_our_fx_lua("-- custom\n".clone())
+        let lua2 = fx.core.subsystems.rex_rule_fx_lua("/opt/fx/bin/fx".clone(), "/s".clone())
+        assert lua2.contains("resume.trust.fx_path")
+        // decide matrix
+        let obs = fx.core.subsystems.RexRuleObservation { setting_on: true, added_before: false, record: "no_rule".clone(), init: "plain".clone(), line: "absent".clone(), mentions_fx_rule: false, fx_lua: "missing".clone(), check_ok: true }
+        assert fx.core.subsystems.rex_rule_decide(obs.clone()) == "add"
+        let o_off = obs.clone(); o_off.setting_on = false
+        assert fx.core.subsystems.rex_rule_decide(o_off.clone()) == "skip:setting_off"
+        let o_ours = obs.clone(); o_ours.setting_on = false; o_ours.line = "ours".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_ours.clone()) == "remove"
+        let o_trusted = obs.clone(); o_trusted.record = "trusted".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_trusted.clone()) == "skip:trusted"
+        let o_none = obs.clone(); o_none.record = "none".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_none.clone()) == "skip:record_not_no_rule"
+        let o_broken = obs.clone(); o_broken.check_ok = false
+        assert fx.core.subsystems.rex_rule_decide(o_broken.clone()) == "skip:config_broken"
+        let o_user = obs.clone(); o_user.mentions_fx_rule = true
+        assert fx.core.subsystems.rex_rule_decide(o_user.clone()) == "skip:user_rule"
+        let o_foreign = obs.clone(); o_foreign.line = "foreign".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_foreign.clone()) == "skip:foreign_line"
+        let o_fxforeign = obs.clone(); o_fxforeign.fx_lua = "foreign".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_fxforeign.clone()) == "skip:foreign_fx_lua"
+        let o_removed = obs.clone(); o_removed.added_before = true
+        assert fx.core.subsystems.rex_rule_decide(o_removed.clone()) == "skip:user_removed"
+        let o_ro = obs.clone(); o_ro.init = "read_only".clone()
+        assert fx.core.subsystems.rex_rule_decide(o_ro.clone()) == "skip:init_read_only"
+
+        // apply files: add into missing init creates init.lua + fx.lua + state
+        let cfg = "${root}/config/rex"
+        let state_dir = "${root}/state"
+        fx.core.util.make_dir_all("${root}/sessions/v2")?
+        let paths = fx.core.subsystems.RexRulePaths { config_dir: cfg.clone(), state_dir: state_dir.clone(), sessions_dir: "${root}/sessions/v2".clone(), exe_path: "".clone() }
+        let out1 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), true, "no_rule".clone(), true, true, true)
+        assert out1 == "added"
+        assert fx.core.util.exists("${cfg}/init.lua")
+        assert fx.core.util.exists("${cfg}/fx.lua")
+        let st = fx.core.util.read_text_opt("${state_dir}/state.json") ?? ""
+        assert st.contains(cfg.clone())
+        assert st.contains("created_init")
+        // second apply sees trusted record? With record no_rule and line ours, added_before true but line ours -> add -> verified because line already there
+        let out2 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), true, "no_rule".clone(), true, true, true)
+        assert out2 == "verified"
+        // remove when setting off
+        let out3 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), false, "none".clone(), true, true, true)
+        assert out3 == "removed"
+        assert !fx.core.util.exists("${cfg}/init.lua")
+        assert !fx.core.util.exists("${cfg}/fx.lua")
+        // add into existing init + rollback on failed reload
+        write_text("${cfg}/init.lua", "-- user line\n".clone())
+        let out4 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), true, "no_rule".clone(), true, false, true)
+        assert out4 == "rolled_back:reload_failed"
+        let after4 = fx.core.util.read_text_opt("${cfg}/init.lua") ?? ""
+        assert after4 == "-- user line\n"
+        assert !fx.core.util.exists("${cfg}/fx.lua")
+        // rollback on untrusted record marks gave_up
+        let out5 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), true, "no_rule".clone(), true, true, false)
+        assert out5 == "rolled_back:record_not_trusted"
+        let st5 = fx.core.util.read_text_opt("${state_dir}/state.json") ?? ""
+        assert st5.contains("gave_up")
+        // then skipped due to gave_up? decide doesn't check gave_up in plan; apply_files doesn't check gave_up itself; that's handled by CLI wrapper.
+        // successful add over existing init keeps user content and creates backup
+        let out6 = fx.core.subsystems.rex_rule_apply_files(paths.clone(), true, "no_rule".clone(), true, true, true)
+        assert out6 == "added"
+        let after6 = fx.core.util.read_text_opt("${cfg}/init.lua") ?? ""
+        assert after6.starts_with("-- user line\n${fx.core.subsystems.REX_REQUIRE_LINE}")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "fast talker parse, route, message, reply and request building" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_sub_talker"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let msg = fx.core.subsystems.talker_user_message(8u64, "Did the \"db\" test pass?".clone(), 0u64, Option.None)
+        assert msg == "{\"input\":8,\"text\":\"Did the \\\"db\\\" test pass?\",\"facts_revision\":0,\"goal\":null,\"facts\":[],\"omitted\":0}"
+        assert fx.core.util.parse_json_opt(msg.clone()) is .Some
+        let snap = fx.core.subsystems.TalkerSnapshot {
+            conversation: 1u64, revision: 3u64, has_goal: true,
+            goal: fx.core.subsystems.TalkerGoal { source: "user".clone(), text: "Check the database connection".clone(), cut: false },
+            facts: [],
+            omitted: 0u64,
+        }
+        snap.facts.push(fx.core.subsystems.TalkerFact {
+            kind: "command".clone(), source: "agent".clone(), key: "shell-1".clone(), result: "running".clone(),
+            at: 2u64, has_exit_code: false, exit_code: 0i64, text: "bun test tests/db.test.ts".clone(), text_cut: false,
+            output: "2 pass".clone(), output_cut: false, output_complete: false,
+        })
+        snap.facts.push(fx.core.subsystems.TalkerFact {
+            kind: "command".clone(), source: "agent".clone(), key: "shell-0".clone(), result: "confirmed".clone(),
+            at: 3u64, has_exit_code: true, exit_code: 0i64, text: "bun install".clone(), text_cut: false,
+            output: "".clone(), output_cut: false, output_complete: false,
+        })
+        let msg2 = fx.core.subsystems.talker_user_message(8u64, "Use Postgres instead.".clone(), 3u64, Option.Some(snap.clone()))
+        assert msg2 == "{\"input\":8,\"text\":\"Use Postgres instead.\",\"facts_revision\":3,\"goal\":{\"from\":\"user\",\"text\":\"Check the database connection\",\"cut\":false},\"facts\":[{\"kind\":\"command\",\"from\":\"agent\",\"key\":\"shell-1\",\"result\":\"running\",\"text\":\"bun test tests/db.test.ts\",\"text_cut\":false,\"output\":\"2 pass\",\"output_cut\":false,\"output_complete\":false},{\"kind\":\"command\",\"from\":\"agent\",\"key\":\"shell-0\",\"result\":\"confirmed\",\"exit_code\":0,\"text\":\"bun install\",\"text_cut\":false,\"output_complete\":false}],\"omitted\":0}"
+        assert fx.core.util.parse_json_opt(msg2.clone()) is .Some
+        // settings parse
+        let settings_json = fx.core.util.parse_json("{\"codex\":{\"model\":\"gpt-mini\",\"effort\":\"low\"},\"grok\":{\"effort\":\"auto\"},\"gateway\":{\"model\":\"openai/gpt-6-mini\"},\"bad\":{\"model\":\"x\"},\"codex2\":5}".clone())?
+        let settings = fx.core.subsystems.fast_talker_parse_with_providers(settings_json, ["local".clone()])
+        assert settings.problems.len() == 2u64
+        let e_codex = fx.core.subsystems.fast_talker_entry_for(settings.clone(), "codex".clone())
+        assert e_codex.model == "gpt-mini" && e_codex.effort == "low"
+        let settings_bad = fx.core.subsystems.fast_talker_parse_with_providers(fx.core.util.parse_json("{\"codex\":{\"model\":\"bad id\",\"effort\":\"bogus\",\"other\":1},\"local\":{\"model\":\"small/chat\"}}".clone())?, ["local".clone()])
+        assert settings_bad.problems.len() == 3u64
+        assert !fx.core.subsystems.fast_talker_entry_for(settings_bad.clone(), "codex".clone()).model_valid
+        assert !fx.core.subsystems.fast_talker_entry_for(settings_bad.clone(), "codex".clone()).effort_valid
+        let null_settings = fx.core.subsystems.fast_talker_parse_with_providers(fx.core.util.parse_json("{\"codex\":{\"model\":\"a\"},\"codex\":null}".clone())?, [])
+        assert null_settings.entries.len() == 0u64
+        // route
+        let r1 = fx.core.subsystems.talker_route(settings.clone(), "codex".clone(), "gpt-main".clone(), false, true, ["low".clone(), "high".clone()])
+        assert r1.ready && r1.model == "gpt-mini" && r1.effort == "low" && r1.warning == "none"
+        let r2 = fx.core.subsystems.talker_route(settings.clone(), "grok".clone(), "grok-main".clone(), false, true, [])
+        assert r2.ready && r2.model == "grok-main" && r2.effort == "none"
+        let defaults = fx.core.subsystems.FastTalkerSettings {}
+        let r3 = fx.core.subsystems.talker_route(defaults.clone(), "codex".clone(), "gpt-main".clone(), true, true, ["high".clone(), "none".clone(), "minimal".clone()])
+        assert r3.ready && r3.model == "gpt-main" && r3.effort == "none"
+        let r4 = fx.core.subsystems.talker_route(defaults.clone(), "codex".clone(), "gpt-main".clone(), true, false, [])
+        assert r4.ready && r4.model == "gpt-main"
+        let gone_settings = fx.core.subsystems.fast_talker_parse_with_providers(fx.core.util.parse_json("{\"codex\":{\"model\":\"gpt-gone\",\"effort\":\"low\"}}".clone())?, [])
+        let r4b = fx.core.subsystems.talker_route(gone_settings.clone(), "codex".clone(), "gpt-main".clone(), true, false, [])
+        assert !r4b.ready
+        let settings_desktop = fx.core.subsystems.fast_talker_parse_with_providers(fx.core.util.parse_json("{\"grok\":{\"model\":\"grok-main\",\"effort\":\"high\"}}".clone())?, [])
+        let r5 = fx.core.subsystems.talker_route(settings_desktop.clone(), "grok".clone(), "grok-main".clone(), false, true, ["low".clone()])
+        assert r5.ready && r5.effort == "low" && r5.warning == "unsupported_effort"
+        let r6 = fx.core.subsystems.talker_route(defaults.clone(), "gateway".clone(), "m".clone(), false, true, [])
+        assert r6.ready && r6.model == "m"
+        // reply decode
+        let d1 = fx.core.subsystems.talker_reply_decode_text("{\"intent\":\"status\",\"reply\":\"It's still running.\"}".clone())
+        assert d1.ok && d1.intent == "status" && d1.text == "It's still running."
+        let d2 = fx.core.subsystems.talker_reply_decode_text("```json\n{\"intent\":\"redirect\",\"reply\":\"  I'll switch. \",\"note\":1}\n```".clone())
+        assert d2.ok && d2.intent == "redirect" && d2.text == "I'll switch."
+        assert !fx.core.subsystems.talker_reply_decode_text("{\"intent\":\"clarify\",\"reply\":\"x\"}".clone()).ok
+        assert !fx.core.subsystems.talker_reply_decode_text("{\"intent\":\"status\",\"reply\":\"   \"}".clone()).ok
+        assert !fx.core.subsystems.talker_reply_decode_text("Sure, I'll do that.".clone()).ok
+        // completion decode with ask_user_question tool call
+        let args = "{\"questions\":[{\"question\":\"Compare?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}"
+        let comp = fx.core.providers.ChatResult { ok: true, text: "".clone(), finish_reason: "tool_calls".clone(), tool_calls: [fx.core.providers.ToolCall { id: "call_1".clone(), name: "ask_user_question".clone(), arguments: args.clone() }] }
+        let dq = fx.core.subsystems.talker_decode_completion(comp.clone(), fx.core.subsystems.TALKER_MAX_REPLY_JSON_BYTES)
+        assert dq.ok && dq.intent == "clarify" && dq.text == args
+        let bad_tool = fx.core.providers.ChatResult { ok: true, finish_reason: "tool_calls".clone(), tool_calls: [fx.core.providers.ToolCall { id: "c".clone(), name: "permission_decision".clone(), arguments: "{}".clone() }] }
+        assert !fx.core.subsystems.talker_decode_completion(bad_tool.clone(), fx.core.subsystems.TALKER_MAX_REPLY_JSON_BYTES).ok
+        let cut = fx.core.providers.ChatResult { ok: true, text: "{\"intent\":\"status\",\"reply\":\"ok\"}".clone(), finish_reason: "length".clone() }
+        assert !fx.core.subsystems.talker_decode_completion(cut.clone(), fx.core.subsystems.TALKER_MAX_REPLY_JSON_BYTES).ok
+        // tool schema and messages
+        let tools = fx.core.subsystems.talker_tools_json()
+        match tools {
+            .List { items } => {
+                assert items.len() == 1u64
+                assert fx.core.util.get_str(std.buf.get(items, 0).clone(), "name", "") == "ask_user_question"
+            },
+            _ => assert false,
+        }
+        let msgs = fx.core.subsystems.talker_messages(1u64, "hi".clone(), 0u64, Option.None)
+        assert msgs.len() == 2u64
+        assert fx.core.util.get_str(msgs[0].clone(), "role", "") == "system"
+        assert fx.core.util.get_str(msgs[0].clone(), "content", "") == fx.core.subsystems.TALKER_INSTRUCTIONS
+        assert fx.core.util.get_str(msgs[1].clone(), "role", "") == "user"
+        assert fx.core.util.get_str(msgs[1].clone(), "content", "").starts_with("{\"input\":1,\"text\":\"hi\"")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "slack local installation helpers, validation and status" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/fx_sub_slack"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        assert fx.core.subsystems.slack_test_origin_valid("http://127.0.0.1:4567".clone())
+        assert !fx.core.subsystems.slack_test_origin_valid("http://127.0.0.1:80".clone())
+        assert !fx.core.subsystems.slack_test_origin_valid("https://evil.example".clone())
+        assert fx.core.subsystems.slack_origin_from_env(Option.Some("http://127.0.0.1:4567".clone())) == "http://127.0.0.1:4567"
+        assert fx.core.subsystems.slack_origin_from_env(Option.Some("https://evil.example".clone())) == "https://fx.sh"
+        assert fx.core.subsystems.slack_valid_id("AFX".clone(), "A".clone())
+        assert !fx.core.subsystems.slack_valid_id("BFX".clone(), "A".clone())
+        let cfg = fx.core.subsystems.SlackConfig { client_id: "1.2".clone(), app_id: "AFX".clone(), team_id: "TVERCEL".clone(), redirect_uri: fx.core.subsystems.SLACK_CALLBACK_URL.clone(), scope: fx.core.subsystems.SLACK_BOT_SCOPE.clone() }
+        assert fx.core.subsystems.slack_validate_config(cfg.clone())
+        let bad_cfg = cfg.clone(); bad_cfg.scope = "other".clone()
+        assert !fx.core.subsystems.slack_validate_config(bad_cfg.clone())
+        let answer = "{\"ok\":true,\"token_type\":\"bot\",\"scope\":\"app_mentions:read\",\"app_id\":\"AFX\",\"team\":{\"id\":\"TVERCEL\"},\"bot_user_id\":\"WBOT\",\"authed_user\":{\"id\":\"UINSTALLER\"},\"access_token\":\"SECRET_MARK\",\"refresh_token\":\"new-refresh\",\"expires_in\":43200}"
+        let inst_opt = fx.core.subsystems.slack_installation_from_oauth(answer.clone(), cfg.clone(), "http://127.0.0.1:4567".clone(), Option.None, 1000i64)
+        let .Some(inst) = inst_opt else { assert false; return }
+        assert inst.access_token == "SECRET_MARK"
+        assert inst.has_refresh && inst.expires_at_ms == 1000i64 + 43200000i64
+        assert !fx.core.subsystems.slack_validate_installation(inst.clone())
+        assert !fx.core.subsystems.slack_validate_installation(fx.core.subsystems.SlackInstallation { version: 2u64, access_token: "x".clone() }.clone())
+        let auth = "{\"ok\":true,\"bot_id\":\"BBOT\",\"team_id\":\"TVERCEL\",\"user_id\":\"WBOT\"}"
+        let applied_opt = fx.core.subsystems.slack_apply_auth_test(inst.clone(), auth.clone(), Option.None)
+        let .Some(applied) = applied_opt else { assert false; return }
+        assert applied.bot_id == "BBOT"
+        assert fx.core.subsystems.slack_validate_installation(applied.clone())
+        let mismatch = "{\"ok\":true,\"bot_id\":\"BBOT\",\"team_id\":\"TOTHER\",\"user_id\":\"WBOT\"}"
+        assert fx.core.subsystems.slack_apply_auth_test(inst.clone(), mismatch.clone(), Option.None) is .None
+        assert fx.core.subsystems.slack_save_installation(applied.clone())
+        let loaded_opt = fx.core.subsystems.slack_load_installation()
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.bot_id == "BBOT" && loaded.access_token == "SECRET_MARK"
+        // malformed credential files refused
+        assert fx.core.subsystems.slack_installation_decode("{\"version\":1}".clone()) is .None
+        assert fx.core.subsystems.slack_installation_decode("{\"version\":1,\"access_token\":[120]}".clone()) is .None
+        let snap = fx.core.subsystems.slack_snapshot_json("status".clone(), Option.Some(loaded.clone()))
+        assert fx.core.util.get_bool(snap.clone(), "installed", false)
+        assert fx.core.util.get_str(snap.clone(), "app_id", "") == "AFX"
+        assert fx.core.util.get_str(snap, "action", "") == "status"
+        let snap_none = fx.core.subsystems.slack_snapshot_json("status".clone(), Option.None)
+        assert !fx.core.util.get_bool(snap_none.clone(), "installed", true)
+        assert fx.core.subsystems.slack_snapshot_json("status".clone(), Option.None).encode().contains("\"app_id\":null")
+        assert fx.core.subsystems.slack_render_status("status".clone(), Option.None) == "No local Slack bot installation. Run fx slack install.\n"
+        assert fx.core.subsystems.slack_render_status("install".clone(), Option.None) == "No local Slack bot installation. Run fx slack install.\n"
+        let render = fx.core.subsystems.slack_render_status("status".clone(), Option.Some(loaded.clone()))
+        assert render.contains("Your fx Slack bot credentials are saved on this computer.")
+        assert render.contains("Run fx slack refresh to renew locally.")
+        assert fx.core.subsystems.slack_start_url("http://127.0.0.1:4567".clone(), "st".clone(), "ch".clone(), 1234u64) == "http://127.0.0.1:4567/api/slack/install?state=st&challenge=ch&port=1234"
+        assert fx.core.subsystems.slack_oauth_form("1.2".clone(), "v".clone(), "c+1".clone(), "".clone(), false).contains("code=c%2B1")
+        assert fx.core.subsystems.slack_oauth_form("1.2".clone(), "v".clone(), "c+1".clone(), "".clone(), false).contains("client_id=1.2")
+        assert fx.core.subsystems.slack_oauth_form("1.2".clone(), "".clone(), "".clone(), "r+1".clone(), true) == "client_id=1.2&grant_type=refresh_token&refresh_token=r%2B1"
+        let cfg_opt = fx.core.subsystems.slack_config_from_json("{\"client_id\":\"1.2\",\"app_id\":\"AFX\",\"team_id\":\"TVERCEL\",\"redirect_uri\":\"https://fx.sh/api/slack/oauth/callback\",\"scope\":\"app_mentions:read\"}".clone())
+        assert cfg_opt is .Some
+        assert fx.core.subsystems.slack_config_from_json("{\"client_id\":\"bad\"}".clone()) is .None
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "sandbox base url, token, paths, bodies, answers and exec stream parsing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/fx_sub_sandbox"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/home/.local/share/com.vercel.cli")?
+        let b_def = fx.core.subsystems.sandbox_resolve_base_url(Option.None)
+        assert b_def.kind == "default" && b_def.origin == "https://api.vercel.com"
+        let b_loop = fx.core.subsystems.sandbox_resolve_base_url(Option.Some("http://127.0.0.1:8080".clone()))
+        assert b_loop.kind == "loopback_test" && b_loop.origin == "http://127.0.0.1:8080"
+        let b_ign = fx.core.subsystems.sandbox_resolve_base_url(Option.Some("https://evil.example".clone()))
+        assert b_ign.kind == "ignored_override" && b_ign.origin == "https://api.vercel.com"
+        assert fx.core.subsystems.sandbox_bearer_token("loopback_test".clone(), "real".clone()) == "fx-test-token"
+        assert fx.core.subsystems.sandbox_bearer_token("default".clone(), "real".clone()) == "real"
+        // token from env and auth file
+        std.sys.Env.Test.set("VERCEL_TOKEN", "vca_env_token".clone())
+        assert (fx.core.subsystems.sandbox_load_token() ?? "") == "vca_env_token"
+        std.sys.Env.Test.set("VERCEL_TOKEN", "".clone())
+        write_text("${root}/home/.local/share/com.vercel.cli/auth.json", "{\"token\":\"vca_file_token\",\"expiresAt\":9999999999}".clone())
+        assert (fx.core.subsystems.sandbox_load_token() ?? "") == "vca_file_token"
+        write_text("${root}/home/.local/share/com.vercel.cli/auth.json", "{\"token\":\"vca_old\",\"expiresAt\":1}".clone())
+        assert fx.core.subsystems.sandbox_load_token() is .None
+        // paths
+        assert fx.core.subsystems.sandbox_escape_component("a/b c%d".clone()) == "a%2Fb%20c%25d"
+        assert fx.core.subsystems.sandbox_path_segment("..".clone()) is .None
+        assert (fx.core.subsystems.sandbox_session_path("team_1".clone(), "sess_1".clone(), "cmd".clone(), "".clone()) ?? "") == "/v2/sandboxes/sessions/sess_1/cmd?teamId=team_1"
+        assert (fx.core.subsystems.sandbox_command_id_path("t".clone(), "s".clone(), "cmd1".clone(), "kill".clone(), "".clone()) ?? "") == "/v2/sandboxes/sessions/s/cmd/cmd1/kill?teamId=t"
+        assert (fx.core.subsystems.sandbox_command_id_path("t".clone(), "s".clone(), ".".clone(), "".clone(), "".clone()) is .None)
+        assert fx.core.subsystems.sandbox_create_path("team_fake".clone()) == "/v3/sandboxes?teamId=team_fake"
+        assert (fx.core.subsystems.sandbox_resume_path("t".clone(), "p".clone(), "fx-test".clone()) ?? "") == "/v2/sandboxes/fx-test?projectId=p&resume=true&teamId=t"
+        assert (fx.core.subsystems.sandbox_size_path("t".clone(), "p".clone(), "a b".clone()) ?? "").contains("a%20b")
+        assert fx.core.subsystems.sandbox_list_path("t".clone(), "p".clone(), "fx-".clone(), Option.Some("cur".clone())).contains("cursor=cur")
+        // bodies
+        let cb = fx.core.subsystems.sandbox_create_body("fx-test".clone(), "prj".clone(), 2700000i64, Option.Some(4u64))
+        assert fx.core.util.get_str(cb.clone(), "name", "") == "fx-test"
+        assert fx.core.util.get_u64(cb.clone(), "timeout", 0u64) == 2700000u64
+        let sb = fx.core.subsystems.sandbox_size_body(4u64)
+        assert fx.core.util.get_u64(sb.clone(), "resources", 0u64) == 0u64
+        assert sb.encode().contains("\"memory\":8192")
+        let eb = fx.core.subsystems.sandbox_exec_body("bash".clone(), ["-c".clone(), "echo hi".clone()], "/vercel/sandbox/repo".clone(), true)
+        assert fx.core.util.get_str(eb.clone(), "command", "") == "bash"
+        assert fx.core.util.get_bool(eb.clone(), "sudo", false)
+        assert eb.encode().contains("echo hi")
+        // answers
+        let ans = fx.core.subsystems.sandbox_parse_answer("{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4},\"session\":{\"id\":\"sess_1\",\"startedAt\":1000,\"timeout\":2700000}}".clone())
+        assert ans.valid && ans.vcpus == 4u64 && ans.session_id == "sess_1" && ans.has_session && ans.expires_at_ms == 2701000i64
+        assert !fx.core.subsystems.sandbox_parse_answer("{}".clone()).valid
+        assert !fx.core.subsystems.sandbox_parse_answer("{\"sandbox\":{\"vcpus\":\"4\"}}".clone()).valid
+        assert !fx.core.subsystems.sandbox_parse_answer("{\"sandbox\":{\"vcpus\":4},\"session\":{\"id\":\"..\",\"startedAt\":1,\"timeout\":1}}".clone()).valid
+        let ans2 = fx.core.subsystems.sandbox_parse_answer("{\"sandbox\":{\"vcpus\":2,\"expiresAt\":9000},\"session\":{\"id\":\"sess_2\"}}".clone())
+        assert ans2.valid && ans2.has_expires && ans2.expires_at_ms == 9000i64
+        assert fx.core.subsystems.sandbox_error_message("{\"error\":{\"message\":\"bad thing\"}}".clone()) == "bad thing"
+        assert fx.core.subsystems.sandbox_error_message("oops".clone()) == "no detail"
+        // exec NDJSON
+        let stream_body = "{\"stream\":\"stdout\",\"data\":\"hel\"}\n{\"stream\":\"stdout\",\"data\":\"lo\\n\"}\n{\"stream\":\"stderr\",\"data\":\"warn\"}\n{\"command\":{\"id\":\"c1\",\"exitCode\":0}}\n"
+        let ex = fx.core.subsystems.sandbox_parse_exec_lines(stream_body.clone())
+        assert ex.ok && ex.has_exit && ex.exit_code == 0i64 && ex.stdout == "hello\n" && ex.stderr == "warn"
+        let ex_running = fx.core.subsystems.sandbox_parse_exec_lines("{\"stream\":\"stdout\",\"data\":\"x\"}\n{\"command\":{\"exitCode\":null}}\n".clone())
+        assert !ex_running.ok && ex_running.error == "the command did not finish"
+        let ex_bad = fx.core.subsystems.sandbox_parse_exec_lines("not json\n".clone())
+        assert !ex_bad.ok && ex_bad.error == "the command output is malformed"
+        assert fx.core.subsystems.sandbox_wrapper_line().contains("fx: did not run")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+
+const MOCK_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+log_file = sys.argv[2]
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def record(self, body_len, body_text):
+        with open(log_file, "a") as f:
+            f.write(json.dumps({
+                "method": self.command,
+                "path": self.path,
+                "auth": self.headers.get("Authorization", ""),
+                "len": body_len,
+                "body_has_talker": "Fast Talker" in body_text,
+                "body_has_tool": "ask_user_question" in body_text,
+                "body_has_history": "prior conversation" in body_text,
+            }) + "\n")
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def send_body(self, status, ctype, text):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        text = raw.decode("utf-8", "replace")
+        self.record(len(raw), text)
+        if self.path.startswith("/v3/sandboxes"):
+            self.send_json(200, {"sandbox": {"name": "fx-test", "vcpus": 4}, "session": {"id": "sess_1", "startedAt": 1000, "timeout": 2700000}})
+        elif "/extend-timeout" in self.path or "/kill" in self.path:
+            self.send_json(200, {"ok": True})
+        elif "/sessions/sess_1/cmd" in self.path:
+            lines = '{"stream":"stdout","data":"hello sandbox\\n"}\n{"command":{"id":"cmd_1","exitCode":0}}\n'
+            self.send_body(200, "application/x-ndjson", lines)
+        elif self.path.startswith("/v1/chat/completions"):
+            ev1 = "data: " + json.dumps({"choices": [{"delta": {"content": "{\"intent\":\"status\",\"reply\":\"Still running.\"}"}}]}) + "\n\n"
+            ev2 = "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]}) + "\n\n"
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write((ev1 + ev2).encode("utf-8"))
+        else:
+            self.send_json(404, {"error": {"message": "not found"}})
+    def do_GET(self):
+        self.record(0, "")
+        if self.path.startswith("/v2/sandboxes/fx-test"):
+            self.send_json(200, {"sandbox": {"name": "fx-test", "vcpus": 4, "expiresAt": 9000}, "session": {"id": "sess_2", "startedAt": 2000, "timeout": 2700000}})
+        else:
+            self.send_json(404, {"error": {"message": "sandbox not found"}})
+    def do_PATCH(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        self.record(len(raw), raw.decode("utf-8", "replace"))
+        if self.path.startswith("/v2/sandboxes/fx-test"):
+            self.send_json(200, {"sandbox": {"name": "fx-test", "vcpus": 4, "expiresAt": 7000}})
+        else:
+            self.send_json(404, {"error": {"message": "sandbox not found"}})
+    def do_DELETE(self):
+        self.record(0, "")
+        if self.path.startswith("/v2/sandboxes/fx-test"):
+            self.send_json(200, {"deleted": True})
+        else:
+            self.send_json(404, {"error": {"message": "sandbox not found"}})
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+test "sandbox HTTP client and fast talker complete_chat against a loopback mock server" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_sub_sandbox_http"
+        fx.core.util.remove_tree(root)
+        setup_env(root)
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let script = "${root}/mock.py"
+        let portfile = "${root}/port.txt"
+        let logfile = "${root}/log.jsonl"
+        write_text(script.clone(), MOCK_PY.clone())
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        std.sys.arg(mut cmd, logfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0u64
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let origin = "http://127.0.0.1:${port}"
+        let base = fx.core.subsystems.sandbox_resolve_base_url(Option.Some(origin.clone()))
+        assert base.kind == "loopback_test"
+        let real_token = "vca_real_fake".clone()
+        let created = fx.core.subsystems.sandbox_create(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "fx-test".clone(), Option.Some(4u64))
+        assert created.ok && created.status == 200u16
+        let ans = fx.core.subsystems.sandbox_parse_answer(created.body.clone())
+        assert ans.valid && ans.session_id == "sess_1" && ans.vcpus == 4u64
+        let resumed = fx.core.subsystems.sandbox_resume(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "fx-test".clone())
+        assert resumed.ok
+        let ans2 = fx.core.subsystems.sandbox_parse_answer(resumed.body.clone())
+        assert ans2.valid && ans2.session_id == "sess_2" && ans2.has_expires && ans2.expires_at_ms == 9000i64
+        let sized = fx.core.subsystems.sandbox_patch_size(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "fx-test".clone(), 4u64)
+        assert sized.ok
+        let sized_ans = fx.core.subsystems.sandbox_parse_answer(sized.body.clone())
+        assert sized_ans.valid && sized_ans.vcpus == 4u64 && sized_ans.expires_at_ms == 7000i64
+        let ex = fx.core.subsystems.sandbox_exec(base.clone(), real_token.clone(), "team_fake".clone(), "sess_1".clone(), "bash".clone(), ["-c".clone(), "echo hi".clone()], "/vercel/sandbox/repo".clone(), false)
+        assert ex.ok && ex.exit_code == 0i64 && ex.stdout == "hello sandbox\n"
+        let missing = fx.core.subsystems.sandbox_resume(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "missing".clone())
+        assert !missing.ok && missing.status == 404u16
+        assert fx.core.subsystems.sandbox_error_message(missing.body.clone()) == "sandbox not found"
+        let deleted = fx.core.subsystems.sandbox_delete(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "fx-test".clone())
+        assert deleted.ok && deleted.status == 200u16
+        assert fx.core.subsystems.sandbox_extend_timeout(base.clone(), real_token.clone(), "team_fake".clone(), "sess_1".clone()) == 200u16
+        assert fx.core.subsystems.sandbox_kill_command(base.clone(), real_token.clone(), "team_fake".clone(), "sess_1".clone(), "cmd_1".clone(), 15u8) == 200u16
+        let ens_opt = fx.core.subsystems.sandbox_ensure_session(base.clone(), real_token.clone(), "team_fake".clone(), "prj_fake".clone(), "fx-test".clone(), Option.None)
+        assert ens_opt is .Some
+        // configure a local OpenAI-compatible provider pointing at the mock server
+        let .Some(settings) = fx.core.util.parse_json_opt("{\"providers\":{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"${origin}/v1\",\"auth\":{\"type\":\"none\"}}}}".clone()) else { std.sys.IoChild.abort(move child); assert false; return }
+        write_text(fx.core.config.settings_path(), settings.encode())
+        let outcome = fx.core.subsystems.talker_complete("local".clone(), "small/chat".clone(), "".clone(), 7u64, "Did it pass?".clone(), 2u64, Option.None)
+        assert outcome.ok
+        assert outcome.intent == "status"
+        assert outcome.reply == "Still running."
+        assert !outcome.malformed
+        assert outcome.input_tokens == 0u64
+        // verify server log: loopback sandbox calls carried the test token, never the real token
+        let log_text = fx.core.util.read_text_opt(logfile.clone()) ?? ""
+        assert log_text.contains("\"auth\": \"Bearer fx-test-token\"")
+        assert !log_text.contains(real_token.clone())
+        assert log_text.contains("\"method\": \"POST\"")
+        assert log_text.contains("body_has_talker\": true")
+        assert log_text.contains("body_has_tool\": true")
+        assert log_text.contains("/v1/chat/completions")
+        assert log_text.contains("/v3/sandboxes?teamId=team_fake")
+        assert log_text.contains("/v2/sandboxes/sessions/sess_1/cmd?teamId=team_fake")
+        assert log_text.contains("/v2/sandboxes/fx-test?projectId=prj_fake&resume=true&teamId=team_fake")
+        assert log_text.contains("/v2/sandboxes/fx-test?projectId=prj_fake&teamId=team_fake")
+        std.sys.IoChild.abort(move child)
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "vt emulation modes, OSC 8 links, truecolor, reverse/strike, wide cells and snapshot" {
+    let g = fx.core.subsystems.vt_emulate("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?1h\x1b[1;31mR\x1b[0m\x1b[7;9mI\x1b[0m\x1b[38;2;1;2;3mC\x1b[0m\x1b]8;;https://fx.sh\x1b\\L\x1b]8;;\x1b\\中", 12u64, 2u64)
+    assert g.alternate_screen && !g.cursor_visible && g.bracketed_paste && g.focus_tracking && g.application_cursor_keys
+    let json = fx.core.subsystems.vt_grid_to_json(g.clone())
+    assert json.contains("\"alternate_screen\":true")
+    assert json.contains("\"visible\":false")
+    assert json.contains("\"bracketed_paste\":true")
+    assert json.contains("\"focus_tracking\":true")
+    assert json.contains("\"application_cursor_keys\":true")
+    assert json.contains("\"inverse\":true")
+    assert json.contains("\"strikethrough\":true")
+    assert json.contains("\"fg\":\"#010203\"")
+    assert json.contains("\"link\":\"https://fx.sh\"")
+    assert json.contains("\"text\":\"RICL中\"")
+    // The wide glyph occupies two cells: width 2 followed by a width 0 continuation.
+    assert g.cells[4u64].width == 2u64
+    assert g.cells[5u64].width == 0u64
+    assert fx.core.subsystems.vt_grid_snapshot(g.clone()).split("\n")[0u64] == "|RICL中      |"
+    // OSC 8 close clears the link for later cells.
+    let plain = fx.core.subsystems.vt_emulate("\x1b]8;;https://fx.sh\x1b\\A\x1b]8;;\x1b\\B", 4u64, 1u64)
+    assert plain.cells[0u64].link == "https://fx.sh"
+    assert plain.cells[1u64].link == ""
+    // SGR reset and default color.
+    assert fx.core.subsystems.vt_emulate("\x1b[38;5;200mX\x1b[39mY", 4u64, 1u64).cells[0u64].fg == 200i64
+    // Private mode reset turns modes back off.
+    let modes_off = fx.core.subsystems.vt_emulate("\x1b[?25l\x1b[?25h\x1b[?1049h\x1b[?1049l", 4u64, 1u64)
+    assert modes_off.cursor_visible && !modes_off.alternate_screen
+}
+
+test "replay tape output contracts: snapshot, json summary, frames, frames-dir artifacts" {
+    provide { std.sys.Host } {
+    let root = "/tmp/opencode/fx_sub_replay2".clone()
+    fx.core.util.remove_tree(root.clone())
+    let _ = try { fx.core.util.make_dir_all(root.clone())? } catch { _ => () }
+    let rec = fx.core.subsystems.tape_recorder_new(8u16, 2u16, 1700000000000i64, "vtest".clone())
+    fx.core.subsystems.tape_rec_stdout(mut rec, "ok".clone(), 1700000000005i64)
+    fx.core.subsystems.tape_rec_resize(mut rec, 12u16, 2u16, 1700000000010i64)
+    fx.core.subsystems.tape_rec_marker(mut rec, "MARK".clone(), 1700000000012i64)
+    let path = "${root}/t.fxtape".clone()
+    assert fx.core.subsystems.tape_write_binary(path.clone(), rec.header.clone(), rec.frames.clone())
+    // default: final snapshot only
+    let .Some(def) = fx.core.subsystems.replay_tape(path.clone(), false, false, false) else { assert false; return }
+    assert def.0.split("\n")[0u64] == "|ok          |"
+    assert def.1 == 3u64
+    // json summary shape
+    let .Some(js) = fx.core.subsystems.replay_tape(path.clone(), false, true, false) else { assert false; return }
+    assert js.0.contains("\"cols\":8,\"rows\":2,\"epoch_ms\":1700000000000,\"version\":\"vtest\"")
+    assert js.0.contains("\"frames\":[{\"delta_ms\":5,\"kind\":\"stdout\",\"len\":2}")
+    assert js.0.contains("\"kind\":\"resize\",\"len\":4")
+    assert js.0.contains("\"frame_count\":3,\"resize_count\":1,\"stdout_bytes\":2")
+    // frames mode: header per non-marker frame, snapshot after each
+    let .Some(fr) = fx.core.subsystems.replay_tape(path.clone(), true, false, false) else { assert false; return }
+    assert fr.0.starts_with("\n--- frame 1 (stdout, +5ms) ---\n|ok      |\n")
+    assert fr.0.contains("\n--- frame 2 (resize, +5ms) ---\n")
+    assert !fr.0.contains("--- frame 3")
+    // cells mode: cursor and modes contract
+    let .Some(cells) = fx.core.subsystems.replay_tape(path.clone(), false, false, true) else { assert false; return }
+    assert cells.0.contains("\"modes\":{\"alternate_screen\":false,\"autowrap\":true")
+    assert cells.0.contains("\"lines\":[{\"text\":\"ok\"")
+    // frames-dir: manifest + per-frame json/grid artifacts
+    let fdir = "${root}/out".clone()
+    assert fx.core.subsystems.replay_write_frames_dir(path.clone(), fdir.clone())
+    let manifest = fx.core.util.read_text_opt("${fdir}/manifest.json".clone()) ?? ""
+    assert manifest.contains("\"frame_count\":3,\"resize_count\":1,\"stdout_bytes\":2,\"frames_dir\":\"frames\"")
+    let f1 = fx.core.util.read_text_opt("${fdir}/frames/0001.json".clone()) ?? ""
+    assert f1.contains("\"index\":1,\"delta_ms\":5,\"elapsed_ms\":5,\"kind\":\"stdout\",\"payload_len\":2")
+    assert f1.contains("\"size\":{\"cols\":8,\"rows\":2},\"cursor\":{\"row\":1,\"col\":3,\"visible\":true}")
+    assert f1.contains("\"footer_candidates\":[]")
+    assert (fx.core.util.read_text_opt("${fdir}/frames/0001.grid.txt".clone()) ?? "") == "|ok      |\n|        |\n"
+    let f3 = fx.core.util.read_text_opt("${fdir}/frames/0003.json".clone()) ?? ""
+    assert f3.contains("\"kind\":\"marker\"") && f3.contains("\"visible_markers\":[]")
+    fx.core.util.remove_tree(root.clone())
+    }
+}
+
+test "sound, notification OSC, trace logs, diagnostics files and auto-upgrade gating" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_sub_runtime2"
+        fx.core.util.remove_tree(root.clone())
+        setup_env(root.clone())
+        let _ = try { fx.core.util.make_dir_all("${root}/fxhome".clone())? }
+        // Sound stays opt-in; enabling sound.turn_end emits a terminal bell.
+        assert !fx.core.subsystems.sound_enabled_for("turn_end".clone())
+        assert !fx.core.subsystems.sound_notify("turn_end".clone())
+        fx.core.util.write_text(fx.core.config.settings_path(), "{\"sound\":{\"turn_end\":true}}".clone())?
+        assert fx.core.subsystems.sound_enabled_for("turn_end".clone())
+        assert fx.core.subsystems.sound_notify("turn_end".clone())
+        assert fx.core.subsystems.notification_osc("fx".clone(), "done".clone()) == "\x1b]777;notify;fx;done\x07"
+        // Trace off by default: no log file or diagnostics report.
+        std.sys.Env.Test.unset("FX_TRACE".clone())
+        assert !fx.core.subsystems.trace_enabled()
+        assert !fx.core.subsystems.trace_log("cli".clone(), "command ask".clone())
+        assert fx.core.subsystems.diagnostics_write("crash".clone(), "{}".clone()) is .None
+        // FX_TRACE=1 logs to <fx home>/logs/trace.log and diagnostics reports go to <fx home>/diagnostics/.
+        std.sys.Env.Test.set("FX_TRACE", "1".clone())
+        assert fx.core.subsystems.trace_enabled()
+        assert fx.core.subsystems.trace_log_path() == "${root}/fxhome/logs/trace.log"
+        assert fx.core.subsystems.trace_log("cli".clone(), "command ask".clone())
+        let trace = fx.core.util.read_text_opt("${root}/fxhome/logs/trace.log".clone()) ?? ""
+        assert trace.contains("cli: command ask")
+        let diag_opt = fx.core.subsystems.diagnostics_write("crash".clone(), "{\"ok\":true}".clone())
+        assert diag_opt is .Some
+        let diag_path = match diag_opt { .Some(p) => p, .None => "".clone() }
+        assert diag_path.starts_with("${root}/fxhome/diagnostics/crash-")
+        assert (fx.core.util.read_text_opt(diag_path.clone()) ?? "") == "{\"ok\":true}"
+        std.sys.Env.Test.unset("FX_TRACE".clone())
+        // Auto-upgrade gating: disabled unless auto_upgrade is set; 30-minute interval.
+        assert !fx.core.subsystems.auto_upgrade_due(1000i64)
+        fx.core.util.write_text(fx.core.config.settings_path(), "{\"auto_upgrade\":true,\"update_channel\":\"dev\"}".clone())?
+        assert fx.core.subsystems.auto_upgrade_enabled()
+        assert fx.core.subsystems.auto_upgrade_channel() == "dev"
+        assert fx.core.subsystems.auto_upgrade_check_interval_ms() == 1800000u64
+        assert fx.core.subsystems.auto_upgrade_due(1000i64)
+        assert fx.core.subsystems.auto_upgrade_record_check(1000i64, "checked_on_exit".clone())
+        let state = fx.core.util.read_text_opt(fx.core.subsystems.auto_upgrade_state_path()) ?? ""
+        assert state.contains("\"last_checked_ms\":1000") && state.contains("\"channel\":\"dev\"")
+        assert !fx.core.subsystems.auto_upgrade_due(1000i64 + 600000i64)
+        assert fx.core.subsystems.auto_upgrade_due(1000i64 + 1800001i64)
+        std.sys.Env.Test.set("FX_TEST_UPGRADE_CHECK_INTERVAL_MS", "500".clone())
+        assert fx.core.subsystems.auto_upgrade_check_interval_ms() == 500u64
+        assert fx.core.subsystems.auto_upgrade_due(1600i64)
+        std.sys.Env.Test.unset("FX_TEST_UPGRADE_CHECK_INTERVAL_MS".clone())
+        fx.core.util.remove_tree(root.clone())
+    }
+}
+
+test "FXFR segment header and frame layout with CRC32C round trip" {
+    provide { std.sys.SystemFs } {
+    // CRC32C check value.
+    let vec: Vec<u8> = []
+    for i in 0..9u64 { vec.push("123456789".byte(i)) }
+    assert fx.core.subsystems.crc32c_step(vec.clone()) == 3808858755u32
+    let h = fx.core.subsystems.FxfrSegmentHeader {
+        instance: 7u64,
+        index: 2u64,
+        created_wall_ms: 1700000000000u64,
+        capacity: 512u64,
+        cursor_offset: 123u64,
+        cursor_count: 9u32,
+        overflowed: 1u64,
+        dropped: 3u64,
+    }
+    let raw = fx.core.subsystems.fxfr_encode_segment_header(h.clone())
+    assert raw.len() == 64u64
+    assert raw[0u64] == 70u8 && raw[1u64] == 88u8 && raw[2u64] == 70u8 && raw[3u64] == 82u8
+    let .Some(dec) = fx.core.subsystems.fxfr_decode_segment_header(raw.clone()) else { assert false; return }
+    assert dec.format_version == 1u16 && dec.header_bytes == 64u16
+    assert dec.instance == 7u64 && dec.index == 2u64 && dec.created_wall_ms == 1700000000000u64 && dec.capacity == 512u64
+    assert dec.cursor_offset == 123u64 && dec.cursor_count == 9u32 && dec.overflowed == 1u64 && dec.dropped == 3u64
+    let bad_magic: Vec<u8> = []
+    for i in 0..4u64 { bad_magic.push("BAD!".byte(i)) }
+    assert fx.core.subsystems.fxfr_decode_segment_header(bad_magic) is .None
+    // Frame encode/decode round trip with payload.
+    let payload: Vec<u8> = []
+    for i in 0..5u64 { payload.push("hello".byte(i)) }
+    let f = fx.core.subsystems.FxfrFrame { kind: 3u16, flags: 1u16, thread: 42u32, reservation: 0u32, seq: 11u64, mono_ns: 999u64, wall_ms: 1700000000005u64, payload: payload.clone() }
+    let enc = fx.core.subsystems.fxfr_encode_frame(f.clone())
+    assert enc.len() == fx.core.subsystems.fxfr_frame_bytes(5u64)
+    assert enc.len() == 48u64 + 8u64 + 8u64
+    let seg = fx.core.subsystems.fxfr_encode_segment_header(h.clone())
+    assert fx.core.subsystems.fxfr_write_segment("/tmp/opencode/fx_sub_fxfr.fxfr".clone(), h.clone(), [f.clone()])
+    let .Some(read_back) = fx.core.subsystems.fxfr_read_segment("/tmp/opencode/fx_sub_fxfr.fxfr".clone()) else { assert false; return }
+    let hdr = read_back.0
+    assert hdr.cursor_count == 1u32 && hdr.cursor_offset > 64u64
+    let frames = read_back.1
+    assert frames.len() == 1u64
+    assert frames[0u64].kind == 3u16 && frames[0u64].seq == 11u64 && frames[0u64].thread == 42u32
+    assert frames[0u64].payload.len() == 5u64 && frames[0u64].payload[0u64] == 104u8
+    // Corrupting a payload byte fails the CRC check.
+    let segbuf = fx.core.subsystems.fxfr_encode_segment_header(h.clone())
+    for b in enc.clone() { segbuf.push(b) }
+    let .Some(bad) = fx.core.subsystems.fxfr_decode_frames(segbuf.clone()) else { assert false; return }
+    assert bad.len() == 1u64
+    let corrupt = segbuf.clone()
+    corrupt[112u64] = 0u8
+    assert fx.core.subsystems.fxfr_decode_frames(corrupt) is .None
+    let _ = try { std.sys.Fs.remove("/tmp/opencode/fx_sub_fxfr.fxfr".clone())?; true } catch { _ => false }
+    }
+}
+
+test "FXFR segment names and multi-segment session writes" {
+    provide { std.sys.SystemFs } {
+        assert fx.core.subsystems.fxfr_segment_name(42u64, 3u64, false) == "000000000000002a-00000003.open"
+        assert fx.core.subsystems.fxfr_segment_name(42u64, 4u64, true) == "000000000000002a-00000004.seg"
+        let .Some(n1) = fx.core.subsystems.fxfr_parse_segment_name("000000000000002a-00000003.open".clone()) else { assert false; return }
+        assert n1.instance == 42u64 && n1.index == 3u64 && !n1.sealed
+        let .Some(n2) = fx.core.subsystems.fxfr_parse_segment_name("000000000000002a-00000004.seg".clone()) else { assert false; return }
+        assert n2.instance == 42u64 && n2.index == 4u64 && n2.sealed
+        assert fx.core.subsystems.fxfr_parse_segment_name("gap-000000000000002a-00000000.json".clone()) is .None
+        assert fx.core.subsystems.fxfr_parse_segment_name("gaps.json".clone()) is .None
+        let frames: Vec<fx.core.subsystems.FxfrFrame> = []
+        for i in 1..6u64 {
+            let payload: Vec<u8> = []
+            for k in 0..16u64 { payload.push((i * 10u64 + k).to_u8()) }
+            frames.push(fx.core.subsystems.FxfrFrame { kind: 1u16, seq: i.clone(), payload: payload.clone() })
+        }
+        let cap = 64u64 + 2u64 * fx.core.subsystems.fxfr_frame_bytes(16u64)
+        let paths = fx.core.subsystems.fxfr_write_session("/tmp/opencode/fx_sub_fxfr_multi".clone(), 42u64, cap, 1700000000000u64, frames.clone())
+        assert paths.len() == 3u64
+        assert paths[0u64].ends_with("/000000000000002a-00000000.seg")
+        assert paths[1u64].ends_with("/000000000000002a-00000001.seg")
+        assert paths[2u64].ends_with("/000000000000002a-00000002.seg")
+        let .Some(s0) = fx.core.subsystems.fxfr_read_segment(paths[0u64].clone()) else { assert false; return }
+        assert s0.0.index == 0u64 && s0.0.instance == 42u64 && s0.1.len() == 2u64
+        let .Some(s1) = fx.core.subsystems.fxfr_read_segment(paths[1u64].clone()) else { assert false; return }
+        assert s1.0.index == 1u64 && s1.1.len() == 2u64 && s1.1[0u64].seq == 3u64
+        let .Some(s2) = fx.core.subsystems.fxfr_read_segment(paths[2u64].clone()) else { assert false; return }
+        assert s2.0.index == 2u64 && s2.1.len() == 1u64 && s2.1[0u64].seq == 5u64 && s2.1[0u64].payload.len() == 16u64
+        for path in paths { let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false } }
+    }
+}
+
+test "auto-upgrade gating, status labels, manifest parsing and stale download sweep" {
+    // Dev builds under zig-out/bin never auto-upgrade (auto_upgrade.zig).
+    assert !fx.core.subsystems.auto_upgrade_should_enable_for_exe("/repo/zig-out/bin/fx".clone())
+    assert !fx.core.subsystems.auto_upgrade_should_enable_for_exe("C:\\repo\\zig-out\\bin\\fx.exe".clone())
+    assert fx.core.subsystems.auto_upgrade_should_enable_for_exe("/home/user/.local/bin/fx".clone())
+    // statusLabel precedence: restart wait text wins over download state.
+    assert fx.core.subsystems.auto_upgrade_status_label("ready".clone(), "waiting".clone(), "0.0.30".clone()) == "restart pending · ctrl+g to cancel"
+    assert fx.core.subsystems.auto_upgrade_status_label("ready".clone(), "when_idle".clone(), "0.0.30".clone()) == "update ready · restarts when idle · ctrl+g to cancel"
+    assert fx.core.subsystems.auto_upgrade_status_label("downloading".clone(), "none".clone(), "0.0.30".clone()) == "updating to 0.0.30..."
+    assert fx.core.subsystems.auto_upgrade_status_label("ready".clone(), "none".clone(), "0.0.30".clone()) == "update ready: ctrl+g to reload"
+    assert fx.core.subsystems.auto_upgrade_status_label("failed".clone(), "none".clone(), "".clone()) == "update failed"
+    assert fx.core.subsystems.auto_upgrade_status_label("idle".clone(), "none".clone(), "".clone()) == ""
+    assert fx.core.subsystems.auto_upgrade_restart_notice("when_idle".clone()) == "fx restarts for the update when idle; Ctrl+G cancels"
+    // Version comparison and manifest shapes (plain stable version / dev JSON).
+    assert fx.core.subsystems.auto_upgrade_version_gt("0.0.30".clone(), "0.0.22".clone())
+    assert fx.core.subsystems.auto_upgrade_version_gt("v0.1.0".clone(), "0.0.99".clone())
+    assert !fx.core.subsystems.auto_upgrade_version_gt("0.0.22".clone(), "0.0.22".clone())
+    assert !fx.core.subsystems.auto_upgrade_version_gt("0.0.21".clone(), "0.0.22".clone())
+    let plain = fx.core.subsystems.auto_upgrade_parse_manifest("v0.0.30\n".clone())
+    assert plain.version == "0.0.30" && plain.url.is_empty() && plain.sha256.is_empty()
+    let dev = fx.core.subsystems.auto_upgrade_parse_manifest("{\"version\":\"0.0.30\",\"url\":\"https://x/fx.tar.gz\",\"sha256\":\"ABCDEF\"}".clone())
+    assert dev.version == "0.0.30" && dev.url == "https://x/fx.tar.gz" && dev.sha256 == "abcdef"
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let root = "/tmp/opencode/fx_sub_autoupgrade_sweep"
+        fx.core.util.remove_tree(root.clone())
+        fx.core.util.make_dir_all("${root}/fx-auto-upgrade-old".clone())?
+        fx.core.util.make_dir_all("${root}/fx-auto-upgrade-new".clone())?
+        fx.core.util.make_dir_all("${root}/unrelated".clone())?
+        let _ = try { fx.core.util.write_text("${root}/fx-auto-upgrade-file".clone(), "x".clone())? }
+        // A past timestamp keeps every directory.
+        assert fx.core.subsystems.auto_upgrade_sweep_stale_dirs(root.clone(), 0i64) == 0u64
+        // A far-future timestamp (after every entry's mtime) removes only the old prefix directories.
+        assert fx.core.subsystems.auto_upgrade_sweep_stale_dirs(root.clone(), 9000000000000000000i64) == 2u64
+        assert !fx.core.util.exists("${root}/fx-auto-upgrade-old") && !fx.core.util.exists("${root}/fx-auto-upgrade-new")
+        assert fx.core.util.exists("${root}/unrelated") && fx.core.util.exists("${root}/fx-auto-upgrade-file")
+        // Relative temp bases are ignored.
+        assert fx.core.subsystems.auto_upgrade_sweep_stale_dirs("relative/tmp".clone(), 9000000000000000000i64) == 0u64
+        fx.core.util.remove_tree(root)
+    }
+}

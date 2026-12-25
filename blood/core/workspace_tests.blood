@@ -1,0 +1,949 @@
+/// Unit tests for fx.core.workspace (transcribed from upstream
+/// src/core/workspace/{glob_pattern,grep_search,pathing,file_index,
+/// workspace_capture,capture_store}.zig tests; temp dirs under
+/// /tmp/fx-parity/workspace-indexer/).
+namespace fx.core.workspace_tests
+
+const BASE: str = "/tmp/fx-parity/workspace-indexer"
+
+fn ensure_base() needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(BASE.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn write(parent: str, rel: str, content: str) needs { std.sys.Fs } {
+    let path = fx.core.indexer.path_join(parent.clone(), rel.clone())
+    match fx.core.indexer.path_dirname(path.clone()) {
+        .Some(dir) => { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () } },
+        .None => (),
+    }
+    let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(content.clone()))? } catch { std.sys.IoError { .. } => () }
+}
+
+fn write_bytes(parent: str, rel: str, content: Vec<u8>) needs { std.sys.Fs } {
+    let path = fx.core.indexer.path_join(parent.clone(), rel.clone())
+    match fx.core.indexer.path_dirname(path.clone()) {
+        .Some(dir) => { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () } },
+        .None => (),
+    }
+    let _ = try { std.sys.Fs.write(path.clone(), content)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn mkdir(parent: str, rel: str) needs { std.sys.Fs } {
+    let path = fx.core.indexer.path_join(parent.clone(), rel.clone())
+    let _ = try { std.sys.Fs.make_dir_all(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn setup_env(root: str) needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } {
+    mkdir(root.clone(), "home")
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("GIT_CONFIG_NOSYSTEM", "1".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Glob patterns
+// ---------------------------------------------------------------------------
+
+fn expect_glob_compiles(raw: str) -> fx.core.workspace.GlobPattern {
+    match fx.core.workspace.glob_compile(raw.clone()) {
+        .Ok { pattern } => pattern,
+        _ => { assert false; return fx.core.workspace.GlobPattern { raw: "".clone(), segments: [], has_path_separator: false, alternatives: [] } },
+    }
+}
+
+fn expect_glob_match(pattern: str, candidate: str, want: bool) {
+    let compiled = expect_glob_compiles(pattern.clone())
+    assert fx.core.workspace.glob_matches_path(compiled, candidate.clone()) == want
+}
+
+fn expect_glob_basename(pattern: str, basename: str, want: bool) {
+    let compiled = expect_glob_compiles(pattern.clone())
+    assert fx.core.workspace.glob_matches_basename(compiled, basename.clone()) == want
+}
+
+fn expect_max_depth(pattern: str, want: Option<u64>) {
+    let compiled = expect_glob_compiles(pattern.clone())
+    let got = fx.core.workspace.glob_max_depth(compiled)
+    match want {
+        .Some(b) => match got {
+            .Some(a) => assert a == b,
+            .None => assert false,
+        },
+        .None => assert got is .None,
+    }
+}
+
+test "glob pattern matches recursive and segment wildcards" {
+    expect_glob_match("**/*.zig", "main.zig", true)
+    expect_glob_match("**/*.zig", "src/core/main.zig", true)
+    expect_glob_match("*.zig", "src/main.zig", true)
+    expect_glob_match("file?.zig", "dir/file1.zig", true)
+    expect_glob_match("file?.zig", "dir/file12.zig", false)
+    expect_glob_match("foo\\bar.txt", "src/foo\\bar.txt", true)
+    expect_glob_match("src/*.zig", "src/main.zig", true)
+    expect_glob_match("src/*.zig", "src/core/main.zig", false)
+    expect_glob_match("src/*.zig", "lib/src/main.zig", false)
+}
+
+test "glob pattern preserves globstar zero-or-more segment semantics" {
+    expect_glob_match("**", "", true)
+    expect_glob_match("src/", "src", true)
+    expect_glob_match("src/**", "src", true)
+    expect_glob_match("src/**", "src/core/main.zig", true)
+    expect_glob_match("src/**/main.zig", "src/main.zig", true)
+    expect_glob_match("src/**/main.zig", "src/core/nested/main.zig", true)
+    expect_glob_match("src/**/main.zig", "lib/src/core/main.zig", false)
+}
+
+test "glob pattern treats backslashes literally" {
+    expect_glob_match("dir\\*.zig", "dir\\main.zig", true)
+    expect_glob_match("dir\\*.zig", "dir/main.zig", false)
+}
+
+test "glob pattern handles adversarial repeated-star nonmatches without recursion" {
+    let consecutive: str = ""
+    for _ in 0..1024u64 { consecutive.push("*") }
+    consecutive.push("z")
+    let candidate: str = ""
+    for _ in 0..1024u64 { candidate.push("a") }
+    let compiled_consecutive = expect_glob_compiles(consecutive.clone())
+    assert !fx.core.workspace.glob_matches_path(compiled_consecutive, candidate.clone())
+    let separated: str = ""
+    for _ in 0..512u64 { separated.push("*a") }
+    separated.push("z")
+    let compiled_separated = expect_glob_compiles(separated)
+    assert !fx.core.workspace.glob_matches_path(compiled_separated, candidate)
+}
+
+test "glob pattern rejects patterns beyond the maximum accepted length" {
+    let accepted: str = ""
+    for _ in 0..fx.core.workspace.GLOB_MAX_PATTERN_BYTES { accepted.push("a") }
+    let compiled = expect_glob_compiles(accepted.clone())
+    assert fx.core.workspace.glob_matches_path(compiled, accepted.clone())
+    let rejected = "${accepted}b"
+    match fx.core.workspace.glob_compile(rejected) {
+        .PatternTooLong => (),
+        _ => assert false,
+    }
+}
+
+test "glob pattern maxDepth bounds non-recursive segmented patterns only" {
+    expect_max_depth("", Option.None)
+    expect_max_depth("*", Option.None)
+    expect_max_depth("*.zig", Option.None)
+    expect_max_depth("foo.zig", Option.None)
+    expect_max_depth("**", Option.None)
+    expect_max_depth("**/", Option.None)
+    expect_max_depth("**/*.zig", Option.None)
+    expect_max_depth("src/**", Option.None)
+    expect_max_depth("src/**/main.zig", Option.None)
+    expect_max_depth("a\\b\\c", Option.None)
+    expect_max_depth("src/", Option.Some(1u64))
+    expect_max_depth("/", Option.Some(1u64))
+    expect_max_depth("a/*.zig", Option.Some(2u64))
+    expect_max_depth("a/b.zig", Option.Some(2u64))
+    expect_max_depth("a**b/c.zig", Option.Some(2u64))
+    expect_max_depth("***/c.zig", Option.Some(2u64))
+    expect_max_depth("a\\b/*.zig", Option.Some(2u64))
+    expect_max_depth("a//b", Option.Some(3u64))
+    expect_max_depth("*/fx*/build.zig", Option.Some(3u64))
+    expect_max_depth("*/*/fx/build.zig", Option.Some(4u64))
+    // Embedded `**` and `***` stay single-segment in matchesPath.
+    expect_glob_match("a**b/c.zig", "axb/c.zig", true)
+    expect_glob_match("a**b/c.zig", "a/b/c.zig", false)
+    expect_glob_match("***/c.zig", "xyz/c.zig", true)
+    expect_glob_match("***/c.zig", "x/y/c.zig", false)
+}
+
+test "glob pattern expands bounded brace alternatives" {
+    expect_glob_match("{a,b}", "a", true)
+    expect_glob_match("{a,b}", "b", true)
+    expect_glob_match("{a,b}", "c", false)
+    expect_glob_match("{a,{b,c}}", "a", true)
+    expect_glob_match("{a,{b,c}}", "b", true)
+    expect_glob_match("{a,{b,c}}", "c", true)
+    expect_glob_match("{a,{b,c}}", "d", false)
+    expect_glob_match("{a,}", "a", true)
+    expect_glob_match("{a,}", "", true)
+    expect_glob_match("{a,}", "b", false)
+    expect_glob_match("{,b}", "", true)
+    expect_glob_match("{,b}", "b", true)
+    expect_glob_match("{,b}", "a", false)
+    expect_glob_match("{,}", "", true)
+    expect_glob_match("foo{,s}.txt", "foo.txt", true)
+    expect_glob_match("foo{,s}.txt", "foos.txt", true)
+    expect_glob_match("*.{js,jsx,ts,tsx}", "src/app.tsx", true)
+    expect_glob_match("*.{js,jsx,ts,tsx}", "src/app.mjs", false)
+    expect_glob_basename("*.{js,jsx,ts,tsx}", "app.tsx", true)
+    expect_glob_basename("*.{js,jsx,ts,tsx}", "app.css", false)
+    expect_glob_match("{src,tests}/**/*.zig", "src/main.zig", true)
+    expect_glob_match("{src,tests}/**/*.zig", "tests/unit/a.zig", true)
+    expect_glob_match("{src,tests}/**/*.zig", "lib/a.zig", false)
+    expect_glob_basename("{src,tests}/**/*.zig", "main.zig", false)
+    expect_glob_match("{{a,b},{c,d}}", "d", true)
+    expect_glob_match("{{a,b},{c,d}}", "{a}", false)
+    expect_glob_match("{{a,b}}", "{a}", true)
+    expect_glob_match("{{a,b}}", "{b}", true)
+    expect_glob_match("{{a,b}}", "a", false)
+    expect_glob_match("{src/a.js,b.js}", "src/a.js", true)
+    expect_glob_match("{src/a.js,b.js}", "nested/b.js", true)
+    expect_glob_match("{src/a.js,b.js}", "lib/a.js", false)
+    expect_glob_basename("{src/a.js,b.js}", "b.js", false)
+    expect_max_depth("*.{ts,tsx}", Option.None)
+    expect_max_depth("{src,lib}/*.zig", Option.Some(2u64))
+    expect_max_depth("a/{b,c/{d,e}}.zig", Option.Some(3u64))
+    expect_max_depth("{src/a.js,b.js}", Option.None)
+    expect_max_depth("{src,tests}/**/*.zig", Option.None)
+    expect_max_depth("src/{*,**}/main.zig", Option.None)
+    expect_max_depth("{/,/}", Option.Some(1u64))
+}
+
+test "glob pattern deduplicates identical brace expansions" {
+    let single = expect_glob_compiles("{a,a}{b,b}")
+    assert single.alternatives.len() == 1u64
+    assert single.alternatives[0].raw == "ab"
+    assert fx.core.workspace.glob_matches_path(single.clone(), "ab".clone())
+    assert !fx.core.workspace.glob_matches_path(single, "aa".clone())
+    let exts = expect_glob_compiles("*.{ts,ts,tsx}")
+    assert exts.alternatives.len() == 2u64
+    assert fx.core.workspace.glob_matches_path(exts.clone(), "a.ts".clone())
+    assert fx.core.workspace.glob_matches_path(exts, "a.tsx".clone())
+    let empty = expect_glob_compiles("{,}")
+    assert empty.alternatives.len() == 1u64
+    assert empty.alternatives[0].raw == ""
+}
+
+test "glob pattern keeps empty, single-item, and unmatched braces literal and enforces expansion cap" {
+    expect_glob_match("{a}", "{a}", true)
+    expect_glob_match("{a}", "a", false)
+    expect_glob_match("{}", "{}", true)
+    expect_glob_match("{}", "", false)
+    expect_glob_match("routes/{id}/{a,b}.ts", "routes/{id}/a.ts", true)
+    expect_glob_match("routes/{id}/{a,b}.ts", "routes/{id}/b.ts", true)
+    expect_glob_match("foo{a,b", "foo{a,b", true)
+    expect_glob_match("foo{a,b", "fooa", false)
+    expect_glob_match("foo}bar", "foo}bar", true)
+    expect_glob_match("{a,b}}", "{a,b}}", true)
+    expect_glob_match("{a,b}}", "a}", false)
+    expect_glob_match("{a,b}c{d", "{a,b}c{d", true)
+    expect_glob_match("{a,b{c,d}", "{a,b{c,d}", true)
+    expect_glob_match("a}b{c,d", "a}b{c,d", true)
+    let thirty_two = "{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v}"
+    let at_cap = expect_glob_compiles(thirty_two.clone())
+    assert at_cap.alternatives.len() == fx.core.workspace.GLOB_MAX_BRACE_EXPANSIONS
+    assert fx.core.workspace.glob_matches_path(at_cap.clone(), "v".clone())
+    assert !fx.core.workspace.glob_matches_path(at_cap, thirty_two.clone())
+    let product = expect_glob_compiles("{a,b}{c,d}{e,f}{g,h}{i,j}")
+    assert product.alternatives.len() == fx.core.workspace.GLOB_MAX_BRACE_EXPANSIONS
+    assert fx.core.workspace.glob_matches_path(product.clone(), "acegi".clone())
+    assert fx.core.workspace.glob_matches_path(product, "bdfhj".clone())
+    let thirty_three = "{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w}"
+    match fx.core.workspace.glob_compile(thirty_three) {
+        .TooManyBraceExpansions => (),
+        _ => assert false,
+    }
+    match fx.core.workspace.glob_compile("{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}") {
+        .TooManyBraceExpansions => (),
+        _ => assert false,
+    }
+}
+
+test "glob pattern treats square brackets literally for route paths" {
+    expect_glob_match("app/users/[id]/page.tsx", "app/users/[id]/page.tsx", true)
+    expect_glob_match("app/users/[id]/page.tsx", "app/users/i/page.tsx", false)
+    expect_glob_match("app/users/[id]/page.tsx", "app/users/d/page.tsx", false)
+    expect_glob_match("app/docs/[...slug]/page.tsx", "app/docs/[...slug]/page.tsx", true)
+    expect_glob_match("app/docs/[...slug]/page.tsx", "app/docs/s/page.tsx", false)
+    expect_glob_match("app/docs/[[...slug]]/page.tsx", "app/docs/[[...slug]]/page.tsx", true)
+    expect_glob_match("app/docs/[[...slug]]/page.tsx", "app/docs/[s]/page.tsx", false)
+    expect_glob_match("app/users/[id]/{page,layout}.tsx", "app/users/[id]/page.tsx", true)
+    expect_glob_match("app/users/[id]/{page,layout}.tsx", "app/users/[id]/layout.tsx", true)
+    expect_glob_match("app/users/[id]/{page,layout}.tsx", "app/users/i/page.tsx", false)
+    expect_glob_match("{a[}],b}", "{a[}],b}", true)
+    expect_glob_match("{a[}],b}", "b", false)
+}
+
+test "glob pattern collapses adjacent double-star segments only" {
+    let trailing = expect_glob_compiles("**/**")
+    assert trailing.segments.len() == 1u64
+    assert trailing.segments[0] == "**"
+    expect_max_depth("**/**", Option.None)
+    assert fx.core.workspace.glob_matches_path(trailing.clone(), "".clone())
+    assert fx.core.workspace.glob_matches_path(trailing, "a/b".clone())
+    let leading = expect_glob_compiles("**/**/a")
+    assert leading.segments.len() == 2u64
+    assert leading.segments[0] == "**"
+    assert leading.segments[1] == "a"
+    assert fx.core.workspace.glob_matches_path(leading.clone(), "a".clone())
+    assert fx.core.workspace.glob_matches_path(leading, "x/y/a".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Pure path helpers
+// ---------------------------------------------------------------------------
+
+test "workspaceRelative shortens only paths inside the workspace" {
+    assert fx.core.workspace.workspace_relative("/w/repo", "/w/repo/AGENTS.md") == "AGENTS.md"
+    assert fx.core.workspace.workspace_relative("/w/repo/", "/w/repo/.fx/skills") == ".fx/skills"
+    assert fx.core.workspace.workspace_relative("/w/repo", "/w/repo") == "."
+    assert fx.core.workspace.workspace_relative("/w/repo/", "/w/repo/") == "."
+    assert fx.core.workspace.workspace_relative("/w/repo", "/w/repo-evil/AGENTS.md") == "/w/repo-evil/AGENTS.md"
+    assert fx.core.workspace.workspace_relative("/w/repo", "/w/AGENTS.md") == "/w/AGENTS.md"
+    assert fx.core.workspace.workspace_relative("/w/repo", "/home/u/.fx/skills") == "/home/u/.fx/skills"
+    assert fx.core.workspace.workspace_relative("/", "/etc/x") == "/etc/x"
+    assert fx.core.workspace.workspace_relative("", "/w/repo/a") == "/w/repo/a"
+    assert fx.core.workspace.workspace_relative("w/repo", "/w/repo/a") == "/w/repo/a"
+}
+
+test "pathInside preserves exact child empty-root and prefix semantics" {
+    assert fx.core.workspace.path_inside("/workspace", "/workspace")
+    assert fx.core.workspace.path_inside("/workspace", "/workspace/file.txt")
+    assert fx.core.workspace.path_inside("/workspace/", "/workspace/file.txt")
+    assert fx.core.workspace.path_inside("", "")
+    assert !fx.core.workspace.path_inside("", "/workspace")
+    assert !fx.core.workspace.path_inside("/workspace", "/workspace-evil/file.txt")
+    assert fx.core.workspace.path_inside("/", "/anywhere")
+    assert !fx.core.workspace.path_inside("/", "anywhere")
+    assert fx.core.workspace.path_inside("/Users/example/repo/", "/Users/example/repo/sub")
+    assert !fx.core.workspace.path_inside("/Users/example/repo", "/Users/example/repo2")
+}
+
+test "workspace relative path and lexical resolution follow the pathing rules" {
+    assert fx.core.workspace.workspace_relative_path("/w/repo", "/w/repo/src/a.zig") == "src/a.zig"
+    assert fx.core.workspace.workspace_relative_path("/w/repo", "/w/other/a.zig") == "/w/other/a.zig"
+    match fx.core.workspace.resolve_workspace_path("/w/repo", "src/../lib/a.zig") {
+        .Some(p) => assert p == "/w/repo/lib/a.zig",
+        .None => assert false,
+    }
+    match fx.core.workspace.resolve_workspace_path("/w/repo", "/abs/./x") {
+        .Some(p) => assert p == "/abs/x",
+        .None => assert false,
+    }
+    assert fx.core.workspace.resolve_workspace_path("/w/repo", "  ") is .None
+    match fx.core.workspace.resolve_workspace_or_external_path("/w/repo", "  ~/notes ", Option.Some("/home/u".clone())) {
+        .Some(p) => assert p == "/home/u/notes",
+        .None => assert false,
+    }
+    match fx.core.workspace.resolve_workspace_or_external_literal_path_with_home("/w/repo", "~/a b", Option.Some("/home/u".clone())) {
+        .Some(p) => assert p == "/home/u/a b",
+        .None => assert false,
+    }
+    assert fx.core.workspace.resolve_workspace_or_external_path("/w/repo", "~user/x", Option.Some("/home/u".clone())) is .None
+    assert fx.core.workspace.resolve_workspace_or_external_path("/w/repo", "~/x", Option.None) is .None
+}
+
+test "repository root walks up to the nearest .git entry" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-ws-reporoot")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        mkdir(root.clone(), "repo/.git")
+        mkdir(root.clone(), "repo/sub/deep")
+        match fx.core.workspace.repository_root("${root}/repo/sub/deep") {
+            .Some(found) => assert found == "${root}/repo",
+            .None => assert false,
+        }
+        match fx.core.workspace.repository_root("${root}/plain") {
+            .Some(found) => assert !found.starts_with(root.clone()),
+            .None => (),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Literal grep search
+// ---------------------------------------------------------------------------
+
+fn temp_root(td: std.r#test.TempDir) -> str {
+    std.r#test.TempDir.path(td).clone()
+}
+
+test "grep line matching and context lines follow the tool framing" {
+    assert fx.core.workspace.grep_line_matches("Hello World", "world", true)
+    assert !fx.core.workspace.grep_line_matches("Hello World", "world", false)
+    assert fx.core.workspace.grep_line_matches("abc", "", false)
+    assert fx.core.workspace.grep_lines_len("a\nb\n") == 2u64
+    assert fx.core.workspace.grep_lines_len("a\nb") == 2u64
+    let ctx = fx.core.workspace.grep_context_lines("a\nb\nc\nd\n", 2u64, 1u64)
+    assert ctx.len() == 3u64
+    assert ctx[0].line_number == 1u64 && ctx[0].text == "a" && !ctx[0].is_match
+    assert ctx[1].line_number == 2u64 && ctx[1].text == "b" && ctx[1].is_match
+    assert ctx[2].line_number == 3u64 && ctx[2].text == "c" && !ctx[2].is_match
+    let none = fx.core.workspace.grep_context_lines("a\n", 5u64, 1u64)
+    assert none.len() == 0u64
+}
+
+test "grep collects literal matches from a regular file root with include filtering" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-grep-file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = temp_root(td)
+        write(root.clone(), "a.txt", "alpha\nbeta\nalpha beta\n")
+        write(root.clone(), "sub/x.md", "alpha md\n")
+        let abs = "${root}/a.txt"
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), abs.clone(), "alpha".clone(), false, Option.None) {
+            .Some(res) => {
+                assert res.matches.len() == 2u64
+                assert res.matches[0].line_number == 1u64
+                assert res.matches[0].line == "alpha"
+                assert res.matches[0].absolute_path == abs
+                assert res.matches[1].line_number == 3u64
+                assert res.matches[1].line == "alpha beta"
+                assert res.candidate_count == 1u64
+                assert !res.truncated
+            },
+            .None => assert false,
+        }
+        // Case-insensitive.
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), abs.clone(), "ALPHA".clone(), true, Option.None) {
+            .Some(res) => assert res.matches.len() == 2u64,
+            .None => assert false,
+        }
+        // Include filters the basename for slash-free patterns and the relative path otherwise.
+        let md_include = match fx.core.workspace.glob_compile("*.md".clone()) {
+            .Ok { pattern } => pattern,
+            _ => { assert false; return },
+        }
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), abs.clone(), "alpha".clone(), false, Option.Some(md_include)) {
+            .Some(res) => assert res.matches.len() == 0u64 && res.candidate_count == 0u64,
+            .None => assert false,
+        }
+        let rel_include = match fx.core.workspace.glob_compile("sub/*.md".clone()) {
+            .Ok { pattern } => pattern,
+            _ => { assert false; return },
+        }
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), "${root}/sub/x.md".clone(), "alpha".clone(), false, Option.Some(rel_include)) {
+            .Some(res) => assert res.matches.len() == 1u64,
+            .None => assert false,
+        }
+        // Non-text files: NUL yields no matches, invalid UTF-8 yields None.
+        let nul_content = "a"
+        nul_content.push_scalar(0u32)
+        nul_content.push("b\nalpha\n")
+        write(root.clone(), "nul.txt", nul_content)
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), "${root}/nul.txt".clone(), "alpha".clone(), false, Option.None) {
+            .Some(res) => assert res.matches.len() == 0u64,
+            .None => assert false,
+        }
+        let bad: Vec<u8> = []
+        bad.push_byte(255u8)
+        bad.push_byte(254u8)
+        write_bytes(root.clone(), "bad.bin", bad)
+        assert fx.core.workspace.grep_collect_regular_file_root(root.clone(), "${root}/bad.bin".clone(), "a".clone(), false, Option.None) is .None
+        // Counts.
+        match fx.core.workspace.grep_count_regular_file_root(root.clone(), abs.clone(), "alpha".clone(), false, Option.None) {
+            .Some(c) => { assert c.matching_lines == 2u64 && c.matching_files == 1u64 },
+            .None => assert false,
+        }
+        assert fx.core.workspace.grep_collect_regular_file_root(root.clone(), "${root}/missing.txt".clone(), "x".clone(), false, Option.None) is .None
+    }
+}
+
+test "grep clips very long lines to chunk_bytes plus one" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-grep-long")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = temp_root(td)
+        let content: str = ""
+        for _ in 0..70000u64 { content.push("a") }
+        content.push("\nfoo\n")
+        write(root.clone(), "long.txt", content)
+        match fx.core.workspace.grep_collect_regular_file_root(root.clone(), "${root}/long.txt".clone(), "aaa".clone(), false, Option.None) {
+            .Some(res) => {
+                assert res.matches.len() == 1u64
+                assert res.matches[0].line.len() == fx.core.workspace.GREP_CHUNK_BYTES + 1u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "grep directory search applies include, skipped names and collection caps" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-grep-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = temp_root(td)
+        setup_env(root.clone())
+        write(root.clone(), "a.txt", "foo\nbar\nfoo\n")
+        write(root.clone(), "sub/b.log", "foo\n")
+        write(root.clone(), "node_modules/x.txt", "foo\n")
+        let ignored = fx.core.indexer.default_skipped_names()
+        let txt_include = match fx.core.workspace.glob_compile("*.txt".clone()) {
+            .Ok { pattern } => pattern,
+            _ => { assert false; return },
+        }
+        match fx.core.workspace.grep_collect_directory(root.clone(), root.clone(), "foo".clone(), false, Option.Some(txt_include), ignored.clone()) {
+            .Some(res) => {
+                assert res.matches.len() == 2u64
+                assert res.matches[0].absolute_path == "${root}/a.txt"
+                assert res.matches[0].line_number == 1u64
+                assert res.matches[1].line_number == 3u64
+                assert res.candidate_count == 1u64
+                assert res.skipped_by_name.count == 1u64
+                assert res.skipped_by_name.names.len() == 1u64
+                assert res.skipped_by_name.names[0] == "node_modules"
+            },
+            .None => assert false,
+        }
+        match fx.core.workspace.grep_count_directory(root.clone(), root.clone(), "foo".clone(), false, Option.None, ignored.clone()) {
+            .Some(c) => {
+                assert c.matching_lines == 3u64
+                assert c.matching_files == 2u64
+                assert c.candidate_count == 2u64
+            },
+            .None => assert false,
+        }
+        // Collection cap 2000 marks the result truncated.
+        let many: str = ""
+        for _ in 0..2100u64 { many.push("hit\n") }
+        write(root.clone(), "many.txt", many)
+        match fx.core.workspace.grep_collect_directory(root.clone(), root.clone(), "hit".clone(), false, Option.None, ignored.clone()) {
+            .Some(res) => {
+                assert res.matches.len() == fx.core.workspace.GREP_COLLECTION_CAP
+                assert res.truncated
+            },
+            .None => assert false,
+        }
+        // Missing root returns None.
+        assert fx.core.workspace.grep_collect_directory(root.clone(), "${root}/absent".clone(), "x".clone(), false, Option.None, ignored) is .None
+    }
+}
+
+test "grep directory search keeps hidden files and prunes hidden directory components" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-grep-hidden")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = temp_root(td)
+        setup_env(root.clone())
+        // Outside a repository, hidden files are searched and hidden folders are pruned
+        // (upstream tool_files.pathContainsHiddenDirectoryComponent).
+        write(root.clone(), ".gitignore", "needle\n")
+        write(root.clone(), "src/.env", "needle\n")
+        write(root.clone(), "visible/z.txt", "needle\n")
+        write(root.clone(), ".hidden/x.txt", "needle\n")
+        write(root.clone(), "src/.hidden/y.txt", "needle\n")
+        write(root.clone(), ".config/nested/w.txt", "needle\n")
+        let ignored = fx.core.indexer.default_skipped_names()
+        match fx.core.workspace.grep_collect_directory(root.clone(), root.clone(), "needle".clone(), false, Option.None, ignored.clone()) {
+            .Some(res) => {
+                assert res.matches.len() == 3u64
+                assert res.candidate_count == 3u64
+                assert fx.core.workspace.workspace_relative(root.clone(), res.matches[0].absolute_path.clone()) == ".gitignore"
+                assert fx.core.workspace.workspace_relative(root.clone(), res.matches[1].absolute_path.clone()) == "src/.env"
+                assert fx.core.workspace.workspace_relative(root.clone(), res.matches[2].absolute_path.clone()) == "visible/z.txt"
+            },
+            .None => assert false,
+        }
+        match fx.core.workspace.grep_count_directory(root.clone(), root.clone(), "needle".clone(), false, Option.None, ignored.clone()) {
+            .Some(c) => {
+                assert c.matching_lines == 3u64
+                assert c.matching_files == 3u64
+                assert c.candidate_count == 3u64
+            },
+            .None => assert false,
+        }
+        // Inside a repository hidden folders stay searchable and git rules decide.
+        let repo = "${root}/repo".clone()
+        write(repo.clone(), ".git/HEAD", "ref: refs/heads/main\n")
+        mkdir(repo.clone(), ".git/objects")
+        mkdir(repo.clone(), ".git/refs")
+        write(repo.clone(), ".gitignore", "ignored.txt\n")
+        write(repo.clone(), ".hidden/x.txt", "needle\n")
+        write(repo.clone(), "src/.env", "needle\n")
+        write(repo.clone(), "visible.txt", "needle\n")
+        write(repo.clone(), "ignored.txt", "needle\n")
+        match fx.core.workspace.grep_collect_directory(repo.clone(), repo.clone(), "needle".clone(), false, Option.None, ignored) {
+            .Some(res) => {
+                assert res.matches.len() == 3u64
+                assert fx.core.workspace.workspace_relative(repo.clone(), res.matches[0].absolute_path.clone()) == ".hidden/x.txt"
+                assert fx.core.workspace.workspace_relative(repo.clone(), res.matches[1].absolute_path.clone()) == "src/.env"
+                assert fx.core.workspace.workspace_relative(repo.clone(), res.matches[2].absolute_path.clone()) == "visible.txt"
+            },
+            .None => assert false,
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// File-index fuzzy ranking and highlights
+// ---------------------------------------------------------------------------
+
+fn expect_first_path(raw: str, query: str, expected: str) {
+    let cands: Vec<fx.core.workspace.PathCandidate> = []
+    let lines = raw.split("\n")
+    for line in lines {
+        if line.is_empty() { continue }
+        cands.push(fx.core.workspace.PathCandidate { path: line.clone(), is_dir: false })
+    }
+    let out = fx.core.workspace.rank_paths(query.clone(), cands, 8u64)
+    assert out.len() > 0u64
+    assert out[0].path == expected
+}
+
+fn spans_text(path: str, spans: Vec<fx.core.workspace.MatchSpan>) -> str {
+    let out: str = ""
+    for sp in spans {
+        out.push(path[sp.byte_start.to_u64()..sp.byte_end.to_u64()].clone())
+    }
+    out
+}
+
+test "ranking signals follow the accepted descending influence" {
+    expect_first_path("other/src/core/main.zig\nsrc/core/main.zig\n", "src/core/main.zig", "src/core/main.zig")
+    expect_first_path("src/main.zig.backup\nsrc/main.zig\n", "main.zig", "src/main.zig")
+    expect_first_path("core/guide.txt\ndocs/core-guide.txt\n", "core", "docs/core-guide.txt")
+    expect_first_path("src/core/main.zig\nmisc/scattered/memo.zig\n", "scm", "misc/scattered/memo.zig")
+    expect_first_path("src/xwidget.zig\nsrc/widgetx.zig\n", "wid", "src/widgetx.zig")
+    expect_first_path("a/x/b\nx/a/b\n", "ab", "x/a/b")
+    expect_first_path("src/xxidxx.zig\nsrc/xidxxx.zig\n", "id", "src/xidxxx.zig")
+    expect_first_path("src/axbyc.zig\nsrc/abczz.zig\n", "abc", "src/abczz.zig")
+    expect_first_path("src/axxxbxc.zig\nsrc/axbxczz.zig\n", "abc", "src/axbxczz.zig")
+    expect_first_path("src/abc-long-name.txt\nsrc/abc.txt\n", "abc", "src/abc.txt")
+    expect_first_path("scripts/test-matrix.ts\nsrc/test-stat.zig\n", "stat", "src/test-stat.zig")
+    expect_first_path("src/ui/inline_dex_view.zig\nsrc/core/workspace/file_index.zig\n", "index", "src/core/workspace/file_index.zig")
+    expect_first_path("bench/file_index_bench.zig\nsrc/core/workspace/file_index.zig\n", "file_index", "src/core/workspace/file_index.zig")
+    expect_first_path("packages/vercel-error.ts\ndocs/vercel-json/clean-urls.mdx\n", "vercle", "docs/vercel-json/clean-urls.mdx")
+    expect_first_path("src/ab/cd.ts\nsrc/x/ab-cd.ts\n", "abcd", "src/x/ab-cd.ts")
+    expect_first_path("src/components/card.tsx\nsrc/use-comparison.ts\n", "comp", "src/use-comparison.ts")
+}
+
+test "ranking is independent of discovery order and resolves ties bytewise" {
+    expect_first_path("src/zeta.txt\nsrc/beta.txt\n", "ta", "src/beta.txt")
+    expect_first_path("src/beta.txt\nsrc/zeta.txt\n", "ta", "src/beta.txt")
+}
+
+test "score comparison ranks tiers before alignment quality and position" {
+    let q_opt = fx.core.workspace.name_query_init("x".clone())
+    let .Some(q) = q_opt else { assert false; return }
+    let base = fx.core.workspace.NameScore { exact_fit: false, name_fit: false, quality: 10i32, first_position: 5u64 }
+    let exact = fx.core.workspace.NameScore { exact_fit: true, name_fit: false, quality: 0i32, first_position: 5u64 }
+    let name_match = fx.core.workspace.NameScore { exact_fit: false, name_fit: true, quality: 0i32, first_position: 5u64 }
+    let stronger = fx.core.workspace.NameScore { exact_fit: false, name_fit: false, quality: 11i32, first_position: 9u64 }
+    let earlier = fx.core.workspace.NameScore { exact_fit: false, name_fit: false, quality: 10i32, first_position: 4u64 }
+    assert fx.core.workspace.name_query_better(q.clone(), exact.clone(), "a".clone(), name_match.clone(), "a".clone())
+    assert fx.core.workspace.name_query_better(q.clone(), name_match.clone(), "a".clone(), stronger.clone(), "a".clone())
+    assert fx.core.workspace.name_query_better(q.clone(), stronger.clone(), "a".clone(), earlier.clone(), "a".clone())
+    assert fx.core.workspace.name_query_better(q.clone(), earlier.clone(), "a".clone(), base.clone(), "a".clone())
+    assert !fx.core.workspace.name_query_better(q, base.clone(), "a".clone(), base, "a".clone())
+}
+
+test "filename fuzzy matcher shares indexed ordering and Unicode highlight spans" {
+    let names: Vec<str> = []
+    names.push("Desktop".clone())
+    names.push("desktop-tools".clone())
+    names.push("myDesktop".clone())
+    names.push("Desk top".clone())
+    names.push("dusk-top".clone())
+    names.push("Ärger-file.txt".clone())
+    let kelvin: str = ""
+    kelvin.push_scalar(0x212au32)
+    kelvin.push("elvin")
+    names.push(kelvin)
+    let cafe: str = "cafe"
+    cafe.push_scalar(0x301u32)
+    cafe.push(".txt")
+    names.push(cafe)
+    let queries = ["ktop", "dsktp", "desk", "ärf", "klv", "ce", "nomatch"]
+    for query in queries {
+        let q_opt = fx.core.workspace.name_query_init(query.clone())
+        let .Some(q) = q_opt else { assert false; continue }
+        let cands: Vec<fx.core.workspace.PathCandidate> = []
+        for name in names {
+            cands.push(fx.core.workspace.PathCandidate { path: name.clone(), is_dir: false })
+        }
+        let results = fx.core.workspace.rank_paths(query.clone(), cands, 64u64)
+        let scored: Vec<fx.core.workspace.NameResult> = []
+        for name in names {
+            match fx.core.workspace.name_query_score(q.clone(), name.clone()) {
+                .Some(score) => {
+                    let spans: Vec<fx.core.workspace.MatchSpan> = []
+                    match fx.core.workspace.name_query_match_spans(q.clone(), name.clone()) {
+                        .Some(s) => { for sp in s { spans.push(sp.clone()) } },
+                        .None => (),
+                    }
+                    scored.push(fx.core.workspace.NameResult { path: name.clone(), is_dir: false, score: score, spans: spans })
+                },
+                .None => (),
+            }
+        }
+        // Insertion sort with the query comparator (ties keep input order).
+        let sort_i: u64 = 1u64
+        while sort_i < scored.len() {
+            let candidate = scored[sort_i].clone()
+            let sort_j: u64 = sort_i
+            while sort_j > 0u64 && fx.core.workspace.name_query_better(q.clone(), candidate.score.clone(), candidate.path.clone(), scored[sort_j - 1u64].score.clone(), scored[sort_j - 1u64].path.clone()) {
+                scored[sort_j] = scored[sort_j - 1u64].clone()
+                sort_j -= 1u64
+            }
+            scored[sort_j] = candidate.clone()
+            sort_i += 1u64
+        }
+        assert results.len() == scored.len()
+        for i in 0..results.len() {
+            assert results[i].path == scored[i].path
+            let rs = results[i].spans.clone()
+            let ss = scored[i].spans.clone()
+            assert rs.len() == ss.len()
+            for j in 0..rs.len() {
+                assert rs[j].byte_start == ss[j].byte_start && rs[j].byte_end == ss[j].byte_end
+            }
+        }
+    }
+}
+
+test "highlights group combining marks and fold non-ASCII letters in spans" {
+    let q_ce = match fx.core.workspace.name_query_init("ce".clone()) {
+        .Some(q) => q,
+        .None => { assert false; return },
+    }
+    let cafe: str = "cafe"
+    cafe.push_scalar(0x301u32)
+    cafe.push(".txt")
+    match fx.core.workspace.name_query_match_spans(q_ce, cafe.clone()) {
+        .Some(spans) => {
+            assert spans.len() == 2u64
+            assert spans[0].byte_start == 0u16 && spans[0].byte_end == 1u16
+            assert spans[1].byte_start == 3u16 && spans[1].byte_end == 6u16
+        },
+        .None => assert false,
+    }
+    // A path matched case-insensitively highlights the original path bytes.
+    let q_fiidx = match fx.core.workspace.name_query_init("FIIDX".clone()) {
+        .Some(q) => q,
+        .None => { assert false; return },
+    }
+    let path = "src/core/workspace/file_index.zig"
+    let cands: Vec<fx.core.workspace.PathCandidate> = []
+    cands.push(fx.core.workspace.PathCandidate { path: path.clone(), is_dir: false })
+    let out = fx.core.workspace.rank_paths("FIIDX".clone(), cands, 4u64)
+    assert out.len() == 1u64
+    assert spans_text(path.clone(), out[0].spans.clone()) == "fiidx"
+    // Unicode fold: Ä matches ä; the Kelvin sign folds to k.
+    let q_arf = match fx.core.workspace.name_query_init("ärf".clone()) {
+        .Some(q) => q,
+        .None => { assert false; return },
+    }
+    match fx.core.workspace.name_query_match_spans(q_arf, "Ärger-file.txt".clone()) {
+        .Some(spans) => {
+            assert spans.len() == 2u64
+            assert spans[0].byte_start == 0u16 && spans[0].byte_end == 3u16
+            assert spans[1].byte_start == 7u16 && spans[1].byte_end == 8u16
+        },
+        .None => assert false,
+    }
+    let kelvin: str = ""
+    kelvin.push_scalar(0x212au32)
+    kelvin.push("elvin")
+    let q_klv = match fx.core.workspace.name_query_init("klv".clone()) {
+        .Some(q) => q,
+        .None => { assert false; return },
+    }
+    match fx.core.workspace.name_query_match_spans(q_klv, kelvin.clone()) {
+        .Some(spans) => {
+            assert spans.len() == 2u64
+            assert spans[0].byte_start == 0u16 && spans[0].byte_end == 3u16
+            assert spans[1].byte_start == 4u16 && spans[1].byte_end == 6u16
+        },
+        .None => assert false,
+    }
+    assert fx.core.workspace.holds_ascii_folding_scalar(kelvin.clone())
+    assert !fx.core.workspace.holds_ascii_folding_scalar("plain.txt".clone())
+    let long_s: str = ""
+    long_s.push_scalar(0x17fu32)
+    assert fx.core.workspace.holds_ascii_folding_scalar(long_s)
+    // Empty query lists candidates in order with no spans.
+    let cands2: Vec<fx.core.workspace.PathCandidate> = []
+    cands2.push(fx.core.workspace.PathCandidate { path: "b.zig".clone(), is_dir: false })
+    cands2.push(fx.core.workspace.PathCandidate { path: "a.zig".clone(), is_dir: true })
+    let empty = fx.core.workspace.rank_paths("".clone(), cands2, 8u64)
+    assert empty.len() == 2u64
+    assert empty[0].path == "b.zig" && empty[1].path == "a.zig" && empty[1].is_dir
+    assert empty[0].spans.len() == 0u64
+}
+
+test "alpha bitmap pruning and ascii part matching are exact" {
+    let bytes: Vec<u8> = []
+    for b in [65u8, 66u8, 67u8, 120u8, 121u8, 122u8] { bytes.push_byte(b) }
+    let mask = fx.core.workspace.alpha_mask(bytes)
+    let expected: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 23u32) | (1u32 << 24u32) | (1u32 << 25u32)
+    assert mask == expected
+    // A path with the long s may fold into ASCII, so it always may match.
+    assert fx.core.workspace.non_ascii_path_may_match(1u32 << 30u32, "s".clone(), "s".clone(), 1u32 << 18u32)
+    // Missing ASCII letters reject; a byte subsequence passes.
+    assert !fx.core.workspace.non_ascii_path_may_match(1u32 << 0u32, "abc".clone(), "c".clone(), 1u32 << 2u32)
+    assert fx.core.workspace.non_ascii_path_may_match(mask.clone(), "abc".clone(), "ac".clone(), (1u32 << 0u32) | (1u32 << 2u32))
+    assert !fx.core.workspace.non_ascii_path_may_match(mask, "abc".clone(), "ca".clone(), (1u32 << 0u32) | (1u32 << 2u32))
+}
+
+// ---------------------------------------------------------------------------
+// Workspace capture naming and planning
+// ---------------------------------------------------------------------------
+
+test "capture refs and keys follow the hash naming rules" {
+    assert fx.core.workspace.path_key("abc".clone()) == "ba7816bf8f01cfea414140de5dae2223"
+    assert fx.core.workspace.session_key("sess1".clone()) == "7b49643cd7a067223da175a1e8a7c29f"
+    assert fx.core.workspace.session_ref_name("sess1".clone(), "wt".clone()) == "refs/fx/sessions/7b49643cd7a067223da175a1e8a7c29f/a721dbc8d16825a64a51a444cf567374"
+    // Own `.git` names the worktree by its git dir; a linked worktree adds the work tree after NUL.
+    assert fx.core.workspace.worktree_identity("/r/.git".clone(), "/r".clone()) == "/r/.git"
+    let linked = fx.core.workspace.worktree_identity("/r/.git/worktrees/wt".clone(), "/r/wt".clone())
+    assert linked.len == "/r/.git/worktrees/wt".len + 1u64 + "/r/wt".len
+    assert linked.byte("/r/.git/worktrees/wt".len) == 0u8
+    assert linked.starts_with("/r/.git/worktrees/wt")
+    assert linked.ends_with("/r/wt")
+    // Ref line parsing.
+    let oid: str = ""
+    for _ in 0..40u64 { oid.push("a") }
+    let name = fx.core.workspace.session_ref_name("sess1".clone(), "wt".clone())
+    let line = "${name} ${oid} 1700000000"
+    match fx.core.workspace.parse_ref_line(line) {
+        .Some(rline) => {
+            assert rline.name == name
+            assert rline.key == "7b49643cd7a067223da175a1e8a7c29f"
+            assert rline.worktree == "a721dbc8d16825a64a51a444cf567374"
+            assert rline.oid == oid
+            assert rline.seconds == 1700000000i64
+        },
+        .None => assert false,
+    }
+    let oid64: str = ""
+    for _ in 0..64u64 { oid64.push("b") }
+    match fx.core.workspace.parse_ref_line("${name} ${oid64} 1".clone()) {
+        .Some(_) => (),
+        .None => assert false,
+    }
+    // Invalid lines.
+    assert fx.core.workspace.parse_ref_line("${name} ${oid} 1 extra".clone()) is .None
+    assert fx.core.workspace.parse_ref_line("${name} ${oid} notnum".clone()) is .None
+    let short_oid: str = ""
+    for _ in 0..39u64 { short_oid.push("a") }
+    assert fx.core.workspace.parse_ref_line("${name} ${short_oid} 1".clone()) is .None
+    let upper_oid: str = ""
+    for _ in 0..40u64 { upper_oid.push("A") }
+    assert fx.core.workspace.parse_ref_line("${name} ${upper_oid} 1".clone()) is .None
+    assert fx.core.workspace.parse_ref_line("refs/heads/main ${oid} 1".clone()) is .None
+    assert fx.core.workspace.parse_ref_line("refs/fx/sessions/short/${ref_worktree_placeholder()} ${oid} 1".clone()) is .None
+}
+
+fn ref_worktree_placeholder() -> str {
+    "a721dbc8d16825a64a51a444cf567374".clone()
+}
+
+test "capture path containment helpers" {
+    assert fx.core.workspace.is_within("/w", "/w")
+    assert fx.core.workspace.is_within("/w", "/w/a")
+    assert fx.core.workspace.is_within("/w/", "/w/a")
+    assert !fx.core.workspace.is_within("/w", "/w-evil/a")
+    assert !fx.core.workspace.is_within("/w", "/x/a")
+    assert fx.core.workspace.is_under("", "a/b")
+    assert fx.core.workspace.is_under("a", "a")
+    assert fx.core.workspace.is_under("a", "a/b")
+    assert !fx.core.workspace.is_under("a", "ab")
+    assert !fx.core.workspace.is_under("a/b", "a")
+}
+
+test "sensitive names are detected without case and ordinary names are not" {
+    let sensitive: Vec<str> = []
+    sensitive.push(".ENV".clone())
+    sensitive.push("ID_RSA".clone())
+    sensitive.push("Credentials".clone())
+    sensitive.push(".aws/credentials".clone())
+    sensitive.push(".docker/config.json".clone())
+    sensitive.push("home/.Docker/Config.JSON".clone())
+    sensitive.push(".config/gh/hosts.yml".clone())
+    sensitive.push("auth.json".clone())
+    sensitive.push(".pgpass".clone())
+    sensitive.push("id_ecdsa".clone())
+    sensitive.push("id_ecdsa.pub".clone())
+    sensitive.push("id_dsa".clone())
+    sensitive.push("release.keystore".clone())
+    sensitive.push("app.JKS".clone())
+    sensitive.push(".git-credentials".clone())
+    sensitive.push(".pypirc".clone())
+    sensitive.push("Key.PEM".clone())
+    sensitive.push(".Env.Local".clone())
+    sensitive.push(".ssh/deploy_key".clone())
+    sensitive.push(".ssh/config".clone())
+    sensitive.push("home/.SSH/known_hosts".clone())
+    sensitive.push(".gnupg/pubring.kbx".clone())
+    sensitive.push(".aws/config".clone())
+    sensitive.push(".config/gcloud/application_default_credentials.json".clone())
+    sensitive.push(".kube/config".clone())
+    sensitive.push("home/.Kube/Config".clone())
+    sensitive.push("terraform.tfvars".clone())
+    sensitive.push("prod.TFVARS".clone())
+    sensitive.push("vars.tfvars.json".clone())
+    sensitive.push("secrets.yaml".clone())
+    sensitive.push("Secrets.YML".clone())
+    sensitive.push("service-account.json".clone())
+    sensitive.push("Service-Account-prod.json".clone())
+    sensitive.push(".htpasswd".clone())
+    sensitive.push("credentials.json".clone())
+    sensitive.push(".zsh_history".clone())
+    sensitive.push("home/.bash_history".clone())
+    for path in sensitive {
+        assert fx.core.workspace.is_sensitive(path)
+    }
+    let ordinary: Vec<str> = []
+    ordinary.push("config.json".clone())
+    ordinary.push("app/config.json".clone())
+    ordinary.push("docker/config.json".clone())
+    ordinary.push(".docker/other.json".clone())
+    ordinary.push("credentials.md".clone())
+    ordinary.push("environment".clone())
+    ordinary.push("keys/readme".clone())
+    ordinary.push("docs/ssh.md".clone())
+    ordinary.push("kube/config".clone())
+    ordinary.push(".kube/cache/x".clone())
+    ordinary.push("secrets.md".clone())
+    ordinary.push("service-account.md".clone())
+    ordinary.push("history".clone())
+    ordinary.push("my_history.txt".clone())
+    ordinary.push("gcloud/notes.txt".clone())
+    ordinary.push(".config/other/x".clone())
+    ordinary.push("ssh/notes".clone())
+    for path in ordinary {
+        assert !fx.core.workspace.is_sensitive(path)
+    }
+}
+
+test "generated folders are recognized in any ancestor component" {
+    assert fx.core.workspace.in_generated_folder("web/node_modules/pkg/a.js".clone())
+    assert fx.core.workspace.in_generated_folder("MyBlog/Pods/x".clone())
+    assert fx.core.workspace.in_generated_folder("a/dist/file".clone())
+    assert fx.core.workspace.in_generated_folder("a/.zig-cache/x".clone())
+    assert !fx.core.workspace.in_generated_folder("src/main.zig".clone())
+    assert fx.core.workspace.in_generated_folder("dist/file".clone())
+    assert !fx.core.workspace.in_generated_folder("node_modules".clone())
+    assert !fx.core.workspace.in_generated_folder("src/build.zig".clone())
+    assert !fx.core.workspace.in_generated_folder("docs/targets/x.md".clone())
+}
+
+test "private roots and profile containment resolve real paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        ensure_base()
+        let td = std.r#test.TempDir.new_in(BASE.clone(), "fx-capture-paths")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = temp_root(td)
+        mkdir(root.clone(), "home")
+        mkdir(root.clone(), "repo/.fx")
+        let none: Vec<str> = []
+        assert fx.core.workspace.is_private_root("/".clone(), none.clone())
+        assert fx.core.workspace.is_private_root("///".clone(), none)
+        let homes: Vec<str> = ["${root}/home"]
+        assert fx.core.workspace.is_private_root("${root}/home".clone(), homes.clone())
+        assert fx.core.workspace.is_private_root(root.clone(), homes.clone())
+        assert !fx.core.workspace.is_private_root("${root}/repo".clone(), homes)
+        match fx.core.workspace.profile_within("${root}/repo".clone(), "${root}/repo/.fx".clone()) {
+            .Some(rel) => assert rel == ".fx",
+            .None => assert false,
+        }
+        match fx.core.workspace.profile_within("${root}/repo".clone(), "${root}/repo".clone()) {
+            .Some(rel) => assert rel == "",
+            .None => assert false,
+        }
+        assert fx.core.workspace.profile_within("${root}/repo".clone(), "${root}/home".clone()) is .None
+    }
+}

@@ -1,0 +1,661 @@
+/// `fx mcp call` tool bridge socket shell (port of src/core/tool_bridge/
+/// bridge.zig socket side + sweep.zig + wire.zig client half).
+///
+/// The bridge is a Unix socket under a private `fx-mcp-<16 hex>` folder in
+/// TMPDIR (or /tmp): `s` is the socket and `live` its lock file, held with an
+/// exclusive flock while the bridge runs. One connection carries one request
+/// line (see fx.core.mcp.mcp_bridge_* wire helpers) and one header line plus
+/// `bytes` payload bytes back.
+namespace fx.cli.bridge
+
+pub const BRIDGE_FOLDER_PREFIX: str = "fx-mcp-"
+pub const BRIDGE_SOCKET_NAME: str = "s"
+pub const BRIDGE_LIVE_NAME: str = "live"
+pub const BRIDGE_FOLDER_HEX_LEN: u64 = 16u64
+pub const BRIDGE_LOOKUP_BODY_MAX: u64 = 65536u64
+pub const BRIDGE_STATUS_BYTES: u64 = 4096u64
+pub const BRIDGE_CALLS_IN_FLIGHT: u64 = 16u64
+pub const BRIDGE_ENTRIES_LIMIT: u64 = 16u64
+
+fn bridge_trim_slashes(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 && text.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    text[0..end].clone()
+}
+
+/// Upstream `bridge.zig startLocked`: TMPDIR when the socket path still fits,
+/// otherwise /tmp.
+pub fn bridge_base_dir() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("TMPDIR") ?? "/tmp".clone()
+    let tmp = bridge_trim_slashes(raw)
+    if tmp.is_empty() { return "/tmp".clone() }
+    if tmp.len + 40u64 < 100u64 { tmp } else { "/tmp".clone() }
+}
+
+/// Upstream `sweep.zig isFolderName`: `fx-mcp-` and 16 lowercase hex digits.
+pub fn bridge_is_folder_name(name: str) -> bool {
+    if name.len != BRIDGE_FOLDER_PREFIX.len + BRIDGE_FOLDER_HEX_LEN { return false }
+    if !name.starts_with(BRIDGE_FOLDER_PREFIX) { return false }
+    for i in BRIDGE_FOLDER_PREFIX.len..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn bridge_folder_path(base: str, hex16: str) -> str {
+    "${base}/${BRIDGE_FOLDER_PREFIX}${hex16}"
+}
+
+pub fn bridge_socket_path(folder: str) -> str {
+    "${folder}/${BRIDGE_SOCKET_NAME}"
+}
+
+pub fn bridge_live_path(folder: str) -> str {
+    "${folder}/${BRIDGE_LIVE_NAME}"
+}
+
+/// Upstream `sweep.zig sweep`: removes `fx-mcp-<hex>` folders whose socket
+/// exists and whose live file lock is free (a killed fx's leftovers). Holding
+/// the lock, it removes the socket, the live file, then the folder.
+pub fn bridge_sweep(base: str) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base.clone())? } catch { std.sys.IoError { .. } => return 0u64 }
+    for e in entries {
+        let name = e.name.clone()
+        if !bridge_is_folder_name(name.clone()) { continue }
+        let folder = "${base}/${name}"
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(folder.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is std.sys.FileKind.Dir) { continue }
+        let sock = bridge_socket_path(folder.clone())
+        let sst_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(sock.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(sst) = sst_opt else { continue }
+        if (sst.kind is std.sys.FileKind.Dir) || (sst.kind is std.sys.FileKind.File) || (sst.kind is std.sys.FileKind.Symlink) { continue }
+        let live = bridge_live_path(folder.clone())
+        let lst_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(live.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(lst) = lst_opt else { continue }
+        if !(lst.kind is std.sys.FileKind.File) || lst.nlink != 1u64 { continue }
+        let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(live.clone(), std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(fd) = fd_opt else { continue }
+        let locked: bool = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked {
+            let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+            continue
+        }
+        let s1: bool = try { std.sys.Fs.remove(sock.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let s2: bool = try { std.sys.Fs.remove(live.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let s3: bool = try { std.sys.Fs.remove(folder.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        if s1 && s2 && s3 { removed += 1u64 }
+    }
+    removed
+}
+
+pub struct BridgeServer {
+    pub dir: str = ""
+    pub socket_path: str = ""
+    pub live_path: str = ""
+    pub listener_raw: i32 = -1
+    pub live_raw: i32 = -1
+}
+
+/// Upstream `bridge.zig startLocked`: sweep first, make the private folder,
+/// create and lock `live` before the socket binds, then listen on `s`.
+pub fn bridge_server_start(base: str) -> BridgeServer needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random } {
+    let b = if base.is_empty() { bridge_base_dir() } else { base.clone() }
+    let _ = bridge_sweep(b.clone())
+    let hex = bridge_random_hex()
+    let dir = bridge_folder_path(b, hex)
+    let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { return BridgeServer {} }
+    let sock = bridge_socket_path(dir.clone())
+    let live = bridge_live_path(dir.clone())
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(live.clone(), std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(lfd) = fd_opt else { return BridgeServer {} }
+    let locked: bool = try { std.sys.Fs.lock(lfd, std.os.FlockMode.ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !locked {
+        let _ = try { std.sys.Fs.close(move lfd)? } catch { _ => () }
+        return BridgeServer {}
+    }
+    let lst_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_listen(sock.clone(), 16i32)?) } catch { _ => Option.None }
+    let .Some(listener) = lst_opt else {
+        let _ = try { std.sys.Fs.close(move lfd)? } catch { _ => () }
+        return BridgeServer {}
+    }
+    BridgeServer {
+        dir: dir.clone(),
+        socket_path: sock.clone(),
+        live_path: live.clone(),
+        listener_raw: std.os.into_raw(move listener),
+        live_raw: std.os.into_raw(move lfd),
+    }
+}
+
+/// 16 lowercase hex digits for a new bridge folder name.
+pub fn bridge_random_hex() -> str needs { std.sys.Random } {
+    let hexchars = "0123456789abcdef"
+    let out: str = ""
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => [] }
+    for b in bytes {
+        out.push_byte(hexchars.byte((b >> 4u8).to_u64()))
+        out.push_byte(hexchars.byte((b & 15u8).to_u64()))
+    }
+    out
+}
+
+pub fn bridge_server_accept(server: BridgeServer) -> Option<std.os.Fd> needs { std.os.Libc } {
+    if server.listener_raw < 0i32 { return Option.None }
+    let l = std.os.from_raw(server.listener_raw)
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_accept(l)?) } catch { _ => Option.None }
+    let _ = std.os.into_raw(l)
+    fd_opt
+}
+
+pub fn bridge_fd_close(move fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = try { std.os.close(fd)? } catch { _ => () }
+}
+
+/// Upstream `finishLocked`: stop the listener, release and remove the live
+/// file lock, remove the socket, then the folder (in a stop's order).
+pub fn bridge_server_stop(server: BridgeServer) needs { std.sys.Fs, std.os.Libc } {
+    if server.listener_raw >= 0i32 {
+        let l = std.os.from_raw(server.listener_raw)
+        bridge_fd_close(move l)
+    }
+    if server.live_raw >= 0i32 {
+        let fd = std.os.from_raw(server.live_raw)
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+        bridge_fd_close(move fd)
+    }
+    let _ = try { std.sys.Fs.remove(server.socket_path.clone())? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove(server.live_path.clone())? } catch { _ => () }
+    if !server.dir.is_empty() {
+        let _ = try { std.sys.Fs.remove(server.dir.clone())? } catch { _ => () }
+    }
+}
+
+fn bridge_send_bytes(fd: std.os.Fd, text: str) -> bool needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(text.clone())
+    let sent: bool = try { std.os.write_all(fd, bytes)?; true } catch { _ => false }
+    sent
+}
+
+fn bridge_recv_more(fd: std.os.Fd, mut buf: std.bytes.Bytes, max: u64) -> i64 needs { std.sys.Net } {
+    // 0 = closed, -1 = error, >0 bytes added.
+    let before = buf.len()
+    let room = if max > before { max - before } else { 0u64 }
+    if room == 0u64 { return 0i64 }
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, room)? } catch { std.sys.IoError { .. } => return -1i64 }
+    if n == 0u64 { return 0i64 }
+    (buf.len() - before).to_i64()
+}
+
+/// Reads one request line (without the newline) up to max bytes. Returns ""
+/// on close, error, or when the line is over the limit.
+pub fn bridge_read_line(fd: std.os.Fd, max: u64) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = bridge_recv_more(fd, mut buf, max.clone())
+        if chunk <= 0i64 { return "".clone() }
+        let view = buf.view_of()
+        for i in 0..view.len {
+            if view[i] == 10u8 {
+                let text = buf.to_str() ?? ""
+                let end = if text.ends_with("\r") { text.len - 1u64 } else { text.len }
+                // Only the first line counts; any bytes after it belong to no request.
+                let line_end = line_break_before(view)
+                let _ = end
+                return text[0..line_end].clone()
+            }
+        }
+    }
+}
+
+fn line_break_before(view: [u8]) -> u64 {
+    for i in 0..view.len {
+        if view[i] == 10u8 {
+            let e = if i > 0u64 && view[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            return e
+        }
+    }
+    view.len()
+}
+
+/// Upstream `wire.writeHeader` plus the body: one header line
+/// `{"v":1,"status":"..","bytes":N}` (with optional `reason`/`too_large`).
+pub fn bridge_reply_header(reply: BridgeReply) -> str {
+    let out = "{\"v\":${fx.core.mcp.MCP_BRIDGE_PROTOCOL_VERSION},\"status\":${fx.core.util.jstr(reply.status.clone()).encode()}".clone()
+    if !reply.reason.is_empty() { out.push(",\"reason\":${fx.core.util.jstr(reply.reason.clone()).encode()}") }
+    if reply.too_large { out.push(",\"too_large\":true") }
+    out.push(",\"bytes\":${reply.body.len}}\n")
+    out
+}
+
+pub struct BridgeReply {
+    pub status: str = "ok"
+    pub reason: str = ""
+    pub too_large: bool = false
+    pub body: str = ""
+}
+
+/// Upstream `bridge.zig refusalMessage`.
+pub fn bridge_refusal_text(reason: str) -> str {
+    if reason == "closed" { return "The fx session that started this command has ended.".clone() }
+    if reason == "unauthorized" { return "This command was not started by fx's shell tool, or it has ended.".clone() }
+    if reason == "unsupported_version" { return "This fx mcp call is from another fx version than the running session. Run the fx that started the session, or restart the session with this one.".clone() }
+    if reason == "busy" { return "fx already has ${BRIDGE_ENTRIES_LIMIT} fx mcp call requests open in this process, the most it takes at once. Nothing ran; run it again when one finishes.".clone() }
+    if reason == "too_large" { return "The request is over 1 MiB. Pass smaller arguments.".clone() }
+    "The request was not an fx mcp call request. Send requests with the fx that started the session.".clone()
+}
+
+pub struct BridgeRequest {
+    pub valid: bool = false
+    pub version_ok: bool = true
+    pub v: u64 = 0u64
+    pub token: str = ""
+    pub op: str = ""
+    pub tool: str = ""
+    pub server: str = ""
+    pub query: str = ""
+    pub text: str = ""
+    pub arguments: str = "{}"
+}
+
+/// Upstream `wire.parseRequestForBuild` on one request line, without the
+/// session-command ops: `call`, `list`, `search`, `help`, `hello`, `info`,
+/// `status`. A bad version sets `version_ok = false`; malformed JSON or an
+/// unknown op leaves `valid = false`.
+pub fn bridge_parse_request(line: str) -> BridgeRequest {
+    let req = BridgeRequest {}
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() { return req }
+    let .Some(v) = fx.core.util.parse_json_opt(trimmed.clone()) else { return req }
+    if !(v.clone() is .Object { .. }) { return req }
+    let vv = fx.core.util.get_u64(v.clone(), "v", 0u64)
+    req.v = vv
+    if vv != fx.core.mcp.MCP_BRIDGE_PROTOCOL_VERSION {
+        req.version_ok = false
+        return req
+    }
+    let token = fx.core.util.get_str(v.clone(), "token", "")
+    if !fx.core.mcp.mcp_bridge_token_valid(token.clone()) { return req }
+    req.token = token
+    let op = fx.core.util.get_str(v.clone(), "op", "")
+    req.op = op.clone()
+    if op == "call" {
+        let tool = fx.core.util.get_str(v.clone(), "tool", "")
+        if tool.is_empty() || tool.len > 256u64 { return req }
+        match v.clone().get_view("arguments") {
+            .Some(av) => {
+                let args = av.to_owned()
+                if !(args.clone() is .Object { .. }) { return req }
+                req.tool = tool
+                req.arguments = args.encode()
+            },
+            .None => return req,
+        }
+        req.valid = true
+        return req
+    }
+    if op == "list" {
+        let server = fx.core.util.get_str(v.clone(), "server", "")
+        if server.is_empty() { return req }
+        req.server = server
+        req.valid = true
+        return req
+    }
+    if op == "search" {
+        let query = fx.core.util.get_str(v.clone(), "query", "")
+        if query.is_empty() { return req }
+        req.query = query
+        req.valid = true
+        return req
+    }
+    if op == "help" {
+        let tool = fx.core.util.get_str(v.clone(), "tool", "")
+        if tool.is_empty() { return req }
+        req.tool = tool
+        req.valid = true
+        return req
+    }
+    if op == "status" {
+        let text = fx.core.util.get_str(v.clone(), "text", "")
+        if text.len > BRIDGE_STATUS_BYTES { return req }
+        req.text = text
+        req.valid = true
+        return req
+    }
+    if op == "hello" || op == "info" {
+        req.valid = true
+        return req
+    }
+    req
+}
+
+pub struct BridgeTool {
+    pub name: str = ""
+    pub server: str = ""
+    pub description: str = ""
+}
+
+pub struct BridgeRouter {
+    pub tokens: Vec<str> = []
+    pub tools: Vec<BridgeTool> = []
+    pub fx_version: str = ""
+    pub session_id: str = ""
+    pub agent: str = ""
+    pub workspace_root: str = ""
+}
+
+pub struct BridgeDispatch {
+    /// The bridge answers directly (context, lookup, refusal, status).
+    pub reply: Option<BridgeReply> = Option.None
+    /// An authorized `call`: the host executes the tool and writes its reply.
+    pub call_pending: bool = false
+    pub tool: str = ""
+    pub arguments: str = "{}"
+}
+
+fn bridge_router_tool_list(router: BridgeRouter, server: str, query: str) -> str {
+    let out: str = ""
+    let q = fx.core.util.ascii_lower_str(query.trim())
+    for t in router.tools.clone() {
+        if !server.is_empty() && t.server != server { continue }
+        if !q.is_empty() {
+            let hay = fx.core.util.ascii_lower_str("${t.name} ${t.description}")
+            if !hay.contains(q.clone()) { continue }
+        }
+        out.push("${t.name}: ${t.description}\n")
+    }
+    out
+}
+
+fn bridge_router_context(router: BridgeRouter, op: str) -> str {
+    let o = std.json.object()
+    o.push("protocol", fx.core.util.ju64(fx.core.mcp.MCP_BRIDGE_PROTOCOL_VERSION))
+    o.push("fx_version", fx.core.util.jstr(router.fx_version.clone()))
+    let ops: Vec<str> = ["hello".clone(), "info".clone(), "status".clone(), "call".clone(), "list".clone(), "search".clone(), "help".clone()]
+    o.push("ops", fx.core.util.jstr_list(ops))
+    let lim = std.json.object()
+    lim.push("request_bytes", fx.core.util.ju64(fx.core.mcp.MCP_BRIDGE_MAX_REQUEST_BYTES))
+    lim.push("status_bytes", fx.core.util.ju64(BRIDGE_STATUS_BYTES))
+    lim.push("calls_in_flight", fx.core.util.ju64(BRIDGE_CALLS_IN_FLIGHT))
+    lim.push("entries", fx.core.util.ju64(BRIDGE_ENTRIES_LIMIT))
+    o.push("limits", lim.finish())
+    if op == "info" {
+        o.push("session_id", fx.core.util.jstr(router.session_id.clone()))
+        o.push("agent", fx.core.util.jstr(router.agent.clone()))
+        o.push("workspace_root", fx.core.util.jstr(router.workspace_root.clone()))
+    }
+    o.finish().encode()
+}
+
+/// Upstream `bridge.zig serve` request handling: malformed, version,
+/// authorization, context ops, lookups and queued calls.
+pub fn bridge_router_dispatch(router: BridgeRouter, line: str) -> BridgeDispatch {
+    let out = BridgeDispatch {}
+    let req = bridge_parse_request(line.clone())
+    if !req.version_ok {
+        out.reply = Option.Some(BridgeReply { status: "refused".clone(), reason: "unsupported_version".clone(), body: bridge_refusal_text("unsupported_version".clone()) })
+        return out
+    }
+    if !req.valid {
+        out.reply = Option.Some(BridgeReply { status: "refused".clone(), reason: "malformed".clone(), body: bridge_refusal_text("malformed".clone()) })
+        return out
+    }
+    if !router.tokens.contains(req.token.clone()) {
+        out.reply = Option.Some(BridgeReply { status: "refused".clone(), reason: "unauthorized".clone(), body: bridge_refusal_text("unauthorized".clone()) })
+        return out
+    }
+    if req.op == "call" {
+        out.call_pending = true
+        out.tool = req.tool.clone()
+        out.arguments = req.arguments.clone()
+        return out
+    }
+    if req.op == "hello" || req.op == "info" {
+        out.reply = Option.Some(BridgeReply { status: "ok".clone(), body: bridge_router_context(router.clone(), req.op.clone()) })
+        return out
+    }
+    if req.op == "status" {
+        out.reply = Option.Some(BridgeReply { status: "ok".clone(), body: "".clone() })
+        return out
+    }
+    let body = if req.op == "list" {
+        bridge_router_tool_list(router.clone(), req.server.clone(), "".clone())
+    } else if req.op == "search" {
+        bridge_router_tool_list(router.clone(), "".clone(), req.query.clone())
+    } else if req.op == "help" {
+        let mut_out: str = ""
+        for t in router.tools.clone() {
+            if t.name == req.tool { mut_out = "${t.name}: ${t.description}\n".clone() }
+        }
+        if mut_out.is_empty() { mut_out = "No tool named ${req.tool}.\n".clone() }
+        mut_out
+    } else {
+        "".clone()
+    }
+    if body.len > BRIDGE_LOOKUP_BODY_MAX {
+        out.reply = Option.Some(BridgeReply { status: "failed".clone(), too_large: true, body: bridge_refusal_text("too_large".clone()) })
+        return out
+    }
+    out.reply = Option.Some(BridgeReply { status: "ok".clone(), body: body })
+    out
+}
+
+/// Serves one accepted connection: reads its request line, dispatches it,
+/// writes the direct reply, and closes the connection. Returns the pending
+/// call when the request was an authorized `call`, so the host can run it
+/// and write its own reply on `fd` before closing.
+pub struct BridgeServed {
+    pub call_pending: bool = false
+    pub tool: str = ""
+    pub arguments: str = "{}"
+    pub reply: Option<BridgeReply> = Option.None
+}
+
+pub fn bridge_serve_connection(fd: std.os.Fd, router: BridgeRouter) -> BridgeServed needs { std.os.Libc, std.sys.Net } {
+    let served = BridgeServed {}
+    let line = bridge_read_line(fd, fx.core.mcp.MCP_BRIDGE_MAX_REQUEST_BYTES)
+    if line.is_empty() {
+        let reply = BridgeReply { status: "refused".clone(), reason: "malformed".clone(), body: bridge_refusal_text("malformed".clone()) }
+        let _ = bridge_send_bytes(fd, "${bridge_reply_header(reply.clone())}${reply.body}")
+        served.reply = Option.Some(reply)
+        return served
+    }
+    let d = bridge_router_dispatch(router.clone(), line.clone())
+    if d.call_pending {
+        served.call_pending = true
+        served.tool = d.tool.clone()
+        served.arguments = d.arguments.clone()
+        return served
+    }
+    match d.reply {
+        .Some(r) => {
+            let _ = bridge_send_bytes(fd, "${bridge_reply_header(r.clone())}${r.body}")
+            served.reply = Option.Some(r)
+        },
+        .None => (),
+    }
+    served
+}
+
+/// Writes a host-produced reply for a pending call on the connection.
+pub fn bridge_write_reply(fd: std.os.Fd, reply: BridgeReply) -> bool needs { std.os.Libc } {
+    bridge_send_bytes(fd, "${bridge_reply_header(reply.clone())}${reply.body}")
+}
+
+// ---------------------------------------------------------------------------
+// Client half: `fx mcp call` when FX_SOCKET/FX_TOKEN (or the older
+// FX_MCP_CALL_SOCKET/FX_MCP_CALL_TOKEN pair) names the session bridge.
+// Upstream `wire.zig` client: connect, send one request line, read the header
+// line (max 4 KiB) and `bytes` payload bytes.
+// ---------------------------------------------------------------------------
+
+pub struct BridgeClientResult {
+    /// "ok", "no_access", "unreachable", "bad_reply"
+    pub kind: str = "no_access"
+    pub status: str = ""
+    pub reason: str = ""
+    pub too_large: bool = false
+    pub payload: str = ""
+    pub error: str = ""
+}
+
+pub fn bridge_client_call(access_opt: Option<fx.core.mcp.BridgeAccess>, request_line: str) -> BridgeClientResult needs { std.os.Libc, std.sys.Net } {
+    let out = BridgeClientResult {}
+    let .Some(access) = access_opt else { return out }
+    if access.socket_path.is_empty() {
+        out.kind = "no_access".clone()
+        return out
+    }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect(access.socket_path.clone())?) } catch { _ => Option.None }
+    let .Some(fd) = fd_opt else {
+        out.kind = "unreachable".clone()
+        return out
+    }
+    if !bridge_send_bytes(fd, request_line.clone()) {
+        bridge_fd_close(move fd)
+        out.kind = "unreachable".clone()
+        return out
+    }
+    let header_line = bridge_read_line(fd, fx.core.mcp.MCP_BRIDGE_MAX_HEADER_BYTES)
+    if header_line.is_empty() {
+        bridge_fd_close(move fd)
+        out.kind = "bad_reply".clone()
+        out.error = "MalformedReply".clone()
+        return out
+    }
+    let header = fx.core.mcp.mcp_bridge_parse_header(header_line.clone())
+    if !header.error.is_empty() {
+        bridge_fd_close(move fd)
+        out.kind = "bad_reply".clone()
+        out.error = header.error.clone()
+        return out
+    }
+    let body = std.bytes.Bytes.new()
+    let want = header.bytes
+    if want > 0u64 {
+        loop {
+            if body.len() >= want { break }
+            let got = bridge_recv_more(fd, mut body, want.clone())
+            if got <= 0i64 { break }
+        }
+    }
+    bridge_fd_close(move fd)
+    out.kind = "ok".clone()
+    out.status = header.status.clone()
+    out.reason = header.reason.clone()
+    out.too_large = header.too_large
+    out.payload = body.to_str() ?? ""
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Host side: the session bridge server (upstream `core/tool_bridge/bridge.zig`
+// `Bridge` accept loop). A session starts a `BridgeServer`, keeps its
+// `fx.core.mcp.AgentBridge` behind `std.sync.Shared<std.sync.Mutex<..>>` so the
+// accept loop task and the turn thread share one owner table, and answers each
+// accepted connection with `fx.core.agent.agent_bridge_serve_line` written as
+// `mcp_bridge_reply_header_line` + body.
+// ---------------------------------------------------------------------------
+
+/// The wire bytes of one reply: `mcp_bridge_reply_header_line` plus the body.
+pub fn bridge_reply_wire(reply: fx.core.mcp.AgentBridgeReply) -> str {
+    "${fx.core.mcp.mcp_bridge_reply_header_line(reply.status.clone(), reply.reason.clone(), reply.too_large, reply.body.len)}${reply.body}"
+}
+
+/// Marks the bridge listener nonblocking so the host's accept loop can check
+/// its stop flag between polls.
+pub fn bridge_server_set_nonblocking(server: BridgeServer) needs { std.os.Libc } {
+    if server.listener_raw < 0i32 { return }
+    let l = std.os.from_raw(server.listener_raw)
+    let _ = try { std.os.set_nonblocking(l)?; () } catch { _ => () }
+    let _ = std.os.into_raw(l)
+}
+
+/// One nonblocking accept attempt; None when no client is waiting.
+pub fn bridge_server_accept_nonblocking(server: BridgeServer) -> Option<std.os.Fd> needs { std.os.Libc } {
+    if server.listener_raw < 0i32 { return Option.None }
+    let l = std.os.from_raw(server.listener_raw)
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.os.accept_nonblocking(l)?) } catch { _ => Option.None }
+    let _ = std.os.into_raw(l)
+    fd_opt
+}
+
+/// Registers a shell command as a bridge owner in the shared table and returns
+/// its registration plus child-env pairs (`agent_bridge_command_begin`).
+pub fn bridge_shared_command_begin(bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, session_id: str) -> (fx.core.mcp.AgentBridgeRegister, Vec<fx.core.mcp.BridgeEnvVar>) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    std.sync.Shared.with_mutex(bridge, { mut b => fx.core.agent.agent_bridge_command_begin(mut b, session_id.clone()) })
+}
+
+/// Ends a shell command's registration in the shared table.
+pub fn bridge_shared_command_end(bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, owner: str) -> Vec<fx.core.mcp.BridgeEffect> {
+    std.sync.Shared.with_mutex(bridge, { mut b => fx.core.agent.agent_bridge_command_end(mut b, owner.clone()) })
+}
+
+/// Serves one request line through the shared bridge.
+pub fn bridge_shared_serve_line(bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, line: str, permission_mode: str, session_id: str) -> fx.core.mcp.AgentBridgeReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
+    std.sync.Shared.with_mutex(bridge, { mut b => fx.core.agent.agent_bridge_serve_line(mut b, line.clone(), permission_mode.clone(), session_id.clone()) })
+}
+
+/// Reads one request line from an accepted connection, answers it through the
+/// session's shared bridge, writes `mcp_bridge_reply_header_line` + body, and
+/// returns the reply. The caller closes `fd`.
+pub fn bridge_serve_shared_fd(fd: std.os.Fd, bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, permission_mode: str, session_id: str) -> fx.core.mcp.AgentBridgeReply needs { std.os.Libc, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
+    let line = bridge_read_line(fd, fx.core.mcp.MCP_BRIDGE_MAX_REQUEST_BYTES)
+    let reply = bridge_shared_serve_line(bridge, line, permission_mode, session_id)
+    let _ = bridge_send_bytes(fd, bridge_reply_wire(reply.clone()))
+    reply
+}
+
+pub struct BridgeServePoll {
+    pub accepted: bool = false,
+    pub reply: Option<fx.core.mcp.AgentBridgeReply> = Option.None,
+}
+
+/// One nonblocking accept + serve pass of the host bridge loop.
+pub fn bridge_serve_poll(server: BridgeServer, bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, permission_mode: str, session_id: str) -> BridgeServePoll needs { std.os.Libc, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
+    let out = BridgeServePoll {}
+    match bridge_server_accept_nonblocking(server.clone()) {
+        .Some(fd) => {
+            let reply = bridge_serve_shared_fd(fd, bridge, permission_mode, session_id)
+            bridge_fd_close(move fd)
+            out.accepted = true
+            out.reply = Option.Some(reply)
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Host bridge loop (upstream `Bridge` serving until finish): nonblocking
+/// accepts until `stop` is set or the listener closes, sleeping 10 ms after an
+/// empty pass. Returns the number of connections served.
+pub fn bridge_serve_loop(server: BridgeServer, bridge: std.sync.Shared<std.sync.Mutex<fx.core.mcp.AgentBridge>>, permission_mode: str, session_id: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> u64 needs { std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } {
+    let served: u64 = 0u64
+    loop {
+        if server.listener_raw < 0i32 { break }
+        let stopped = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a: std.sync.Atomic<bool> => a.load(std.sync.Ordering.Relaxed) })
+        if stopped { break }
+        let poll = bridge_serve_poll(server.clone(), bridge, permission_mode.clone(), session_id.clone())
+        if poll.accepted {
+            served += 1u64
+        } else {
+            let _ = try { std.tasks.sleep(std.time.millis(10i64))?; () } catch { _ => () }
+        }
+    }
+    served
+}
+
+/// Shared facts the forked bridge accept loop needs (listener + session ids);
+/// held behind `std.sync.Shared` so a `fork` can `share()` them like the ACP
+/// slot.
+pub struct BridgeServeFacts {
+    pub server: BridgeServer = BridgeServer {},
+    pub permission_mode: str = "",
+    pub session_id: str = "",
+}

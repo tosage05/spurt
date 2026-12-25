@@ -1,0 +1,125 @@
+/// Profile parsing, resolution, tool filtering, prompt composition and permission capping.
+namespace fx.core.profiles_tests
+
+test "profile parsing accepts upstream keys, rejects invalid values and ignores unknown keys" {
+    let res = fx.core.profiles.parse("reviewer".clone(), "home".clone(), "{\"description\":\"Reviews pull requests\",\"model\":\"test/model\",\"effort\":\"high\",\"permission_mode\":\"ask\",\"tools\":[\"read_file\",\"*\",\"!shell\"],\"mcp_servers\":[\"github\"],\"prompt\":\"replace\"}".clone(), "Review only.".clone())
+    let .Ok(p) = res else { assert false; return }
+    assert p.description == "Reviews pull requests"
+    assert p.model == "test/model"
+    assert p.effort == "high"
+    assert p.has_permission_mode && p.permission_mode == "ask"
+    assert p.tools_set && p.tools.len() == 3u64
+    assert p.mcp_set && p.mcp_servers.len() == 1u64
+    assert p.prompt == "Review only." && p.prompt_mode == "replace"
+    assert fx.core.profiles.allows_tool(p.tools_set, p.tools.clone(), "read_file".clone())
+    assert !fx.core.profiles.allows_tool(p.tools_set, p.tools.clone(), "shell".clone())
+    assert p.ignored.len() == 0u64
+
+    let project = fx.core.profiles.parse("agent1".clone(), "project".clone(), "{\"description\":\"Repo agent\",\"permission_mode\":\"full-access\",\"colour\":\"blue\"}".clone(), "".clone())
+    let .Ok(pp) = project else { assert false; return }
+    assert !pp.has_permission_mode
+    assert pp.ignored.contains("permission_mode".clone())
+    assert pp.ignored.contains("colour".clone())
+
+    let bads: Vec<str> = [
+        "{}".clone(),
+        "{\"description\":\"\"}".clone(),
+        "{\"description\":\"x\",\"effort\":\"extreme\"}".clone(),
+        "{\"description\":\"x\",\"effort\":\"extreme\"}".clone(),
+        "{\"description\":\"x\",\"permission_mode\":\"root\"}".clone(),
+        "{\"description\":\"x\",\"prompt\":\"prepend\"}".clone(),
+        "{\"description\":\"x\",\"tools\":\"shell\"}".clone(),
+        "{\"description\":\"x\",\"tools\":[\"\"]}".clone(),
+    ]
+    for b in bads {
+        match fx.core.profiles.parse("x".clone(), "home".clone(), b.clone(), "".clone()) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}
+
+test "profile load precedence, repository escape and builtin agent" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/fx_profiles_tests"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/fxhome/agents/reviewer")?
+        fx.core.util.make_dir_all("${root}/ws/.fx/agents/reviewer")?
+        fx.core.util.make_dir_all("${root}/ws/.fx/agents/proj")?
+        std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+        let _ = try { fx.core.util.write_text("${root}/fxhome/agents/reviewer/profile.json", "{\"description\":\"Home reviewer\",\"tools\":[\"read_file\"]}".clone())?; () } catch { _ => () }
+        let _ = try { fx.core.util.write_text("${root}/fxhome/agents/reviewer/prompt.md", "Be careful.".clone())?; () } catch { _ => () }
+        let _ = try { fx.core.util.write_text("${root}/ws/.fx/agents/reviewer/profile.json", "{\"description\":\"Project reviewer\"}".clone())?; () } catch { _ => () }
+        let _ = try { fx.core.util.write_text("${root}/ws/.fx/agents/proj/profile.json", "{\"description\":\"Project only\"}".clone())?; () } catch { _ => () }
+        let home_res = fx.core.profiles.load("reviewer".clone(), "${root}/ws".clone())
+        let .Ok(hp) = home_res else { assert false; return }
+        assert hp.source == "home" && hp.description == "Home reviewer" && hp.prompt == "Be careful."
+        let proj_res = fx.core.profiles.load("proj".clone(), "${root}/ws".clone())
+        let .Ok(pr) = proj_res else { assert false; return }
+        assert pr.source == "project" && pr.description == "Project only"
+        let agent_res = fx.core.profiles.load("agent".clone(), "${root}/ws".clone())
+        let .Ok(ap) = agent_res else { assert false; return }
+        assert ap.source == "builtin" && ap.description.contains("copy")
+        match fx.core.profiles.load("missing".clone(), "${root}/ws".clone()) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        match fx.core.profiles.load("../x".clone(), "${root}/ws".clone()) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "profile prompt composition and permission capping" {
+    let p = fx.core.profiles.Profile { prompt: "Review only.".clone(), prompt_mode: "append".clone() }
+    assert fx.core.profiles.system_prompt(p.clone(), "BASE".clone()) == "BASE\n\nReview only."
+    let r = fx.core.profiles.Profile { prompt: "Review only.".clone(), prompt_mode: "replace".clone() }
+    assert fx.core.profiles.system_prompt(r.clone(), "BASE".clone()) == "Review only."
+    let empty = fx.core.profiles.Profile {}
+    assert fx.core.profiles.system_prompt(empty.clone(), "BASE".clone()) == "BASE"
+    let full = fx.core.profiles.Profile { has_permission_mode: true, permission_mode: "full-access".clone() }
+    assert fx.core.profiles.child_permission_mode(full.clone(), "auto".clone()) == "auto"
+    let ask = fx.core.profiles.Profile { has_permission_mode: true, permission_mode: "ask".clone() }
+    assert fx.core.profiles.child_permission_mode(ask.clone(), "full-access".clone()) == "ask"
+    assert fx.core.profiles.child_permission_mode(empty.clone(), "auto".clone()) == "auto"
+    // allow list semantics: !name wins, * allows all
+    assert fx.core.profiles.list_allows(["*".clone(), "!shell".clone()], "shell".clone()) == false
+    assert fx.core.profiles.list_allows(["*".clone()], "anything".clone()) == true
+    assert fx.core.profiles.list_allows(["read_file".clone()], "read_file".clone()) == true
+    assert fx.core.profiles.list_allows(["read_file".clone()], "edit_file".clone()) == false
+}
+
+test "launch profile applies settings before agent defaults" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let root = "/tmp/opencode/fx_profile_launch"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/home/.fx/agents/reviewer")?
+        fx.core.util.make_dir_all("${root}/ws")?
+        std.sys.Env.Test.set("HOME", "${root}/home".clone())
+        std.sys.Env.Test.set("FX_HOME", "${root}/home/.fx".clone())
+        std.sys.Env.Test.set("PWD", "${root}/ws".clone())
+        fx.core.util.write_text("${root}/home/.fx/agents/reviewer/profile.json", "{\"description\":\"Reviews changes\",\"model\":\"local/reviewer\",\"effort\":\"high\",\"permission_mode\":\"ask\",\"tools\":[\"read_file\"],\"prompt\":\"replace\"}".clone())?
+        fx.core.util.write_text("${root}/home/.fx/agents/reviewer/prompt.md", "Review only.".clone())?
+        let cfg = fx.core.agent.AgentConfig { profile: "reviewer".clone(), workspace: "${root}/ws".clone() }
+        match fx.core.agent.apply_profile(cfg) {
+            .Ok(c) => {
+                assert c.profile_name == "reviewer"
+                assert c.model == "local/reviewer"
+                assert c.effort == "high"
+                assert c.permission_mode == "ask"
+                assert c.profile_tools_set && c.profile_tools.len() == 1u64 && c.profile_tools[0] == "read_file"
+                assert c.profile_prompt == "Review only."
+                assert c.profile_prompt_mode == "replace"
+            },
+            .Err(_) => assert false,
+        }
+        let override_cfg = fx.core.agent.AgentConfig { profile: "reviewer".clone(), workspace: "${root}/ws".clone(), model: "local/explicit".clone(), effort: "low".clone(), permission_mode: "full-access".clone() }
+        match fx.core.agent.apply_profile(override_cfg) {
+            .Ok(c) => assert c.model == "local/explicit" && c.effort == "low" && c.permission_mode == "full-access",
+            .Err(_) => assert false,
+        }
+        fx.core.util.remove_tree(root)
+    }
+}

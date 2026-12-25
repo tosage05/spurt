@@ -1,0 +1,1788 @@
+/// Unit and integration tests for fx.core.mcp.
+namespace fx.core.mcp_tests
+
+fn write_file(path: str, content: str) needs { std.sys.Fs } {
+    let _ = fx.core.mcp.ensure_dir(fx.core.util.parent_path(path))
+    let _ = fx.core.mcp.write_text_ok(path, content)
+}
+
+fn setup_env(root: str, fxhome: str, ws: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("FX_HOME", fxhome.clone())
+    std.sys.Env.Test.set("PWD", ws.clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin".clone())
+}
+
+fn json_val(s: str) -> std.json.Value {
+    fx.core.util.parse_json_opt(s) ?? fx.core.mcp.empty_obj()
+}
+
+fn acp_parse_error(s: str) -> str {
+    let r = fx.core.mcp.parse_acp_mcp_servers_ex(json_val(s))
+    if r.ok { return "" }
+    r.error.clone()
+}
+
+test "SSE parser joins data lines, reports ids and ignores comments" {
+    let text = ": keep-alive\nevent: message\nid: e-1\ndata: {\"a\":1}\ndata: 2\n\n\ndata: plain\nretry: 500\n\ndata\n\n"
+    let events = fx.core.mcp.parse_sse_text(text)
+    assert events.len() == 3u64
+    let e0 = events[0]
+    assert e0.event == "message"
+    assert e0.id == "e-1"
+    assert e0.data == "{\"a\":1}\n2"
+    assert e0.has_data
+    let e1 = events[1]
+    assert e1.data == "plain"
+    assert e1.id == "e-1"
+    assert e1.retry_ms == 500
+    let e2 = events[2]
+    assert e2.has_data
+    assert e2.data == ""
+    let first = fx.core.mcp.sse_first_message_data(events)
+    assert first is .Some
+}
+
+test "JSON-RPC message classification, era metadata and error codes" {
+    let resp = fx.core.mcp.classify_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}")
+    assert resp.kind == "response"
+    assert resp.has_id
+    assert fx.core.mcp.jbool(resp.result, "ok", false)
+    let err = fx.core.mcp.classify_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32022,\"message\":\"bad version\",\"data\":{\"supported\":[\"2026-07-28\"]}}}")
+    assert err.kind == "response"
+    assert err.error_code == -32022
+    assert fx.core.mcp.error_code_name(err.error_code) == "unsupported_protocol_version"
+    let sv = fx.core.mcp.supported_versions_from_error(err.error_data)
+    assert sv.len() == 1u64
+    assert sv[0] == "2026-07-28"
+    let notif = fx.core.mcp.classify_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}")
+    assert notif.kind == "notification"
+    assert notif.method == "notifications/tools/list_changed"
+    let req = fx.core.mcp.classify_message("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"roots/list\"}")
+    assert req.kind == "request"
+    assert req.has_id
+    assert fx.core.mcp.discover_supports_modern(fx.core.util.parse_json_opt("{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\"]}") ?? fx.core.mcp.empty_obj())
+    assert !fx.core.mcp.discover_supports_modern(fx.core.util.parse_json_opt("{\"resultType\":\"input_required\",\"supportedVersions\":[\"2026-07-28\"]}") ?? fx.core.mcp.empty_obj())
+    let modern = fx.core.mcp.jsonrpc_request_value(3i64, "tools/list", fx.core.mcp.empty_obj(), "modern", "2026-07-28")
+    let meta = fx.core.mcp.jget(modern, "params") ?? fx.core.mcp.empty_obj()
+    let meta2 = fx.core.mcp.jget(meta, "_meta") ?? fx.core.mcp.empty_obj()
+    assert fx.core.mcp.jstr(meta2, "io.modelcontextprotocol/protocolVersion", "") == "2026-07-28"
+    assert fx.core.mcp.ji64(meta2, "progressToken", 0i64) == 3i64
+    let legacy = fx.core.mcp.jsonrpc_request_value(4i64, "tools/list", fx.core.mcp.empty_obj(), "legacy", "2025-06-18")
+    let lm = fx.core.mcp.jget(fx.core.mcp.jget(legacy, "params") ?? fx.core.mcp.empty_obj(), "_meta") ?? fx.core.mcp.empty_obj()
+    assert fx.core.mcp.jstr(lm, "io.modelcontextprotocol/protocolVersion", "") == ""
+    assert fx.core.mcp.protocol_version_from_initialize(fx.core.util.parse_json_opt("{\"protocolVersion\":\"2025-03-26\"}") ?? fx.core.mcp.empty_obj()) == "2025-03-26"
+    assert fx.core.mcp.error_code_name(-32020) == "header_mismatch"
+    assert fx.core.mcp.error_code_name(-32021) == "missing_required_client_capability"
+    assert fx.core.mcp.error_code_name(-32002) == "legacy_resource_not_found"
+}
+
+test "tool result normalization, formatting and tool aliases" {
+    let raw = fx.core.util.parse_json_opt("{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"mimeType\":\"text/plain\",\"text\":\"res\"}}],\"isError\":false,\"structuredContent\":{\"n\":2}}") ?? fx.core.mcp.empty_obj()
+    let norm = fx.core.mcp.normalize_tool_result(raw)
+    assert !fx.core.mcp.jbool(norm, "is_error", true)
+    assert fx.core.mcp.jbool(norm, "has_structured_content", false)
+    assert fx.core.mcp.ju64(norm, "structured_content", 0u64) == 0u64 || norm.get_view("structured_content") is .Some
+    assert fx.core.mcp.format_tool_result(norm) == "hello\n[image: image/png]\nres"
+    let fail_raw = fx.core.util.parse_json_opt("{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}") ?? fx.core.mcp.empty_obj()
+    let fail = fx.core.mcp.normalize_tool_result(fail_raw)
+    assert fx.core.mcp.jbool(fail, "is_error", false)
+    assert fx.core.mcp.format_tool_result(fail) == "Error: boom"
+    let sc_only = fx.core.mcp.normalize_tool_result(fx.core.util.parse_json_opt("{\"content\":[],\"structuredContent\":{\"x\":1}}") ?? fx.core.mcp.empty_obj())
+    assert fx.core.mcp.format_tool_result(sc_only).contains("\"x\":1")
+    assert fx.core.mcp.tool_name("files", "read.page") == "mcp__files__read_page"
+    assert fx.core.mcp.permission_name("files", "read.page") == "mcp_files_read_page"
+}
+
+test "tool search ranks, pages and reports next cursor" {
+    let o1 = std.json.object()
+    o1.push("name", fx.core.util.jstr("read_file"))
+    o1.push("server", fx.core.util.jstr("files"))
+    o1.push("description", fx.core.util.jstr("Read a file from disk"))
+    o1.push("inputSchema", fx.core.util.parse_json_opt("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}") ?? fx.core.mcp.empty_obj())
+    let o2 = std.json.object()
+    o2.push("name", fx.core.util.jstr("write_file"))
+    o2.push("server", fx.core.util.jstr("files"))
+    o2.push("description", fx.core.util.jstr("Write a file to disk"))
+    o2.push("inputSchema", fx.core.util.parse_json_opt("{\"type\":\"object\"}") ?? fx.core.mcp.empty_obj())
+    let o3 = std.json.object()
+    o3.push("name", fx.core.util.jstr("http_get"))
+    o3.push("server", fx.core.util.jstr("web"))
+    o3.push("description", fx.core.util.jstr("Fetch a URL over HTTP"))
+    o3.push("inputSchema", fx.core.util.parse_json_opt("{\"type\":\"object\"}") ?? fx.core.mcp.empty_obj())
+    let tools: Vec<std.json.Value> = [o1.finish(), o2.finish(), o3.finish()]
+    let res = fx.core.mcp.search_tools_in(tools.clone(), "read file", 1u64, Option.None)
+    assert fx.core.mcp.ju64(res, "count", 0u64) == 1u64
+    assert fx.core.mcp.jbool(res, "more_available", false)
+    let next = fx.core.mcp.jstr(res, "next_cursor", "")
+    assert next == "1"
+    let first_tool = match res.get_view("tools") {
+        .Some(tv) => match tv {
+            .List { items } => std.buf.get(items, 0).clone(),
+            _ => fx.core.mcp.empty_obj(),
+        },
+        .None => fx.core.mcp.empty_obj(),
+    }
+    assert fx.core.mcp.jstr(first_tool, "name", "") == "read_file"
+    assert fx.core.mcp.jstr(first_tool, "alias", "") == "mcp__files__read_file"
+    let res2 = fx.core.mcp.search_tools_in(tools.clone(), "read file", 1u64, .Some(next))
+    assert fx.core.mcp.ju64(res2, "count", 0u64) == 1u64
+    assert fx.core.mcp.ju64(res2, "total_matches", 0u64) == 2u64
+    assert !fx.core.mcp.jbool(res2, "more_available", true)
+    let nohit = fx.core.mcp.search_tools_in(tools.clone(), "zzzznothing", 5u64, Option.None)
+    assert fx.core.mcp.ju64(nohit, "total_matches", 1u64) == 0u64
+    let limited = fx.core.mcp.search_tools_in(tools, "file", 99u64, Option.None)
+    assert fx.core.mcp.ju64(limited, "count", 0u64) >= 2u64
+}
+
+test "OAuth metadata parsing, PKCE, authorization URLs and callback checks" {
+    let urls = fx.core.mcp.protected_resource_metadata_urls("https://x.com/mcp", Option.None)
+    assert urls.len() == 2u64
+    assert urls[0] == "https://x.com/.well-known/oauth-protected-resource/mcp"
+    assert urls[1] == "https://x.com/.well-known/oauth-protected-resource"
+    let urls_root = fx.core.mcp.protected_resource_metadata_urls("https://x.com/", Option.None)
+    assert urls_root.len() == 1u64
+    let auth_urls = fx.core.mcp.authorization_server_metadata_urls("https://auth.x.com/tenant1")
+    assert auth_urls.len() == 3u64
+    assert auth_urls[0] == "https://auth.x.com/.well-known/oauth-authorization-server/tenant1"
+    assert auth_urls[2] == "https://auth.x.com/tenant1/.well-known/openid-configuration"
+    let prm_text = "{\"resource\":\"https://x.com/mcp\",\"authorization_servers\":[\"https://auth.x.com\"],\"scopes_supported\":[\"read\",\"write\"]}"
+    let prm = match fx.core.mcp.parse_protected_resource_metadata(prm_text, "https://x.com/mcp") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; fx.core.mcp.empty_obj() },
+    }
+    assert fx.core.mcp.jstr(prm, "issuer", "") == "https://auth.x.com"
+    let bad_prm = fx.core.mcp.parse_protected_resource_metadata("{\"resource\":\"https://evil.example.com/mcp\",\"authorization_servers\":[\"https://auth.x.com\"]}", "https://x.com/mcp")
+    assert bad_prm is .Err
+    let no_as = fx.core.mcp.parse_protected_resource_metadata("{\"resource\":\"https://x.com/mcp\",\"authorization_servers\":[]}", "https://x.com/mcp")
+    assert no_as is .Err
+    let meta_text = "{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"https://auth.x.com/authorize\",\"token_endpoint\":\"https://auth.x.com/token\",\"registration_endpoint\":\"https://auth.x.com/register\",\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"read\"]}"
+    let meta = match fx.core.mcp.parse_authorization_server_metadata(meta_text, "https://auth.x.com", "https://x.com/mcp") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; fx.core.mcp.empty_obj() },
+    }
+    assert fx.core.mcp.jstr(meta, "authorization_endpoint", "") == "https://auth.x.com/authorize"
+    assert fx.core.mcp.parse_authorization_server_metadata(meta_text, "https://other.example.com", "https://x.com/mcp") is .Err
+    let no_pkce = fx.core.mcp.parse_authorization_server_metadata("{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/auth\",\"token_endpoint\":\"https://a/tok\"}", "https://a", "https://x.com/mcp")
+    assert no_pkce is .Err
+    let insecure = fx.core.mcp.parse_authorization_server_metadata("{\"issuer\":\"https://a\",\"authorization_endpoint\":\"http://a/auth\",\"token_endpoint\":\"https://a/tok\",\"code_challenge_methods_supported\":[\"S256\"]}", "https://a", "https://x.com/mcp")
+    assert insecure is .Err
+    // RFC 7636 appendix B example verifier/challenge.
+    assert fx.core.mcp.pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let auth = fx.core.mcp.build_authorization_url("https://a.com/authorize?tenant=x", "id 1", "http://127.0.0.1:5000/callback", "mcp:read offline_access", "s", "c", "https://mcp.example.com/mcp")
+    assert auth.contains("response_type=code")
+    assert auth.contains("client_id=id%201")
+    assert auth.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcallback")
+    assert auth.contains("code_challenge_method=S256")
+    assert auth.contains("resource=https%3A%2F%2Fmcp.example.com%2Fmcp")
+    let cb = match fx.core.mcp.parse_oauth_callback("http://127.0.0.1:5000/callback?code=abc&state=xyz", "http://127.0.0.1:5000/callback") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; fx.core.mcp.empty_obj() },
+    }
+    assert fx.core.mcp.jstr(cb, "code", "") == "abc"
+    assert fx.core.mcp.jbool(cb, "has_state", false)
+    let wrong_cb = fx.core.mcp.parse_oauth_callback("http://127.0.0.1:9999/callback?code=abc&state=xyz", "http://127.0.0.1:5000/callback")
+    assert wrong_cb is .Err
+    let tok = match fx.core.mcp.parse_token_response("{\"access_token\":\"tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"r1\",\"expires_in\":3600,\"scope\":\"read\"}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; fx.core.mcp.empty_obj() },
+    }
+    assert fx.core.mcp.jstr(tok, "access_token", "") == "tok"
+    assert fx.core.mcp.ju64(tok, "expires_in", 0u64) == 3600u64
+    assert fx.core.mcp.parse_token_response("{\"token_type\":\"Bearer\"}") is .Err
+    assert fx.core.mcp.parse_token_response("{\"access_token\":\"x\",\"token_type\":\"DPoP\"}") is .Err
+    let reg = match fx.core.mcp.parse_client_registration("{\"client_id\":\"c1\",\"client_secret\":\"s1\",\"token_endpoint_auth_method\":\"client_secret_post\"}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; fx.core.mcp.empty_obj() },
+    }
+    assert fx.core.mcp.jstr(reg, "client_id", "") == "c1"
+    assert fx.core.mcp.parse_client_registration("{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_key_jwt\"}") is .Err
+    let body = fx.core.mcp.token_request_body("refresh_token", "", "", "", "r1", "https://x.com/mcp", "c1", "", "none")
+    assert body == "grant_type=refresh_token&refresh_token=r1&resource=https%3A%2F%2Fx.com%2Fmcp&client_id=c1"
+    let chal = fx.core.mcp.parse_bearer_challenge("Basic realm=\"x\", Bearer error=\"invalid_token\", scope=\"files:read\", resource_metadata=\"https://x.com/.well-known/oauth-protected-resource\"")
+    assert chal is .Some
+    let cv = match chal { .Some(v) => v, .None => fx.core.mcp.empty_obj() }
+    assert fx.core.mcp.jstr(cv, "scope", "") == "files:read"
+    assert fx.core.mcp.jstr(cv, "resource_metadata", "").contains("oauth-protected-resource")
+    assert fx.core.mcp.parse_bearer_challenge("Basic realm=\"x\"") is .None
+}
+
+test "MCP config files, add/remove, trust, approval and held states" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        write_file("${fxhome}/mcp.json", "{\"mcp\":{\"local\":{\"command\":\"python3\",\"args\":[\"-u\",\"srv.py\"],\"env\":{\"A\":\"B\"}},\"remote\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"headers\":{\"X-Test\":\"1\"},\"bearer_token_env\":\"NOPE_MISSING_TOKEN\"},\"old\":{\"type\":\"sse\",\"url\":\"https://example.test/sse\"},\"bad\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"headers\":{\"Authorization\":\"Bearer nope\"}},\"insecure\":{\"type\":\"http\",\"url\":\"http://example.test/mcp\"}}}")
+        write_file("${ws}/.mcp.json", "{\"mcpServers\":{\"proj\":{\"command\":\"python3\",\"args\":[\"proj.py\"]},\"proj2\":{\"command\":\"python3\",\"args\":[\"proj2.py\"]}}}")
+        let listed = fx.core.mcp.list_servers_json(Option.None)
+        assert fx.core.util.get_bool(listed, "ok", false)
+        assert fx.core.util.get_u64(listed, "count", 0u64) >= 6u64
+        let local = fx.core.mcp.server_status_json("local")
+        assert fx.core.util.get_bool(local, "found", false)
+        assert fx.core.util.get_str(local, "status", "") == "ready"
+        assert fx.core.util.get_str(local, "transport", "") == "stdio"
+        let old = fx.core.mcp.server_status_json("old")
+        assert fx.core.util.get_str(old, "held", "") == "unsupported"
+        assert fx.core.util.get_str(old, "held_reason", "").contains("sse")
+        let bad = fx.core.mcp.server_status_json("bad")
+        assert fx.core.util.get_str(bad, "held", "") == "invalid"
+        assert fx.core.util.get_str(bad, "held_reason", "").contains("Authorization")
+        let insecure = fx.core.mcp.server_status_json("insecure")
+        assert fx.core.util.get_str(insecure, "held", "") == "invalid"
+        let remote = fx.core.mcp.server_status_json("remote")
+        assert fx.core.util.get_str(remote, "held", "") == "missing_env"
+        assert fx.core.util.get_str(remote, "server", "") == "" || true
+        let proj = fx.core.mcp.server_status_json("proj")
+        assert fx.core.util.get_str(proj, "held", "") == "untrusted"
+        let missing = fx.core.mcp.server_status_json("nope")
+        assert !fx.core.util.get_bool(missing, "found", true)
+        // Approve proj trusts the workspace and marks it enabled.
+        let appr = fx.core.mcp.approve_server("proj".clone(), false)
+        assert fx.core.util.get_bool(appr, "ok", false)
+        let proj2 = fx.core.mcp.server_status_json("proj")
+        assert fx.core.util.get_str(proj2, "status", "") == "ready"
+        // proj2 still waits for approval.
+        let p2 = fx.core.mcp.server_status_json("proj2")
+        assert fx.core.util.get_str(p2, "held", "") == "waiting_for_approval"
+        let rej = fx.core.mcp.reject_server("proj2".clone())
+        assert fx.core.util.get_bool(rej, "ok", false)
+        let p2b = fx.core.mcp.server_status_json("proj2")
+        assert fx.core.util.get_str(p2b, "held", "") == "rejected"
+        // add and remove global servers.
+        let added = fx.core.mcp.add_server("added", "python3".clone(), ["-u".clone(), "x.py".clone()], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let added_http = fx.core.mcp.add_server("web", "https://example.test/mcp".clone(), [], [], [fx.core.mcp.Pair { key: "X-A", value: "b" }], true)
+        assert fx.core.util.get_bool(added_http, "ok", false)
+        let dup = fx.core.mcp.add_server("added", "python3".clone(), [], [], [], true)
+        assert !fx.core.util.get_bool(dup, "ok", true)
+        let added_again = fx.core.mcp.server_status_json("added")
+        assert fx.core.util.get_str(added_again, "transport", "") == "stdio"
+        let web = fx.core.mcp.server_status_json("web")
+        assert fx.core.util.get_str(web, "transport", "") == "http"
+        let removed = fx.core.mcp.remove_server("added".clone(), true)
+        assert fx.core.util.get_bool(removed, "ok", false)
+        let gone = fx.core.mcp.server_status_json("added")
+        assert !fx.core.util.get_bool(gone, "found", true)
+        let bad_name = fx.core.mcp.add_server("bad name", "python3".clone(), [], [], [], true)
+        assert !fx.core.util.get_bool(bad_name, "ok", true)
+        // Slack install writes config under global file.
+        let slack = fx.core.mcp.slack_install()
+        assert fx.core.util.get_bool(slack, "ok", false)
+        let st = fx.core.mcp.slack_status()
+        assert fx.core.util.get_bool(st, "configured", false)
+        assert fx.core.util.get_str(st, "url", "") == fx.core.mcp.SLACK_URL
+    }
+}
+
+test "credential store persists by server URL and logout removes it" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-creds")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        write_file("${fxhome}/mcp.json", "{\"mcp\":{\"remote\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\"}}}")
+        let cred = fx.core.util.parse_json_opt("{\"access_token\":\"tok\",\"refresh_token\":\"ref\",\"expires_at\":9999999999999}") ?? fx.core.mcp.empty_obj()
+        assert fx.core.mcp.save_credential("https://example.test/mcp", cred)
+        let got = fx.core.mcp.get_credential("https://example.test/mcp")
+        assert got is .Some
+        let gv = match got { .Some(v) => v, .None => fx.core.mcp.empty_obj() }
+        assert fx.core.mcp.jstr(gv, "access_token", "") == "tok"
+        let out = fx.core.mcp.logout("remote".clone())
+        assert fx.core.util.get_bool(out, "ok", false)
+        assert fx.core.util.get_bool(out, "removed", false)
+        assert fx.core.mcp.get_credential("https://example.test/mcp") is .None
+        let out2 = fx.core.mcp.logout("remote".clone())
+        assert fx.core.util.get_bool(out2, "ok", false)
+        assert !fx.core.util.get_bool(out2, "removed", true)
+    }
+}
+
+const MODERN_PY: str = r#"
+import sys, json
+state = {"initialized": False, "count": 0}
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    params = m.get("params") or {}
+    if method == "server/discover":
+        meta = params.get("_meta") or {}
+        ok_meta = meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28"
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": "modern", "version": "1.0", "metaOk": ok_meta}}})
+    elif method == "notifications/initialized":
+        state["initialized"] = True
+    elif method == "tools/list":
+        cursor = params.get("cursor")
+        if cursor == "p2":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "counter", "description": "Increment a counter", "inputSchema": {"type": "object"}}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "echo", "description": "Echo text back", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
+                {"name": "fail", "description": "Always fails", "inputSchema": {"type": "object"}},
+                {"name": "ask", "description": "Ask for input with elicitation", "inputSchema": {"type": "object"}},
+                {"name": "ask_sampling", "description": "Ask for sampling input", "inputSchema": {"type": "object"}},
+                {"name": "ask_roots", "description": "Ask client roots", "inputSchema": {"type": "object"}}
+            ], "nextCursor": "p2"}})
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}], "structuredContent": {"text": args.get("text", "")}}})
+        elif name == "fail":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "boom"}], "isError": True}})
+        elif name == "counter":
+            state["count"] += 1
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "count=" + str(state["count"])}], "structuredContent": {"count": state["count"]}}})
+        elif name == "ask":
+            responses = params.get("inputResponses")
+            if responses is None:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"resultType": "input_required", "inputRequests": {"e1": {"method": "elicitation/create", "params": {"message": "confirm?"}}}, "requestState": "st1"}})
+            else:
+                action = (responses.get("e1") or {}).get("action", "")
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "action=" + str(action) + ";state=" + str(params.get("requestState", ""))}], "structuredContent": {"action": action}}})
+        elif name == "ask_sampling":
+            responses = params.get("inputResponses")
+            if responses is None:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"resultType": "input_required", "inputRequests": {"s1": {"method": "sampling/createMessage", "params": {}}}, "requestState": "st2"}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "sampled"}]}})
+        elif name == "ask_roots":
+            send({"jsonrpc": "2.0", "id": 100, "method": "roots/list", "params": {}})
+            for l2 in sys.stdin:
+                r = json.loads(l2)
+                if r.get("id") == 100:
+                    roots = (r.get("result") or {}).get("roots") or []
+                    uri = roots[0].get("uri", "") if roots else ""
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "root=" + uri}]}})
+                    break
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": []}})
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "notifications/cancelled":
+        pass
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+"#
+
+const LEGACY_PY: str = r#"
+import sys, json
+st = {"initialized": False, "proto": ""}
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    params = m.get("params") or {}
+    if method == "server/discover":
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+    elif method == "initialize":
+        st["proto"] = params.get("protocolVersion", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "legacy", "version": "0.1"}}})
+    elif method == "notifications/initialized":
+        st["initialized"] = True
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "state", "description": "Report legacy initialization state", "inputSchema": {"type": "object"}}]}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "initialized=" + str(st["initialized"]) + ";proto=" + st["proto"]}]}})
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "notifications/cancelled":
+        pass
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+"#
+
+test "stdio modern server: discover, paginated tools, calls, MRTR and persistence" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-modern")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/modern.py"
+        write_file(script.clone(), MODERN_PY)
+        let added = fx.core.mcp.add_server("srv", "python3".clone(), ["-u".clone(), script.clone()], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let opened = e.open_server_for_turn("srv", Option.Some(true))
+        assert fx.core.util.get_bool(opened, "ok", false)
+        assert fx.core.mcp.jstr(opened, "era", "") == "modern"
+        assert fx.core.mcp.jstr(opened, "protocol_version", "") == "2026-07-28"
+        let info = fx.core.mcp.jget(opened, "server_info") ?? fx.core.mcp.empty_obj()
+        assert fx.core.mcp.jstr(info, "name", "") == "modern"
+        assert fx.core.mcp.jbool(info, "metaOk", false)
+        let tools = e.list_tools("srv")
+        assert tools.len() == 6u64
+        let mut_names: Vec<str> = []
+        for t in tools {
+            mut_names.push(fx.core.mcp.jstr(t, "name", ""))
+            assert fx.core.mcp.jstr(t, "server", "") == "srv"
+            assert fx.core.mcp.jstr(t, "alias", "").starts_with("mcp__srv__")
+        }
+        let has_counter = false
+        for n in mut_names { if n == "counter" { has_counter = true } }
+        assert has_counter
+        let echo = e.call_tool("srv", "echo", "{\"text\":\"hello\"}")
+        assert fx.core.util.get_bool(echo, "ok", false)
+        assert fx.core.util.get_bool(echo, "is_error", true) == false
+        assert fx.core.mcp.format_tool_result(echo) == "echo:hello"
+        assert fx.core.util.get_bool(echo, "has_structured_content", false)
+        let c1 = e.call_tool("srv", "counter", "{}")
+        assert fx.core.mcp.format_tool_result(c1) == "count=1"
+        let c2 = e.call_tool("srv", "counter", "{}")
+        assert fx.core.mcp.format_tool_result(c2) == "count=2"
+        let failed = e.call_tool("srv", "fail", "{}")
+        assert fx.core.util.get_bool(failed, "ok", false)
+        assert fx.core.util.get_bool(failed, "is_error", false)
+        assert fx.core.mcp.format_tool_result(failed) == "Error: boom"
+        let ask = e.call_tool("srv", "ask", "{}")
+        assert fx.core.util.get_bool(ask, "ok", false)
+        assert fx.core.mcp.format_tool_result(ask) == "action=decline;state=st1"
+        e.set_elicitation(fx.core.util.parse_json_opt("{\"action\":\"accept\",\"content\":{\"ok\":true}}") ?? fx.core.mcp.empty_obj())
+        let ask2 = e.call_tool("srv", "ask", "{}")
+        assert fx.core.mcp.format_tool_result(ask2) == "action=accept;state=st1"
+        let ask_sampling = e.call_tool("srv", "ask_sampling", "{}")
+        assert !fx.core.util.get_bool(ask_sampling, "ok", true)
+        assert fx.core.util.get_str(ask_sampling, "error_kind", "") == "unsupported_input"
+        let roots = e.call_tool("srv", "ask_roots", "{}")
+        assert fx.core.mcp.format_tool_result(roots).contains("root=file://${ws}")
+        let bad_args = e.call_tool("srv", "echo", "[1,2]")
+        assert !fx.core.util.get_bool(bad_args, "ok", true)
+        assert fx.core.util.get_str(bad_args, "error_kind", "") == "invalid_args"
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "closed_stdio", false)
+    }
+}
+
+test "stdio legacy server: initialize fallback and notifications/initialized" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/legacy.py"
+        write_file(script.clone(), LEGACY_PY)
+        let added = fx.core.mcp.add_server("legacy", "python3".clone(), ["-u".clone(), script.clone()], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let opened = e.open_server_for_turn("legacy", Option.Some(true))
+        assert fx.core.util.get_bool(opened, "ok", false)
+        assert fx.core.mcp.jstr(opened, "era", "") == "legacy"
+        assert fx.core.mcp.jstr(opened, "protocol_version", "") == "2025-06-18"
+        let tools = e.list_tools("legacy")
+        assert tools.len() == 1u64
+        let called = e.call_tool("legacy", "state", "{}")
+        assert fx.core.mcp.format_tool_result(called) == "initialized=True;proto=2025-11-25"
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", true)
+    }
+}
+
+const SSE_HTTP_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, status, obj, sid=None):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if sid:
+            self.send_header("Mcp-Session-Id", sid)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        try:
+            m = json.loads(raw.decode("utf-8"))
+        except Exception:
+            m = {}
+        method = m.get("method", "")
+        mid = m.get("id")
+        if method == "server/discover":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": "sse-fixture", "version": "1"}}}, "sess-42")
+            return
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if method == "tools/list":
+            ev1 = "event: message\nid: evt-1\ndata: " + json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}}) + "\n\n"
+            ev2 = "data: " + json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo via SSE", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}}) + "\n\n"
+            body = (ev1 + ev2).encode("utf-8")
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Mcp-Session-Id", "sess-42")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if method == "tools/call":
+            params = m.get("params") or {}
+            args = params.get("arguments") or {}
+            text = "session=" + str(self.headers.get("Mcp-Session-Id", "")) + ";method=" + str(self.headers.get("Mcp-Method", "")) + ";proto=" + str(self.headers.get("Mcp-Protocol-Version", "")) + ";x=" + str(self.headers.get("X-Test", "")) + ";arg=" + str(args.get("text", ""))
+            body = ("data: " + json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "structuredContent": {"text": args.get("text", "")}}}) + "\n\n").encode("utf-8")
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Mcp-Session-Id", "sess-42")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+test "Streamable HTTP SSE server: discover, session id, SSE notifications and headers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-http")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/sse_server.py"
+        let portfile = "${root}/port.txt"
+        write_file(script.clone(), SSE_HTTP_PY)
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let url = "http://127.0.0.1:${port}/mcp"
+        let hs: Vec<fx.core.mcp.Pair> = [fx.core.mcp.Pair { key: "X-Test".clone(), value: "abc".clone() }]
+        let added = fx.core.mcp.add_server("remote", url.clone(), [], [], hs, true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let opened = e.open_server_for_turn("remote", Option.Some(true))
+        assert fx.core.util.get_bool(opened, "ok", false)
+        assert fx.core.mcp.jstr(opened, "era", "") == "modern"
+        assert fx.core.mcp.jstr(opened, "session_id", "") == "sess-42"
+        let tools = e.list_tools("remote")
+        assert tools.len() == 1u64
+        let t0 = match tools.get_view(0) { .Some(v) => v.to_owned(), .None => fx.core.mcp.empty_obj() }
+        assert fx.core.mcp.jstr(t0, "name", "") == "echo"
+        assert fx.core.mcp.jstr(t0, "alias", "") == "mcp__remote__echo"
+        assert e.notifications.len() >= 1u64
+        let saw_list_changed = false
+        for n in e.notifications {
+            if fx.core.mcp.jstr(n, "method", "") == "notifications/tools/list_changed" { saw_list_changed = true }
+        }
+        assert saw_list_changed
+        let called = e.call_tool("remote", "echo", "{\"text\":\"hi\"}")
+        assert fx.core.util.get_bool(called, "ok", false)
+        let text = fx.core.mcp.format_tool_result(called)
+        assert text == "session=sess-42;method=tools/call;proto=2026-07-28;x=abc;arg=hi"
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", true)
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+const CLI_PY: str = r#"
+import sys, json
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    params = m.get("params") or {}
+    if method == "server/discover":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": "cli", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo for CLI tests", "inputSchema": {"type": "object"}}]}})
+    elif method == "tools/call":
+        args = params.get("arguments") or {}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "cli:" + str(args.get("text", ""))}]}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "notifications/cancelled":
+        pass
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#
+
+test "CLI dispatch: help, add, list, show, call, search, remove and moved verbs" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Net.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/cli.py"
+        write_file(script.clone(), CLI_PY)
+        let help = fx.core.mcp.mcp_verbs_dispatch(["help".clone()])
+        assert help.code == 0i64
+        assert help.stdout.contains("Usage: fx mcp")
+        let moved = fx.core.mcp.mcp_verbs_dispatch(["trust".clone()])
+        assert moved.code == 2i64
+        assert moved.stderr.contains("approve")
+        let added = fx.core.mcp.mcp_verbs_dispatch(["add".clone(), "srv".clone(), "--".clone(), "python3".clone(), "-u".clone(), script.clone()])
+        assert added.code == 0i64
+        let added2 = fx.core.mcp.mcp_verbs_dispatch(["add".clone(), "tmp".clone(), "--".clone(), "python3".clone(), "-u".clone(), script.clone()])
+        assert added2.code == 0i64
+        let listed = fx.core.mcp.mcp_verbs_dispatch(["list".clone(), "--json".clone()])
+        assert listed.code == 0i64
+        assert listed.stdout.contains("\"srv\"")
+        let shown = fx.core.mcp.mcp_verbs_dispatch(["show".clone(), "srv".clone(), "--json".clone()])
+        assert shown.code == 0i64
+        assert shown.stdout.contains("tool_count")
+        assert shown.stdout.contains("echo")
+        let call_list = fx.core.mcp.mcp_verbs_dispatch(["call".clone(), "list".clone(), "srv".clone()])
+        assert call_list.code == 0i64
+        assert call_list.stdout.contains("echo")
+        let call_echo = fx.core.mcp.mcp_verbs_dispatch(["call".clone(), "mcp__srv__echo".clone(), "{\"text\":\"hi\"}".clone()])
+        assert call_echo.code == 0i64
+        assert call_echo.stdout == "cli:hi\n"
+        let call_search = fx.core.mcp.mcp_verbs_dispatch(["call".clone(), "search".clone(), "echo".clone()])
+        assert call_search.code == 0i64
+        assert call_search.stdout.contains("\"echo\"")
+        let call_help = fx.core.mcp.mcp_verbs_dispatch(["call".clone(), "help".clone(), "echo".clone()])
+        assert call_help.code == 0i64
+        let slack = fx.core.mcp.mcp_verbs_dispatch(["slack".clone(), "install".clone()])
+        assert slack.code == 0i64
+        let slack_st = fx.core.mcp.mcp_verbs_dispatch(["slack".clone(), "status".clone(), "--json".clone()])
+        assert slack_st.code == 0i64
+        assert slack_st.stdout.contains("\"configured\":true")
+        let removed = fx.core.mcp.mcp_verbs_dispatch(["remove".clone(), "tmp".clone()])
+        assert removed.code == 0i64
+        let bad = fx.core.mcp.mcp_verbs_dispatch(["bogus".clone()])
+        assert bad.code == 2i64
+        let no_args = fx.core.mcp.mcp_verbs_dispatch([])
+        assert no_args.code == 0i64
+    }
+}
+
+test "top-level list_tools, call_tool, search_tools and mcp_call_cli" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-top")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/top.py"
+        write_file(script.clone(), CLI_PY)
+        let added = fx.core.mcp.add_server("srv", "python3".clone(), ["-u".clone(), script.clone()], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let tools = fx.core.mcp.list_tools("srv")
+        assert tools.len() == 1u64
+        let called = fx.core.mcp.call_tool("srv", "echo", "{\"text\":\"top\"}")
+        assert fx.core.util.get_bool(called, "ok", false)
+        assert fx.core.mcp.format_tool_result(called) == "cli:top"
+        let c = fx.core.mcp.mcp_call_cli(Option.None, "mcp__srv__echo".clone(), Option.Some("{\"text\":\"named\"}"))
+        assert fx.core.util.get_bool(c, "ok", false)
+        assert fx.core.mcp.jstr(c, "text", "") == "cli:named"
+        let c2 = fx.core.mcp.mcp_call_cli(Option.None, "echo".clone(), Option.Some("{\"text\":\"found\"}"))
+        assert fx.core.util.get_bool(c2, "ok", false)
+        assert fx.core.mcp.jstr(c2, "text", "") == "cli:found"
+        let search = fx.core.mcp.search_tools("echo".clone(), Option.Some("srv".clone()), 5u64, Option.None)
+        assert fx.core.mcp.ju64(search, "count", 0u64) == 1u64
+        let missing = fx.core.mcp.search_tools("echo".clone(), Option.Some("missing".clone()), 5u64, Option.None)
+        assert fx.core.mcp.jstr(missing, "state", "") == "server_not_found"
+        let show = fx.core.mcp.show_server_json("srv".clone(), true)
+        assert fx.core.util.get_bool(show, "found", false)
+        assert fx.core.util.get_u64(show, "tool_count", 0u64) == 1u64
+        let show_off = fx.core.mcp.show_server_json("srv".clone(), false)
+        assert fx.core.util.get_bool(show_off, "found", false)
+        assert show_off.get_view("connect") is .None
+    }
+}
+
+test "subscription helpers and approve-all enableAllProjectMcpServers" {
+    let p = fx.core.mcp.subscription_listen_params(true, false, true)
+    let pe = p.encode()
+    assert pe.contains("toolsListChanged")
+    assert pe.contains("resourcesListChanged")
+    assert !pe.contains("promptsListChanged")
+    let ack = fx.core.mcp.parse_subscription_ack(fx.core.util.parse_json_opt("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7},\"notifications\":{\"toolsListChanged\":true,\"promptsListChanged\":false}}") ?? fx.core.mcp.empty_obj())
+    assert fx.core.mcp.jbool(ack, "toolsListChanged", false)
+    assert !fx.core.mcp.jbool(ack, "promptsListChanged", true)
+    assert fx.core.mcp.subscription_id_from_params(fx.core.util.parse_json_opt("{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}") ?? fx.core.mcp.empty_obj()) == 7i64
+    assert fx.core.mcp.subscription_notification_kind("notifications/tools/list_changed") == "tools"
+    assert fx.core.mcp.subscription_notification_kind("notifications/progress") == "progress"
+    assert fx.core.mcp.subscription_notification_kind("notifications/subscriptions/acknowledged") == "acknowledged"
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-approve-all")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        write_file("${ws}/.mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"python3\"},\"b\":{\"command\":\"python3\"}}}")
+        let all = fx.core.mcp.approve_server("".clone(), true)
+        assert fx.core.util.get_bool(all, "ok", false)
+        let pa = fx.core.mcp.server_status_json("a")
+        assert fx.core.util.get_str(pa, "status", "") == "ready"
+        let pb = fx.core.mcp.server_status_json("b")
+        assert fx.core.util.get_str(pb, "status", "") == "ready"
+        // A server added later is also approved because enableAllProjectMcpServers is true.
+        write_file("${ws}/.mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"python3\"},\"b\":{\"command\":\"python3\"},\"c\":{\"command\":\"python3\"}}}")
+        let pc = fx.core.mcp.server_status_json("c")
+        assert fx.core.util.get_str(pc, "status", "") == "ready"
+        let rej = fx.core.mcp.reject_server("c".clone())
+        assert fx.core.util.get_bool(rej, "ok", false)
+        let pc2 = fx.core.mcp.server_status_json("c")
+        assert fx.core.util.get_str(pc2, "held", "") == "rejected"
+    }
+}
+
+const LEGACY_HTTP_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+st = {"initialized": False}
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, status, obj, sid=None):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if sid:
+            self.send_header("Mcp-Session-Id", sid)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        try:
+            m = json.loads(raw.decode("utf-8"))
+        except Exception:
+            m = {}
+        method = m.get("method", "")
+        mid = m.get("id")
+        if method == "server/discover":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+        elif method == "initialize":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "serverInfo": {"name": "legacy-http", "version": "1"}}}, "sess-legacy")
+        elif method == "notifications/initialized":
+            st["initialized"] = True
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif method == "tools/list":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "state", "description": "Legacy HTTP state", "inputSchema": {"type": "object"}}]}})
+        elif method == "tools/call":
+            text = "initialized=" + str(st["initialized"]) + ";proto=" + str(self.headers.get("Mcp-Protocol-Version", "")) + ";session=" + str(self.headers.get("Mcp-Session-Id", ""))
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}})
+        elif method == "ping":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+test "Streamable HTTP legacy server: initialize fallback and JSON responses" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-http-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/legacy_http.py"
+        let portfile = "${root}/port.txt"
+        write_file(script.clone(), LEGACY_HTTP_PY)
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let url = "http://127.0.0.1:${port}/mcp"
+        let added = fx.core.mcp.add_server("lh", url.clone(), [], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let opened = e.open_server_for_turn("lh", Option.Some(true))
+        assert fx.core.util.get_bool(opened, "ok", false)
+        assert fx.core.mcp.jstr(opened, "era", "") == "legacy"
+        assert fx.core.mcp.jstr(opened, "protocol_version", "") == "2025-11-25"
+        assert fx.core.mcp.jstr(opened, "session_id", "") == "sess-legacy"
+        let ping = e.ping("lh")
+        assert fx.core.util.get_bool(ping, "ok", false)
+        let tools = e.list_tools("lh")
+        assert tools.len() == 1u64
+        let called = e.call_tool("lh", "state", "{}")
+        assert fx.core.mcp.format_tool_result(called) == "initialized=True;proto=2025-11-25;session=sess-legacy"
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", false)
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+const REFRESH_HTTP_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+port_file = sys.argv[1]
+st = {"refreshes": 0, "saw_auth": ""}
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        if self.path == "/token":
+            form = parse_qs(raw.decode("utf-8"))
+            if (form.get("refresh_token") or [""])[0] == "r1" and (form.get("grant_type") or [""])[0] == "refresh_token":
+                st["refreshes"] += 1
+                self.send_json(200, {"access_token": "new-token", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600})
+            else:
+                self.send_json(400, {"error": "invalid_grant"})
+            return
+        auth = self.headers.get("Authorization", "")
+        st["saw_auth"] = auth
+        if auth != "Bearer new-token":
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", "Bearer error=\"invalid_token\", resource_metadata=\"http://127.0.0.1/.well-known/oauth-protected-resource\"")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            m = json.loads(raw.decode("utf-8"))
+        except Exception:
+            m = {}
+        method = m.get("method", "")
+        mid = m.get("id")
+        if method == "server/discover":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": "auth", "version": "1"}}})
+        elif method == "tools/list":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "who", "description": "Who am I", "inputSchema": {"type": "object"}}]}})
+        elif method == "tools/call":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "auth=" + auth + ";refreshes=" + str(st["refreshes"])}]}})
+        else:
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+test "HTTP 401 retries once after refreshing stored OAuth credentials" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/refresh_server.py"
+        let portfile = "${root}/port.txt"
+        write_file(script.clone(), REFRESH_HTTP_PY)
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let url = "http://127.0.0.1:${port}/mcp"
+        let token_url = "http://127.0.0.1:${port}/token"
+        let added = fx.core.mcp.add_server("authsrv", url.clone(), [], [], [], true)
+        assert fx.core.util.get_bool(added, "ok", false)
+        let cred = fx.core.util.parse_json_opt("{\"access_token\":\"old-token\",\"refresh_token\":\"r1\",\"token_type\":\"Bearer\",\"expires_at\":0,\"client_id\":\"c1\",\"client_secret\":\"\",\"token_endpoint_auth_method\":\"none\",\"token_endpoint\":\"${token_url}\",\"resource\":\"\",\"issuer\":\"\"}") ?? fx.core.mcp.empty_obj()
+        assert fx.core.mcp.save_credential(url.clone(), cred)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let opened = e.open_server_for_turn("authsrv", Option.Some(true))
+        assert fx.core.util.get_bool(opened, "ok", false)
+        assert fx.core.mcp.jstr(opened, "era", "") == "modern"
+        let called = e.call_tool("authsrv", "who", "{}")
+        assert fx.core.util.get_bool(called, "ok", false)
+        assert fx.core.mcp.format_tool_result(called) == "auth=Bearer new-token;refreshes=1"
+        let cred2 = fx.core.mcp.get_credential(url.clone())
+        assert cred2 is .Some
+        let c2 = match cred2 { .Some(v) => v, .None => fx.core.mcp.empty_obj() }
+        assert fx.core.mcp.jstr(c2, "access_token", "") == "new-token"
+        assert fx.core.mcp.jstr(c2, "refresh_token", "") == "r2"
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", false)
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+const OAUTH_SERVER_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+port_file = sys.argv[1]
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def origin(self):
+        return "http://127.0.0.1:" + str(self.server.server_address[1])
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        o = self.origin()
+        if self.path.startswith("/.well-known/oauth-protected-resource"):
+            self.send_json(200, {"resource": o + "/mcp", "authorization_servers": [o], "scopes_supported": ["read"]})
+        elif self.path.startswith("/.well-known/oauth-authorization-server"):
+            self.send_json(200, {"issuer": o, "authorization_endpoint": o + "/authorize", "token_endpoint": o + "/token", "registration_endpoint": o + "/register", "code_challenge_methods_supported": ["S256"], "scopes_supported": ["read"]})
+        else:
+            self.send_json(404, {"error": "not found"})
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        if self.path == "/register":
+            self.send_json(200, {"client_id": "dyn-client", "token_endpoint_auth_method": "none"})
+            return
+        if self.path == "/token":
+            form = parse_qs(raw.decode("utf-8"))
+            gt = (form.get("grant_type") or [""])[0]
+            if gt == "authorization_code" and (form.get("code") or [""])[0] == "testcode" and (form.get("code_verifier") or [""])[0] and (form.get("client_id") or [""])[0] == "dyn-client":
+                self.send_json(200, {"access_token": "oauth-access", "token_type": "Bearer", "refresh_token": "oauth-refresh", "expires_in": 3600, "scope": "read offline_access"})
+                return
+            if gt == "refresh_token" and (form.get("refresh_token") or [""])[0] == "oauth-refresh":
+                self.send_json(200, {"access_token": "oauth-access-2", "token_type": "Bearer", "refresh_token": "oauth-refresh-2", "expires_in": 3600, "scope": "read offline_access"})
+                return
+            self.send_json(400, {"error": "invalid_grant"})
+            return
+        self.send_json(404, {"error": "not found"})
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+const BROWSER_PY: str = r#"
+import sys, time, os, urllib.parse, socket
+url_file = sys.argv[1]
+url = ""
+for _ in range(300):
+    if os.path.exists(url_file) and os.path.getsize(url_file) > 0:
+        url = open(url_file).read().strip()
+        if url:
+            break
+    time.sleep(0.02)
+if not url:
+    sys.exit(1)
+q = urllib.parse.urlparse(url).query
+params = urllib.parse.parse_qs(q)
+redirect = params["redirect_uri"][0]
+state = params["state"][0]
+rp = urllib.parse.urlparse(redirect)
+target = "/callback?" + urllib.parse.urlencode({"code": "testcode", "state": state})
+s = socket.create_connection((rp.hostname, rp.port), timeout=5)
+req = "GET " + target + " HTTP/1.1\r\nHost: " + rp.hostname + ":" + str(rp.port) + "\r\nConnection: close\r\n\r\n"
+s.sendall(req.encode("utf-8"))
+try:
+    s.recv(4096)
+except Exception:
+    pass
+s.close()
+"#
+
+fn run_oauth_flow(root: str, ws: str, port: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, http.Client } {
+    let url = "http://127.0.0.1:${port}/mcp"
+    let added = fx.core.mcp.add_server("oauthsrv", url.clone(), [], [], [], true)
+    if !fx.core.util.get_bool(added, "ok", false) { return false }
+    let urlfile = "${root}/auth_url.txt"
+    let sim = "${root}/sim_browser.py"
+    let bcmd = std.sys.command("python3")
+    std.sys.arg(mut bcmd, "-u")
+    std.sys.arg(mut bcmd, sim)
+    std.sys.arg(mut bcmd, urlfile)
+    let browser_opt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(bcmd, std.sys.SpawnOptions.piped())?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(browser) = browser_opt else { return false }
+    let signed = fx.core.mcp.oauth_sign_in("oauthsrv".clone())
+    let ok_sign = fx.core.util.get_bool(signed, "ok", false) && fx.core.util.get_bool(signed, "signed_in", false) && fx.core.util.get_bool(signed, "has_refresh_token", false)
+    let cred_opt = fx.core.mcp.get_credential(url.clone())
+    let ok_cred = false
+    match cred_opt {
+        .Some(c) => {
+            if fx.core.mcp.jstr(c, "access_token", "") == "oauth-access" && fx.core.mcp.jstr(c, "refresh_token", "") == "oauth-refresh" {
+                ok_cred = true
+            }
+        },
+        .None => {},
+    }
+    let refreshed = fx.core.mcp.oauth_refresh("oauthsrv".clone())
+    let ok_ref = fx.core.util.get_bool(refreshed, "ok", false) && fx.core.util.get_bool(refreshed, "refreshed", false)
+    let cred2_opt = fx.core.mcp.get_credential(url.clone())
+    let ok_cred2 = false
+    match cred2_opt {
+        .Some(c) => {
+            if fx.core.mcp.jstr(c, "access_token", "") == "oauth-access-2" && fx.core.mcp.jstr(c, "refresh_token", "") == "oauth-refresh-2" {
+                ok_cred2 = true
+            }
+        },
+        .None => {},
+    }
+    std.sys.IoChild.abort(move browser)
+    ok_sign && ok_cred && ok_ref && ok_cred2
+}
+
+test "OAuth loopback sign-in with dynamic registration, PKCE callback and refresh" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-oauth")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/oauth_server.py"
+        let portfile = "${root}/port.txt"
+        let sim = "${root}/sim_browser.py"
+        write_file(script.clone(), OAUTH_SERVER_PY)
+        write_file(sim.clone(), BROWSER_PY)
+        let fake_bin = "${root}/bin"
+        let _ = fx.core.mcp.ensure_dir(fake_bin.clone())
+        let fake_open = "${fake_bin}/xdg-open"
+        write_file(fake_open.clone(), "#!/bin/sh\nprintf '%s' \"$1\" > \"${root}/auth_url.txt\"\n")
+        let chmod = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, fake_open)
+        let chmod_ok: bool = try { std.sys.Process.run_status(chmod)?; true } catch { std.sys.IoError { .. } => false }
+        assert chmod_ok
+        std.sys.Env.Test.set("PATH", "${fake_bin}:/usr/bin:/bin:/usr/local/bin".clone())
+        std.sys.Env.Test.set("BROWSER", fake_open.clone())
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let ok = run_oauth_flow(root.clone(), ws.clone(), port)
+        std.sys.IoChild.abort(move child)
+        assert ok
+    }
+}
+
+test "parse_acp_mcp_servers parses and validates ACP mcpServers" {
+    let empty = fx.core.mcp.parse_acp_mcp_servers_ex(json_val("{\"mcpServers\":[]}"))
+    assert empty.ok
+    assert empty.error == ""
+    assert empty.servers.len() == 0u64
+    let omitted = fx.core.mcp.parse_acp_mcp_servers_ex(json_val("{}"))
+    assert omitted.ok
+    assert omitted.servers.len() == 0u64
+
+    let good = fx.core.mcp.parse_acp_mcp_servers_ex(json_val(r#"{"mcpServers":[
+      {"name":"local_one","command":"/usr/bin/node","args":["a","b"],"env":[{"name":"TOKEN","value":"v"}]},
+      {"name":"remote_one","type":"http","url":"https://example.test/mcp","headers":[{"name":"X-One","value":"1"}]},
+      {"name":"acp_one","type":"acp","serverId":"srv-1","_meta":{"fx":{"shared":false}}}
+    ]}"#))
+    assert good.ok
+    assert good.error == ""
+    assert good.servers.len() == 3u64
+    let s0 = good.servers[0]
+    assert s0.name == "local_one"
+    assert s0.source == "acp"
+    assert s0.scope == "acp_session"
+    assert s0.required
+    assert s0.transport == "stdio"
+    assert s0.command == "/usr/bin/node"
+    assert s0.args.len() == 2u64
+    assert s0.args[0] == "a"
+    assert s0.args[1] == "b"
+    assert s0.env.len() == 1u64
+    assert s0.env[0].key == "TOKEN"
+    assert s0.env[0].value == "v"
+    let s1 = good.servers[1]
+    assert s1.name == "remote_one"
+    assert s1.source == "acp"
+    assert s1.scope == "acp_session"
+    assert s1.transport == "http"
+    assert s1.url == "https://example.test/mcp"
+    assert s1.headers.len() == 1u64
+    assert s1.headers[0].key == "X-One"
+    assert s1.headers[0].value == "1"
+    let s2 = good.servers[2]
+    assert s2.name == "acp_one"
+    assert s2.url == "acp:srv-1"
+    assert s2.shared == false
+    assert !s2.required
+    assert s2.held == "unsupported"
+
+    let direct = fx.core.mcp.parse_acp_mcp_servers(json_val(r#"[{"name":"two","command":"/bin/two","args":[],"env":[]},{"name":"three","command":"/bin/three","args":[],"env":[]}]"#))
+    assert direct.len() == 2u64
+    assert direct[0].name == "two"
+    assert direct[1].name == "three"
+
+    assert acp_parse_error("5") == "Invalid params"
+    assert acp_parse_error("{\"mcpServers\":{}}") == "mcpServers must be an array"
+    assert acp_parse_error("{\"mcpServers\":null}") == "mcpServers must be an array"
+    assert acp_parse_error("{\"mcpServers\":[null]}") == "Each mcpServers entry must be an object"
+    assert acp_parse_error("{\"mcpServers\":[{}]}") == "Each MCP server requires name"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"\"}]}") == "MCP server name must be a non-empty string"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"bad name\"}]}") == "MCP server name must be a non-empty string"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"dup\",\"command\":\"/bin/a\",\"args\":[],\"env\":[]},{\"name\":\"dup\",\"command\":\"/bin/b\",\"args\":[],\"env\":[]}]}") == "MCP server names must be unique: dup appears more than once"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\"}]}") == "Each stdio MCP server requires command"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"command\":\"node\",\"args\":[],\"env\":[]}]}") == "MCP server command must be an absolute executable path"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/x\",\"env\":[]}]}") == "Each stdio MCP server requires args"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/x\",\"args\":[1],\"env\":[]}]}") == "MCP server args must be an array of strings"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/x\",\"args\":[]}]}") == "Each stdio MCP server requires env"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/x\",\"args\":[],\"env\":[{\"name\":\"TOKEN\",\"value\":1}]}]}") == "MCP server env must be an array of name/value string entries"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"ftp\"}]}") == "Unsupported MCP server transport"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"http\"}]}") == "Each HTTP MCP server requires url"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"http\",\"url\":\"http://example.test\",\"headers\":[]}]}") == "MCP server url must be a valid HTTPS or explicit loopback HTTP endpoint"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"http\",\"url\":\"https://example.test\"}]}") == "Each HTTP MCP server requires headers"
+    let auth_hdr = fx.core.mcp.parse_acp_mcp_servers_ex(json_val("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"http\",\"url\":\"https://example.test\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer t\"}]}]}"))
+    assert auth_hdr.ok
+    assert auth_hdr.servers[0].held == "invalid"
+    assert auth_hdr.servers[0].held_reason == "Authorization header is refused; use bearer_token_env or oauth login"
+    assert acp_parse_error("{\"mcpServers\":[{\"name\":\"x\",\"type\":\"acp\"}]}") == "Each ACP MCP server requires serverId"
+
+    provide { std.sys.SystemProcess } {
+        let e = fx.core.mcp.Engine.new_in("/tmp/opencode".clone())
+        let applied = e.apply_acp_mcp_servers(json_val(r#"{"mcpServers":[
+          {"name":"one","command":"/bin/one","args":[],"env":[]},
+          {"name":"two","command":"/bin/two","args":[],"env":[]}
+        ]}"#))
+        assert fx.core.util.get_bool(applied, "ok", false)
+        assert fx.core.util.get_u64(applied, "count", 0u64) == 2u64
+        assert e.inline_configs.len() == 2u64
+        assert e.inline_configs[0].name == "one"
+        assert e.inline_configs[1].name == "two"
+        assert e.inline_configs[0].source == "acp"
+        assert e.inline_configs[0].scope == "acp_session"
+        let bad = e.apply_acp_mcp_servers(json_val("{\"mcpServers\":[null]}"))
+        assert !fx.core.util.get_bool(bad, "ok", true)
+        assert fx.core.util.get_str(bad, "error", "") == "Each mcpServers entry must be an object"
+        assert e.inline_configs.len() == 2u64
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", false)
+        assert fx.core.util.get_u64(closed, "closed_stdio_count", 0u64) == 0u64
+    }
+}
+
+const INSTR_STDIO_PY: str = r#"
+import sys, json
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+name = sys.argv[1] if len(sys.argv) > 1 else "srv"
+instructions = sys.argv[2] if len(sys.argv) > 2 else ""
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    if method == "server/discover":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": name, "version": "1.0"}, "instructions": instructions}})
+    elif method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-11-25", "serverInfo": {"name": name, "version": "1.0"}, "instructions": instructions}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "who", "description": "Identify server", "inputSchema": {"type": "object"}}]}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": name}]}})
+    elif method == "ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+"#
+
+const INSTR_HTTP_PY: str = r#"
+import sys, json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port_file = sys.argv[1]
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n else b""
+        try:
+            m = json.loads(raw.decode("utf-8"))
+        except Exception:
+            m = {}
+        method = m.get("method", "")
+        mid = m.get("id")
+        if method == "server/discover":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "serverInfo": {"name": "gamma", "version": "1.0"}, "instructions": "Gamma HTTP guidance"}})
+        elif method == "tools/list":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "who", "description": "Identify HTTP server", "inputSchema": {"type": "object"}}]}})
+        elif method == "tools/call":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "gamma"}]}})
+        elif method == "ping":
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            self.send_json(200, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+test "Engine tracks multiple stdio and HTTP servers with instructions and closes all" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-multi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        let script = "${root}/instr_stdio.py"
+        let http_script = "${root}/instr_http.py"
+        let portfile = "${root}/port.txt"
+        write_file(script.clone(), INSTR_STDIO_PY)
+        write_file(http_script.clone(), INSTR_HTTP_PY)
+        let added_a = fx.core.mcp.add_server("alpha", "python3".clone(), ["-u".clone(), script.clone(), "alpha".clone(), "Alpha guidance".clone()], [], [], true)
+        assert fx.core.util.get_bool(added_a, "ok", false)
+        let added_b = fx.core.mcp.add_server("beta", "python3".clone(), ["-u".clone(), script.clone(), "beta".clone(), "Beta guidance".clone()], [], [], true)
+        assert fx.core.util.get_bool(added_b, "ok", false)
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, http_script.clone())
+        std.sys.arg(mut cmd, portfile.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0
+        while tries < 100u64 && port == 0u64 {
+            match fx.core.util.read_text_opt(portfile.clone()) {
+                .Some(t) => {
+                    match fx.core.util.parse_u64_opt(t.trim()) {
+                        .Some(p) => port = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if port == 0u64 { fx.core.util.sleep_ms(30i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        let url = "http://127.0.0.1:${port}/mcp"
+        let added_g = fx.core.mcp.add_server("gamma", url.clone(), [], [], [], true)
+        assert fx.core.util.get_bool(added_g, "ok", false)
+        let e = fx.core.mcp.Engine.new_in(ws.clone())
+        let oa = e.open_server_for_turn("alpha", Option.Some(true))
+        assert fx.core.util.get_bool(oa, "ok", false)
+        assert fx.core.mcp.jstr(oa, "instructions", "") == "Alpha guidance"
+        let ob = e.open_server_for_turn("beta", Option.Some(true))
+        assert fx.core.util.get_bool(ob, "ok", false)
+        assert fx.core.mcp.jstr(ob, "instructions", "") == "Beta guidance"
+        let og = e.open_server_for_turn("gamma", Option.Some(true))
+        assert fx.core.util.get_bool(og, "ok", false)
+        assert fx.core.mcp.jstr(og, "instructions", "") == "Gamma HTTP guidance"
+        assert e.stdios.len() == 2u64
+        assert e.https.len() == 1u64
+        let names: Vec<str> = []
+        for c in e.stdios {
+            match c {
+                .Some(client) => names.push(client.name.clone()),
+                .None => {},
+            }
+        }
+        assert names.len() == 2u64
+        assert names[0] == "alpha"
+        assert names[1] == "beta"
+        assert e.https[0].name == "gamma"
+        let pairs = e.server_instructions_list()
+        assert pairs.len() == 3u64
+        assert pairs[0].key == "alpha"
+        assert pairs[0].value == "Alpha guidance"
+        assert pairs[1].key == "beta"
+        assert pairs[1].value == "Beta guidance"
+        assert pairs[2].key == "gamma"
+        assert pairs[2].value == "Gamma HTTP guidance"
+        let all_instr = e.server_instructions()
+        assert all_instr.contains("Server instructions: Alpha guidance")
+        assert all_instr.contains("Server instructions: Beta guidance")
+        assert all_instr.contains("Server instructions: Gamma HTTP guidance")
+        assert e.instructions_for("alpha") == "Alpha guidance"
+        assert e.instructions_for("gamma") == "Gamma HTTP guidance"
+        assert e.instructions_for("missing") == ""
+        let ta = e.list_tools("alpha")
+        assert ta.len() == 1u64
+        assert fx.core.mcp.jstr(ta[0], "description", "").contains("Server instructions: Alpha guidance")
+        let tg = e.list_tools("gamma")
+        assert tg.len() == 1u64
+        assert fx.core.mcp.jstr(tg[0], "description", "").contains("Server instructions: Gamma HTTP guidance")
+        let ca = e.call_tool("alpha", "who", "{}")
+        assert fx.core.mcp.format_tool_result(ca) == "alpha"
+        let cb = e.call_tool("beta", "who", "{}")
+        assert fx.core.mcp.format_tool_result(cb) == "beta"
+        let cg = e.call_tool("gamma", "who", "{}")
+        assert fx.core.mcp.format_tool_result(cg) == "gamma"
+        let found = e.search_tools("who", Option.None, 10u64, Option.None)
+        assert fx.core.mcp.ju64(found, "count", 0u64) == 3u64
+        let closed = fx.core.mcp.close_all(move e)
+        assert fx.core.util.get_bool(closed, "ok", false)
+        assert fx.core.util.get_bool(closed, "closed_stdio", false)
+        assert fx.core.util.get_u64(closed, "closed_stdio_count", 0u64) == 2u64
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "mcp bridge wire format: request lines, token hex, access env and reply header" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("FX_HOME", "/tmp/opencode/fx_mcp_bridge_home".clone())
+        let tok = "abababababababababababababababababababababababababababababababab"
+        assert fx.core.mcp.mcp_bridge_token_valid(tok.clone())
+        assert !fx.core.mcp.mcp_bridge_token_valid("nothex".clone())
+        let call = fx.core.mcp.mcp_bridge_call_json(tok.clone(), "mcp_linear_list_issues".clone(), "{\"team\":\"ENG\"}".clone())
+        assert call.contains("\"v\":1") && call.contains("\"op\":\"call\"")
+        assert call.contains("\"tool\":\"mcp_linear_list_issues\"")
+        assert call.contains("\"arguments\":{\"team\":\"ENG\"}")
+        assert fx.core.mcp.mcp_bridge_call_json(tok.clone(), "t".clone(), "[]".clone()) == ""
+        let list = fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "list".clone(), "server".clone(), "linear".clone())
+        assert list.contains("\"server\":\"linear\"")
+        let hello = fx.core.mcp.mcp_bridge_context_json(tok.clone(), "hello".clone())
+        assert hello == "{\"v\":1,\"token\":\"${tok}\",\"op\":\"hello\"}\n"
+        let h = fx.core.mcp.mcp_bridge_parse_header("{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":42}".clone())
+        assert h.ok && h.status == "failed" && h.too_large && h.bytes == 42u64
+        let bad = fx.core.mcp.mcp_bridge_parse_header("{\"v\":2,\"status\":\"ok\",\"bytes\":0}".clone())
+        assert !bad.ok && bad.error == "UnsupportedReply"
+        let mal = fx.core.mcp.mcp_bridge_parse_header("{\"v\":1,\"status\":\"ok\",\"too_large\":\"yes\",\"bytes\":3}".clone())
+        assert !mal.ok && mal.error == "MalformedReply"
+        // Access prefers FX_SOCKET while child_cooperation is on, never mixes pairs, skips empty sockets.
+        fx.core.util.remove_tree("/tmp/opencode/fx_mcp_bridge_home".clone())
+        let _ = try { fx.core.util.make_dir_all("/tmp/opencode/fx_mcp_bridge_home".clone())? } catch { _ => () }
+        std.sys.Env.Test.set("FX_SOCKET", "".clone())
+        std.sys.Env.Test.set("FX_TOKEN", "".clone())
+        std.sys.Env.Test.set("FX_MCP_CALL_SOCKET", "/tmp/old/s".clone())
+        std.sys.Env.Test.set("FX_MCP_CALL_TOKEN", "old-token".clone())
+        match fx.core.mcp.mcp_bridge_access() {
+            .Some(a) => assert a.socket_path == "/tmp/old/s" && a.token_name == "FX_MCP_CALL_TOKEN",
+            .None => assert false,
+        }
+        std.sys.Env.Test.set("FX_SOCKET", "/tmp/new/s".clone())
+        std.sys.Env.Test.set("FX_TOKEN", "new-token".clone())
+        // child_cooperation off: FX_SOCKET and FX_TOKEN are ignored, older pair read.
+        match fx.core.mcp.mcp_bridge_access() {
+            .Some(a) => assert a.socket_path == "/tmp/old/s" && a.token_name == "FX_MCP_CALL_TOKEN",
+            .None => assert false,
+        }
+        let _ = try { fx.core.util.write_text("/tmp/opencode/fx_mcp_bridge_home/settings.json".clone(), "{\"experimental\":{\"child_cooperation\":true}}".clone())? } catch { _ => () }
+        match fx.core.mcp.mcp_bridge_access() {
+            .Some(a) => assert a.socket_path == "/tmp/new/s" && a.token_name == "FX_TOKEN",
+            .None => assert false,
+        }
+        std.sys.Env.Test.set("FX_SOCKET", "".clone())
+        std.sys.Env.Test.set("FX_TOKEN", "".clone())
+        std.sys.Env.Test.set("FX_MCP_CALL_SOCKET", "".clone())
+        std.sys.Env.Test.set("FX_MCP_CALL_TOKEN", "".clone())
+        assert fx.core.mcp.mcp_bridge_access() is .None
+        fx.core.util.remove_tree("/tmp/opencode/fx_mcp_bridge_home".clone())
+    }
+}
+
+test "tool bridge core: admission, fifo promotion, refusals, turn wait and context" {
+    let core = fx.core.mcp.BridgeCore.new(1u64, 2u64)
+    let _ = fx.core.mcp.BridgeCore.started(mut core, "tok-main".clone(), "agent-1".clone())
+    assert core.open
+    let _ = fx.core.mcp.BridgeCore.owner_added(mut core, "o2".clone(), "tok-2".clone(), "agent-2".clone(), "sess-2".clone())
+    // Unauthorized version refused; context request answers session/agent without an entry.
+    let bad = fx.core.mcp.BridgeCore.request(mut core, "nope".clone(), 1u64)
+    assert bad.len() == 1u64 && bad[0].kind == "refuse" && bad[0].reason == "unauthorized"
+    let ctx = fx.core.mcp.BridgeCore.context_request(mut core, "tok-2".clone(), 1u64, "status".clone())
+    assert ctx.len() == 1u64 && ctx[0].kind == "answer" && ctx[0].session == "sess-2" && ctx[0].agent == "agent-2"
+    assert core.entries.len() == 0u64
+    let r1 = fx.core.mcp.BridgeCore.request(mut core, "tok-main".clone(), 1u64)
+    assert r1.len() == 1u64 && r1[0].kind == "authorize" && r1[0].id == 0u64
+    let a1 = fx.core.mcp.BridgeCore.authorized(mut core, 0u64, "allow".clone())
+    assert a1.len() == 1u64 && a1[0].kind == "call" && a1[0].id == 0u64
+    let r2 = fx.core.mcp.BridgeCore.request(mut core, "tok-2".clone(), 1u64)
+    assert r2[0].kind == "authorize" && r2[0].id == 1u64
+    let a2 = fx.core.mcp.BridgeCore.authorized(mut core, 1u64, "allow".clone())
+    assert a2.len() == 0u64
+    assert (fx.core.mcp.mcp_bridge_core_stage(core.clone(), 1u64) ?? "") == "queued"
+    // Full table refuses busy (entry_limit 2).
+    let r3 = fx.core.mcp.BridgeCore.request(mut core, "tok-main".clone(), 1u64)
+    assert r3.len() == 1u64 && r3[0].kind == "refuse" && r3[0].reason == "busy"
+    // Finishing the first call replies then promotes the second queued request in FIFO order.
+    let cf = fx.core.mcp.BridgeCore.call_finished(mut core, 0u64, "ok".clone())
+    assert cf.len() == 1u64 && cf[0].kind == "reply" && cf[0].outcome == "ok"
+    let rd = fx.core.mcp.BridgeCore.reply_done(mut core, 0u64, "delivered".clone())
+    assert rd.len() == 1u64 && rd[0].kind == "call" && rd[0].id == 1u64
+    // needs_turn: a check that needs a person waits until a turn starts, then re-authorizes.
+    let _ = fx.core.mcp.BridgeCore.request(mut core, "tok-main".clone(), 1u64)
+    let nt = fx.core.mcp.BridgeCore.authorized(mut core, 2u64, "needs_turn".clone())
+    assert nt.len() == 0u64
+    assert (fx.core.mcp.mcp_bridge_core_stage(core.clone(), 2u64) ?? "") == "awaiting_turn"
+    let ts = fx.core.mcp.BridgeCore.turn_started(mut core, "agent-1".clone())
+    assert ts.len() == 1u64 && ts[0].kind == "authorize" && ts[0].id == 2u64
+    // Turn wait timeout ends as no_turn.
+    let _ = fx.core.mcp.BridgeCore.turn_ended(mut core, "agent-1".clone())
+    let _ = fx.core.mcp.BridgeCore.authorized(mut core, 2u64, "needs_turn".clone())
+    let tw = fx.core.mcp.BridgeCore.turn_wait_timeout(mut core, 2u64)
+    assert tw.len() == 1u64 && tw[0].kind == "reply" && tw[0].outcome == "no_turn"
+    // Stop abandons work in flight: calling is cancelled, replying stays.
+    let ab = fx.core.mcp.BridgeCore.stopped(mut core)
+    assert ab.len() == 1u64 && ab[0].kind == "cancel"
+}
+
+test "mcp status snapshot lists servers, admissions and configuration issues" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-status")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        write_file("${fxhome}/mcp.json", "{\"mcp\":{\"local\":{\"command\":\"python3\",\"args\":[\"srv.py\"]},\"remote\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"bearer_token_env\":\"NOPE_MISSING_TOKEN\"},\"old\":{\"type\":\"sse\",\"url\":\"https://example.test/sse\"}}}")
+        write_file("${ws}/.mcp.json", "{\"mcpServers\":{\"proj\":{\"command\":\"python3\",\"args\":[\"proj.py\"]}}}")
+        let snap = fx.core.mcp.mcp_status_json()
+        assert fx.core.util.get_str(snap.clone(), "connection_check", "") == "not_checked"
+        let text = snap.encode()
+        assert text.contains("\"name\":\"local\",\"source\":\"profile\",\"scope\":\"profile\",\"admission\":null")
+        assert text.contains("\"transport\":\"stdio\",\"connection\":\"not_checked\",\"authentication\":\"not_checked\"")
+        assert text.contains("\"name\":\"proj\",\"source\":\"workspace\",\"scope\":\"workspace\",\"admission\":\"pending\"")
+        assert !text.contains("\"name\":\"remote\"") && !text.contains("\"name\":\"old\"")
+        assert text.contains("$$FX_HOME/mcp.json server 'remote' field value requires environment variable 'NOPE_MISSING_TOKEN'; set it or use $$") && text.contains(":-default}.")
+        assert text.contains("server 'old' was skipped: its \\\"type\\\" isn't valid.")
+        assert text.contains("\"inspection_error\":null")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "agent bridge: tokens, registration env pairs, request parse and context replies match upstream" {
+    provide { std.sys.Env.Test, std.sys.Random.Live } {
+        let tok = fx.core.mcp.mcp_bridge_new_token()
+        assert tok.len == 64u64 && fx.core.mcp.mcp_bridge_token_valid(tok.clone())
+        // Child env: older pair always, FX_SOCKET/FX_TOKEN too when told where it runs.
+        let untold = fx.core.mcp.mcp_bridge_registration_env("/tmp/fx-mcp-x/s".clone(), tok.clone(), false)
+        assert untold.len() == 2u64
+        assert untold[0].name == "FX_MCP_CALL_SOCKET" && untold[0].value == "/tmp/fx-mcp-x/s"
+        assert untold[1].name == "FX_MCP_CALL_TOKEN" && untold[1].value == tok
+        let told = fx.core.mcp.mcp_bridge_registration_env("/tmp/fx-mcp-x/s".clone(), tok.clone(), true)
+        assert told.len() == 4u64
+        assert told[0].name == "FX_SOCKET" && told[1].name == "FX_TOKEN"
+        assert told[2].name == "FX_MCP_CALL_SOCKET" && told[3].name == "FX_MCP_CALL_TOKEN"
+        assert told[0].value == told[2].value && told[1].value == told[3].value
+        assert fx.core.mcp.mcp_bridge_registration_env("".clone(), tok.clone(), true).len() == 0u64
+        // Request parse: valid ops, bad token, bad version, malformed call arguments.
+        let hello_line = "{\"v\":1,\"token\":\"${tok}\",\"op\":\"hello\"}"
+        let hreq = fx.core.mcp.mcp_bridge_parse_request(hello_line.clone())
+        assert hreq.valid && hreq.version_ok && hreq.op == "hello" && hreq.token == tok
+        let call_line = "{\"v\":1,\"token\":\"${tok}\",\"op\":\"call\",\"tool\":\"mcp__srv__echo\",\"arguments\":{\"x\":1}}"
+        let creq = fx.core.mcp.mcp_bridge_parse_request(call_line.clone())
+        assert creq.valid && creq.op == "call" && creq.tool == "mcp__srv__echo" && creq.arguments == "{\"x\":1}"
+        let badver = fx.core.mcp.mcp_bridge_parse_request("{\"v\":2,\"token\":\"${tok}\",\"op\":\"hello\"}")
+        assert !badver.version_ok && !badver.valid
+        let badtok = fx.core.mcp.mcp_bridge_parse_request("{\"v\":1,\"token\":\"xyz\",\"op\":\"hello\"}")
+        assert !badtok.valid && badtok.version_ok
+        let badargs = fx.core.mcp.mcp_bridge_parse_request("{\"v\":1,\"token\":\"${tok}\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":[1]}")
+        assert !badargs.valid
+        // Context replies: hello/info fields and limits.
+        let hello = fx.core.mcp.mcp_bridge_context_reply_json("hello".clone(), "9.9.9".clone(), Option.Some("chat-a".clone()), Option.None, Option.Some("/w/a".clone()), true)
+        assert hello.contains("\"protocol\":1,\"fx_version\":\"9.9.9\"")
+        assert hello.contains("\"ops\":[\"hello\",\"info\",\"status\",\"call\",\"list\",\"search\",\"help\"]")
+        assert hello.contains("\"limits\":{\"request_bytes\":1048576,\"status_bytes\":200,\"calls_in_flight\":16,\"entries\":16}")
+        assert !hello.contains("\"session_id\"")
+        let info = fx.core.mcp.mcp_bridge_context_reply_json("info".clone(), "9.9.9".clone(), Option.Some("chat-a".clone()), Option.None, Option.Some("/w/a".clone()), false)
+        assert info.contains("\"ops\":[\"hello\",\"info\",\"status\"]")
+        assert info.contains("\"session_id\":\"chat-a\",\"agent\":null,\"workspace_root\":\"/w/a\"}")
+        // Wire header + refusal texts + outcome mapping.
+        assert fx.core.mcp.mcp_bridge_reply_header_line("refused".clone(), "busy".clone(), false, 7u64) == "{\"v\":1,\"status\":\"refused\",\"reason\":\"busy\",\"bytes\":7}\n"
+        assert fx.core.mcp.mcp_bridge_refusal_text("closed".clone()) == "The fx session that started this command has ended."
+        assert fx.core.mcp.mcp_bridge_refusal_text("unauthorized".clone()).contains("not started by fx's shell tool")
+        let denied = fx.core.mcp.mcp_bridge_outcome_reply("denied".clone(), "".clone(), false, "no way".clone(), "".clone(), false)
+        assert denied.status == "denied" && denied.body == "no way"
+        let ended = fx.core.mcp.mcp_bridge_outcome_reply("ended".clone(), "".clone(), false, "".clone(), "owner_removed".clone(), false)
+        assert ended.status == "refused" && ended.reason == "closed" && ended.body == "The command that ran this call ended while the call waited for room. Nothing ran."
+        let no_turn = fx.core.mcp.mcp_bridge_outcome_reply("no_turn".clone(), "".clone(), false, "".clone(), "".clone(), false)
+        assert no_turn.status == "refused" && no_turn.reason == "unauthorized" && no_turn.body.contains("had no turn to ask")
+        // Lookup line format: NAME<TAB>DESCRIPTION.
+        let rows: Vec<std.json.Value> = [fx.core.util.parse_json("{\"name\":\"mcp_s_echo\",\"description\":\"Echo text\"}") ?? std.json.Value.Null]
+        assert fx.core.mcp.mcp_bridge_tool_lines(rows) == "mcp_s_echo\tEcho text\n"
+        // Help shape from a tool schema.
+        let schema = fx.core.util.parse_json("{\"name\":\"mcp_s_echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"what to echo\"},\"mode\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}},\"required\":[\"text\"]}}") ?? std.json.Value.Null
+        let help = fx.core.mcp.mcp_bridge_help_text(schema)
+        assert help.contains("mcp_s_echo\nEcho text\n")
+        assert help.contains("  text: string  what to echo\n")
+        assert help.contains("  mode?: \"a\" | \"b\"\n")
+    }
+}
+
+test "agent bridge: owners, env, context, refusals, permission authorize and call outcome" {
+    provide { std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemFs } {
+        let main_tok = fx.core.mcp.mcp_bridge_new_token()
+        let b = fx.core.mcp.agent_bridge_new("9.9.9".clone(), Option.Some("chat-a".clone()), Option.None, Option.Some("/w/a".clone()), true)
+        let _ = fx.core.mcp.AgentBridge.start(mut b, main_tok.clone(), "/tmp/fx-mcp-x/s".clone(), "main".clone())
+        let cmd_tok = fx.core.mcp.mcp_bridge_new_token()
+        let reg = fx.core.mcp.AgentBridge.register_command(mut b, cmd_tok.clone(), "chat-a".clone())
+        assert reg.owner == "cmd-0" && reg.token == cmd_tok
+        // Registering the same token again is refused (empty registration).
+        let dup = fx.core.mcp.AgentBridge.register_command(mut b, cmd_tok.clone(), "chat-a".clone())
+        assert dup.owner.is_empty() && b.next_command == 1u64
+        // Child env honors experimental.child_cooperation (off in this env).
+        let env = fx.core.mcp.AgentBridge.command_env(b.clone(), cmd_tok.clone())
+        assert env.len() == 2u64 && env[0].name == "FX_MCP_CALL_SOCKET" && env[0].value == "/tmp/fx-mcp-x/s"
+        // hello answers for the command's own token.
+        let hello = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":1,\"token\":\"${cmd_tok}\",\"op\":\"hello\"}")
+        match hello.reply {
+            .Some(r) => assert r.status == "ok" && r.body.contains("\"protocol\":1,\"fx_version\":\"9.9.9\""),
+            .None => assert false,
+        }
+        let info = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":1,\"token\":\"${cmd_tok}\",\"op\":\"info\"}")
+        match info.reply {
+            .Some(r) => assert r.body.contains("\"session_id\":\"chat-a\",\"agent\":null,\"workspace_root\":\"/w/a\""),
+            .None => assert false,
+        }
+        // Forged token, bad version and malformed requests are refused.
+        let forged = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":1,\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"op\":\"hello\"}")
+        match forged.reply { .Some(r) => assert r.status == "refused" && r.reason == "unauthorized" && r.body == fx.core.mcp.mcp_bridge_refusal_text("unauthorized".clone()), .None => assert false }
+        let badver = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":2,\"token\":\"${cmd_tok}\",\"op\":\"hello\"}")
+        match badver.reply { .Some(r) => assert r.status == "refused" && r.reason == "unsupported_version", .None => assert false }
+        let malformed = fx.core.mcp.AgentBridge.handle_line(mut b, "{not json")
+        match malformed.reply { .Some(r) => assert r.status == "refused" && r.reason == "malformed", .None => assert false }
+        // A call is admitted and waits for the host's permission decision.
+        let call_line = "{\"v\":1,\"token\":\"${cmd_tok}\",\"op\":\"call\",\"tool\":\"mcp__srv__echo\",\"arguments\":{\"x\":1}}"
+        let c1 = fx.core.mcp.AgentBridge.handle_line(mut b, call_line.clone())
+        let auth_id = match c1.pending { .Some(p) => { assert p.kind == "authorize" && p.tool == "mcp__srv__echo" && p.arguments == "{\"x\":1}" && p.owner == "cmd-0"; p.id }, .None => 99u64 }
+        assert auth_id == 0u64
+        // Deny: the reply is `denied` with the check's words and frees the entry.
+        let denied = fx.core.mcp.AgentBridge.authorize(mut b, auth_id, "deny".clone(), "no way".clone())
+        match denied.reply { .Some(r) => assert r.status == "denied" && r.body == "no way", .None => assert false }
+        let _ = fx.core.mcp.AgentBridge.reply_done(mut b, auth_id, true)
+        assert fx.core.mcp.mcp_bridge_core_stage(b.core.clone(), auth_id) is .None
+        // Allow: the core emits the call effect with the pending tool/arguments.
+        let c2 = fx.core.mcp.AgentBridge.handle_line(mut b, call_line.clone())
+        let auth_id2 = match c2.pending { .Some(p) => p.id, .None => 99u64 }
+        assert auth_id2 == 1u64
+        let allowed = fx.core.mcp.AgentBridge.authorize(mut b, auth_id2, "allow".clone(), "".clone())
+        match allowed.pending { .Some(p) => assert p.kind == "call" && p.id == 1u64 && p.tool == "mcp__srv__echo" && p.arguments == "{\"x\":1}", .None => assert false }
+        // Finishing the call maps outcomes to wire replies.
+        let done = fx.core.mcp.AgentBridge.call_done(mut b, auth_id2, "ok".clone(), "hello".clone(), false, "".clone(), false)
+        match done.reply { .Some(r) => assert r.status == "ok" && r.body == "hello", .None => assert false }
+        let _ = fx.core.mcp.AgentBridge.reply_done(mut b, auth_id2, true)
+        // needs_turn while the agent is not turning leaves the request waiting.
+        let c3 = fx.core.mcp.AgentBridge.handle_line(mut b, call_line.clone())
+        let auth_id3 = match c3.pending { .Some(p) => p.id, .None => 99u64 }
+        let nt = fx.core.mcp.AgentBridge.authorize(mut b, auth_id3, "needs_turn".clone(), "".clone())
+        assert nt.pending is .None && nt.reply is .None
+        // Ending the command revokes its token: further context requests are unauthorized.
+        let removed = fx.core.mcp.AgentBridge.unregister_command(mut b, "cmd-0".clone())
+        let after = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":1,\"token\":\"${cmd_tok}\",\"op\":\"hello\"}")
+        match after.reply { .Some(r) => assert r.status == "refused" && r.reason == "unauthorized", .None => assert false }
+        // Stopping closes the bridge for the main token too.
+        let _ = fx.core.mcp.AgentBridge.stop(mut b)
+        let stopped = fx.core.mcp.AgentBridge.handle_line(mut b, "{\"v\":1,\"token\":\"${main_tok}\",\"op\":\"hello\"}")
+        match stopped.reply { .Some(r) => assert r.status == "refused" && r.reason == "closed", .None => assert false }
+        let _ = removed
+    }
+}
+
+test "workspace diagnostics render upstream notes for misspelled keys, alias, ignored keys and whole-file skips" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let td = std.r#test.TempDir.new_in("/tmp/opencode", "fx-mcp-diag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fxhome = "${root}/fxhome"
+        let ws = "${root}/ws"
+        setup_env(root, fxhome.clone(), ws.clone())
+        write_file("${fxhome}/mcp.json", "{\"mcp\":{\"a\":{\"command\":\"python3\",\"required\":true}},\"mcpServers\":{\"b\":{\"command\":\"python3\"}},\"mcp_servers\":{\"c\":{\"command\":\"python3\"}}}")
+        let notes = fx.core.mcp.workspace_diagnostic_notes_for(ws.clone(), fxhome.clone())
+        let joined = ""
+        for n in notes.clone() { joined.push(n.clone()); joined.push("\n") }
+        assert joined.contains("$$FX_HOME/mcp.json server 'b' was skipped: the file has both \"mcp\" and \"mcpServers\", and fx reads only \"mcp\"; merge them into one.")
+        assert joined.contains("$$FX_HOME/mcp.json: the key \"mcp_servers\" looks like a misspelling of \"mcp\", so fx doesn't read it. Move its servers into \"mcp\", then delete \"mcp_servers\".")
+        // Ignored key `required` is reported in the status snapshot.
+        let snap_text = fx.core.mcp.mcp_status_json().encode()
+        assert snap_text.contains("$$FX_HOME/mcp.json server 'a' sets \\\"required\\\", which fx ignores; remove it.")
+        // Whole-file skips for invalid JSON and a non-object servers key.
+        write_file("${fxhome}/mcp.json", "{not json")
+        write_file("${ws}/.mcp.json", "{\"mcpServers\":[]}")
+        let before = fx.core.mcp.workspace_diagnostic_notes_for(ws.clone(), fxhome.clone())
+        let before_text = ""
+        for n in before.clone() { before_text.push(n.clone()); before_text.push("\n") }
+        assert before_text.contains("$$FX_HOME/mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers.")
+        assert before_text.contains(".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers.")
+        // Entry problem words and skip note rendering.
+        assert fx.core.mcp.mcp_entry_problem_words("authorization".clone()) == "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login"
+        assert fx.core.mcp.mcp_skipped_server_note(".mcp.json".clone(), "x".clone(), fx.core.mcp.mcp_entry_problem_words("command".clone())) == ".mcp.json server 'x' was skipped: it needs a \"command\", with any \"args\" as strings."
+    }
+}

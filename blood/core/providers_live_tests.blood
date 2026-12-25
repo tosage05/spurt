@@ -1,0 +1,1240 @@
+/// Live provider-path tests against a self-contained local mock HTTP server:
+/// model catalogs, usage APIs, OAuth refresh, gateway web search, reviewer
+/// defaults, TypeSafe Jev routes and vision image forwarding.
+namespace fx.core.providers_live_tests
+
+fn write(path: str, content: str) needs { std.sys.Fs } {
+    let _ = try { fx.core.util.make_dir_all(fx.core.util.parent_path(path.clone()))?; () } catch { _ => () }
+    let _ = try { fx.core.util.write_text(path.clone(), content)?; () } catch { _ => () }
+}
+
+fn env_reset(root: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    fx.core.util.remove_tree(root.clone())
+    std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PWD", "${root}/ws".clone())
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin".clone())
+    for name in [
+        "FX_GATEWAY_BASE_URL", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN",
+        "GEMINI_API_KEY", "FX_GOOGLE_BASE_URL", "FX_TEST_GEMINI_BASE_URL",
+        "FX_GOOGLE_TOKEN_URL", "FX_TEST_GOOGLE_TOKEN_URL", "FX_GOOGLE_CLIENT_ID",
+        "FX_TEST_GOOGLE_CLIENT_ID", "FX_GOOGLE_CLIENT_SECRET", "FX_TEST_GOOGLE_CLIENT_SECRET",
+        "GOOGLE_OAUTH_CLIENT_SECRET", "TYPESAFE_API_KEY", "TYPESAFE_BASE_URL",
+        "FX_REVIEW_MODEL", "FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT",
+        "FX_WEB_SEARCH_BACKEND", "FX_TEST_GATEWAY_MODELS_URL",
+        "FX_TEST_OPENAI_CODEX_MODELS_URL", "FX_TEST_XAI_GROK_MODELS_URL",
+        "FX_TEST_XAI_GROK_MODALITIES_URL", "FX_TEST_CHATGPT_TOKEN_URL",
+        "FX_TEST_GROK_TOKEN_URL", "FX_TEST_OAUTH_ISSUER_URL",
+        "FX_TEST_CHATGPT_ORIGIN", "FX_TEST_GROK_ORIGIN",
+        "FX_TEST_GATEWAY_CREDITS_URL", "LOCAL_TEST_KEY",
+        "OPENAI_CODEX_ACCESS_TOKEN", "XAI_GROK_ACCESS_TOKEN",
+    ] {
+        std.sys.Env.Test.set(name.clone(), "".clone())
+    }
+}
+
+fn read_port(root: str) -> u64 needs { std.sys.Fs } {
+    match fx.core.util.read_text_opt("${root}/port.txt".clone()) {
+        .Some(t) => fx.core.util.parse_u64_opt(t.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+fn start_mock(root: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    write("${root}/mock_providers.py".clone(), MOCK_SERVER_PY.clone())
+    write("${root}/requests.jsonl".clone(), "".clone())
+    write("${root}/mode.txt".clone(), "".clone())
+    fx.core.util.remove_file_quiet("${root}/port.txt".clone())
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "${root}/mock_providers.py".clone())
+    std.sys.arg(mut cmd, "${root}/port.txt".clone())
+    std.sys.arg(mut cmd, "${root}/requests.jsonl".clone())
+    std.sys.arg(mut cmd, "${root}/mode.txt".clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let mut_port: u64 = 0u64
+    let tries: u64 = 0u64
+    while tries < 200u64 && mut_port == 0u64 {
+        mut_port = read_port(root.clone())
+        if mut_port == 0u64 { fx.core.util.sleep_ms(25i64) }
+        tries += 1u64
+    }
+    if mut_port == 0u64 {
+        std.sys.IoChild.abort(move child)
+        assert false
+    }
+    child
+}
+
+fn set_mode(root: str, mode: str) needs { std.sys.Fs } {
+    write("${root}/mode.txt".clone(), mode.clone())
+}
+
+fn req_list(log_path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let text = fx.core.util.read_text_opt(log_path.clone()) ?? "".clone()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        match fx.core.util.parse_json_opt(t.clone()) {
+            .Some(j) => out.push(j),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn req_count(log_path: str, path_part: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    for j in req_list(log_path.clone()) {
+        if fx.core.util.get_str(j.clone(), "path", "").contains(path_part) { n += 1u64 }
+    }
+    n
+}
+
+fn last_req(log_path: str, path_part: str) -> std.json.Value needs { std.sys.Fs } {
+    let out = fx.core.config.empty_obj()
+    for j in req_list(log_path.clone()) {
+        if fx.core.util.get_str(j.clone(), "path", "").contains(path_part) { out = j.clone() }
+    }
+    out.clone()
+}
+
+fn req_header(req: std.json.Value, name: str) -> str {
+    let h = match req.get_view("headers") {
+        .Some(v) => v.to_owned(),
+        .None => fx.core.config.empty_obj(),
+    }
+    fx.core.util.get_str(h, name, "")
+}
+
+fn obj_of(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => fx.core.config.empty_obj(),
+    }
+}
+
+fn arr_get(v: std.json.Value, index: u64) -> std.json.Value {
+    match v {
+        .List { items } => {
+            if index < items.len() { return std.buf.get(items, index).clone() }
+            fx.core.config.empty_obj()
+        },
+        _ => fx.core.config.empty_obj(),
+    }
+}
+
+fn arr_str(v: std.json.Value, index: u64) -> str {
+    match arr_get(v, index) {
+        .Str { value } => value.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn arr_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+fn result_for(res: std.json.Value, provider: str) -> std.json.Value {
+    let results = obj_of(res.clone(), "results")
+    match results {
+        .List { items } => {
+            for i in 0..items.len() {
+                let it = std.buf.get(items, i).clone()
+                if fx.core.util.get_str(it.clone(), "provider", "") == provider { return it }
+            }
+            fx.core.config.empty_obj()
+        },
+        _ => fx.core.config.empty_obj(),
+    }
+}
+
+fn args_json(text: str) -> std.json.Value {
+    fx.core.util.parse_json_opt(text.clone()) ?? fx.core.config.empty_obj()
+}
+
+fn find_segment(v: std.json.Value, key: str, value: str) -> std.json.Value {
+    let out = fx.core.config.empty_obj()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let it = std.buf.get(items, i).clone()
+                if fx.core.util.get_str(it.clone(), key.clone(), "") == value { out = it }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+test "live model catalog fetch, auth headers, cache freshness and failure fallback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_live_catalog"
+        env_reset(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        let now = fx.core.util.now_ms()
+        let settings_text = "{\"providers\":{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:${port}/custom\",\"auth\":{\"type\":\"bearer\",\"env\":\"LOCAL_TEST_KEY\"},\"headers\":{\"X-Test\":\"local-header\"}}}}"
+        write(fx.core.config.settings_path().clone(), settings_text.clone())
+        std.sys.Env.Test.set("LOCAL_TEST_KEY", "local-key".clone())
+        std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "http://127.0.0.1:${port}/gw".clone())
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gw-key".clone())
+        std.sys.Env.Test.set("GEMINI_API_KEY", "gem-key".clone())
+        std.sys.Env.Test.set("FX_TEST_GEMINI_BASE_URL", "http://127.0.0.1:${port}/g".clone())
+        std.sys.Env.Test.set("FX_TEST_OPENAI_CODEX_MODELS_URL", "http://127.0.0.1:${port}/backend-api/codex/models".clone())
+        std.sys.Env.Test.set("FX_TEST_XAI_GROK_MODELS_URL", "http://127.0.0.1:${port}/grok/models".clone())
+        write("${root}/fxhome/chatgpt-auth.json".clone(), "{\"version\":1,\"access_token\":\"codex-token\",\"refresh_token\":\"cr\",\"expires_at_ms\":${now + 3600000i64},\"account_id\":\"acct_codex\"}".clone())
+        write("${root}/fxhome/grok-auth.json".clone(), "{\"version\":1,\"access_token\":\"grok-token\",\"refresh_token\":\"gr\",\"expires_at_ms\":${now + 3600000i64},\"account_id\":\"acct_grok\"}".clone())
+
+        let res = fx.core.providers.fetch_models_refresh("all".clone(), true)
+        assert fx.core.util.get_bool(res.clone(), "ok", false)
+        assert arr_len(obj_of(res.clone(), "results")) == 4u64
+        let gw_r = result_for(res.clone(), "gateway".clone())
+        assert fx.core.util.get_bool(gw_r.clone(), "ok", false) && !fx.core.util.get_bool(gw_r.clone(), "cached", true)
+        assert fx.core.util.get_str(gw_r.clone(), "source", "") == "live"
+        let g_r = result_for(res.clone(), "google".clone())
+        assert fx.core.util.get_bool(g_r.clone(), "ok", false) && fx.core.util.get_u64(g_r.clone(), "count", 0u64) == 2u64
+        let c_r = result_for(res.clone(), "codex".clone())
+        assert fx.core.util.get_bool(c_r.clone(), "ok", false) && fx.core.util.get_u64(c_r.clone(), "count", 0u64) == 2u64
+        let x_r = result_for(res.clone(), "grok".clone())
+        assert fx.core.util.get_bool(x_r.clone(), "ok", false) && fx.core.util.get_u64(x_r.clone(), "count", 0u64) == 2u64
+
+        let all_text = fx.core.providers.models_text("all".clone())
+        assert all_text.contains("gateway/live-only") && all_text.contains("gemini-mock-two")
+        assert all_text.contains("gpt-5.4-live") && all_text.contains("grok-4.5-live")
+        assert all_text.contains("gateway  openai/gpt-5.6-luna")
+        assert all_text.contains("google  gemini-4-hydrogen")
+        assert fx.core.providers.models_text("gateway".clone()).contains("gateway  openai/gpt-5.6-luna")
+        // Cache was written with a timestamp.
+        assert fx.core.providers.model_cache_timestamp("gateway".clone()) > 0i64
+        let cached_gw = fx.core.providers.load_model_cache("gateway".clone())
+        assert cached_gw.len() == 1u64
+        let mut_saw_cached_live = false
+        for i in 0..cached_gw.len() {
+            if cached_gw[i].id == "gateway/live-only" { mut_saw_cached_live = true }
+        }
+        assert mut_saw_cached_live
+
+        let gw_req = last_req(log.clone(), "/gw/coding-agent/v1/models")
+        assert fx.core.util.get_str(gw_req.clone(), "method", "") == "GET"
+        assert req_header(gw_req, "authorization".clone()) == "Bearer gw-key"
+        assert gw_req.get_view("path") is .Some
+        let g_req = last_req(log.clone(), "pageToken")
+        assert g_req.get_view("path") is .Some
+        assert req_header(g_req, "x-goog-api-key".clone()) == "gem-key"
+        let g_first2 = fx.core.config.empty_obj()
+        for j in req_list(log.clone()) {
+            let p = fx.core.util.get_str(j.clone(), "path", "")
+            if p.contains("/g/v1beta/models") && !p.contains("pageToken") { g_first2 = j.clone() }
+        }
+        assert fx.core.util.get_str(g_first2.clone(), "path", "").contains("pageSize=1000")
+        let codex_req = last_req(log.clone(), "/backend-api/codex/models")
+        assert fx.core.util.get_str(codex_req.clone(), "path", "").contains("client_version=0.179.0")
+        assert req_header(codex_req.clone(), "authorization".clone()) == "Bearer codex-token"
+        assert req_header(codex_req, "chatgpt-account-id".clone()) == "acct_codex"
+        let grok_req = last_req(log.clone(), "/grok/models")
+        assert req_header(grok_req.clone(), "authorization".clone()) == "Bearer grok-token"
+        assert req_header(grok_req.clone(), "x-userid".clone()) == "acct_grok"
+        assert req_header(grok_req.clone(), "x-xai-token-auth".clone()) == "xai-grok-cli"
+        assert req_header(grok_req, "x-grok-client-version".clone()) == "1.0.116"
+
+        // Configured provider /models with bearer env auth and custom header.
+        let lres = fx.core.providers.fetch_models_refresh("local".clone(), true)
+        assert fx.core.util.get_bool(lres.clone(), "ok", false)
+        assert fx.core.providers.models_text("local".clone()).contains("local/live-model")
+        let lreq = last_req(log.clone(), "/custom/models")
+        assert req_header(lreq.clone(), "authorization".clone()) == "Bearer local-key"
+        assert req_header(lreq, "x-test".clone()) == "local-header"
+
+        // Gateway fx login names its team in the catalog query, not the header.
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+        write("${root}/fxhome/auth.json".clone(), "{\"version\":1,\"access_token\":\"login-tok\",\"refresh_token\":\"vr\",\"expires_at_ms\":${now + 3600000i64},\"team_id\":\"team_9\"}".clone())
+        let login_res = fx.core.providers.fetch_models_refresh("gateway".clone(), true)
+        assert fx.core.util.get_bool(login_res.clone(), "ok", false)
+        let login_req = last_req(log.clone(), "/gw/coding-agent/v1/models")
+        assert fx.core.util.get_str(login_req.clone(), "path", "") == "/gw/coding-agent/v1/models?teamId=team_9"
+        assert req_header(login_req.clone(), "authorization".clone()) == "Bearer login-tok"
+        assert req_header(login_req, "x-vercel-ai-gateway-team".clone()) == ""
+
+        // Fresh cache: non-force refresh returns cache and makes no HTTP requests.
+        let total_before = req_list(log.clone()).len()
+        let cached_res = fx.core.providers.fetch_models_refresh("all".clone(), false)
+        assert fx.core.util.get_bool(cached_res.clone(), "ok", false)
+        let gw_cached = result_for(cached_res.clone(), "gateway".clone())
+        assert fx.core.util.get_bool(gw_cached.clone(), "cached", false)
+        assert fx.core.util.get_str(gw_cached, "source", "") == "cache"
+        assert req_list(log.clone()).len() == total_before
+
+        // Failed live refresh keeps the stale cache and reports cached fallback.
+        let ts_before = fx.core.providers.model_cache_timestamp("gateway".clone())
+        set_mode(root.clone(), "fail_models".clone())
+        let failed = fx.core.providers.fetch_models_refresh("gateway".clone(), true)
+        assert !fx.core.util.get_bool(failed.clone(), "ok", true)
+        let gw_failed = result_for(failed.clone(), "gateway".clone())
+        assert !fx.core.util.get_bool(gw_failed.clone(), "ok", true)
+        assert fx.core.util.get_bool(gw_failed.clone(), "cached", false)
+        assert fx.core.util.get_str(gw_failed.clone(), "source", "") == "cache"
+        assert fx.core.util.get_u64(gw_failed, "count", 0u64) == 1u64
+        assert fx.core.providers.model_cache_timestamp("gateway".clone()) == ts_before
+        assert fx.core.providers.models_text("gateway".clone()).contains("gateway/live-only")
+
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "provider usage APIs, day cache, rolling 30-day window and local fallbacks" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_live_usage"
+        env_reset(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        let now = fx.core.util.now_ms()
+        std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "http://127.0.0.1:${port}/gw".clone())
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gw-key".clone())
+
+        let gusage = fx.core.providers.provider_usage_json("gateway".clone(), "month".clone())
+        assert fx.core.util.get_bool(gusage.clone(), "ok", false)
+        assert fx.core.util.get_str(gusage.clone(), "source", "") == "live"
+        let gu = obj_of(gusage.clone(), "usage")
+        assert fx.core.util.get_str(gu.clone(), "kind", "") == "gateway"
+        let report = obj_of(gu.clone(), "report")
+        let totals = obj_of(report, "totals")
+        assert fx.core.util.get_u64(totals.clone(), "request_count", 0u64) == 3u64
+        let credits = obj_of(gu, "credits")
+        let tp = obj_of(credits, "token_pass")
+        assert fx.core.util.get_str(tp, "remaining", "") == "18.50"
+
+        // Calendar-month window: first UTC day of this month through today, API key scope (upstream report.monthStart).
+        let today = fx.core.providers.day_number_utc(fx.core.util.now_ms())
+        let first = fx.core.providers.format_day_number(fx.core.providers.usage_month_start_day(today))
+        let last = fx.core.providers.format_day_number(today)
+        let rep_req = last_req(log.clone(), "/gw/v1/report")
+        let rep_path = fx.core.util.get_str(rep_req.clone(), "path", "")
+        assert rep_path.contains("start_date=${first}&end_date=${last}&group_by=model&api_key_id=self")
+        assert req_header(rep_req, "authorization".clone()) == "Bearer gw-key"
+        let cred_req = last_req(log.clone(), "/coding-agent/v1/credits")
+        assert fx.core.util.get_str(cred_req.clone(), "path", "") == "/gw/coding-agent/v1/credits"
+        // Day cache has today's payload.
+        let day = fx.core.providers.format_day_utc(now)
+        let cached_today = fx.core.providers.usage_cache_load("gateway".clone(), day.clone())
+        assert cached_today is .Some
+        let .Some(ct) = cached_today else { assert false; return }
+        assert fx.core.util.get_str(ct.clone(), "kind", "") == "gateway"
+        assert fx.core.providers.usage_cache_load("gateway".clone(), fx.core.providers.format_day_utc(now - 86_400_000i64)) is .Some
+
+        // Fetch failure falls back to today's cache.
+        set_mode(root.clone(), "fail_usage".clone())
+        let cached = fx.core.providers.provider_usage_json("gateway".clone(), "month".clone())
+        assert fx.core.util.get_bool(cached.clone(), "ok", false)
+        assert fx.core.util.get_str(cached.clone(), "source", "") == "cache"
+        assert fx.core.util.get_str(cached.clone(), "error", "") != ""
+        assert fx.core.util.get_str(obj_of(cached, "usage"), "kind", "") == "gateway"
+
+        // No cache: falls back to local session aggregation with an error note.
+        fx.core.util.remove_tree("${root}/fxhome/usage/gateway".clone())
+        let local = fx.core.providers.provider_usage_json("gateway".clone(), "month".clone())
+        assert fx.core.util.get_bool(local.clone(), "ok", false)
+        assert fx.core.util.get_str(local.clone(), "source", "") == "local"
+        assert local.get_view("usage") is .Some
+        assert fx.core.util.get_str(local.clone(), "error", "").contains("gateway usage unavailable")
+        assert local.get_view("local") is .Some
+
+        // Configured and unknown providers stay local.
+        write(fx.core.config.settings_path().clone(), "{\"providers\":{\"custom\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\"}}}".clone())
+        let cust = fx.core.providers.provider_usage_json("custom".clone(), "month".clone())
+        assert fx.core.util.get_bool(cust.clone(), "ok", false)
+        assert fx.core.util.get_str(cust.clone(), "source", "") == "local"
+        assert fx.core.util.get_str(cust, "error", "").contains("configured provider has no usage endpoint")
+        let unknown = fx.core.providers.provider_usage_json("mystery".clone(), "month".clone())
+        assert fx.core.util.get_bool(unknown.clone(), "ok", false)
+        assert fx.core.util.get_str(unknown, "source", "") == "local"
+
+        // Google plan quota endpoint.
+        set_mode(root.clone(), "".clone())
+        write(fx.core.config.settings_path().clone(), "{}".clone())
+        std.sys.Env.Test.set("FX_TEST_GEMINI_BASE_URL", "http://127.0.0.1:${port}/g".clone())
+        let g_now_s = now / 1000i64
+        // google_session.zig multi-account record (no legacy single-account shape upstream).
+        write("${root}/fxhome/google-auth.json".clone(), "{\"schema_version\":1,\"active_account_sub\":\"acct_g\",\"accounts\":{\"acct_g\":{\"subject\":\"acct_g\",\"access_token\":\"plan-tok\",\"access_token_expires_at_s\":${g_now_s + 3600i64},\"refresh_token\":\"gr\",\"refresh_token_expires_at_s\":${g_now_s + 86400i64}}}}".clone())
+        let gplan = fx.core.providers.provider_usage_json("google".clone(), "month".clone())
+        assert fx.core.util.get_bool(gplan.clone(), "ok", false)
+        assert fx.core.util.get_str(gplan.clone(), "source", "") == "live"
+        let gpu = obj_of(gplan.clone(), "usage")
+        assert fx.core.util.get_str(gpu.clone(), "kind", "") == "google"
+        let rem = match gpu.clone().get_view("remaining_percent") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        assert rem > 94.8 && rem < 95.0
+        let greq = last_req(log.clone(), "/g/v1alpha:getUsagePerUserQuota")
+        assert fx.core.util.get_str(greq.clone(), "method", "") == "GET"
+        assert req_header(greq, "authorization".clone()) == "Bearer plan-tok"
+
+        // Codex plan usage.
+        write("${root}/fxhome/chatgpt-auth.json".clone(), "{\"version\":1,\"access_token\":\"codex-tok\",\"refresh_token\":\"cr\",\"expires_at_ms\":${now + 3600000i64},\"account_id\":\"acct_c\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_CHATGPT_ORIGIN", "http://127.0.0.1:${port}/chatgpt".clone())
+        let cusage = fx.core.providers.provider_usage_json("codex".clone(), "month".clone())
+        assert fx.core.util.get_bool(cusage.clone(), "ok", false)
+        assert fx.core.util.get_str(cusage.clone(), "source", "") == "live"
+        let cu = obj_of(cusage.clone(), "usage")
+        assert fx.core.util.get_str(cu.clone(), "kind", "") == "codex"
+        assert fx.core.util.get_str(cu.clone(), "plan", "") == "plus"
+        let creq = last_req(log.clone(), "/chatgpt/backend-api/wham/usage")
+        assert req_header(creq.clone(), "authorization".clone()) == "Bearer codex-tok"
+        assert req_header(creq, "chatgpt-account-id".clone()) == "acct_c"
+        let cprof = obj_of(cu.clone(), "profile")
+        assert fx.core.util.get_str(cprof.clone(), "name", "") == "sam"
+        assert fx.core.util.get_u64(cprof.clone(), "lifetime_tokens", 0u64) == 12345u64
+        assert fx.core.util.get_str(cprof.clone(), "reasoning", "") == "high"
+        assert arr_len(obj_of(cprof, "days")) == 2u64
+        let cpreq = last_req(log.clone(), "/chatgpt/backend-api/wham/profiles/me")
+        assert req_header(cpreq, "chatgpt-account-id".clone()) == "acct_c"
+        let cbd = obj_of(cu.clone(), "breakdown")
+        let cbd_days = obj_of(cbd, "days")
+        assert arr_len(cbd_days.clone()) == 1u64
+        let cbd_day = arr_get(cbd_days, 0u64)
+        assert fx.core.util.get_str(cbd_day.clone(), "day", "") == "2026-12-23"
+        assert arr_len(obj_of(cbd_day.clone(), "models")) == 1u64
+        assert arr_len(obj_of(cbd_day, "surfaces")) == 1u64
+        let cb_req = last_req(log.clone(), "/chatgpt/backend-api/wham/usage/daily-token-usage-breakdown")
+        assert req_header(cb_req, "chatgpt-account-id".clone()) == "acct_c"
+
+        // Grok plan usage with Cent objects {"val": n} and settings.
+        write("${root}/fxhome/grok-auth.json".clone(), "{\"version\":1,\"access_token\":\"grok-tok\",\"refresh_token\":\"gr\",\"expires_at_ms\":${now + 3600000i64},\"account_id\":\"acct_x\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_GROK_ORIGIN", "http://127.0.0.1:${port}/grokapi".clone())
+        let xusage = fx.core.providers.provider_usage_json("grok".clone(), "month".clone())
+        assert fx.core.util.get_bool(xusage.clone(), "ok", false)
+        assert fx.core.util.get_str(xusage.clone(), "source", "") == "live"
+        let xu = obj_of(xusage.clone(), "usage")
+        assert fx.core.util.get_str(xu.clone(), "kind", "") == "grok"
+        assert fx.core.util.get_i64(xu.clone(), "prepaid_cents", 0i64) == 500i64
+        assert fx.core.util.get_i64(xu.clone(), "on_demand_used_cents", 0i64) == 300i64
+        assert fx.core.util.get_i64(xu.clone(), "on_demand_cap_cents", 0i64) == 5000i64
+        assert fx.core.util.get_str(xu.clone(), "period", "") == "weekly"
+        assert fx.core.util.get_str(xu.clone(), "plan", "") == "SuperGrok Heavy"
+        let xreq = last_req(log.clone(), "/grokapi/billing")
+        assert fx.core.util.get_str(xreq.clone(), "path", "") == "/grokapi/billing?format=credits"
+        assert req_header(xreq.clone(), "authorization".clone()) == "Bearer grok-tok"
+        assert req_header(xreq, "x-userid".clone()) == "acct_x"
+
+        // Gateway fx login uses metered_scope=user, team header and teamId credits query.
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+        write("${root}/fxhome/auth.json".clone(), "{\"version\":1,\"access_token\":\"login-tok\",\"refresh_token\":\"vr\",\"expires_at_ms\":${now + 3600000i64},\"team_id\":\"team_9\"}".clone())
+        let lusage = fx.core.providers.provider_usage_json("gateway".clone(), "today".clone())
+        assert fx.core.util.get_bool(lusage.clone(), "ok", false)
+        assert fx.core.util.get_str(lusage.clone(), "source", "") == "live"
+        let lrep = last_req(log.clone(), "/gw/v1/report")
+        let lpath = fx.core.util.get_str(lrep.clone(), "path", "")
+        assert lpath.contains("metered_scope=user") && lpath.contains("start_date=${last}&end_date=${last}")
+        assert req_header(lrep, "x-vercel-ai-gateway-team".clone()) == "team_9"
+        let lcred = last_req(log.clone(), "/coding-agent/v1/credits")
+        assert fx.core.util.get_str(lcred, "path", "") == "/gw/coding-agent/v1/credits?teamId=team_9"
+
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "OAuth token refresh request shapes and auth file updates" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_live_oauth"
+        env_reset(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        let now = fx.core.util.now_ms()
+
+        // Codex: JSON body, rotates refresh token, preserves account_id.
+        write("${root}/fxhome/chatgpt-auth.json".clone(), "{\"version\":1,\"access_token\":\"old-codex\",\"refresh_token\":\"r1\",\"expires_at_ms\":${now - 1000i64},\"account_id\":\"acct_codex\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_CHATGPT_TOKEN_URL", "http://127.0.0.1:${port}/oauth/codex/token".clone())
+        let cin = fx.core.providers.AuthInfo { ok: true, token: "old-codex".clone(), source: "chatgpt_subscription".clone(), account_id: "acct_codex".clone() }
+        let cout = fx.core.providers.refresh_auth_if_needed("codex".clone(), cin)
+        assert cout.ok && cout.token.starts_with("eyJ")
+        let cclaim = fx.core.providers.codex_account_id_from_token(cout.token.clone())
+        let .Some(cclaim_id) = cclaim else { assert false; return }
+        assert cclaim_id == "acct_codex"
+        let csaved = fx.core.providers.load_auth_json("chatgpt-auth.json".clone())
+        assert fx.core.util.get_str(csaved.clone(), "access_token", "") == cout.token
+        assert fx.core.util.get_str(csaved.clone(), "refresh_token", "") == "r2"
+        assert fx.core.util.get_i64(csaved.clone(), "expires_at_ms", 0i64) > now
+        assert fx.core.util.get_str(csaved, "account_id", "") == "acct_codex"
+        let creq = last_req(log.clone(), "/oauth/codex/token")
+        assert fx.core.util.get_str(creq.clone(), "method", "") == "POST"
+        assert req_header(creq.clone(), "content-type".clone()).contains("application/json")
+        let cbody = fx.core.util.parse_json_opt(fx.core.util.get_str(creq, "body", "")) ?? fx.core.config.empty_obj()
+        assert fx.core.util.get_str(cbody.clone(), "grant_type", "") == "refresh_token"
+        assert fx.core.util.get_str(cbody.clone(), "refresh_token", "") == "r1"
+        assert fx.core.util.get_str(cbody, "client_id", "") == "app_EMoamEEZ73f0CkXaXp7hrann"
+
+        // Codex: a refreshed token naming a different account is refused (upstream account claim check).
+        write("${root}/fxhome/chatgpt-auth.json".clone(), "{\"version\":1,\"access_token\":\"old-codex\",\"refresh_token\":\"rmis\",\"expires_at_ms\":${now - 1000i64},\"account_id\":\"acct_codex\"}".clone())
+        let cmis = fx.core.providers.refresh_auth_if_needed("codex".clone(), cin)
+        assert cmis.ok && cmis.token == "old-codex"
+        let cmis_saved = fx.core.providers.load_auth_json("chatgpt-auth.json".clone())
+        assert fx.core.util.get_str(cmis_saved, "access_token", "") == "old-codex"
+
+        // Grok: form body, rotates refresh token, preserves account_id, carries Team principal on refresh.
+        let old_grok_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyX2dyb2siLCJwcmluY2lwYWxfdHlwZSI6IlRlYW0iLCJwcmluY2lwYWxfaWQiOiJ0ZWFtXzkifQ.sig"
+        let gpid0 = fx.core.providers.grok_team_principal(old_grok_jwt.clone())
+        let .Some(gpid) = gpid0 else { assert false; return }
+        assert gpid == "team_9"
+        write("${root}/fxhome/grok-auth.json".clone(), "{\"version\":1,\"access_token\":\"${old_grok_jwt}\",\"refresh_token\":\"g1\",\"expires_at_ms\":${now - 1000i64},\"account_id\":\"acct_grok\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_GROK_TOKEN_URL", "http://127.0.0.1:${port}/oauth/grok/token".clone())
+        let xin = fx.core.providers.AuthInfo { ok: true, token: "old-grok".clone(), source: "grok_subscription".clone(), account_id: "acct_grok".clone() }
+        let xout = fx.core.providers.refresh_auth_if_needed("grok".clone(), xin)
+        assert xout.ok && xout.token.starts_with("eyJ")
+        let gpid2 = fx.core.providers.grok_team_principal(xout.token.clone())
+        let .Some(gpid_out) = gpid2 else { assert false; return }
+        assert gpid_out == "team_9"
+        let xsaved = fx.core.providers.load_auth_json("grok-auth.json".clone())
+        assert fx.core.util.get_str(xsaved.clone(), "access_token", "") == xout.token
+        assert fx.core.util.get_str(xsaved.clone(), "refresh_token", "") == "g2"
+        assert fx.core.util.get_i64(xsaved.clone(), "expires_at_ms", 0i64) > now
+        assert fx.core.util.get_str(xsaved, "account_id", "") == "acct_grok"
+        let xreq = last_req(log.clone(), "/oauth/grok/token")
+        assert req_header(xreq.clone(), "content-type".clone()).contains("application/x-www-form-urlencoded")
+        let xbody = fx.core.util.get_str(xreq, "body", "")
+        assert xbody.contains("grant_type=refresh_token")
+        assert xbody.contains("client_id=b1a00492-073a-47ea-816f-4c329264a828")
+        assert xbody.contains("refresh_token=g1")
+        assert xbody.contains("principal_type=Team")
+        assert xbody.contains("principal_id=team_9")
+
+        // Vercel: issuer discovery then form refresh; preserves client_id/team_id.
+        write("${root}/fxhome/auth.json".clone(), "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"cl_test\",\"access_token\":\"old-vercel\",\"refresh_token\":\"vr1\",\"expires_at_ms\":${now - 1000i64},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_1\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_OAUTH_ISSUER_URL", "http://127.0.0.1:${port}/issuer".clone())
+        let vin = fx.core.providers.AuthInfo { ok: true, token: "old-vercel".clone(), source: "fx_login".clone(), extra: "team_1".clone() }
+        let vout = fx.core.providers.refresh_auth_if_needed("gateway".clone(), vin)
+        assert vout.ok && vout.token == "vercel-new-access"
+        let vsaved = fx.core.providers.load_auth_json("auth.json".clone())
+        assert fx.core.util.get_str(vsaved.clone(), "access_token", "") == "vercel-new-access"
+        assert fx.core.util.get_str(vsaved.clone(), "refresh_token", "") == "vr2"
+        assert fx.core.util.get_i64(vsaved.clone(), "expires_at_ms", 0i64) > now
+        assert fx.core.util.get_str(vsaved.clone(), "team_id", "") == "team_1"
+        assert fx.core.util.get_str(vsaved, "client_id", "") == "cl_test"
+        let vmeta = last_req(log.clone(), "/issuer/.well-known/openid-configuration")
+        assert fx.core.util.get_str(vmeta.clone(), "method", "") == "GET"
+        let vreq = last_req(log.clone(), "/oauth/vercel/token")
+        assert fx.core.util.get_str(vreq.clone(), "method", "") == "POST"
+        assert req_header(vreq.clone(), "content-type".clone()).contains("application/x-www-form-urlencoded")
+        let vbody = fx.core.util.get_str(vreq, "body", "")
+        assert vbody.contains("client_id=cl_test") && vbody.contains("grant_type=refresh_token") && vbody.contains("refresh_token=vr1")
+
+        // Google: form refresh with client_id and client_secret.
+        write("${root}/fxhome/google-auth.json".clone(), "{\"version\":1,\"access_token\":\"old-google\",\"refresh_token\":\"gr1\",\"expires_at_ms\":${now - 1000i64},\"account_id\":\"acct_g\"}".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:${port}/oauth/google/token".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_CLIENT_ID", "gcid".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_CLIENT_SECRET", "gsecret".clone())
+        assert fx.core.providers.google_refresh_secret() == "gsecret"
+        let gin = fx.core.providers.AuthInfo { ok: true, token: "old-google".clone(), source: "google_subscription".clone(), account_id: "acct_g".clone() }
+        let gout = fx.core.providers.refresh_auth_if_needed("google".clone(), gin)
+        assert gout.ok && gout.token == "ya29.new-access"
+        let gsaved = fx.core.providers.load_auth_json("google-auth.json".clone())
+        assert fx.core.util.get_str(gsaved.clone(), "access_token", "") == "ya29.new-access"
+        assert fx.core.util.get_str(gsaved.clone(), "refresh_token", "") == "gr2"
+        assert fx.core.util.get_i64(gsaved.clone(), "expires_at_ms", 0i64) > now
+        let greq = last_req(log.clone(), "/oauth/google/token")
+        let gbody = fx.core.util.get_str(greq, "body", "")
+        assert gbody.contains("grant_type=refresh_token") && gbody.contains("refresh_token=gr1")
+        assert gbody.contains("client_id=gcid") && gbody.contains("client_secret=gsecret")
+
+        // Google disconnect revokes the refresh token before deleting the
+        // local subscription session. Keep the API key file untouched.
+        write("${root}/fxhome/google-auth.json".clone(), "{\"version\":1,\"access_token\":\"access-g\",\"refresh_token\":\"disconnect-g\"}".clone())
+        write("${root}/fxhome/gemini-api-key".clone(), "keep-api-key\n".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_REVOKE_URL", "http://127.0.0.1:${port}/oauth/google/revoke".clone())
+        let disconnected = fx.core.providers.disconnect_google_account()
+        match disconnected {
+            .Ok(msg) => assert msg.contains("disconnected Google account"),
+            .Err(_) => assert false,
+        }
+        assert fx.core.util.read_text_opt("${root}/fxhome/google-auth.json".clone()) is .None
+        assert fx.core.util.read_text_opt("${root}/fxhome/gemini-api-key".clone()) is .Some(_)
+        let revoke_req = last_req(log.clone(), "/oauth/google/revoke")
+        assert fx.core.util.get_str(revoke_req.clone(), "method", "") == "POST"
+        assert fx.core.util.get_str(revoke_req, "body", "").contains("token=disconnect-g")
+
+        // Not due: no HTTP request and no auth file change.
+        let count_before = req_list(log.clone()).len()
+        let gout2 = fx.core.providers.refresh_auth_if_needed("google".clone(), fx.core.providers.AuthInfo { ok: true, token: "ya29.new-access".clone(), source: "google_subscription".clone(), account_id: "acct_g".clone() })
+        assert gout2.token == "ya29.new-access"
+        assert req_list(log.clone()).len() == count_before
+
+        // Failed refresh leaves the saved login untouched and returns the old credential.
+        write("${root}/fxhome/chatgpt-auth.json".clone(), "{\"version\":1,\"access_token\":\"old-codex\",\"refresh_token\":\"bad\",\"expires_at_ms\":${now - 1000i64},\"account_id\":\"acct_codex\"}".clone())
+        let cfail = fx.core.providers.refresh_auth_if_needed("codex".clone(), fx.core.providers.AuthInfo { ok: true, token: "old-codex".clone(), source: "chatgpt_subscription".clone(), account_id: "acct_codex".clone() })
+        assert cfail.ok && cfail.token == "old-codex"
+        let cfailed = fx.core.providers.load_auth_json("chatgpt-auth.json".clone())
+        assert fx.core.util.get_str(cfailed.clone(), "access_token", "") == "old-codex"
+        assert fx.core.util.get_str(cfailed.clone(), "refresh_token", "") == "bad"
+        assert fx.core.util.get_i64(cfailed, "expires_at_ms", 0i64) == now - 1000i64
+
+        // A non-loopback test override is refused without contacting it.
+        write("${root}/fxhome/google-auth.json".clone(), "{\"version\":1,\"access_token\":\"old-google\",\"refresh_token\":\"gr1\",\"expires_at_ms\":${now - 1000i64}}".clone())
+        std.sys.Env.Test.set("FX_GOOGLE_TOKEN_URL", "https://evil.example/token".clone())
+        let gbad = fx.core.providers.refresh_auth_if_needed("google".clone(), fx.core.providers.AuthInfo { ok: true, token: "old-google".clone(), source: "google_subscription".clone() })
+        assert gbad.token == "old-google"
+
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "gateway web search, providerOptions routing, reviewer defaults and TypeSafe Jev routes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_live_search_review"
+        env_reset(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        let now = fx.core.util.now_ms()
+        std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "http://127.0.0.1:${port}/gw".clone())
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gw-key".clone())
+        write(fx.core.config.settings_path().clone(), "{\"provider\":\"gateway\",\"models\":{\"gateway\":\"openai/gpt-5.6-luna\"}}".clone())
+
+        // Gateway web search against mock SSE provider tool result.
+        let allowed: Vec<str> = ["ziglang.org".clone()]
+        let empty: Vec<str> = []
+        let search = fx.core.providers.gateway_web_search("zig release".clone(), allowed.clone(), empty.clone())
+        assert fx.core.util.get_bool(search.clone(), "ok", false)
+        assert fx.core.util.get_str(search.clone(), "backend", "") == "ai_gateway_exa_search"
+        let hits = obj_of(search.clone(), "results")
+        assert arr_len(hits.clone()) == 1u64
+        let hit0 = arr_get(hits, 0u64)
+        assert fx.core.util.get_str(hit0.clone(), "title", "") == "Zig"
+        assert fx.core.util.get_str(hit0, "url", "") == "https://ziglang.org/"
+        assert fx.core.util.get_str(search.clone(), "text", "") == "searched"
+        let usage = obj_of(search, "usage")
+        assert fx.core.util.get_u64(usage, "web_search_requests", 0u64) == 1u64
+        let sreq = last_req(log.clone(), "/gw/v4/ai/language-model")
+        assert req_header(sreq.clone(), "authorization".clone()) == "Bearer gw-key"
+        assert req_header(sreq.clone(), "ai-language-model-id".clone()) == "openai/gpt-5.6-luna"
+        let sbody = fx.core.util.parse_json_opt(fx.core.util.get_str(sreq.clone(), "body", "")) ?? fx.core.config.empty_obj()
+        let tc = obj_of(sbody.clone(), "toolChoice")
+        assert fx.core.util.get_str(tc, "type", "") == "required"
+        assert fx.core.util.get_u64(sbody.clone(), "maxOutputTokens", 0u64) == 4096u64
+        let prompt = obj_of(sbody.clone(), "prompt")
+        assert arr_len(prompt.clone()) == 2u64
+        let sys_msg = arr_get(prompt.clone(), 0u64)
+        assert fx.core.util.get_str(sys_msg.clone(), "role", "") == "system"
+        assert sys_msg.get_view("content") is .Some
+        assert fx.core.util.get_str(sys_msg.clone(), "content", fx.core.util.get_str(fx.core.config.empty_obj(), "x", "")).contains("Research") || fx.core.util.get_str(obj_of(sys_msg, "content"), "text", "").contains("Research")
+        let tools = obj_of(sbody.clone(), "tools")
+        assert arr_len(tools.clone()) == 1u64
+        let tool0 = arr_get(tools, 0u64)
+        assert fx.core.util.get_str(tool0.clone(), "id", "") == "gateway.exa_search"
+        assert fx.core.util.get_str(tool0.clone(), "name", "") == "exa_search"
+        let targs = obj_of(tool0, "args")
+        assert fx.core.util.get_u64(targs.clone(), "numResults", 0u64) == 10u64
+        let inc = obj_of(targs.clone(), "includeDomains")
+        assert arr_str(inc, 0u64) == "ziglang.org"
+        assert sbody.get_view("providerOptions") is .None
+
+        // tool_web_search consumes the gateway result without editing tools.blood.
+        let trt = fx.core.tools.ToolRuntime { workspace: "${root}/ws".clone(), session_id: "live-search".clone(), permission_mode: "full-access".clone(), provider: "gateway".clone(), model: "openai/gpt-5.6-luna".clone() }
+        let tr = fx.core.tools.tool_web_search(trt, args_json("{\"query\":\"zig release\",\"allowed_domains\":[\"ziglang.org\"]}".clone()))
+        assert !tr.is_error && tr.content.contains("Zig") && tr.content.contains("https://ziglang.org/")
+        let treq = last_req(log.clone(), "/gw/v4/ai/language-model")
+        assert fx.core.util.get_str(treq, "body", "").contains("includeDomains")
+
+        // Provider strict sends only list on the side request.
+        std.sys.Env.Test.set("FX_PROVIDER_ORDER", "azure,anthropic".clone())
+        std.sys.Env.Test.set("FX_PROVIDER_STRICT", "true".clone())
+        let s2 = fx.core.providers.gateway_web_search("q2".clone(), empty.clone(), empty.clone())
+        assert fx.core.util.get_bool(s2, "ok", false)
+        let s2req = last_req(log.clone(), "/gw/v4/ai/language-model")
+        let s2body = fx.core.util.parse_json_opt(fx.core.util.get_str(s2req, "body", "")) ?? fx.core.config.empty_obj()
+        let po = obj_of(s2body, "providerOptions")
+        let gwo = obj_of(po, "gateway")
+        let only = obj_of(gwo.clone(), "only")
+        assert arr_len(only) == 2u64
+        assert arr_str(only, 0u64) == "azure"
+        assert gwo.get_view("order") is .None
+
+        // Backend selection and domain filters.
+        std.sys.Env.Test.set("FX_PROVIDER_ORDER", "".clone())
+        std.sys.Env.Test.set("FX_PROVIDER_STRICT", "".clone())
+        std.sys.Env.Test.set("FX_WEB_SEARCH_BACKEND", "ai_gateway_perplexity_search".clone())
+        let blocked: Vec<str> = ["example.com".clone()]
+        let s3 = fx.core.providers.gateway_web_search("zig".clone(), empty.clone(), blocked.clone())
+        assert fx.core.util.get_bool(s3.clone(), "ok", false)
+        assert fx.core.util.get_str(s3, "backend", "") == "ai_gateway_perplexity_search"
+        let s3req = last_req(log.clone(), "/gw/v4/ai/language-model")
+        let s3body = fx.core.util.parse_json_opt(fx.core.util.get_str(s3req, "body", "")) ?? fx.core.config.empty_obj()
+        let p_tool = arr_get(obj_of(s3body, "tools"), 0u64)
+        assert fx.core.util.get_str(p_tool.clone(), "id", "") == "gateway.perplexity_search"
+        let p_args = obj_of(p_tool, "args")
+        let p_filter = obj_of(p_args, "searchDomainFilter")
+        assert arr_str(p_filter, 0u64) == "-example.com"
+        // Disabled backend makes no request.
+        std.sys.Env.Test.set("FX_WEB_SEARCH_BACKEND", "none".clone())
+        let count_before = req_list(log.clone()).len()
+        let s4 = fx.core.providers.gateway_web_search("zig".clone(), empty.clone(), empty.clone())
+        assert !fx.core.util.get_bool(s4.clone(), "ok", true)
+        assert fx.core.util.get_str(s4, "error", "").contains("disabled")
+        assert req_list(log.clone()).len() == count_before
+        std.sys.Env.Test.set("FX_WEB_SEARCH_BACKEND", "ai_gateway_exa_search".clone())
+
+        // Reviewer defaults per provider.
+        assert fx.core.providers.reviewer_model_for("gateway".clone(), "") == "openai/gpt-5.6-luna"
+        assert fx.core.providers.reviewer_model_for("vercel".clone(), "") == "openai/gpt-5.6-luna"
+        assert fx.core.providers.reviewer_model_for("google".clone(), "") == "gemini-3.8-flash"
+        assert fx.core.providers.reviewer_model_for("codex".clone(), "") == "gpt-6-luna"
+        assert fx.core.providers.reviewer_model_for("grok".clone(), "") == "grok-4.5"
+        let rev_now_s = now / 1000i64
+        write("${root}/fxhome/google-auth.json".clone(), "{\"schema_version\":1,\"active_account_sub\":\"acct_g\",\"accounts\":{\"acct_g\":{\"subject\":\"acct_g\",\"access_token\":\"plan-tok\",\"access_token_expires_at_s\":${rev_now_s + 3600i64},\"refresh_token\":\"gr\",\"refresh_token_expires_at_s\":${rev_now_s + 86400i64}}}}".clone())
+        assert fx.core.providers.reviewer_model_for("google".clone(), "") == "gemini-4-hydrogen"
+        fx.core.util.remove_file_quiet("${root}/fxhome/google-auth.json".clone())
+        std.sys.Env.Test.set("GEMINI_API_KEY", "gem-key".clone())
+        assert fx.core.providers.reviewer_model_for("google".clone(), "") == "gemini-3.8-flash"
+        std.sys.Env.Test.set("GEMINI_API_KEY", "".clone())
+
+        // Gateway reviewer uses the default reviewer model; strict routes only.
+        let ra = fx.core.providers.review_action("read_file".clone(), "a.txt".clone(), args_json("{\"path\":\"a.txt\"}".clone()))
+        assert ra.valid && ra.decision == "clear" && ra.risk == "low"
+        let rreq = last_req(log.clone(), "/gw/v4/ai/language-model")
+        assert req_header(rreq.clone(), "ai-language-model-id".clone()) == "openai/gpt-5.6-luna"
+        // Gateway reviewer sends the permission_review prompt and permission_decision tool;
+        // only the TypeSafe Jev reviewer prompt says "security reviewer".
+        assert fx.core.util.get_str(rreq, "body", "").contains("permission_review")
+        assert fx.core.util.get_str(rreq, "body", "").contains("permission_decision")
+
+        // TypeSafe Jev through the gateway evaluation-model endpoint.
+        std.sys.Env.Test.set("FX_REVIEW_MODEL", "typesafeai/jev".clone())
+        std.sys.Env.Test.set("TYPESAFE_API_KEY", "".clone())
+        let jv = fx.core.providers.review_action("shell".clone(), "ls".clone(), args_json("{\"action\":\"run\",\"command\":\"ls\"}".clone()))
+        assert jv.valid && jv.decision == "clear" && jv.risk == "low"
+        let jreq = last_req(log.clone(), "/gw/v4/ai/evaluation-model")
+        assert fx.core.util.get_str(jreq.clone(), "method", "") == "POST"
+        assert req_header(jreq.clone(), "authorization".clone()) == "Bearer gw-key"
+        assert req_header(jreq.clone(), "ai-gateway-protocol-version".clone()) == "0.0.1"
+        assert req_header(jreq.clone(), "ai-language-model-id".clone()) == "typesafe-ai/jev"
+        let jbody = fx.core.util.parse_json_opt(fx.core.util.get_str(jreq, "body", "")) ?? fx.core.config.empty_obj()
+        assert fx.core.util.get_str(jbody.clone(), "model", "") == "typesafe-ai/jev"
+        let state = obj_of(jbody.clone(), "state")
+        assert fx.core.util.get_str(state.clone(), "pending_action_tool", "") == "shell"
+        assert fx.core.util.get_str(state.clone(), "pending_action_arguments", "").contains("ls")
+        assert fx.core.util.get_str(state, "pending_action_call_id", "") == "jev-review"
+        let q = obj_of(obj_of(jbody, "questions"), "decision")
+        assert fx.core.util.get_str(q.clone(), "type", "") == "choice"
+        assert fx.core.util.get_str(obj_of(q, "criteria"), "caution", "").contains("prompt injection")
+
+        // provider_strict refuses the gateway review route without a request.
+        std.sys.Env.Test.set("FX_PROVIDER_ORDER", "azure,anthropic".clone())
+        std.sys.Env.Test.set("FX_PROVIDER_STRICT", "true".clone())
+        let jbefore = req_count(log.clone(), "/gw/v4/ai/evaluation-model")
+        let jr = fx.core.providers.review_action("shell".clone(), "ls".clone(), args_json("{\"action\":\"run\",\"command\":\"ls\"}".clone()))
+        assert !jr.valid && jr.decision == "caution"
+        assert jr.rationale.contains("provider_strict")
+        assert req_count(log.clone(), "/gw/v4/ai/evaluation-model") == jbefore
+        std.sys.Env.Test.set("FX_PROVIDER_ORDER", "".clone())
+        std.sys.Env.Test.set("FX_PROVIDER_STRICT", "".clone())
+
+        // Direct TypeSafe key with base URL override.
+        std.sys.Env.Test.set("TYPESAFE_API_KEY", "ts-key".clone())
+        std.sys.Env.Test.set("TYPESAFE_BASE_URL", "http://127.0.0.1:${port}/v1/systemone".clone())
+        let jd = fx.core.providers.review_action("shell".clone(), "ls".clone(), args_json("{\"action\":\"run\",\"command\":\"ls\"}".clone()))
+        assert jd.valid && jd.decision == "clear"
+        let dreq = last_req(log.clone(), "/v1/systemone")
+        assert req_header(dreq.clone(), "authorization".clone()) == "Bearer ts-key"
+        let dbody = fx.core.util.parse_json_opt(fx.core.util.get_str(dreq, "body", "")) ?? fx.core.config.empty_obj()
+        assert fx.core.util.get_str(dbody, "model", "") == "jev-latest"
+
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+test "vision forwards real base64 image content and enforces limits" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_live_vision"
+        env_reset(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "http://127.0.0.1:${port}/gw".clone())
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gw-key".clone())
+        write(fx.core.config.settings_path().clone(), "{\"provider\":\"gateway\",\"models\":{\"gateway\":\"openai/gpt-5.6-luna\"}}".clone())
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let coded: Vec<u8> = std.bytes.of_str(png_b64.clone())
+        let decoded: buf<u8> = std.buf.new<u8>()
+        let png_len_opt: Option<u64> = try { Option.Some(std.enc.base64_decode(coded.view_of(), std.enc.Base64.Standard, mut decoded)?) } catch { _ => Option.None }
+        let .Some(png_len) = png_len_opt else { assert false; return }
+        let png: Vec<u8> = []
+        for i in 0..png_len { png.push(decoded.get(i)) }
+        let png_ok: bool = try { std.sys.Fs.write("${root}/ws/tiny.png".clone(), png)?; true } catch { std.sys.IoError { .. } => false }
+        assert png_ok
+        let rt = fx.core.tools.ToolRuntime { workspace: "${root}/ws".clone(), session_id: "live-vision".clone(), permission_mode: "full-access".clone(), provider: "gateway".clone(), model: "openai/gpt-5.6-luna".clone() }
+        let vres = fx.core.tools.tool_vision(rt.clone(), args_json("{\"focus\":\"describe the image\",\"paths\":[\"tiny.png\"]}".clone()))
+        assert !vres.is_error && vres.content == "vision-mock-ok"
+        assert fx.core.util.get_u64(vres.metadata.clone(), "images", 0u64) == 1u64
+        let vreq = last_req(log.clone(), "/gw/v4/ai/language-model")
+        assert req_header(vreq.clone(), "authorization".clone()) == "Bearer gw-key"
+        assert req_header(vreq.clone(), "ai-language-model-id".clone()) == "openai/gpt-5.6-luna"
+        let vbody = fx.core.util.parse_json_opt(fx.core.util.get_str(vreq, "body", "")) ?? fx.core.config.empty_obj()
+        let vprompt = obj_of(vbody, "prompt")
+        let usr = arr_get(vprompt, 0u64)
+        assert fx.core.util.get_str(usr.clone(), "role", "") == "user"
+        let parts = obj_of(usr, "content")
+        let mut_found_file = false
+        match parts {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let part = std.buf.get(items, i).clone()
+                    if fx.core.util.get_str(part.clone(), "type", "") == "file" {
+                        mut_found_file = true
+                        assert fx.core.util.get_str(part.clone(), "mediaType", "") == "image/png"
+                        let data_obj = obj_of(part, "data")
+                        assert fx.core.util.get_str(data_obj.clone(), "type", "") == "data"
+                        assert fx.core.util.get_str(data_obj, "data", "") == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+                    }
+                }
+            },
+            _ => (),
+        }
+        assert mut_found_file
+
+        // Limits: image count and total bytes.
+        let too_many = fx.core.tools.tool_vision(rt.clone(), args_json("{\"focus\":\"x\",\"paths\":[\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\",\"tiny.png\"]}".clone()))
+        assert too_many.is_error && too_many.content.contains("at most 8 images")
+        let big = fx.core.util.repeat_ch("x".clone(), 3_400_000u64)
+        write("${root}/ws/big.png".clone(), big)
+        let too_big = fx.core.tools.tool_vision(rt.clone(), args_json("{\"focus\":\"x\",\"paths\":[\"big.png\",\"big.png\"]}".clone()))
+        assert too_big.is_error && too_big.content.contains("total limit")
+
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+const MOCK_SERVER_PY: str = r#"
+import sys, json, base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+port_file, log_file, mode_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def b64u(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii").rstrip("=")
+
+def jwt(payload):
+    return b64u({"alg": "none", "typ": "JWT"}) + "." + b64u(payload) + ".sig"
+
+def current_mode():
+    try:
+        with open(mode_file) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def record(self, body):
+        with open(log_file, "a") as f:
+            f.write(json.dumps({
+                "method": self.command,
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body,
+            }) + "\n")
+    def send_bytes(self, status, ctype, data):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def send_json(self, status, obj):
+        self.send_bytes(status, "application/json", json.dumps(obj).encode("utf-8"))
+    def do_GET(self):
+        self.record("")
+        p = urlparse(self.path)
+        path = p.path
+        qs = parse_qs(p.query)
+        m = current_mode()
+        if m == "fail_models" and path.endswith("/models"):
+            return self.send_json(503, {"error": "models down"})
+        if m == "fail_usage" and (
+            path.endswith("/v1/report") or path.endswith("/credits")
+            or path.endswith("getUsagePerUserQuota") or path.endswith("/wham/usage")
+            or path.endswith("/billing") or path.endswith("/settings")
+        ):
+            return self.send_json(503, {"error": "usage down"})
+        if path == "/issuer/.well-known/openid-configuration":
+            host = self.headers.get("Host", "127.0.0.1")
+            return self.send_json(200, {
+                "issuer": "http://" + host + "/issuer",
+                "token_endpoint": "http://" + host + "/oauth/vercel/token",
+                "device_authorization_endpoint": "http://" + host + "/device",
+            })
+        if path.endswith("/coding-agent/v1/models"):
+            return self.send_json(200, {"data": [
+                {"id": "gateway/live-only", "type": "language", "name": "Gateway Live Only"},
+                {"id": "embed/live", "type": "embedding", "name": "Embed"},
+            ]})
+        if path == "/g/v1beta/models":
+            token = (qs.get("pageToken") or [""])[0]
+            if token == "":
+                return self.send_json(200, {
+                    "models": [{"name": "models/gemini-mock-one", "displayName": "Gemini Mock One", "supportedGenerationMethods": ["generateContent"]}],
+                    "nextPageToken": "pg/2+x=",
+                })
+            return self.send_json(200, {"models": [
+                {"name": "models/gemini-mock-two", "displayName": "Gemini Mock Two", "supportedGenerationMethods": ["generateContent"]},
+            ]})
+        if path == "/custom/models":
+            return self.send_json(200, {"data": [{"id": "local/live-model", "name": "Local Live"}]})
+        if path.endswith("/backend-api/codex/models"):
+            return self.send_json(200, {"models": [
+                {"slug": "gpt-5.6-luna", "visibility": "list", "supported_in_api": True, "display_name": "GPT-5.6 Luna"},
+                {"slug": "gpt-5.4-live", "visibility": "list", "supported_in_api": True, "display_name": "GPT-5.4 Live"},
+                {"slug": "hidden", "visibility": "hide", "supported_in_api": True},
+            ]})
+        if path == "/grok/models":
+            return self.send_json(200, {"data": [
+                {"id": "grok-4.5-live", "model": "grok-4.5-live", "api_backend": "responses", "name": "Grok 4.5 Live", "context_window": 500000, "supports_reasoning_effort": False, "reasoning_efforts": []},
+                {"id": "grok-4.5", "model": "grok-4.5", "api_backend": "responses", "name": "Grok 4.5", "context_window": 500000, "supports_reasoning_effort": False, "reasoning_efforts": []},
+            ]})
+        if path == "/gw/v1/report":
+            return self.send_json(200, {"results": [{
+                "model": "anthropic/claude-haiku-5.5", "request_count": 3, "input_tokens": 100,
+                "output_tokens": 20, "cached_input_tokens": 5,
+                "cache_creation_input_tokens": 2, "reasoning_tokens": 1, "total_cost": 0.0123,
+            }]})
+        if path.endswith("/coding-agent/v1/credits"):
+            return self.send_json(200, {"token_pass": {
+                "granted": "20.00", "remaining": "18.50", "resets_at": "2026-01-01T00:00:00Z",
+                "window": {"limit": "5", "used": "1.25", "started_at": "2026-12-01T00:00:00Z", "resets_at": "2026-12-01T05:00:00Z"},
+            }})
+        if path == "/g/v1alpha:getUsagePerUserQuota":
+            return self.send_json(200, {"remainingPercentage": 94.9, "resetTime": "2027-01-01T00:00:00Z", "modelUsages": [{"modelId": "gemini-4-hydrogen", "usedPercentage": 5.1}]})
+        if path == "/chatgpt/backend-api/wham/usage":
+            return self.send_json(200, {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 12.5, "limit_window_seconds": 18000, "reset_at": 1799999999},
+                    "secondary_window": {"used_percent": 40.0, "limit_window_seconds": 604800, "reset_after_seconds": 3600},
+                },
+                "credits": {"has_credits": True, "unlimited": False, "balance": "12.34"},
+                "spend_control": {"reached": False},
+            })
+        if path == "/chatgpt/backend-api/wham/profiles/me":
+            return self.send_json(200, {
+                "profile": {"display_name": "sam", "username": "samdoe"},
+                "stats": {
+                    "lifetime_tokens": 12345,
+                    "peak_daily_tokens": 999,
+                    "longest_running_turn_sec": 42,
+                    "current_streak_days": 3,
+                    "longest_streak_days": 7,
+                    "total_threads": 12,
+                    "fast_mode_usage_percentage": 50.0,
+                    "most_used_reasoning_effort": "high",
+                    "most_used_reasoning_effort_percentage": 75.0,
+                    "daily_usage_buckets": [
+                        {"start_date": "2026-12-23", "tokens": 500},
+                        {"start_date": "2026-12-22", "tokens": 400},
+                    ],
+                },
+                "metadata": {"stats_as_of": "2026-12-23"},
+            })
+        if path == "/chatgpt/backend-api/wham/usage/daily-token-usage-breakdown":
+            return self.send_json(200, {"data": [{
+                "date": "2026-12-23",
+                "models": [{"model": "gpt-5.6-luna", "speed": "standard", "credits": 3.5}],
+                "product_surface_usage_values": {"cli": 2.0},
+            }]})
+        if path == "/grokapi/billing":
+            return self.send_json(200, {"config": {
+                "creditUsagePercent": 42.5,
+                "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-20T00:00:00Z"},
+                "productUsage": [{"product": "PRODUCT_GROK_BUILD", "usagePercent": 61.2}],
+                "prepaidBalance": {"val": -500},
+                "onDemandUsed": {"val": 300},
+                "onDemandCap": {"val": 5000},
+            }})
+        if path == "/grokapi/settings":
+            return self.send_json(200, {
+                "subscription_tier_display": "SuperGrok Heavy",
+                "on_demand_enabled": True,
+                "usage_billing_redirect_url": "https://console.x.ai/team/usage",
+            })
+        return self.send_json(404, {"error": "not found"})
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        self.record(raw)
+        p = urlparse(self.path).path
+        if p == "/oauth/codex/token":
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {}
+            if body.get("grant_type") == "refresh_token" and body.get("refresh_token") == "r1":
+                tok = jwt({"sub": "user_codex", "https://api.openai.com/auth": {"chatgpt_account_id": "acct_codex"}})
+                return self.send_json(200, {"access_token": tok, "refresh_token": "r2", "expires_in": 3600, "token_type": "Bearer"})
+            if body.get("grant_type") == "refresh_token" and body.get("refresh_token") == "rmis":
+                tok = jwt({"sub": "user_codex", "https://api.openai.com/auth": {"chatgpt_account_id": "acct_other"}})
+                return self.send_json(200, {"access_token": tok, "refresh_token": "r3", "expires_in": 3600, "token_type": "Bearer"})
+            return self.send_json(400, {"error": "invalid_grant"})
+        if p == "/oauth/grok/token":
+            form = parse_qs(raw)
+            if (form.get("grant_type") or [""])[0] == "refresh_token" and (form.get("refresh_token") or [""])[0] == "g1":
+                tok = jwt({"sub": "user_grok", "principal_type": "Team", "principal_id": "team_9"})
+                return self.send_json(200, {"access_token": tok, "refresh_token": "g2", "expires_in": 3600, "token_type": "Bearer"})
+            return self.send_json(400, {"error": "invalid_grant"})
+        if p == "/oauth/vercel/token":
+            form = parse_qs(raw)
+            if (form.get("grant_type") or [""])[0] == "refresh_token" and (form.get("refresh_token") or [""])[0] == "vr1":
+                return self.send_json(200, {"access_token": "vercel-new-access", "refresh_token": "vr2", "expires_in": 3600, "token_type": "Bearer", "scope": "openid offline_access"})
+            return self.send_json(400, {"error": "invalid_grant"})
+        if p == "/oauth/google/token":
+            form = parse_qs(raw)
+            if (form.get("grant_type") or [""])[0] == "refresh_token" and (form.get("refresh_token") or [""])[0] == "gr1" and (form.get("client_secret") or [""])[0] == "gsecret":
+                return self.send_json(200, {"access_token": "ya29.new-access", "refresh_token": "gr2", "expires_in": 3600, "token_type": "Bearer"})
+            return self.send_json(400, {"error": "invalid_grant"})
+        if p == "/oauth/google/revoke":
+            form = parse_qs(raw)
+            if (form.get("token") or [""])[0] == "disconnect-g":
+                return self.send_json(200, {})
+            return self.send_json(400, {"error": "invalid_token"})
+        if p.endswith("/v4/ai/evaluation-model") or p == "/v1/systemone":
+            return self.send_json(200, {
+                "model": "jev-1.13.0",
+                "answers": {"decision": {"type": "choice", "choice": "clear", "confidence": 0.98}},
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            })
+        if p == "/gw/v4/ai/language-model":
+            try:
+                body = json.loads(raw)
+            except Exception:
+                body = {}
+            txt = json.dumps(body)
+            if "gateway.exa_search" in txt or "gateway.perplexity_search" in txt or "gateway.parallel_search" in txt:
+                events = (
+                    'data: {"type":"tool-result","result":{"results":[{"title":"Zig","url":"https://ziglang.org/","snippet":"x"},{"title":"Bad","url":"javascript:alert(1)"}]}}\n\n'
+                    'data: {"type":"text-delta","id":"t1","delta":"searched"}\n\n'
+                    'data: [DONE]\n\n'
+                )
+                return self.send_bytes(200, "text/event-stream", events.encode("utf-8"))
+            if "security reviewer" in txt or "permission_review" in txt:
+                delta = json.dumps({"risk": "low", "decision": "clear", "rationale": "safe action"})
+            elif "Inspect the attached image" in txt:
+                delta = "vision-mock-ok"
+            else:
+                delta = "mock-ok"
+            evs = [
+                {"type": "text-start", "id": "t1"},
+                {"type": "text-delta", "id": "t1", "delta": delta},
+                {"type": "finish", "finishReason": {"unified": "stop"}, "usage": {"inputTokens": 10, "outputTokens": 4}},
+            ]
+            wire = "".join("data: " + json.dumps(e) + "\n\n" for e in evs) + "data: [DONE]\n\n"
+            return self.send_bytes(200, "text/event-stream", wire.encode("utf-8"))
+        return self.send_json(404, {"error": "not found"})
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+const VERCEL_DEVICE_PY: str = r#"
+import sys, json, base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+portfile, logfile = sys.argv[1], sys.argv[2]
+state = {"polls": 0}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        base = "http://127.0.0.1:%d" % self.server.server_port
+        with open(logfile, "a") as f: f.write(json.dumps({"method": "GET", "path": self.path, "headers": {"authorization": self.headers.get("Authorization", "")}}) + "\n")
+        if self.path == "/.well-known/openid-configuration":
+            self._send(200, {"issuer": base, "device_authorization_endpoint": base + "/device", "token_endpoint": base + "/token", "revocation_endpoint": base + "/revoke"})
+        elif self.path.startswith("/v2/teams"):
+            self._send(200, {"teams": [{"id": "team_a", "slug": "acme", "name": "Acme"}, {"id": "team_b", "slug": "beta", "name": "Beta"}], "pagination": {"count": 2, "next": None}})
+        else:
+            self._send(404, {"error": "not_found"})
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode()
+        with open(logfile, "a") as f: f.write(json.dumps({"method": "POST", "path": self.path, "body": body, "headers": {"Content-Type": self.headers.get("Content-Type", "")}}) + "\n")
+        if self.path == "/device":
+            self._send(200, {"device_code": "dev-1", "user_code": "ABCD-EFGH", "verification_uri": "http://127.0.0.1/verify", "verification_uri_complete": "http://127.0.0.1/verify?code=ABCD-EFGH", "expires_in": 60, "interval": 0})
+        elif self.path == "/token":
+            state["polls"] += 1
+            if state["polls"] == 1:
+                self._send(400, {"error": "authorization_pending"})
+            else:
+                payload = base64.urlsafe_b64encode(json.dumps({"sub": "acct-9"}).encode()).rstrip(b"=").decode()
+                self._send(200, {"token_type": "Bearer", "access_token": "dev-access", "refresh_token": "dev-refresh", "expires_in": 3600, "scope": "openid offline_access", "id_token": "x." + payload + ".y"})
+        else:
+            self._send(404, {"error": "not_found"})
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(portfile, "w") as f:
+    f.write(str(srv.server_port))
+srv.serve_forever()
+"#
+
+test "vercel device-flow login discovery, polling, token exchange and v2 login store" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_r3_vercel_device"
+        env_reset(root.clone())
+        std.sys.Env.Test.set("FX_OAUTH_CLIENT_ID", "".clone())
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        write("${root}/device.py".clone(), VERCEL_DEVICE_PY.clone())
+        write("${root}/requests.jsonl".clone(), "".clone())
+        fx.core.util.remove_file_quiet("${root}/port.txt".clone())
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "${root}/device.py".clone())
+        std.sys.arg(mut cmd, "${root}/port.txt".clone())
+        std.sys.arg(mut cmd, "${root}/requests.jsonl".clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let port: u64 = 0u64
+        let tries: u64 = 0u64
+        while tries < 200u64 && port == 0u64 {
+            port = read_port(root.clone())
+            if port == 0u64 { fx.core.util.sleep_ms(25i64) }
+            tries += 1u64
+        }
+        if port == 0u64 {
+            std.sys.IoChild.abort(move child)
+            assert false
+        }
+        std.sys.Env.Test.set("FX_TEST_OAUTH_ISSUER_URL", "http://127.0.0.1:${port}".clone())
+        let r = fx.core.providers.vercel_device_login()
+        match r {
+            .Ok(msg) => assert msg == "signed in to vercel",
+            .Err(_) => assert false,
+        }
+        // oauth.zig discovery + device authorization + pending poll + token exchange.
+        let log = "${root}/requests.jsonl"
+        let meta_req = last_req(log.clone(), "/.well-known/openid-configuration")
+        assert fx.core.util.get_str(meta_req.clone(), "method", "") == "GET"
+        let dev_req = last_req(log.clone(), "/device")
+        assert fx.core.util.get_str(dev_req.clone(), "method", "") == "POST"
+        let dev_body = fx.core.util.get_str(dev_req, "body", "")
+        assert dev_body.contains("scope=openid") && dev_body.contains("client_id=cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0")
+        let tok_req = last_req(log.clone(), "/token")
+        let tok_body = fx.core.util.get_str(tok_req, "body", "")
+        assert tok_body.contains("grant_type=urn") && tok_body.contains("device_code=dev-1")
+        let polls: u64 = req_count(log.clone(), "/token")
+        assert polls == 2u64
+        // Login store v2 files (login_store.zig / oauth_session.zig).
+        let idx = fx.core.providers.load_auth_json("logins.json".clone())
+        assert fx.core.util.get_u64(idx.clone(), "version", 0u64) == 2u64
+        assert fx.core.util.get_str(idx.clone(), "last", "") == "acct-9._"
+        let entry = fx.core.providers.load_auth_json("logins/acct-9._.json".clone())
+        assert fx.core.util.get_str(entry.clone(), "credential", "") == "acct-9"
+        assert fx.core.util.get_str(entry.clone(), "account_id", "") == "acct-9"
+        // Teams are listed with the new bearer token; the default (first) team is saved.
+        let teams_req = last_req(log.clone(), "/v2/teams")
+        assert fx.core.util.get_str(teams_req.clone(), "method", "") == "GET"
+        assert req_header(teams_req, "authorization") == "Bearer dev-access"
+        assert fx.core.util.get_str(entry.clone(), "team_id", "") == "team_a"
+        assert fx.core.util.get_str(entry.clone(), "team_slug", "") == "acme"
+        let cred = fx.core.providers.load_auth_json("credentials/acct-9.json".clone())
+        assert fx.core.util.get_u64(cred.clone(), "version", 0u64) == 2u64
+        assert fx.core.util.get_str(cred.clone(), "access_token", "") == "dev-access"
+        assert fx.core.util.get_str(cred.clone(), "refresh_token", "") == "dev-refresh"
+        assert fx.core.util.get_str(cred.clone(), "issuer", "") == "http://127.0.0.1:${port}"
+        assert fx.core.util.get_str(cred.clone(), "scope", "") == "openid offline_access"
+        assert fx.core.util.get_str(cred.clone(), "token_type", "") == "Bearer"
+        assert fx.core.util.get_u64(cred, "expires_at_ms", 0u64) > 0u64
+        let a = fx.core.providers.resolve_auth("gateway".clone())
+        assert a.ok && a.token == "dev-access" && a.source == "fx_login"
+        std.sys.IoChild.abort(move child)
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "google multi-account record refresh and gateway v2 credential refresh" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_r3_refresh_store"
+        env_reset(root.clone())
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome/logins")?
+        fx.core.util.make_dir_all("${root}/fxhome/credentials")?
+        let child = start_mock(root.clone())?
+        let log = "${root}/requests.jsonl"
+        let port = read_port(root.clone())
+        let now = fx.core.util.now_ms()
+        let now_s = now / 1000i64
+        // google_session.zig multi-account record: active sub-1 due, sub-2 stays.
+        let g_rec = "{\"schema_version\":1,\"active_account_sub\":\"sub-1\",\"accounts\":{\"sub-1\":{\"subject\":\"sub-1\",\"email\":\"a@example.com\",\"client_id\":\"gcid\",\"refresh_token\":\"gr1\",\"refresh_token_expires_at_s\":${now_s + 86400i64},\"access_token\":\"old-google\",\"access_token_expires_at_s\":${now_s - 10i64},\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[\"openid\",\"email\"]},\"sub-2\":{\"subject\":\"sub-2\",\"email\":\"b@example.com\",\"client_id\":\"gcid\",\"refresh_token\":\"gr9\",\"refresh_token_expires_at_s\":${now_s + 86400i64},\"access_token\":\"keep-account\",\"access_token_expires_at_s\":${now_s + 86400i64},\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[\"openid\"]}}}"
+        write("${root}/fxhome/google-auth.json".clone(), g_rec.clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:${port}/oauth/google/token".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_CLIENT_ID", "gcid".clone())
+        std.sys.Env.Test.set("FX_TEST_GOOGLE_CLIENT_SECRET", "gsecret".clone())
+        let gin = fx.core.providers.AuthInfo { ok: true, token: "old-google".clone(), source: "google_subscription".clone(), account_id: "sub-1".clone() }
+        let gout = fx.core.providers.refresh_auth_if_needed("google".clone(), gin)
+        assert gout.ok && gout.token == "ya29.new-access"
+        let gsaved = fx.core.providers.load_auth_json("google-auth.json".clone())
+        assert fx.core.util.get_str(gsaved.clone(), "active_account_sub", "") == "sub-1"
+        let accts = obj_of(gsaved.clone(), "accounts")
+        let a1 = obj_of(accts.clone(), "sub-1")
+        let a2 = obj_of(accts, "sub-2")
+        assert fx.core.util.get_str(a1.clone(), "access_token", "") == "ya29.new-access"
+        assert fx.core.util.get_str(a1.clone(), "refresh_token", "") == "gr2"
+        assert fx.core.util.get_str(a1.clone(), "dpop_private_key", "") == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"
+        assert fx.core.util.get_i64(a1.clone(), "access_token_expires_at_s", 0i64) > now_s
+        assert fx.core.util.get_str(a2.clone(), "access_token", "") == "keep-account"
+        let greq = last_req(log.clone(), "/oauth/google/token")
+        let gbody = fx.core.util.get_str(greq.clone(), "body", "")
+        assert gbody.contains("grant_type=refresh_token") && gbody.contains("refresh_token=gr1")
+        assert gbody.contains("client_id=gcid") && gbody.contains("client_secret=gsecret")
+        // DPoP ES256 proof header accompanies the refresh.
+        let gdpop = req_header(greq, "dpop")
+        assert !gdpop.is_empty() && gdpop.contains(".")
+        // Refresh token past its own expiry: never refreshed (google_refresh.decide).
+        let g_over = "{\"schema_version\":1,\"active_account_sub\":\"sub-1\",\"accounts\":{\"sub-1\":{\"subject\":\"sub-1\",\"email\":\"a@example.com\",\"client_id\":\"gcid\",\"refresh_token\":\"gr1\",\"refresh_token_expires_at_s\":${now_s - 10i64},\"access_token\":\"old-google\",\"access_token_expires_at_s\":${now_s - 10i64},\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[\"openid\"]}}}"
+        write("${root}/fxhome/google-auth.json".clone(), g_over.clone())
+        let before_over = req_count(log.clone(), "/oauth/google/token")
+        let gover = fx.core.providers.refresh_auth_if_needed("google".clone(), fx.core.providers.AuthInfo { ok: true, token: "old-google".clone(), source: "google_subscription".clone(), account_id: "sub-1".clone() })
+        assert gover.token == "old-google"
+        assert req_count(log.clone(), "/oauth/google/token") == before_over
+        // Gateway v2 login store credential refresh (login_store.zig v2).
+        write("${root}/fxhome/logins.json".clone(), "{\"version\":2,\"last\":\"acct-9._\",\"keys\":[\"acct-9._\"]}".clone())
+        write("${root}/fxhome/logins/acct-9._.json".clone(), "{\"version\":2,\"account_id\":\"acct-9\",\"credential\":\"acct-9\"}".clone())
+        write("${root}/fxhome/credentials/acct-9.json".clone(), "{\"version\":2,\"issuer\":\"http://127.0.0.1:${port}/issuer\",\"client_id\":\"cl_test\",\"access_token\":\"old-vercel\",\"refresh_token\":\"vr1\",\"expires_at_ms\":${now - 1000i64},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"account_id\":\"acct-9\"}".clone())
+        let vin = fx.core.providers.AuthInfo { ok: true, token: "old-vercel".clone(), source: "fx_login".clone(), extra: "team_1".clone() }
+        let vout = fx.core.providers.refresh_auth_if_needed("gateway".clone(), vin)
+        assert vout.ok && vout.token == "vercel-new-access"
+        let vsaved = fx.core.providers.load_auth_json("credentials/acct-9.json".clone())
+        assert fx.core.util.get_u64(vsaved.clone(), "version", 0u64) == 2u64
+        assert fx.core.util.get_str(vsaved.clone(), "access_token", "") == "vercel-new-access"
+        assert fx.core.util.get_str(vsaved.clone(), "refresh_token", "") == "vr2"
+        assert fx.core.util.get_str(vsaved.clone(), "account_id", "") == "acct-9"
+        assert fx.core.util.get_i64(vsaved, "expires_at_ms", 0i64) > now
+        assert fx.core.providers.load_auth_json("auth.json".clone()).get_view("access_token") is .None
+        let vmeta = last_req(log.clone(), "/issuer/.well-known/openid-configuration")
+        assert fx.core.util.get_str(vmeta, "method", "") == "GET"
+        let vreq = last_req(log.clone(), "/oauth/vercel/token")
+        let vbody = fx.core.util.get_str(vreq, "body", "")
+        assert vbody.contains("client_id=cl_test") && vbody.contains("grant_type=refresh_token") && vbody.contains("refresh_token=vr1")
+        let a = fx.core.providers.resolve_auth("gateway".clone())
+        assert a.ok && a.token == "vercel-new-access" && a.source == "fx_login"
+        std.sys.IoChild.abort(move child)
+        fx.core.util.remove_tree(root)
+    }
+}

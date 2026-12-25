@@ -1,0 +1,1151 @@
+namespace fx.core.acp_wave_tests
+
+fn set_env(root: str, ws: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PWD", ws.clone())
+    std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "".clone())
+    std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+}
+
+fn make_session(ws: str, title: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let sr: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(ws.clone(), "m", "gateway", "acp")? }
+    let id = match sr { .Ok(x) => x, .Err(_) => "" }
+    if !id.is_empty() && !title.is_empty() {
+        let _ = try { fx.core.sessions.set_field(id.clone(), "title", fx.core.util.jstr(title))? } catch { _ => () }
+    }
+    id
+}
+
+fn seed_history(sid: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let u = fx.core.agent.msg_user("hello history".clone())
+    fx.core.agent.save_message(sid.clone(), u)
+    let tcs = fx.core.util.parse_json_opt("{\"id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}") ?? std.json.Value.Null
+    let arr = fx.core.util.jarr()
+    match tcs {
+        .Object { .. } => arr.push(tcs),
+        _ => (),
+    }
+    let tc_list: std.json.Value = .List { items: arr }
+    let a = fx.core.agent.msg_assistant("assistant reply".clone(), tc_list)
+    fx.core.agent.save_message(sid.clone(), a)
+    let t = fx.core.agent.msg_tool("c1".clone(), "read_file".clone(), "file content".clone(), false)
+    fx.core.agent.save_message(sid, t)
+}
+
+test "acp wave: history updates, list pagination/archive filters, config validation and ISO timestamps" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let root = "/tmp/opencode/fx_wave_acp_helpers"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/wsb")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "hist")
+        assert !sid.is_empty()
+        seed_history(sid.clone())
+        let updates = fx.core.acp.session_history_updates(sid.clone())
+        assert updates.len() == 4u64
+        assert fx.core.util.get_str(updates[0].clone(), "sessionUpdate", "") == "user_message_chunk"
+        assert fx.core.util.get_str(updates[0].clone(), "content", "x") != "x" || updates[0].clone().encode().contains("hello history")
+        assert fx.core.util.get_str(updates[1].clone(), "sessionUpdate", "") == "agent_message_chunk"
+        assert fx.core.util.get_str(updates[2].clone(), "sessionUpdate", "") == "tool_call"
+        assert fx.core.util.get_str(updates[2].clone(), "toolCallId", "") == "c1"
+        assert fx.core.util.get_str(updates[2].clone(), "title", "") == "read_file"
+        assert fx.core.util.get_str(updates[3].clone(), "sessionUpdate", "") == "tool_call_update"
+        assert fx.core.util.get_str(updates[3].clone(), "status", "") == "completed"
+        std.sys.Stdio.Capture.clear_stdout()
+        let replayed = fx.core.acp.replay_history(sid.clone())
+        assert replayed == 4u64
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"method\":\"session/update\"")
+        assert out.contains("\"sessionUpdate\":\"user_message_chunk\"")
+        assert out.contains("\"sessionUpdate\":\"tool_call_update\"")
+        // Pagination over three fresh sessions (newest first).
+        let s1 = make_session("${root}/ws", "s1")
+        fx.core.util.sleep_ms(5i64)
+        let s2 = make_session("${root}/ws", "s2")
+        fx.core.util.sleep_ms(5i64)
+        let s3 = make_session("${root}/wsb", "s3")
+        assert s1 != "" && s2 != "" && s3 != ""
+        let p1 = std.json.object()
+        p1.push("limit", fx.core.util.ju64(2u64))
+        let page1 = fx.core.acp.list_sessions_page(p1.finish(), 20u64)
+        let items1 = fx.core.util.obj_get(page1.clone(), "sessions") ?? .Null
+        match items1 {
+            .List { items } => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        let cur_opt = fx.core.util.obj_get(page1.clone(), "nextCursor")
+        assert cur_opt is .Some
+        let cursor = match cur_opt { .Some(v) => v.as_str() ?? "".clone(), .None => "".clone() }
+        assert !cursor.is_empty()
+        assert fx.core.acp.parse_list_cursor(cursor.clone()) is .Some
+        assert fx.core.acp.parse_list_cursor("bad".clone()) is .None
+        let p2 = std.json.object()
+        p2.push("cursor", fx.core.util.jstr(cursor.clone()))
+        let page2 = fx.core.acp.list_sessions_page(p2.finish(), 20u64)
+        match fx.core.util.obj_get(page2.clone(), "sessions") ?? .Null {
+            .List { items } => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+        // archived filter: exclude default, include, only; cwd filter.
+        let _ = try { fx.core.sessions.set_field(s2.clone(), "archived", fx.core.util.jbool(true))? }
+        let pf = std.json.object()
+        pf.push("cwd", fx.core.util.jstr("${root}/ws"))
+        let exclude_res = fx.core.acp.list_sessions_page(pf.clone().finish(), 20u64)
+        match fx.core.util.obj_get(exclude_res.clone(), "sessions") ?? .Null {
+            .List { items } => {
+                for i in 0..items.len() {
+                    assert fx.core.util.get_str(std.buf.get(items, i).clone(), "sessionId", "") != s2
+                }
+            },
+            _ => assert false,
+        }
+        let pi = std.json.object()
+        pi.push("cwd", fx.core.util.jstr("${root}/ws"))
+        pi.push("archived", fx.core.util.jstr("include"))
+        let include_res = fx.core.acp.list_sessions_page(pi.finish(), 20u64)
+        let inc_has_s2 = false
+        match fx.core.util.obj_get(include_res.clone(), "sessions") ?? .Null {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if fx.core.util.get_str(std.buf.get(items, i).clone(), "sessionId", "") == s2 { inc_has_s2 = true }
+                }
+            },
+            _ => (),
+        }
+        assert inc_has_s2
+        let po = std.json.object()
+        po.push("archived", fx.core.util.jstr("only"))
+        let only_res = fx.core.acp.list_sessions_page(po.finish(), 20u64)
+        let only_ids: Vec<str> = []
+        match fx.core.util.obj_get(only_res.clone(), "sessions") ?? .Null {
+            .List { items } => {
+                for i in 0..items.len() { only_ids.push(fx.core.util.get_str(std.buf.get(items, i).clone(), "sessionId", "")) }
+            },
+            _ => (),
+        }
+        assert only_ids.len() == 1u64 && only_ids[0] == s2
+        // config validation helpers
+        assert fx.core.acp.config_option_valid("mode".clone(), "full-access".clone())
+        assert !fx.core.acp.config_option_valid("mode".clone(), "bogus".clone())
+        assert fx.core.acp.config_option_valid("model".clone(), "gpt-x".clone())
+        assert !fx.core.acp.config_option_valid("model".clone(), "  ".clone())
+        assert fx.core.acp.config_option_valid("effort".clone(), "high".clone())
+        assert fx.core.acp.config_option_valid("effort".clone(), "default".clone())
+        assert !fx.core.acp.config_option_valid("effort".clone(), "extreme".clone())
+        assert !fx.core.acp.config_option_valid("bogus".clone(), "x".clone())
+        let bad_params = std.json.object()
+        bad_params.push("archived", fx.core.util.jstr("weird"))
+        assert !fx.core.acp.list_sessions_query_valid(bad_params.finish())
+        let rel_params = std.json.object()
+        rel_params.push("cwd", fx.core.util.jstr("relative/path"))
+        assert !fx.core.acp.list_sessions_query_valid(rel_params.finish())
+        // ISO 8601 timestamps
+        assert fx.core.acp.iso8601_from_ms(0i64) == "1970-01-01T00:00:00.000Z"
+        assert fx.core.acp.iso8601_from_ms(1000i64) == "1970-01-01T00:00:01.000Z"
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: permission outcome parsing nested/flat and allow_always session scoping" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let root = "/tmp/opencode/fx_wave_acp_perm"
+        fx.core.util.remove_tree(root)
+        std.sys.Fs.make_dir_all("${root}/ws")?
+        std.sys.Fs.make_dir_all("${root}/fxhome")?
+        set_env(root, "${root}/ws")
+        let settings = "${root}/fxhome/settings.json"
+        let before = "{\"permission\":{\"shell\":{\"echo hi\":\"deny\"}}}"
+        fx.core.util.write_text(settings.clone(), before.clone())?
+        let sid = make_session("${root}/ws", "perm")
+        assert !sid.is_empty()
+        let args = std.json.object().finish()
+        // nested allow_once -> true
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}\n".clone())
+        assert fx.core.acp.request_permission(sid.clone(), "shell".clone(), "echo hi".clone(), args.clone())
+        // flat reject_once -> false
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}\n".clone())
+        assert !fx.core.acp.request_permission(sid.clone(), "shell".clone(), "rm x".clone(), args.clone())
+        // nested cancelled -> false
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n".clone())
+        assert !fx.core.acp.request_permission(sid.clone(), "shell".clone(), "rm y".clone(), args.clone())
+        // nested allow_always -> true and persists an allow rule on the session only
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_always\"}}}\n".clone())
+        assert fx.core.acp.request_permission(sid.clone(), "shell".clone(), "ls -la".clone(), args.clone())
+        assert (fx.core.util.read_text_opt(settings.clone()) ?? "") == before.clone()
+        assert fx.core.acp.session_permission_allows(sid.clone(), "shell".clone(), "ls -la".clone())
+        assert !fx.core.acp.session_permission_allows(sid.clone(), "shell".clone(), "echo hi".clone())
+        let st = fx.core.agent.runtime_session_permission_state(sid.clone())
+        assert st.decide("shell".clone(), "ls -la".clone()) == Option.Some("allow".clone())
+        let set_hits: u64 = 0u64
+        for e in fx.core.sessions.read_events(sid.clone()) {
+            if fx.core.util.get_str(e.clone(), "kind", "") == "set" && fx.core.util.get_str(e.clone(), "key", "") == "permissions" {
+                set_hits = set_hits + 1u64
+                match e.get_view("value") {
+                    .Some(v) => assert v.to_owned().encode().contains("ls -la"),
+                    .None => assert false,
+                }
+            }
+        }
+        assert set_hits == 1u64
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"method\":\"session/request_permission\"")
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: session permission allows short-circuits prompting without global settings writes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let root = "/tmp/opencode/fx_wave_acp_perm_short"
+        fx.core.util.remove_tree(root)
+        std.sys.Fs.make_dir_all("${root}/ws")?
+        std.sys.Fs.make_dir_all("${root}/fxhome")?
+        set_env(root, "${root}/ws")
+        let settings = "${root}/fxhome/settings.json"
+        let before = "{\"permission\":{}}"
+        fx.core.util.write_text(settings.clone(), before.clone())?
+        let sid = make_session("${root}/ws", "perm-short")
+        assert !sid.is_empty()
+        let args = std.json.object().finish()
+        // ACP allow_always writes only to the active session log.
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_always\"}}}\n".clone())
+        assert fx.core.acp.request_permission(sid.clone(), "shell".clone(), "echo granted".clone(), args.clone())
+        assert (fx.core.util.read_text_opt(settings.clone()) ?? "") == before.clone()
+        // The same tool/target is now allowed from the session rules with no client prompt.
+        assert fx.core.acp.request_permission(sid.clone(), "shell".clone(), "echo granted".clone(), args.clone())
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.split("\"method\":\"session/request_permission\"").len() == 2u64
+        // Another session has no such grant.
+        let sid2 = make_session("${root}/ws", "perm-other")
+        assert !fx.core.acp.session_permission_allows(sid2.clone(), "shell".clone(), "echo granted".clone())
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: history page cursor parsing, pure pagination and wants_history_pages" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_wave_acp_hist_pure"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        assert fx.core.acp.wants_history_pages(fx.core.util.parse_json_opt("{\"_meta\":{\"fx\":{\"historyPages\":true}}}") ?? .Null)
+        assert !fx.core.acp.wants_history_pages(fx.core.util.parse_json_opt("{\"_meta\":{\"fx\":{\"historyPages\":false}}}") ?? .Null)
+        assert !fx.core.acp.wants_history_pages(fx.core.util.parse_json_opt("{\"_meta\":{\"fx\":{}}}") ?? .Null)
+        assert !fx.core.acp.wants_history_pages(fx.core.util.parse_json_opt("{}") ?? .Null)
+        let c = fx.core.acp.HistoryCursor { offset: 0u64, seq: 1u64, part: 4u64, end: 900u64, end_seq: 12u64 }
+        let cj = fx.core.acp.history_cursor_json(c)
+        match fx.core.acp.parse_history_cursor(cj.clone()) {
+            .Some(x) => {
+                assert x.offset == 0u64 && x.seq == 1u64 && x.part == 4u64 && x.end == 900u64 && x.end_seq == 12u64
+            },
+            .None => assert false,
+        }
+        // strict five-field parse: extra/missing/negative/zero-seq cursors are refused
+        assert fx.core.acp.parse_history_cursor(fx.core.util.parse_json_opt("{\"offset\":0,\"seq\":1,\"part\":4,\"end\":900,\"endSeq\":12,\"x\":1}") ?? .Null) is .None
+        assert fx.core.acp.parse_history_cursor(fx.core.util.parse_json_opt("{\"offset\":0,\"seq\":1,\"part\":4,\"end\":900}") ?? .Null) is .None
+        assert fx.core.acp.parse_history_cursor(fx.core.util.parse_json_opt("{\"offset\":-1,\"seq\":1,\"part\":4,\"end\":900,\"endSeq\":12}") ?? .Null) is .None
+        assert fx.core.acp.parse_history_cursor(fx.core.util.parse_json_opt("{\"offset\":0,\"seq\":0,\"part\":4,\"end\":900,\"endSeq\":12}") ?? .Null) is .None
+        assert fx.core.acp.parse_history_cursor(fx.core.util.parse_json_opt("{\"offset\":10,\"seq\":6,\"part\":4,\"end\":5,\"endSeq\":12}") ?? .Null) is .None
+        // 600 synthetic updates paged from the newest down to the oldest.
+        let updates: Vec<std.json.Value> = []
+        for i in 0..600u64 {
+            let o = std.json.object()
+            o.push("sessionUpdate", fx.core.util.jstr("agent_message_chunk"))
+            o.push("idx", fx.core.util.ju64(i))
+            updates.push(o.finish())
+        }
+        let newest = fx.core.acp.build_history_page(updates.clone(), Option.None, 900u64, 12u64, 256u64)
+        assert !newest.damaged && newest.updates.len() == 256u64
+        assert fx.core.util.get_u64(newest.updates[0].clone(), "idx", 0u64) == 344u64
+        assert fx.core.util.get_u64(newest.updates[255].clone(), "idx", 0u64) == 599u64
+        let .Some(cur1) = newest.cursor else { assert false; return }
+        assert cur1.part == 344u64 && cur1.end == 900u64 && cur1.end_seq == 12u64
+        let p2 = fx.core.acp.build_history_page(updates.clone(), Option.Some(cur1), 900u64, 12u64, 256u64)
+        assert !p2.damaged && p2.updates.len() == 256u64
+        assert fx.core.util.get_u64(p2.updates[0].clone(), "idx", 0u64) == 88u64
+        let .Some(cur2) = p2.cursor else { assert false; return }
+        assert cur2.part == 88u64
+        let p3 = fx.core.acp.build_history_page(updates.clone(), Option.Some(cur2), 900u64, 12u64, 256u64)
+        assert !p3.damaged && p3.updates.len() == 88u64
+        assert p3.cursor is .None
+        assert fx.core.util.get_u64(p3.updates[0].clone(), "idx", 0u64) == 0u64
+        // A log changed since the load damages the cursor's page.
+        let p4 = fx.core.acp.build_history_page(updates.clone(), Option.Some(cur2), 901u64, 13u64, 256u64)
+        assert p4.damaged && p4.updates.len() == 0u64 && p4.cursor is .None
+        assert fx.core.acp.build_history_page(updates.clone(), Option.Some(fx.core.acp.HistoryCursor { offset: 0u64, seq: 1u64, part: 999u64, end: 900u64, end_seq: 12u64 }), 900u64, 12u64, 256u64).damaged
+        // stop reason mapping: a cancel wins over end_turn/ok
+        assert fx.core.acp.prompt_stop_reason(true, "end_turn".clone(), true) == "cancelled"
+        assert fx.core.acp.prompt_stop_reason(true, "end_turn".clone(), false) == "end_turn"
+        assert fx.core.acp.prompt_stop_reason(false, "max_output_tokens".clone(), false) == "max_tokens"
+        assert fx.core.acp.prompt_stop_reason(false, "max_model_turns".clone(), false) == "max_turn_requests"
+        assert fx.core.acp.prompt_stop_reason(false, "refused".clone(), false) == "refusal"
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: paged load sends newest page, marker and historyCursor; _fx/session/history pages upward" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_hist_serve"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "long history")
+        assert !sid.is_empty()
+        // 130 turns = 260 replay updates, so the newest page holds 256 and 4 stay above.
+        for i in 0..130u64 {
+            let u = fx.core.agent.msg_user("prompt ${i}")
+            fx.core.agent.save_message(sid.clone(), u)
+            let a = fx.core.agent.msg_assistant("reply ${i}".clone(), std.json.Value.List { items: fx.core.util.jarr() })
+            fx.core.agent.save_message(sid.clone(), a)
+        }
+        let lc = fx.core.sessions.log_cursor(sid.clone())
+        let updates = fx.core.acp.session_history_updates(sid.clone())
+        assert updates.len() == 260u64
+        let predicted = fx.core.acp.build_history_page(updates.clone(), Option.None, lc.0, lc.1, fx.core.acp.HISTORY_PAGE_UPDATES)
+        assert predicted.updates.len() == 256u64
+        let .Some(cur_expected) = predicted.cursor else { assert false; return }
+        assert cur_expected.part == 4u64
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"_meta\":{\"fx\":{\"historyPages\":true}}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"_fx/session/history\",\"params\":{\"sessionId\":\"${sid}\",\"cursor\":${cur_expected_json(cur_expected)}}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"historyNewestEnd\":true")
+        assert out.contains("\"historyCursor\"")
+        // Count update notifications: newest page 256 + end marker 1.
+        let notif_count = count_occurrences(out.clone(), "\"method\":\"session/update\"")
+        assert notif_count == 257u64
+        let marker_pos = fx.core.util.find_opt(out.clone(), "\"historyNewestEnd\":true") ?? 999999999u64
+        let load_res_pos = fx.core.util.find_opt(out.clone(), "\"jsonrpc\":\"2.0\",\"id\":2,\"result\"") ?? 0u64
+        assert marker_pos < load_res_pos
+        let hist_res_pos = fx.core.util.find_opt(out.clone(), "\"jsonrpc\":\"2.0\",\"id\":3,\"result\"") ?? 0u64
+        assert hist_res_pos > 0u64
+        // Parse the id-3 result: 4 updates, cursor null, not damaged.
+        let saw_hist = false
+        for line in out.split("\n") {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let .Some(msg) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+            if fx.core.util.get_i64(msg.clone(), "id", -1i64) == 3i64 {
+                let res = fx.core.util.obj_get(msg, "result") ?? .Null
+                let ups = fx.core.util.obj_get(res.clone(), "updates") ?? .Null
+                match ups {
+                    .List { items } => {
+                        assert items.len() == 4u64
+                        saw_hist = true
+                    },
+                    _ => (),
+                }
+                assert fx.core.util.get_bool(res.clone(), "damaged", true) == false
+                assert fx.core.util.obj_get(res, "cursor") is .Some
+                let cc = fx.core.util.obj_get(res.clone(), "cursor") ?? .Null
+                assert cc is .Null
+            }
+        }
+        assert saw_hist
+        fx.core.util.remove_tree(root)
+    }
+}
+
+fn cur_expected_json(c: fx.core.acp.HistoryCursor) -> str {
+    fx.core.acp.history_cursor_json(c).encode()
+}
+
+fn count_occurrences(text: str, needle: str) -> u64 {
+    let count = 0u64
+    let mut_s = text.clone()
+    while true {
+        let .Some(pos) = fx.core.util.find_opt(mut_s.clone(), needle.clone()) else { break }
+        count += 1u64
+        if pos + needle.len() >= mut_s.len() { break }
+        mut_s = mut_s[pos + needle.len()..].clone()
+    }
+    count
+}
+
+test "acp wave: request_permission cancellation matching and cancel request responses" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_cancel"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "cancel")
+        assert !sid.is_empty()
+        let args = std.json.object().finish()
+        // $/cancel_request naming another request id does not cancel the permission wait.
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":999}}\n{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}\n".clone())
+        assert fx.core.acp.request_permission(sid.clone(), "shell".clone(), "echo hi".clone(), args.clone())
+        assert !fx.core.agent.session_cancel_requested(sid.clone())
+        // $/cancel_request naming the pending permission request cancels it and persists cancel_requested.
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":1000}}\n".clone())
+        assert !fx.core.acp.request_permission(sid.clone(), "shell".clone(), "echo cancel".clone(), args.clone())
+        assert fx.core.agent.session_cancel_requested(sid.clone())
+        // Serve handles both notification and request forms of session/cancel; request answer is null.
+        let sid2 = make_session("${root}/ws", "cancel2")
+        assert !sid2.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid2}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"${sid2}\"}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null")
+        assert fx.core.agent.session_cancel_requested(sid2.clone())
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: session/delete refuses an active writer and succeeds after release" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_delete_busy"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "busy")
+        assert !sid.is_empty()
+        let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(fx.core.sessions.lock_path(sid.clone()), std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(fd) = fd_opt else { assert false; return }
+        let locked: bool = try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?; true } catch { _ => false }
+        assert locked
+        assert !fx.core.sessions.try_delete_session_wait(sid.clone(), 0u64)
+        assert fx.core.sessions.exists_session(sid.clone())
+        // ACP refuses the delete with -32000 while the writer holds the lock.
+        std.sys.Stdio.Capture.clear_stdout()
+        let busy_input = ""
+        busy_input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        busy_input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/delete\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        std.sys.Stdio.Capture.feed_text(busy_input.clone())
+        let cfg_busy = fx.core.agent.AgentConfig {}
+        let code_busy = fx.core.acp.serve(mut cfg_busy)
+        assert code_busy == 0u8
+        let out_busy = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out_busy.contains("\"jsonrpc\":\"2.0\",\"id\":2,\"error\"")
+        assert out_busy.contains("session is busy")
+        assert fx.core.sessions.exists_session(sid.clone())
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? }
+        std.sys.Fs.close(move fd)?
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/delete\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":2,\"result\"")
+        assert !fx.core.sessions.exists_session(sid.clone())
+        assert fx.core.sessions.is_deleted(sid.clone())
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: serve replays load/resume history, validates config/fork/archive and deletes over stdio" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_serve"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "served")
+        assert !sid.is_empty()
+        seed_history(sid.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"effort\",\"value\":\"bogus\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"effort\",\"value\":\"high\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"mode\",\"value\":\"full-access\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"bogus\",\"value\":\"x\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/fork\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/archive\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/list\",\"params\":{\"archived\":\"only\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/list\",\"params\":{}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/unarchive\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/close\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/delete\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\"}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":1,\"result\"")
+        assert out.contains("\"loadSession\":true")
+        assert out.contains("\"sessionCapabilities\"")
+        assert out.contains("\"sessionUpdate\":\"user_message_chunk\"")
+        assert out.contains("\"sessionUpdate\":\"agent_message_chunk\"")
+        assert out.contains("\"sessionUpdate\":\"tool_call\"")
+        assert out.contains("\"sessionUpdate\":\"tool_call_update\"")
+        // history replay notifications precede the session/load result
+        let replay_pos = fx.core.util.find_opt(out.clone(), "\"sessionUpdate\":\"agent_message_chunk\"") ?? 999999999u64
+        let load_res_pos = fx.core.util.find_opt(out.clone(), "\"jsonrpc\":\"2.0\",\"id\":2,\"result\"") ?? 0u64
+        assert replay_pos < load_res_pos
+        assert out.contains("\"code\":-32602")
+        assert out.contains("\"currentValue\":\"high\"")
+        assert out.contains("\"currentValue\":\"full-access\"")
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":7,\"result\"")
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":9,\"result\"")
+        assert out.contains("\"jsonrpc\":\"2.0\",\"id\":14,\"error\"")
+        // Default session/list hides the archived session; archived=only lists it.
+        let result_lines = out.split("\n")
+        for line in result_lines {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let .Some(msg) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+            if fx.core.util.get_i64(msg.clone(), "id", -1i64) == 15i64 {
+                let res = fx.core.util.obj_get(msg, "result") ?? .Null
+                let sess = fx.core.util.obj_get(res, "sessions") ?? .Null
+                match sess {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            assert fx.core.util.get_str(std.buf.get(items, i).clone(), "sessionId", "") != sid
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+        }
+        // every stdout line is valid JSON
+        for line in out.split("\n") {
+            let t = line.trim()
+            if !t.is_empty() { assert fx.core.util.parse_json_opt(t.clone()) is .Some }
+        }
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: initialize gate rejects requests before handshake and duplicate initialize" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_init_gate"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        // Pure gate checks
+        assert fx.core.acp.init_state_allows(false, "initialize".clone(), true)
+        assert !fx.core.acp.init_state_allows(false, "session/new".clone(), true)
+        assert fx.core.acp.init_state_allows(false, "session/cancel".clone(), false)
+        assert fx.core.acp.init_state_allows(false, "$/cancel_request".clone(), false)
+        assert fx.core.acp.init_state_allows(true, "session/new".clone(), true)
+        match fx.core.acp.init_gate_error(false, "session/new".clone(), true) {
+            .Some(pair) => {
+                let (code, msg) = pair
+                assert code == fx.core.acp.ERR_NOT_INITIALIZED
+                assert msg == "Not initialized. Call initialize first."
+            },
+            .None => assert false,
+        }
+        assert fx.core.acp.init_gate_error(false, "initialize".clone(), true) is .None
+        assert fx.core.acp.init_gate_error(true, "session/new".clone(), true) is .None
+        // Serve over stdio with an early request, notifications, handshake, and a repeat handshake.
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":9}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert !out.contains("\"id\":1,\"result\"")
+        assert out.contains("\"id\":1,\"error\"")
+        assert out.contains("\"code\":-32600")
+        assert out.contains("Not initialized. Call initialize first.")
+        assert out.contains("\"id\":2,\"result\"")
+        assert out.contains("\"id\":3,\"error\"")
+        assert out.contains("\"code\":-32600")
+        assert out.contains("Already initialized")
+        assert out.contains("\"id\":4,\"result\"")
+        assert out.contains("\"sessionId\"")
+        for line in out.split("\n") {
+            let t = line.trim()
+            if !t.is_empty() { assert fx.core.util.parse_json_opt(t.clone()) is .Some }
+        }
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: slash command parsing, title validation and libfx payload shapes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "/tmp/opencode/fx_wave_acp_commands_pure"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        // parse_prompt_command
+        match fx.core.acp.parse_prompt_command("  /compact \t ".clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Compact,
+            .None => assert false,
+        }
+        assert fx.core.acp.parse_prompt_command("/compact keep plan".clone()) is .None
+        match fx.core.acp.parse_prompt_command("/rename".clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.RenameFromMessages,
+            .None => assert false,
+        }
+        match fx.core.acp.parse_prompt_command("/rename   \t ".clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.RenameFromMessages,
+            .None => assert false,
+        }
+        match fx.core.acp.parse_prompt_command("/rename My Title".clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Rename,
+            .None => assert false,
+        }
+        match fx.core.acp.parse_prompt_command("/rename\tTitle".clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Rename,
+            .None => assert false,
+        }
+        assert fx.core.acp.parse_prompt_command("/renamed".clone()) is .None
+        assert fx.core.acp.parse_prompt_command("hello".clone()) is .None
+        // prompt_command_from_params rejects non-text blocks and recovery/rerun meta
+        let compact_p = fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}") ?? .Null
+        match fx.core.acp.prompt_command_from_params(compact_p.clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Compact,
+            .None => assert false,
+        }
+        let rename_p = fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/rename \\\"New Title\\\"\"}]}") ?? .Null
+        match fx.core.acp.prompt_command_from_params(rename_p.clone()) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Rename,
+            .None => assert false,
+        }
+        assert fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}") ?? .Null) is .None
+        assert fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"freshOutput\":true}}}") ?? .Null) is .None
+        assert fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":true}}}") ?? .Null) is .None
+        match fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":null,\"rerun2\":false}}}") ?? .Null) {
+            .Some(c) => assert c == fx.core.acp.PromptCommand.Compact,
+            .None => assert false,
+        }
+        assert fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"data\":\"AA==\"}]}") ?? .Null) is .None
+        assert fx.core.acp.prompt_command_from_params(fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"text\",\"text\":\"extra\"}]}") ?? .Null) is .None
+        // validate_title
+        match fx.core.acp.validate_title("  \"My Title\"  ".clone()) {
+            .Ok(t) => assert t == "My Title",
+            .Err(_) => assert false,
+        }
+        match fx.core.acp.validate_title("'Quoted'".clone()) {
+            .Ok(t) => assert t == "Quoted",
+            .Err(_) => assert false,
+        }
+        match fx.core.acp.validate_title("\"a\"b".clone()) {
+            .Ok(t) => assert t == "\"a\"b",
+            .Err(_) => assert false,
+        }
+        match fx.core.acp.validate_title("".clone()) {
+            .Err(e) => assert e == "usage: /rename [title]",
+            .Ok(_) => assert false,
+        }
+        match fx.core.acp.validate_title("\"\"".clone()) {
+            .Err(e) => assert e == "usage: /rename [title]",
+            .Ok(_) => assert false,
+        }
+        let long241: str = ""
+        for i in 0..241u64 { long241.push("a") }
+        match fx.core.acp.validate_title(long241.clone()) {
+            .Err(e) => assert e == "Title is too long (at most 240 bytes)",
+            .Ok(_) => assert false,
+        }
+        let exact240: str = ""
+        for i in 0..240u64 { exact240.push("a") }
+        assert fx.core.acp.validate_title(exact240) is .Ok
+        match fx.core.acp.validate_title("one\ntwo".clone()) {
+            .Err(e) => assert e == "Title must be one line",
+            .Ok(_) => assert false,
+        }
+        assert fx.core.acp.validate_title("bad\u{1}title".clone()) is .Err
+        // prompt command result and cancel target
+        let cr = fx.core.acp.prompt_command_result("s1".clone(), "end_turn".clone(), "done".clone())
+        assert fx.core.util.get_str(cr.clone(), "stopReason", "") == "end_turn"
+        assert fx.core.util.get_str(cr.clone(), "sessionId", "") == "s1"
+        let usage = fx.core.util.obj_get(cr.clone(), "usage") ?? .Null
+        assert fx.core.util.get_u64(usage.clone(), "inputTokens", 1u64) == 0u64
+        assert fx.core.util.get_u64(usage.clone(), "totalTokens", 1u64) == 0u64
+        let meta = fx.core.util.obj_get(cr, "_meta") ?? .Null
+        let note = fx.core.util.obj_get(meta, "fx_notice") ?? .Null
+        assert fx.core.util.get_str(note, "message", "") == "done"
+        let (csid, crid) = fx.core.acp.cancel_request_target(fx.core.util.parse_json_opt("{\"sessionId\":\"s1\",\"requestId\":42}") ?? .Null)
+        assert csid == "s1" && crid == "42"
+        // hook / journal / tool_call event shapes
+        let hp = fx.core.acp.hook_event_payload(fx.core.util.parse_json_opt("{\"type\":\"tool.end\",\"stepIndex\":3,\"data\":{\"ok\":true}}") ?? .Null)
+        assert fx.core.util.get_u64(hp.clone(), "version", 0u64) == 1u64
+        assert fx.core.util.get_str(hp.clone(), "type", "") == "tool.end"
+        assert fx.core.util.get_u64(hp.clone(), "stepIndex", 0u64) == 3u64
+        let hd = fx.core.util.obj_get(hp, "data") ?? .Null
+        assert fx.core.util.get_bool(hd, "ok", false)
+        let je = fx.core.acp.journal_append_event(fx.core.util.parse_json_opt("{\"sessionId\":\"s1\",\"event\":{\"v\":1,\"seq\":2}}") ?? .Null, 7u64)
+        assert fx.core.util.get_u64(je.clone(), "seq", 0u64) == 7u64
+        assert fx.core.util.get_u64(je.clone(), "fence", 0u64) == 7u64
+        assert fx.core.util.get_str(je.clone(), "kind", "") == "journal_append"
+        assert fx.core.util.get_str(je.clone(), "sessionId", "") == "s1"
+        let jv = fx.core.util.obj_get(je, "event") ?? .Null
+        assert fx.core.util.get_u64(jv, "seq", 0u64) == 2u64
+        let jf = fx.core.acp.journal_flush_result("s1".clone(), 9u64, 0u64)
+        assert fx.core.util.get_bool(jf.clone(), "ok", false)
+        assert fx.core.util.get_u64(jf.clone(), "seq", 0u64) == 9u64
+        assert fx.core.util.get_u64(jf.clone(), "cursor", 0u64) == 9u64
+        assert fx.core.util.get_u64(jf.clone(), "fence", 0u64) == 9u64
+        assert fx.core.util.get_u64(fx.core.acp.journal_flush_result("s1".clone(), 9u64, 4u64), "cursor", 0u64) == 4u64
+        let tc = fx.core.acp.tool_call_result("c1".clone(), "read_file".clone(), "hello".clone(), false)
+        assert fx.core.util.get_str(tc.clone(), "content", "") == "hello"
+        assert fx.core.util.get_str(tc.clone(), "contentType", "") == "text"
+        assert !fx.core.util.get_bool(tc.clone(), "isError", true)
+        assert fx.core.util.get_str(tc.clone(), "toolCallId", "") == "c1"
+        assert fx.core.util.get_str(tc, "name", "") == "read_file"
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp wave: /rename and /compact prompts, hook, journal, tool_call and cancel_request over stdio" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_parity"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        set_env(root, "${root}/ws")
+        let _ = try { std.sys.Fs.write("${root}/ws/a.txt".clone(), std.bytes.of_str("hello from host tool"))? } catch { std.sys.IoError { .. } => () }
+        let sid = make_session("${root}/ws", "initial")
+        assert !sid.is_empty()
+        seed_history(sid.clone())
+        let _ = try { fx.core.sessions.set_field(sid.clone(), "permission_mode", fx.core.util.jstr("full-access"))? }
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename \\\"My Session Title\\\"\"}]}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename\"}]}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"libfx/hook\",\"params\":{\"sessionId\":\"${sid}\",\"type\":\"step.start\",\"stepIndex\":3,\"data\":{\"step\":3}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"libfx/journal_append\",\"params\":{\"sessionId\":\"${sid}\",\"events\":[{\"v\":1,\"seq\":1,\"type\":\"turn.start\"}],\"barrier\":true}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"libfx/journal_flush\",\"params\":{\"sessionId\":\"${sid}\",\"cursor\":0}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"libfx/tool_call\",\"params\":{\"sessionId\":\"${sid}\",\"name\":\"read_file\",\"toolCallId\":\"c-host\",\"input\":{\"path\":\"a.txt\"}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"sessionId\":\"${sid}\",\"requestId\":77}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"libfx/hook\",\"params\":{\"sessionId\":\"${sid}\",\"type\":\"tool.end\",\"data\":{\"ok\":true}}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"sessionUpdate\":\"session_info_update\"")
+        assert out.contains("\"title\":\"My Session Title\"")
+        assert out.contains("Renamed to \\\"My Session Title\\\"")
+        assert out.contains("\"sessionUpdate\":\"notice\"")
+        assert out.contains("\"sessionUpdate\":\"compaction_update\"")
+        assert out.contains("\"sessionUpdate\":\"compaction_summary_chunk\"")
+        assert out.contains("\"method\":\"libfx/hook\"")
+        assert out.contains("\"type\":\"session.rename\"")
+        assert out.contains("\"type\":\"compaction.complete\"")
+        assert out.contains("\"type\":\"step.start\"")
+        assert out.contains("\"type\":\"journal.append\"")
+        assert out.contains("\"type\":\"journal.flush\"")
+        assert out.contains("\"type\":\"tool.end\"")
+        assert out.contains("\"sessionUpdate\":\"tool_call\"")
+        assert out.contains("\"sessionUpdate\":\"tool_call_update\"")
+        assert out.contains("\"toolCallId\":\"c-host\"")
+        assert out.contains("hello from host tool")
+        assert out.contains("\"id\":7,\"result\"")
+        assert out.contains("\"id\":8,\"result\"")
+        assert out.contains("\"id\":10,\"result\"")
+        // every stdout line is valid JSON
+        for line in out.split("\n") {
+            let t = line.trim()
+            if !t.is_empty() { assert fx.core.util.parse_json_opt(t.clone()) is .Some }
+        }
+        // response ids 2, 3, 4 are zero-usage command results
+        for line in out.split("\n") {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let .Some(msg) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+            let mid = fx.core.util.get_i64(msg.clone(), "id", -1i64)
+            if mid == 2i64 || mid == 3i64 || mid == 4i64 {
+                let res = fx.core.util.obj_get(msg, "result") ?? .Null
+                assert fx.core.util.get_str(res.clone(), "stopReason", "") == "end_turn"
+                let u = fx.core.util.obj_get(res, "usage") ?? .Null
+                assert fx.core.util.get_u64(u.clone(), "inputTokens", 1u64) == 0u64
+                assert fx.core.util.get_u64(u, "outputTokens", 1u64) == 0u64
+            }
+            if fx.core.util.get_i64(msg.clone(), "id", -1i64) == 7i64 {
+                let res = fx.core.util.obj_get(msg, "result") ?? .Null
+                assert fx.core.util.get_bool(res.clone(), "ok", false)
+                assert fx.core.util.get_u64(res.clone(), "cursor", 0u64) > 0u64
+                assert fx.core.util.get_str(res, "sessionId", "") == sid
+            }
+            if fx.core.util.get_i64(msg.clone(), "id", -1i64) == 8i64 {
+                let res = fx.core.util.obj_get(msg, "result") ?? .Null
+                assert fx.core.util.get_str(res.clone(), "content", "").contains("hello from host tool")
+                assert fx.core.util.get_str(res.clone(), "toolCallId", "") == "c-host"
+                assert !fx.core.util.get_bool(res, "isError", true)
+            }
+        }
+        // real persistence into the session log
+        let evs = fx.core.sessions.read_events(sid.clone())
+        let joined: str = ""
+        for ev in evs.clone() { joined.push(ev.encode()) }
+        assert joined.contains("\"context_compacted\"")
+        assert joined.contains("My Session Title")
+        assert joined.contains("\"hook_event\"")
+        assert joined.contains("\"journal_append\"")
+        assert joined.contains("\"journal_flush\"")
+        assert joined.contains("\"tool_call\"")
+        assert joined.contains("\"cancel_request\"")
+        assert joined.contains("\"requestId\":\"77\"")
+        assert fx.core.agent.session_cancel_requested(sid.clone())
+        let info_opt = fx.core.sessions.session_info(sid.clone())
+        assert info_opt is .Some(info) && info.title == "hello history"
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp steer helpers: mid-turn blocking set, opt-in meta, text extraction, errors and response shape" {
+    // Upstream AcpMethod.waitsForActivePrompt() true methods block mid-turn.
+    assert fx.core.acp.prompt_blocks_request("session/list".clone())
+    assert fx.core.acp.prompt_blocks_request("session/remove".clone())
+    assert fx.core.acp.prompt_blocks_request("authenticate".clone())
+    assert fx.core.acp.prompt_blocks_request("session/set_config_option".clone())
+    assert fx.core.acp.prompt_blocks_request("libfx/checkpoint".clone())
+    assert fx.core.acp.prompt_blocks_request("libfx/restore".clone())
+    assert fx.core.acp.prompt_blocks_request("libfx/snapshot".clone())
+    assert fx.core.acp.prompt_blocks_request("libfx/journal_open".clone())
+    assert fx.core.acp.prompt_blocks_request("libfx/journal_images".clone())
+    assert fx.core.acp.prompt_blocks_request("mcp/message".clone())
+    assert fx.core.acp.prompt_blocks_request("_fx/session/usage".clone())
+    assert !fx.core.acp.prompt_blocks_request("session/cancel".clone())
+    assert !fx.core.acp.prompt_blocks_request("$/cancel_request".clone())
+    assert !fx.core.acp.prompt_blocks_request("session/new".clone())
+    assert !fx.core.acp.prompt_blocks_request("session/load".clone())
+    assert !fx.core.acp.prompt_blocks_request("session/prompt".clone())
+    assert !fx.core.acp.prompt_blocks_request("libfx/steer".clone())
+    assert !fx.core.acp.prompt_blocks_request("session/set_mode".clone())
+    let .Some(mode_params) = fx.core.util.parse_json_opt("{\"configId\":\"mode\",\"value\":\"auto\"}".clone()) else { assert false; return }
+    assert fx.core.acp.is_mode_config_change(mode_params)
+    let .Some(model_params) = fx.core.util.parse_json_opt("{\"configId\":\"model\",\"value\":\"m\"}".clone()) else { assert false; return }
+    assert !fx.core.acp.is_mode_config_change(model_params)
+    // _meta.fx.steer opt-in and steering text blocks
+    let .Some(sp) = fx.core.util.parse_json_opt("{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\",\"text\":\"redirect\"}],\"_meta\":{\"fx\":{\"steer\":true}}}".clone()) else { assert false; return }
+    assert fx.core.acp.prompt_steer_requested(sp.clone())
+    let .Some(txt) = fx.core.acp.steer_text_from_params(sp.clone()) else { assert false; return }
+    assert txt == "redirect"
+    let .Some(multi) = fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}".clone()) else { assert false; return }
+    let .Some(mt) = fx.core.acp.steer_text_from_params(multi) else { assert false; return }
+    assert mt == "a\nb"
+    let .Some(img) = fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"image\",\"data\":\"x\"}]}".clone()) else { assert false; return }
+    assert fx.core.acp.steer_text_from_params(img) is .None
+    let .Some(plain) = fx.core.util.parse_json_opt("{\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}".clone()) else { assert false; return }
+    assert !fx.core.acp.prompt_steer_requested(plain)
+    // Steering prompt validation errors
+    match fx.core.acp.steer_prompt_error("   ".clone()) {
+        .Some(e) => { assert e.0 == -32602i64; assert e.1 == "Steering prompt text cannot be empty" },
+        .None => assert false,
+    }
+    let huge = std.bytes.Bytes.with_capacity(65540u64)
+    for i in 0..65537u64 { huge.push_byte(97u8) }
+    let huge_s: str = try { huge.to_str()? } catch { _ => "" }
+    match fx.core.acp.steer_prompt_error(huge_s) {
+        .Some(e) => { assert e.0 == -32602i64; assert e.1 == "Steering prompt text exceeds the 64 KiB limit" },
+        .None => assert false,
+    }
+    match fx.core.acp.steer_prompt_error("/compact".clone()) {
+        .Some(e) => { assert e.0 == -32600i64; assert e.1 == "Compaction cannot steer a running turn" },
+        .None => assert false,
+    }
+    match fx.core.acp.steer_prompt_error("/rename New".clone()) {
+        .Some(e) => { assert e.0 == -32600i64; assert e.1 == "Rename cannot steer a running turn" },
+        .None => assert false,
+    }
+    match fx.core.acp.steer_prompt_error("/rename".clone()) {
+        .Some(e) => { assert e.0 == -32600i64 },
+        .None => assert false,
+    }
+    assert fx.core.acp.steer_prompt_error("hello".clone()) is .None
+    // Queue limits: 64 messages, 64 KiB per message, 1 MiB total queued bytes
+    assert fx.core.acp.steer_queue_error(64u64, 0u64, 4u64) is .Some
+    assert fx.core.acp.steer_queue_error(0u64, 1048570u64, 10u64) is .Some
+    assert fx.core.acp.steer_queue_error(0u64, 1048570u64, 6u64) is .None
+    assert fx.core.acp.steer_queue_error(0u64, 0u64, 65537u64) is .Some
+    assert fx.core.acp.steer_queue_error(63u64, 0u64, 10u64) is .None
+    // Deferred steering response shape (upstream writeSteeringPromptResponse)
+    let r = fx.core.acp.steering_prompt_result("end_turn".clone(), "absorbed".clone())
+    let enc = r.encode()
+    assert enc == "{\"stopReason\":\"end_turn\",\"_meta\":{\"fx\":{\"steering\":\"absorbed\"}}}"
+    let r2 = fx.core.acp.steering_prompt_result("cancelled".clone(), "dropped".clone()).encode()
+    assert r2 == "{\"stopReason\":\"cancelled\",\"_meta\":{\"fx\":{\"steering\":\"dropped\"}}}"
+    let pe = fx.core.acp.prompt_in_progress_error()
+    assert pe.0 == -32600i64 && pe.1 == "Prompt already in progress"
+    // Request-id matching for $/cancel_request (numeric and string ids differ)
+    let .Some(id1) = fx.core.util.parse_json_opt("1".clone()) else { assert false; return }
+    let .Some(id1s) = fx.core.util.parse_json_opt("\"1\"".clone()) else { assert false; return }
+    let .Some(id2) = fx.core.util.parse_json_opt("2".clone()) else { assert false; return }
+    assert fx.core.acp.json_id_eq(id1.clone(), id1.clone())
+    assert !fx.core.acp.json_id_eq(id1.clone(), id1s)
+    assert !fx.core.acp.json_id_eq(id1.clone(), id2.clone())
+    let .Some(cr7) = fx.core.util.parse_json_opt("{\"requestId\":7}".clone()) else { assert false; return }
+    let .Some(id7) = fx.core.util.parse_json_opt("7".clone()) else { assert false; return }
+    assert fx.core.acp.cancel_request_matches(cr7.clone(), id7)
+    assert !fx.core.acp.cancel_request_matches(cr7.clone(), id1)
+    let .Some(crs) = fx.core.util.parse_json_opt("{\"requestId\":\"7\"}".clone()) else { assert false; return }
+    assert !fx.core.acp.cancel_request_matches(crs, id7.clone())
+}
+
+test "acp steer queue: enqueue, 64-message limit, withdrawal by request id, slot phases" {
+    let slot = std.sync.Shared.new_mutex<fx.core.acp.AcpSlot>(fx.core.acp.new_acp_slot())
+    assert fx.core.acp.slot_phase(slot) == fx.core.acp.PHASE_IDLE
+    let .Some(id4) = fx.core.util.parse_json_opt("4".clone()) else { assert false; return }
+    let .Some(id5) = fx.core.util.parse_json_opt("5".clone()) else { assert false; return }
+    assert fx.core.acp.steer_enqueue(slot, "first".clone(), id4.clone(), "".clone()) is .None
+    assert fx.core.acp.steer_enqueue(slot, "second".clone(), id5.clone(), "in-2".clone()) is .None
+    // Withdraw the second steer by its request id; withdrawing again finds nothing.
+    assert fx.core.acp.steer_withdraw_request(slot, id5.clone())
+    assert !fx.core.acp.steer_withdraw_request(slot, id5.clone())
+    assert fx.core.acp.steer_withdraw_request(slot, id4.clone())
+    // Fill the queue to the 64-message limit, then the next enqueue errors.
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert fx.core.acp.steer_enqueue(slot, "s${i}".clone(), id4.clone(), "".clone()) is .None
+        i = i + 1u64
+    }
+    match fx.core.acp.steer_enqueue(slot, "overflow".clone(), id4.clone(), "".clone()) {
+        .Some(se) => { assert se.0 == -32600i64; assert se.1 == "Steering queue is full" },
+        .None => assert false,
+    }
+    std.sync.Shared.release_mutex(move slot)
+}
+
+test "acp initialize parity: protocolVersion validation, upstream capability shape, terminal auth methods" {
+    let .Some(v1) = fx.core.util.parse_json_opt("{\"protocolVersion\":1}".clone()) else { assert false; return }
+    let .Some(v0) = fx.core.util.parse_json_opt("{\"protocolVersion\":0}".clone()) else { assert false; return }
+    let .Some(vmax) = fx.core.util.parse_json_opt("{\"protocolVersion\":65535}".clone()) else { assert false; return }
+    let .Some(vneg) = fx.core.util.parse_json_opt("{\"protocolVersion\":-1}".clone()) else { assert false; return }
+    let .Some(vbig) = fx.core.util.parse_json_opt("{\"protocolVersion\":70000}".clone()) else { assert false; return }
+    let .Some(vstr) = fx.core.util.parse_json_opt("{\"protocolVersion\":\"1\"}".clone()) else { assert false; return }
+    assert fx.core.acp.initialize_params_valid(v1)
+    assert fx.core.acp.initialize_params_valid(v0)
+    assert fx.core.acp.initialize_params_valid(vmax)
+    assert !fx.core.acp.initialize_params_valid(vneg)
+    assert !fx.core.acp.initialize_params_valid(vbig)
+    assert !fx.core.acp.initialize_params_valid(vstr)
+    assert !fx.core.acp.initialize_params_valid(std.json.Value.Null)
+    let .Some(ta) = fx.core.util.parse_json_opt("{\"protocolVersion\":1,\"clientCapabilities\":{\"auth\":{\"terminal\":true}}}".clone()) else { assert false; return }
+    let .Some(tm) = fx.core.util.parse_json_opt("{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"terminal-auth\":true}}}".clone()) else { assert false; return }
+    let .Some(plain) = fx.core.util.parse_json_opt("{\"protocolVersion\":1,\"clientCapabilities\":{\"auth\":{\"terminal\":false}}}".clone()) else { assert false; return }
+    assert fx.core.acp.terminal_auth_offered(ta)
+    assert fx.core.acp.terminal_auth_offered(tm)
+    assert !fx.core.acp.terminal_auth_offered(plain)
+    assert !fx.core.acp.terminal_auth_offered(v1)
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2\"}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"auth\":{\"terminal\":true}}}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let cfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut cfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        // Bogus protocolVersion is refused with -32602 and leaves the server uninitialized.
+        assert out.contains("\"id\":1,\"error\"")
+        assert out.contains("\"code\":-32602,\"message\":\"Invalid initialize params\"")
+        // Upstream writeInitializeResponse shape in key order.
+        assert out.contains("\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"mcpCapabilities\":{\"http\":true,\"sse\":true,\"acp\":false},\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}}}")
+        assert out.contains("\"_meta\":{\"fx\":{\"steering\":true}}")
+        assert out.contains("\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":\"")
+        assert out.contains("\"authMethods\":[{\"id\":\"terminal-login\",\"name\":\"Log in from the terminal\",\"description\":\"Run fx login in a terminal to choose a provider and sign in.\",\"type\":\"terminal\",\"args\":[\"login\"]}]")
+        assert !out.contains("\"delete\":")
+        assert !out.contains("\"fork\":")
+        assert !out.contains("\"archive\":")
+    }
+}
+
+test "acp steer delivery: accepted event drains through agent loop, withdraw settles dropped" {
+    // Outcome selection (upstream publishSteeringOutcomes).
+    assert fx.core.acp.steering_outcome_delivery(true, "end_turn".clone()) == "absorbed"
+    assert fx.core.acp.steering_outcome_delivery(true, "cancelled".clone()) == "absorbed"
+    assert fx.core.acp.steering_outcome_delivery(false, "cancelled".clone()) == "dropped"
+    assert fx.core.acp.steering_outcome_delivery(false, "end_turn".clone()) == "error"
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_steer_delivery"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        set_env(root, "${root}/ws")
+        let sid = make_session("${root}/ws", "steer")
+        assert !sid.is_empty()
+        // The exact record acp.blood writes for a mid-turn session/prompt steer.
+        let ap = std.json.object()
+        ap.push("kind", fx.core.util.jstr("steer"))
+        ap.push("surface", fx.core.util.jstr("acp"))
+        ap.push("request_id", fx.core.util.ji64(7))
+        ap.push("text", fx.core.util.jstr("use tabs"))
+        let _ = try { fx.core.sessions.append_event(sid.clone(), "input_accepted", ap.finish())? }
+        let .Some(id7) = fx.core.util.parse_json_opt("7".clone()) else { assert false; return }
+        let evs = fx.core.sessions.read_events(sid.clone())
+        let found = fx.core.acp.steer_event_for_request(evs.clone(), id7.clone())
+        assert found is .Some
+        let seq = match found { .Some(ev) => fx.core.util.get_i64(ev, "seq", 0i64), .None => 0i64 }
+        assert seq > 0i64
+        assert !fx.core.acp.input_seq_settled(evs.clone(), seq)
+        // The agent loop drains the accepted steer at a step boundary, wraps it,
+        // emits the user message chunk with steering meta, and marks delivered.
+        let sink = fx.core.events.EventSink { session_id: sid.clone(), quiet: true, progress: false }
+        let messages: Vec<std.json.Value> = []
+        let n = fx.core.agent.drain_steer_inputs(sid.clone(), mut messages, true, sink.clone())
+        assert n == 1u64
+        let m0 = messages.get(0) ?? std.json.Value.Null
+        assert fx.core.util.get_str(m0, "content", "").contains("use tabs")
+        let evs2 = fx.core.sessions.read_events(sid.clone())
+        assert fx.core.acp.input_seq_settled(evs2.clone(), seq)
+        // Drain again: nothing re-delivered.
+        let n2 = fx.core.agent.drain_steer_inputs(sid.clone(), mut messages, true, sink.clone())
+        assert n2 == 0u64
+        // A named libfx steer: delivered mark, then withdraw answers already_placed.
+        let lp = std.json.object()
+        lp.push("kind", fx.core.util.jstr("steer"))
+        lp.push("surface", fx.core.util.jstr("libfx"))
+        lp.push("input_id", fx.core.util.jstr("s1"))
+        lp.push("text", fx.core.util.jstr("be brief"))
+        let _ = try { fx.core.sessions.append_event(sid.clone(), "input_accepted", lp.finish())? }
+        assert !fx.core.acp.named_input_delivered(fx.core.sessions.read_events(sid.clone()), "s1".clone())
+        let n3 = fx.core.agent.drain_steer_inputs(sid.clone(), mut messages, true, sink.clone())
+        assert n3 == 1u64
+        assert fx.core.acp.named_input_delivered(fx.core.sessions.read_events(sid.clone()), "s1".clone())
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "acp compaction summary prompt is the upstream ledger writeRequest with rule candidates" {
+    let msgs: Vec<std.json.Value> = []
+    msgs.push(fx.core.agent.msg_user("Never use tabs in Makefiles. Do not commit secrets.".clone()))
+    msgs.push(fx.core.agent.msg_assistant("understood".clone(), std.json.Value.List { items: fx.core.util.jarr() }))
+    let saved_prompt = fx.core.acp.compaction_summary_prompt(msgs.clone(), true)
+    assert saved_prompt.starts_with("Write the compaction notes for the new turns above. The user's messages and the assistant's final replies stay in the conversation word for word, so do not repeat them. Every tool call stays saved whole under its ID; your notes tell the assistant that continues this work which ones are worth opening.\n\nThen only the new entries of these sections, each starting with its ID and the turn or tool call it comes from, like `F<number> (T<number>):`:\n\n")
+    assert saved_prompt.contains("Rules:\nR1, R2, ...: each new instruction, rule or preference from the user, quoted word for word in double quotes, with the ID of its turn, like M<number>.\n\nFacts:\n")
+    assert saved_prompt.contains("Open:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\nNever repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new. Number each kind from 1. Be exact: say what was verified, and mark anything only planned, assumed or not checked. Write only these notes.")
+    assert !saved_prompt.contains("Write these headings")
+    assert saved_prompt.contains("Sentences from the user's messages that may set rules, found by code.")
+    assert saved_prompt.contains("- M1: \"Never use tabs in Makefiles.\"")
+    let open_prompt = fx.core.acp.compaction_summary_prompt(msgs.clone(), false)
+    assert open_prompt.contains("The tool calls will not be available later, so keep in your notes the details from them that the work still needs.")
+    assert open_prompt.contains("its turn, like `(turn <number>)`.\n\n")
+    assert open_prompt.contains("- turn 1: \"Never use tabs in Makefiles.\"")
+    let plain: Vec<std.json.Value> = []
+    plain.push(fx.core.agent.msg_user("hello world".clone()))
+    plain.push(fx.core.agent.msg_assistant("hi".clone(), std.json.Value.List { items: fx.core.util.jarr() }))
+    let none = fx.core.acp.compaction_summary_prompt(plain.clone(), true)
+    assert none == "Write the compaction notes for the new turns above. The user's messages and the assistant's final replies stay in the conversation word for word, so do not repeat them. Every tool call stays saved whole under its ID; your notes tell the assistant that continues this work which ones are worth opening.\n\nThen only the new entries of these sections, each starting with its ID and the turn or tool call it comes from, like `F<number> (T<number>):`:\n\nRules:\nR1, R2, ...: each new instruction, rule or preference from the user, quoted word for word in double quotes, with the ID of its turn, like M<number>.\n\nFacts:\nF1, F2, ...: facts the work depends on, from these turns: names, paths, values, results, causes.\n\nDecisions:\nD1, D2, ...: each decision and why. When it changes an earlier entry, end with \"replaces\" and that entry's ID.\n\nStatus:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\nOpen:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\nNever repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new. Number each kind from 1. Be exact: say what was verified, and mark anything only planned, assumed or not checked. Write only these notes."
+    // A turn with tool calls lists its heading; the last turn without a final
+    // reply is the turn in progress (`Turn in progress (no tool calls)`).
+    let tcs = fx.core.util.parse_json_opt("[{\"id\":\"c1\",\"name\":\"shell\",\"arguments\":\"{}\"},{\"id\":\"c2\",\"name\":\"read_file\",\"arguments\":\"{}\"}]".clone()) ?? std.json.Value.Null
+    let worked: Vec<std.json.Value> = []
+    worked.push(fx.core.agent.msg_user("build it".clone()))
+    worked.push(fx.core.agent.msg_assistant("working".clone(), tcs.clone()))
+    worked.push(fx.core.agent.msg_tool("c1".clone(), "shell".clone(), "ok".clone(), false))
+    worked.push(fx.core.agent.msg_tool("c2".clone(), "read_file".clone(), "ok".clone(), false))
+    worked.push(fx.core.agent.msg_assistant("done".clone(), std.json.Value.List { items: fx.core.util.jarr() }))
+    worked.push(fx.core.agent.msg_user("next".clone()))
+    let turns = fx.core.acp.compaction_turn_headings(worked.clone())
+    assert turns.len() == 2u64
+    assert turns[0].number == 1u64 && turns[0].first_tool == 1u64 && turns[0].last_tool == 2u64 && turns[0].has_work && turns[0].has_final
+    assert turns[1].number == 2u64 && turns[1].first_tool == 0u64 && !turns[1].has_work && !turns[1].has_final
+    let worked_prompt = fx.core.acp.compaction_summary_prompt(worked.clone(), true)
+    assert worked_prompt.contains("\n\nWrite these headings, in this order and without skipping any, each followed by its notes:\n\nTurn 1 (T1\u{2013}T2)\nTurn in progress (no tool calls)\n\nUnder each heading:\nIn between: one to three sentences on what the assistant did before its final reply: what it looked at, what it found, what it changed or decided. Leave out what the final reply already says. Write \"none\" when there was nothing.\nThen one line for every tool call of the turn, starting with its ID like `T<number>:`, at most 15 words: why it was used and what it showed that matters. Calls with one purpose may share a line that starts `T<first>\u{2013}T<last>:`.\nFor the turn in progress, give its notes so far.\n\nThen only the new entries")
+    assert worked_prompt.contains("with the ID of its turn, like M<number>, or `(turn in progress)` for the turn still in progress.\n\n")
+}
+
+test "acp allowsAcpMcp gate refuses inline mcpServers in libfx kernels" {
+    let none = fx.core.util.parse_json_opt("{}".clone()) ?? std.json.Value.Null
+    assert fx.core.acp.acp_mcp_gate_error(none.clone(), false) == ""
+    let empty = fx.core.util.parse_json_opt("{\"mcpServers\":[]}".clone()) ?? std.json.Value.Null
+    assert fx.core.acp.acp_mcp_gate_error(empty.clone(), false) == ""
+    let withs = fx.core.util.parse_json_opt("{\"mcpServers\":[{\"name\":\"a\",\"command\":\"/bin/a\",\"args\":[]}]}".clone()) ?? std.json.Value.Null
+    assert fx.core.acp.acp_mcp_gate_error(withs.clone(), true) == ""
+    assert fx.core.acp.acp_mcp_gate_error(withs.clone(), false) == "MCP servers are unavailable in this runtime"
+}
+
+test "acp session mcp servers: parse errors, profile merge, attach and alwaysLoaded metadata" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.sys.Signals.Live, std.sys.Tty.Live, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+        let root = "/tmp/opencode/fx_wave_acp_mcp"
+        fx.core.util.remove_tree(root)
+        fx.core.util.make_dir_all("${root}/ws")?
+        fx.core.util.make_dir_all("${root}/fxhome")?
+        set_env(root, "${root}/ws")
+        let _ = try { std.sys.Fs.write("${root}/fxhome/mcp.json".clone(), std.bytes.of_str("{\"mcpServers\":{\"prof\":{\"command\":\"/bin/prof\",\"args\":[]},\"extra\":{\"command\":\"/bin/extra\",\"args\":[]}}}"))? } catch { std.sys.IoError { .. } => () }
+        let sid = make_session("${root}/ws", "mcp")
+        assert !sid.is_empty()
+        let bad1 = fx.core.util.parse_json_opt("{\"mcpServers\":{}}".clone()) ?? std.json.Value.Null
+        let r1 = fx.core.acp.acp_session_mcp_servers(bad1, "${root}/ws".clone())
+        assert !r1.ok && r1.error == "mcpServers must be an array"
+        let dup = fx.core.util.parse_json_opt("{\"mcpServers\":[{\"name\":\"dup\",\"command\":\"/bin/a\",\"args\":[],\"env\":[]},{\"name\":\"dup\",\"command\":\"/bin/b\",\"args\":[],\"env\":[]}]}".clone()) ?? std.json.Value.Null
+        let rdup = fx.core.acp.acp_session_mcp_servers(dup, "${root}/ws".clone())
+        assert !rdup.ok && rdup.error == "MCP server names must be unique: dup appears more than once"
+        let params = fx.core.util.parse_json_opt("{\"mcpServers\":[{\"name\":\"one\",\"command\":\"/bin/one\",\"args\":[],\"env\":[],\"_meta\":{\"fx\":{\"alwaysLoaded\":false}}},{\"name\":\"prof\",\"command\":\"/bin/req\",\"args\":[],\"env\":[]}],\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}".clone()) ?? std.json.Value.Null
+        assert fx.core.acp.profile_mcp_requested(params.clone())
+        let res = fx.core.acp.attach_session_mcp_servers(sid.clone(), "${root}/ws".clone(), params.clone())
+        assert res.ok && res.servers.len() == 3u64
+        assert res.servers[0].name == "one" && res.servers[0].scope == "acp_session" && res.servers[0].source == "acp"
+        assert res.servers[1].name == "prof" && res.servers[1].command == "/bin/req"
+        assert res.servers[2].name == "extra" && res.servers[2].source == "profile"
+        let cfg = fx.core.acp.session_mcp_configs(sid.clone(), "${root}/ws".clone())
+        assert cfg.len() == 3u64 && cfg[0].name == "one" && cfg[0].scope == "acp_session"
+        let engine = fx.core.acp.session_mcp_engine(sid.clone(), "${root}/ws".clone())
+        assert engine.inline_configs.len() == 3u64
+        assert engine.inline_configs[0].name == "one" && engine.inline_configs[0].scope == "acp_session"
+        let _closed = fx.core.mcp.close_all(move engine)
+        assert !fx.core.acp.session_mcp_server_always_loaded(sid.clone(), "one".clone())
+        assert fx.core.acp.session_mcp_server_always_loaded(sid.clone(), "prof".clone())
+        // Omitted profile flag attaches only the request list (empty when absent).
+        let empty_params = fx.core.util.parse_json_opt("{}".clone()) ?? std.json.Value.Null
+        let r_empty = fx.core.acp.attach_session_mcp_servers(sid.clone(), "${root}/ws".clone(), empty_params)
+        assert r_empty.ok && r_empty.servers.len() == 0u64
+        assert fx.core.acp.session_mcp_configs(sid.clone(), "${root}/ws".clone()).len() == 0u64
+        // A runtime that does not allow ACP MCP servers (libfx kernels) refuses
+        // inline servers with -32602 and leaves the session untouched; profile
+        // servers are not merged either.
+        let r_gate = fx.core.acp.acp_session_mcp_servers_with(params.clone(), "${root}/ws".clone(), false)
+        assert !r_gate.ok && r_gate.error == "MCP servers are unavailable in this runtime"
+        assert r_gate.servers.len() == 0u64
+        let r_attach_gate = fx.core.acp.attach_session_mcp_servers_with(sid.clone(), "${root}/ws".clone(), params.clone(), false)
+        assert !r_attach_gate.ok && r_attach_gate.error == "MCP servers are unavailable in this runtime"
+        assert fx.core.acp.session_mcp_configs(sid.clone(), "${root}/ws".clone()).len() == 0u64
+        // stdio session/new and session/load return -32602 with the parser message.
+        std.sys.Stdio.Capture.clear_stdout()
+        let input = ""
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}/ws\",\"mcpServers\":{}}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}/ws\",\"mcpServers\":[{\"name\":\"dup\",\"command\":\"/bin/a\",\"args\":[],\"env\":[]},{\"name\":\"dup\",\"command\":\"/bin/b\",\"args\":[],\"env\":[]}]}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}/ws\",\"mcpServers\":[{\"name\":\"inline\",\"command\":\"/bin/echo\",\"args\":[\"x\"],\"env\":[]}]}}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"mcpServers\":[{\"name\":\"x\"}]}}\n")
+        std.sys.Stdio.Capture.feed_text(input.clone())
+        let acfg = fx.core.agent.AgentConfig {}
+        let code = fx.core.acp.serve(mut acfg)
+        assert code == 0u8
+        let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+        assert out.contains("\"id\":2,\"error\"")
+        assert out.contains("mcpServers must be an array")
+        assert out.contains("\"id\":3,\"error\"")
+        assert out.contains("MCP server names must be unique: dup appears more than once")
+        assert out.contains("\"id\":5,\"error\"")
+        assert out.contains("Each stdio MCP server requires command")
+        let new_sid = ""
+        for line in out.split("\n") {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            let .Some(msg) = fx.core.util.parse_json_opt(t.clone()) else { continue }
+            if fx.core.util.get_i64(msg.clone(), "id", -1i64) == 4i64 {
+                let res4 = fx.core.util.obj_get(msg, "result") ?? std.json.Value.Null
+                new_sid = fx.core.util.get_str(res4, "sessionId", "")
+            }
+        }
+        assert !new_sid.is_empty()
+        let attached = fx.core.acp.session_mcp_configs(new_sid.clone(), "${root}/ws".clone())
+        assert attached.len() == 1u64 && attached[0].name == "inline" && attached[0].scope == "acp_session"
+        fx.core.util.remove_tree(root)
+    }
+}

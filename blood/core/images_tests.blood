@@ -1,0 +1,649 @@
+/// Unit tests for fx.core.images (transcribed from upstream
+/// src/core/images/*.zig tests: image_route, image_data, tool_image_display,
+/// image_attachments, image_commands, clipboard_read).
+namespace fx.core.images_tests
+
+// ---------------------------------------------------------------------------
+// image_route
+// ---------------------------------------------------------------------------
+
+fn req(
+    user: bool,
+    earlier: bool,
+    pending: bool,
+    tool: bool,
+    fallback: bool,
+    down: bool,
+) -> fx.core.images.ImageRequest {
+    fx.core.images.ImageRequest {
+        user_images: user,
+        earlier_images: earlier,
+        pending_images: pending,
+        tool_images: tool,
+        fallback: fallback,
+        catalog_down: down,
+    }
+}
+
+fn effect_is(out: fx.core.images.ImageRouteOutput, index: u64, expected: fx.core.images.ImageEffect) -> bool {
+    match fx.core.images.image_route_effect(out, index) {
+        .Some(e) => e == expected,
+        .None => false,
+    }
+}
+
+test "image route: a catalog that lists vision makes image input native with or without file input" {
+    for file_input in [false, true] {
+        let tags = fx.core.images.CatalogTags { vision: true, file_input: file_input }
+        assert fx.core.images.support_from_catalog(.Listed { tags: tags }) == .Native
+        let tags_no = fx.core.images.CatalogTags { vision: false, file_input: file_input }
+        assert fx.core.images.support_from_catalog(.Listed { tags: tags_no }) == .NonNative
+    }
+    assert fx.core.images.support_from_catalog(.Down) == .Unknown
+    assert fx.core.images.support_from_catalog(.Missing) == .Unknown
+}
+
+test "image route: every decision reads one support value" {
+    let supports = [fx.core.images.Support.Unknown, .NonNative, .Native]
+    for bits in 0..64u64 {
+        let user = (bits & 1u64) != 0u64
+        let pending = (bits & 2u64) != 0u64
+        let tool = (bits & 4u64) != 0u64
+        let fallback = (bits & 8u64) != 0u64
+        let down = (bits & 16u64) != 0u64
+        let earlier = (bits & 32u64) != 0u64
+        if pending && !user { continue }
+        let request = req(user, earlier, pending, tool, fallback, down)
+        for support in supports {
+            let chosen = fx.core.images.image_route_decision(support, request)
+            assert (chosen.route == .Native) == (support == .Native)
+            assert (chosen.route == .Fallback) == (chosen.mode != .Unavailable)
+            assert (chosen.tool_images == .None) == !tool
+            assert (chosen.earlier_images == .None) == !earlier
+            let images = [chosen.tool_images, chosen.earlier_images]
+            for img in images {
+                if img == .Attached { assert support == .Native }
+                if img == .WithheldUnknown { assert support == .Unknown }
+                if img == .WithheldFallback { assert chosen.route == .Fallback }
+                if img == .WithheldDeadEnd { assert support == .NonNative && chosen.route == .Unavailable }
+            }
+            if chosen.route == .Fallback { assert (chosen.mode == .Required) == pending }
+        }
+    }
+}
+
+test "image route: a turn asks for capabilities at most once and answers the request it held" {
+    for bits in 0..64u64 {
+        let user = (bits & 1u64) != 0u64
+        let pending = (bits & 2u64) != 0u64
+        let tool = (bits & 4u64) != 0u64
+        let fallback = (bits & 8u64) != 0u64
+        let down = (bits & 16u64) != 0u64
+        let earlier = (bits & 32u64) != 0u64
+        if pending && !user { continue }
+        let request = req(user, earlier, pending, tool, fallback, down)
+        let started = fx.core.images.image_route_step(fx.core.images.ImageRouteState {}, .TurnStarted { support: .Unknown })
+        let first = fx.core.images.image_route_step(started.state, .RequestReady { request: request })
+        let has_images = user || earlier || tool
+        if !has_images {
+            assert fx.core.images.image_route_effect_count(first) == 1u64
+            let first_effect = fx.core.images.image_route_effect(first, 0u64)
+            assert first_effect is .Some
+            return
+        }
+        assert fx.core.images.image_route_effect_count(first) == 1u64
+        assert effect_is(first, 0u64, .ResolveCapabilities)
+        let duplicate = fx.core.images.image_route_step(first.state, .RequestReady { request: request })
+        assert fx.core.images.image_route_effect_count(duplicate) == 0u64
+        let answered = fx.core.images.image_route_step(duplicate.state, .CapabilitiesResolved { support: .Unknown })
+        assert answered.state.pending == Option.None
+        for i in 0..fx.core.images.image_route_effect_count(answered) {
+            assert !effect_is(answered, i, .ResolveCapabilities)
+        }
+        let stale = fx.core.images.image_route_step(answered.state, .CapabilitiesResolved { support: .Native })
+        assert fx.core.images.image_route_effect_count(stale) == 0u64
+        assert stale.state == answered.state
+        let again = fx.core.images.image_route_step(stale.state, .RequestReady { request: request })
+        for i in 0..fx.core.images.image_route_effect_count(again) {
+            assert !effect_is(again, i, .ResolveCapabilities)
+        }
+    }
+}
+
+test "image route: the catalog-down notice reaches the user once per turn" {
+    let request = req(false, false, false, true, true, true)
+    let started = fx.core.images.image_route_step(fx.core.images.ImageRouteState {}, .TurnStarted { support: .Unknown })
+    let state = started.state
+    let mut_notices = 0u64
+    for _ in 0..3u64 {
+        let mut_out = fx.core.images.image_route_step(state, .RequestReady { request: request })
+        if fx.core.images.image_route_effect_count(mut_out) == 1u64 && effect_is(mut_out, 0u64, .ResolveCapabilities) {
+            mut_out = fx.core.images.image_route_step(mut_out.state, .CapabilitiesResolved { support: .Unknown })
+        }
+        for i in 0..fx.core.images.image_route_effect_count(mut_out) {
+            if effect_is(mut_out, i, .NotifyCatalogDown) { mut_notices += 1u64 }
+        }
+        state = mut_out.state
+    }
+    assert mut_notices == 1u64
+    let next_turn = fx.core.images.image_route_step(state, .TurnStarted { support: .Unknown })
+    assert !next_turn.state.notified && !next_turn.state.resolved
+}
+
+test "image route: a model picked during a turn routes the next request by its own support" {
+    let waiting = req(true, false, true, false, true, false)
+    let started_native = fx.core.images.image_route_step(fx.core.images.ImageRouteState {}, .TurnStarted { support: .Native })
+    let to_plain = fx.core.images.image_route_step(started_native.state, .ModelChanged { support: .NonNative })
+    assert fx.core.images.image_route_effect_count(to_plain) == 0u64
+    let on_plain = fx.core.images.image_route_step(to_plain.state, .RequestReady { request: waiting })
+    let expected_fallback = fx.core.images.ImageDecision {
+        route: .Fallback,
+        mode: .Required,
+        tool_images: .None,
+        earlier_images: .None,
+    }
+    let expected_effect = fx.core.images.ImageEffect.Send { decision: expected_fallback }
+    assert effect_is(on_plain, 0u64, expected_effect)
+    let no_tool = req(true, false, true, false, false, false)
+    let on_no_tool = fx.core.images.image_route_step(to_plain.state, .RequestReady { request: no_tool })
+    assert effect_is(on_no_tool, 0u64, fx.core.images.ImageEffect.Fail { reason: .NoNativeImage })
+    let started_plain = fx.core.images.image_route_step(fx.core.images.ImageRouteState {}, .TurnStarted { support: .NonNative })
+    let to_vision = fx.core.images.image_route_step(started_plain.state, .ModelChanged { support: .Native })
+    let on_vision = fx.core.images.image_route_step(to_vision.state, .RequestReady { request: waiting })
+    let expected_native = fx.core.images.ImageDecision {
+        route: .Native,
+        mode: .Unavailable,
+        tool_images: .None,
+        earlier_images: .None,
+    }
+    assert effect_is(on_vision, 0u64, fx.core.images.ImageEffect.Send { decision: expected_native })
+}
+
+test "image route: a model picked during a turn is asked about once, and the catalog notice stays spent" {
+    let request = req(false, false, false, true, true, true)
+    let started = fx.core.images.image_route_step(fx.core.images.ImageRouteState {}, .TurnStarted { support: .Unknown })
+    let asked = fx.core.images.image_route_step(started.state, .RequestReady { request: request })
+    assert effect_is(asked, 0u64, .ResolveCapabilities)
+    let first = fx.core.images.image_route_step(asked.state, .CapabilitiesResolved { support: .Unknown })
+    assert effect_is(first, 0u64, .NotifyCatalogDown)
+    let picked = fx.core.images.image_route_step(first.state, .ModelChanged { support: .Unknown })
+    assert !picked.state.resolved && picked.state.notified
+    let asked_again = fx.core.images.image_route_step(picked.state, .RequestReady { request: request })
+    assert effect_is(asked_again, 0u64, .ResolveCapabilities)
+    let second = fx.core.images.image_route_step(asked_again.state, .CapabilitiesResolved { support: .Unknown })
+    assert fx.core.images.image_route_effect_count(second) == 1u64
+    match fx.core.images.image_route_effect(second, 0u64) {
+        .Some(e) => assert match e { .Send { .. } => true, _ => false },
+        .None => assert false,
+    }
+    let third = fx.core.images.image_route_step(second.state, .RequestReady { request: request })
+    assert fx.core.images.image_route_effect_count(third) == 1u64
+    match fx.core.images.image_route_effect(third, 0u64) {
+        .Some(e) => assert match e { .Send { .. } => true, _ => false },
+        .None => assert false,
+    }
+    let owed = fx.core.images.image_route_step(picked.state, .RequestReady { request: request })
+    let dropped = fx.core.images.image_route_step(owed.state, .ModelChanged { support: .Native })
+    assert dropped.state.pending == Option.None
+    let late = fx.core.images.image_route_step(dropped.state, .CapabilitiesResolved { support: .Unknown })
+    assert fx.core.images.image_route_effect_count(late) == 0u64
+    assert late.state.support == .Native
+}
+
+test "image route: user images without a route fail the request and never send" {
+    let supports = [fx.core.images.Support.Unknown, .NonNative, .Native]
+    for support in supports {
+        let request = req(true, true, true, true, false, false)
+        let initial = fx.core.images.ImageRouteState { support: support, resolved: true, notified: false, pending: Option.None }
+        let out = fx.core.images.image_route_step(initial, .RequestReady { request: request })
+        assert fx.core.images.image_route_effect_count(out) == 1u64
+        match fx.core.images.image_route_effect(out, 0u64) {
+            .Some(e) => match support {
+                .Native => assert match e { .Send { .. } => true, _ => false },
+                .Unknown => assert e == fx.core.images.ImageEffect.Fail { reason: .CapabilityUnknown },
+                .NonNative => assert e == fx.core.images.ImageEffect.Fail { reason: .NoNativeImage },
+            },
+            .None => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// image_data
+// ---------------------------------------------------------------------------
+
+test "image data: source references are bounded opaque UTF-8 without control bytes" {
+    assert fx.core.images.valid_source_ref("host:screenshot-1")
+    let mut_e = "".clone()
+    for _ in 0..256u64 { mut_e.push("é") }
+    assert mut_e.len == 512u64
+    assert fx.core.images.valid_source_ref(mut_e)
+    let mut_long = "".clone()
+    for _ in 0..513u64 { mut_long.push("a") }
+    assert !fx.core.images.valid_source_ref(mut_long)
+    assert !fx.core.images.valid_source_ref("")
+    assert !fx.core.images.valid_source_ref("bad\nref")
+    assert !fx.core.images.valid_source_ref("bad\x7fref")
+}
+
+test "image data: image dimensions read every supported header" {
+    let png = fx.core.images.test_png_header(3420u32, 2224u32)
+    assert fx.core.images.image_dimensions(png.view_of()) == Option.Some(fx.core.images.Dims { width: 3420u32, height: 2224u32 })
+    let jpeg = fx.core.images.test_jpeg(3420u16, 2224u16)
+    assert fx.core.images.image_dimensions(jpeg.view_of()) == Option.Some(fx.core.images.Dims { width: 3420u32, height: 2224u32 })
+    let gif = fx.core.images.test_gif(640u16, 480u16)
+    assert fx.core.images.image_dimensions(gif.view_of()) == Option.Some(fx.core.images.Dims { width: 640u32, height: 480u32 })
+    let lossy = fx.core.images.test_webp_lossy(2001u16, 17u16)
+    assert fx.core.images.image_dimensions(lossy.view_of()) == Option.Some(fx.core.images.Dims { width: 2001u32, height: 17u32 })
+    let lossless = fx.core.images.test_webp_lossless(16384u32, 3u32)
+    assert fx.core.images.image_dimensions(lossless.view_of()) == Option.Some(fx.core.images.Dims { width: 16384u32, height: 3u32 })
+    let extended = fx.core.images.test_webp_extended(5000u32, 2u32)
+    assert fx.core.images.image_dimensions(extended.view_of()) == Option.Some(fx.core.images.Dims { width: 5000u32, height: 2u32 })
+}
+
+test "image data: request image limit follows the count and byte boundaries" {
+    assert fx.core.images.request_max_dimension(1u64) == 8000u32
+    assert fx.core.images.request_max_dimension(20u64) == 8000u32
+    assert fx.core.images.request_max_dimension(21u64) == 2000u32
+    let wide = fx.core.images.Dims { width: 3420u32, height: 2224u32 }
+    assert !fx.core.images.dims_exceed(wide, fx.core.images.request_max_dimension(20u64))
+    assert fx.core.images.dims_exceed(wide, fx.core.images.request_max_dimension(21u64))
+    assert !fx.core.images.dims_exceed(fx.core.images.Dims { width: 8000u32, height: 1u32 }, fx.core.images.request_max_dimension(1u64))
+    assert fx.core.images.dims_exceed(fx.core.images.Dims { width: 8001u32, height: 1u32 }, fx.core.images.request_max_dimension(1u64))
+    let max_raw = 5242880u64 / 4u64 * 3u64
+    assert max_raw == 3932160u64
+    assert fx.core.images.fits_encoded_image_limit(max_raw)
+    assert !fx.core.images.fits_encoded_image_limit(max_raw + 1u64)
+    assert !fx.core.images.fits_encoded_image_limit(18446744073709551615u64)
+}
+
+test "image data: image dimensions reject malformed and truncated headers" {
+    let png = fx.core.images.test_png_header(10u32, 10u32)
+    assert fx.core.images.image_dimensions(png.view_of()[0u64..23u64]) == Option.None
+    let zero = fx.core.images.test_png_header(0u32, 10u32)
+    assert fx.core.images.image_dimensions(zero.view_of()) == Option.None
+    let not_ihdr = fx.core.images.test_png_header(10u32, 10u32)
+    not_ihdr[12u64] = 73u8
+    not_ihdr[13u64] = 68u8
+    not_ihdr[14u64] = 65u8
+    not_ihdr[15u64] = 84u8
+    assert fx.core.images.image_dimensions(not_ihdr.view_of()) == Option.None
+    let jpeg = fx.core.images.test_jpeg(10u16, 10u16)
+    assert fx.core.images.image_dimensions(jpeg.view_of()[0u64..35u64]) == Option.None
+    let scan_first = fx.core.images.test_jpeg(10u16, 10u16)
+    scan_first[3u64] = 218u8
+    assert fx.core.images.image_dimensions(scan_first.view_of()) == Option.None
+    let short_length = fx.core.images.test_jpeg(10u16, 10u16)
+    short_length[4u64] = 0u8
+    short_length[5u64] = 1u8
+    assert fx.core.images.image_dimensions(short_length.view_of()) == Option.None
+    let gif = fx.core.images.test_gif(0u16, 3u16)
+    assert fx.core.images.image_dimensions(gif.view_of()) == Option.None
+    let bad_webp = fx.core.images.test_webp_extended(1u32, 1u32)
+    bad_webp[12u64] = 65u8
+    bad_webp[13u64] = 76u8
+    bad_webp[14u64] = 80u8
+    bad_webp[15u64] = 72u8
+    assert fx.core.images.image_dimensions(bad_webp.view_of()) == Option.None
+    let text = "not an image at all, just text"
+    assert fx.core.images.image_dimensions(text) == Option.None
+    assert fx.core.images.image_dimensions("") == Option.None
+}
+
+fn encoded_of(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+test "image data: encoded image dimensions agree with raw headers at every truncation" {
+    let fixtures = [
+        fx.core.images.test_png_header(3420u32, 2224u32),
+        fx.core.images.test_jpeg(3420u16, 2224u16),
+        fx.core.images.test_gif(640u16, 480u16),
+        fx.core.images.test_webp_lossy(2001u16, 17u16),
+        fx.core.images.test_webp_lossless(16384u32, 3u32),
+        fx.core.images.test_webp_extended(5000u32, 2u32),
+    ]
+    for fixture in fixtures {
+        for len in 0..(fixture.len() + 1u64) {
+            let encoded = encoded_of(fixture.view_of()[0u64..len])
+            assert fx.core.images.encoded_image_dimensions(encoded) == fx.core.images.image_dimensions(fixture.view_of()[0u64..len])
+        }
+    }
+    assert fx.core.images.encoded_image_dimensions("not base64 at all") == Option.None
+}
+
+test "image data: tool images validate data and declared media type" {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII="
+    assert fx.core.images.validate_image(png, "image/png") == .Ok
+    assert fx.core.images.validate_image(png, "image/jpeg") == .InvalidImage
+    assert fx.core.images.validate_image("not base64", "image/png") == .InvalidImage
+    assert fx.core.images.validate_image("", "image/png") == .ImageLimitExceeded
+}
+
+test "image data: tool source references support deferred images without weakening validation" {
+    let parsed = fx.core.images.parse_tool_images("[{\"type\":\"image\",\"mimeType\":\"image/png\",\"sourceRef\":\"host:original\"}]")
+    match parsed {
+        .Ok { images } => {
+            assert images.len() == 1u64
+            assert images[0].data == ""
+            match images[0].source_ref {
+                .Some(ref) => assert ref == "host:original",
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    match fx.core.images.parse_tool_images("[{\"type\":\"image\",\"mimeType\":\"image/png\",\"sourceRef\":\"bad\\nref\"}]") {
+        .InvalidImage => (),
+        _ => assert false,
+    }
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII="
+    let json = "[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${png}\"}]"
+    match fx.core.images.parse_tool_images(json) {
+        .Ok { images } => {
+            assert images.len() == 1u64
+            assert images[0].mime_type == "image/png"
+            assert images[0].source_ref == Option.None
+        }
+        _ => assert false,
+    }
+    match fx.core.images.parse_tool_images("[{\"type\":\"resource\",\"resource\":{\"blob\":\"${png}\",\"mimeType\":\"image/png\"}}]") {
+        .Ok { images } => assert images.len() == 1u64,
+        _ => assert false,
+    }
+    match fx.core.images.parse_tool_images("[{\"type\":\"text\",\"text\":\"x\"}]") {
+        .Ok { images } => assert images.len() == 0u64,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tool_image_display
+// ---------------------------------------------------------------------------
+
+test "tool image display: folder names and whole PNG checks" {
+    assert fx.core.images.display_folder_path("/tmp/", "0123456789abcdef") == "/tmp/fx-images-0123456789abcdef"
+    assert fx.core.images.display_folder_path("", "0123456789abcdef") == "/tmp/fx-images-0123456789abcdef"
+    assert fx.core.images.display_folder_path("/var/tmp", "abcdef0123456789") == "/var/tmp/fx-images-abcdef0123456789"
+    assert fx.core.images.is_display_folder_name("fx-images-0123456789abcdef")
+    assert !fx.core.images.is_display_folder_name("fx-images-0123456789ABCDEF")
+    assert !fx.core.images.is_display_folder_name("fx-images-0123456789abcde")
+    assert !fx.core.images.is_display_folder_name("fx-images-0123456789abcde.new")
+    assert fx.core.images.display_view_file_name("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == "0123456789abcdef0123456789abcdef.png"
+
+    let png: Vec<u8> = []
+    let good = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8, 144u8, 119u8, 83u8, 222u8,
+        0u8, 0u8, 0u8, 12u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 248u8, 207u8, 192u8, 0u8, 0u8,
+        3u8, 1u8, 1u8, 0u8, 201u8, 254u8, 146u8, 239u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8,
+        174u8, 66u8, 96u8, 130u8]
+    for b in good { png.push_byte(b) }
+    assert fx.core.images.whole_png(png.view_of())
+    assert !fx.core.images.whole_png("")
+    let sig_only: Vec<u8> = []
+    for b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { sig_only.push_byte(b) }
+    assert !fx.core.images.whole_png(sig_only.view_of())
+    let corrupt: Vec<u8> = []
+    for b in good { corrupt.push_byte(b) }
+    corrupt[30u64] = 0u8
+    assert !fx.core.images.whole_png(corrupt.view_of())
+}
+
+test "tool image display: view eligibility reads only the base64 PNG header" {
+    let header = fx.core.images.test_png_header(1u32, 1u32)
+    let encoded = encoded_of(header.view_of())
+    assert encoded.len == 32u64
+    let view = fx.core.images.display_view_for_data(encoded)
+    assert view.status == .Ok
+    assert view.width_px == 1u32
+    assert view.height_px == 1u32
+    let short = fx.core.images.display_view_for_data("")
+    assert short.status == .NotPng
+    let big = fx.core.images.test_png_header(10001u32, 1u32)
+    let big_encoded = encoded_of(big.view_of())
+    assert fx.core.images.display_view_for_data(big_encoded).status == .ImageTooLarge
+    let not_png = encoded_of("0123456789abcdef0123456789abcdef")
+    assert fx.core.images.display_view_for_data(not_png).status == .NotPng
+}
+
+// ---------------------------------------------------------------------------
+// image_attachments
+// ---------------------------------------------------------------------------
+
+test "image attachments: byte sizes, too-large notices and fitted notices" {
+    assert fx.core.images.byte_size_text(512u64) == "1 KiB"
+    assert fx.core.images.byte_size_text(1024u64) == "1 KiB"
+    assert fx.core.images.byte_size_text(1536u64) == "2 KiB"
+    assert fx.core.images.byte_size_text(1048576u64) == "1.0 MiB"
+    assert fx.core.images.byte_size_text(2621440u64) == "2.5 MiB"
+    assert fx.core.images.byte_size_text(20971520u64) == "20.0 MiB"
+
+    assert fx.core.images.too_large_notice(Option.Some(3u64), Option.Some("big.png"), Option.Some(26214400u64), true) ==
+        "Image #3 (big.png) is 25.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy."
+    assert fx.core.images.too_large_notice(Option.Some(3u64), Option.Some("big.jpg"), Option.Some(26214400u64), false) ==
+        "Image #3 (big.jpg) is 25.0 MiB, more than the 20 MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images), so fx did not attach it. Attach a smaller copy."
+    assert fx.core.images.too_large_notice(Option.Some(3u64), Option.Some("big.png"), Option.Some(68157440u64), true) ==
+        "Image #3 (big.png) is 65.0 MiB, more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy."
+    assert fx.core.images.too_large_notice(Option.None, Option.None, Option.None, true) ==
+        "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy."
+    assert fx.core.images.too_large_notice(Option.None, Option.Some("big.png"), Option.Some(1048576u64), true) ==
+        "big.png is too large to attach. Attach a smaller copy."
+    assert fx.core.images.too_large_notice(Option.None, Option.Some("shot\x1b[31m\x07.png"), Option.Some(1048576u64), true) ==
+        "shot\\x1b[31m\\x07.png is too large to attach. Attach a smaller copy."
+
+    assert fx.core.images.fitted_notice(1u64, "shot.png", 5000u32, 3000u32, 26214400u64, 1500u32, 900u32, 1048576u64) ==
+        "Image #1 (shot.png) is a 5000×3000 PNG of 25.0 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 1500×900 JPEG copy of 1.0 MiB."
+}
+
+test "image attachments: source plan, refused by size and capture budget checks" {
+    assert fx.core.images.source_plan("image/png", 1000u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 })) == .Keep
+    assert fx.core.images.source_plan("image/png", 4194304u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 })) == .Fit
+    assert fx.core.images.source_plan("image/png", 1000u64, Option.Some(fx.core.images.Dims { width: 9000u32, height: 100u32 })) == .Fit
+    assert fx.core.images.source_plan("image/jpeg", 6291456u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 })) == .Keep
+    assert fx.core.images.source_plan("image/jpeg", 26214400u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 })) == .Refuse
+    assert fx.core.images.refused_by_size("image/jpeg", 26214400u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 }))
+    assert !fx.core.images.refused_by_size("image/jpeg", 6291456u64, Option.Some(fx.core.images.Dims { width: 100u32, height: 100u32 }))
+    assert fx.core.images.capture_budget_check(true, Option.Some(1i64), Option.Some(1i64)) == .Cancelled
+    assert fx.core.images.capture_budget_check(false, Option.Some(10i64), Option.Some(10i64)) == .TimedOut
+    assert fx.core.images.capture_budget_check(false, Option.Some(9i64), Option.Some(10i64)) == .Ok
+    assert fx.core.images.capture_budget_check(false, Option.None, Option.None) == .Ok
+}
+
+test "image attachments: placeholder rewrite projects boundaries and rejects interiors" {
+    let source = [fx.core.images.ImageTokenSpan { id: 8u64, span: fx.core.input.Span { raw_start: 3u64, raw_end: 13u64 } }]
+    let target = [fx.core.images.ImageTokenSpan { id: 100u64, span: fx.core.input.Span { raw_start: 3u64, raw_end: 15u64 } }]
+    assert fx.core.images.project_offset_through_placeholder_rewrite(source, target, 20u64, 3u64) == Option.Some(3u64)
+    assert fx.core.images.project_offset_through_placeholder_rewrite(source, target, 20u64, 8u64) == Option.None
+    assert fx.core.images.project_offset_through_placeholder_rewrite(source, target, 20u64, 13u64) == Option.Some(15u64)
+    assert fx.core.images.project_offset_through_placeholder_rewrite(source, target, 20u64, 20u64) == Option.Some(22u64)
+}
+
+test "image attachments: inline rewrite and span projection" {
+    let rep = [fx.core.images.InlineImageReplacement { source: fx.core.input.Span { raw_start: 4u64, raw_end: 12u64 }, id: 3u64 }]
+    match fx.core.images.rewrite_inline_images("see shot.png now", rep) {
+        .Ok { text, edits } => {
+            assert text == "see [Image #3] now"
+            assert edits.len() == 1u64
+            assert edits[0].output.raw_start == 4u64
+            assert edits[0].output.raw_end == 14u64
+            assert edits[0].source.raw_start == 4u64
+            assert edits[0].source.raw_end == 12u64
+        }
+        .InvalidImageOccurrence => assert false,
+    }
+    let bad_id = [fx.core.images.InlineImageReplacement { source: fx.core.input.Span { raw_start: 4u64, raw_end: 12u64 }, id: 0u64 }]
+    assert fx.core.images.rewrite_inline_images("see shot.png now", bad_id) is .InvalidImageOccurrence
+    let overlap = [
+        fx.core.images.InlineImageReplacement { source: fx.core.input.Span { raw_start: 4u64, raw_end: 8u64 }, id: 1u64 },
+        fx.core.images.InlineImageReplacement { source: fx.core.input.Span { raw_start: 7u64, raw_end: 12u64 }, id: 2u64 },
+    ]
+    assert fx.core.images.rewrite_inline_images("see shot.png now", overlap) is .InvalidImageOccurrence
+
+    let edits = [fx.core.images.InlineImageEdit {
+        source: fx.core.input.Span { raw_start: 2u64, raw_end: 4u64 },
+        output: fx.core.input.Span { raw_start: 2u64, raw_end: 12u64 },
+        id: 1u64,
+    }]
+    assert fx.core.images.project_inline_image_span(6u64, fx.core.input.Span { raw_start: 0u64, raw_end: 2u64 }, edits) ==
+        Option.Some(fx.core.input.Span { raw_start: 0u64, raw_end: 2u64 })
+    assert fx.core.images.project_inline_image_span(6u64, fx.core.input.Span { raw_start: 4u64, raw_end: 5u64 }, edits) ==
+        Option.Some(fx.core.input.Span { raw_start: 12u64, raw_end: 13u64 })
+    assert fx.core.images.project_inline_image_span(6u64, fx.core.input.Span { raw_start: 1u64, raw_end: 3u64 }, edits) == Option.None
+}
+
+test "image attachments: ids, badges and sorted lookups" {
+    let mut_counter: u64 = 1u64
+    assert fx.core.images.allocate_image_id(mut mut_counter) == 1u64
+    assert fx.core.images.allocate_image_id(mut mut_counter) == 2u64
+    assert mut_counter == 3u64
+    assert fx.core.images.validate_image_ids([]) == .EmptyImageIds
+    assert fx.core.images.validate_image_ids([0u64]) == .InvalidImageId
+    assert fx.core.images.validate_image_ids([1u64, 2u64, 1u64]) == .DuplicateImageId
+    assert fx.core.images.validate_image_ids([1u64, 2u64, 3u64]) == .Ok
+    assert fx.core.images.image_badge_visible_width(1u64) == 9u64
+    assert fx.core.images.image_badge_visible_width(12u64) == 10u64
+    assert fx.core.images.image_badge_visible_width(123u64) == 11u64
+    assert fx.core.images.image_badge_text(12u64, 100u64) == "[Image 12]"
+    assert fx.core.images.image_badge_text(12u64, 5u64) == "[Imag"
+    assert fx.core.images.image_badge_text(12u64, 0u64) == ""
+    assert fx.core.images.image_attachments_sorted_by_id([1u64, 2u64, 3u64])
+    assert !fx.core.images.image_attachments_sorted_by_id([1u64, 1u64])
+    assert !fx.core.images.image_attachments_sorted_by_id([2u64, 1u64])
+    assert fx.core.images.find_image_index_by_id_sorted([1u64, 3u64, 5u64], 3u64) == Option.Some(1u64)
+    assert fx.core.images.find_image_index_by_id_sorted([1u64, 3u64, 5u64], 4u64) == Option.None
+    assert fx.core.images.find_image_index_by_id([7u64, 9u64], 9u64) == Option.Some(1u64)
+    assert fx.core.images.find_image_index_by_id([7u64, 9u64], 8u64) == Option.None
+}
+
+// ---------------------------------------------------------------------------
+// image_commands
+// ---------------------------------------------------------------------------
+
+test "image commands: Ctrl+V terminal image rule and command texts" {
+    assert !fx.core.images.ctrl_v_asks_terminal_for_image(true, false, false)
+    assert !fx.core.images.ctrl_v_asks_terminal_for_image(true, false, true)
+    assert fx.core.images.ctrl_v_asks_terminal_for_image(true, true, false)
+    assert !fx.core.images.ctrl_v_asks_terminal_for_image(false, false, false)
+    assert fx.core.images.ctrl_v_asks_terminal_for_image(false, false, true)
+    assert fx.core.images.ctrl_v_asks_terminal_for_image(false, true, false)
+    assert fx.core.images.image_command_usage(" \t ") == Option.Some("usage: /image <path>")
+    assert fx.core.images.image_command_usage("a.png") == Option.None
+    assert fx.core.images.image_path_arg("  a b.png \t") == Option.Some("a b.png")
+    assert fx.core.images.image_path_arg("   ") == Option.None
+    assert fx.core.images.attach_error_text(.UnsupportedImageType, "") == "unsupported image type"
+    assert fx.core.images.attach_error_text(.FileNotFound, "") == "image file not found"
+    assert fx.core.images.attach_error_text(.Other, "PermissionDenied") == "failed to attach image: PermissionDenied"
+    assert fx.core.images.attach_success_text("shot\x1b[31m\x07.png") == "attached image: shot\\x1b[31m\\x07.png"
+    assert fx.core.images.terminal_clipboard_unsupported_notice(true) ==
+        "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>"
+    assert fx.core.images.terminal_clipboard_unsupported_notice(false) ==
+        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>"
+}
+
+test "image commands: pending list text, actions and basenames" {
+    let images = [
+        fx.core.images.PendingImage { path: "/tmp/a.png", media_type: "image/png" },
+        fx.core.images.PendingImage { path: "/tmp/b.jpeg", media_type: "image/jpeg" },
+    ]
+    assert fx.core.images.pending_images_text(images) == "2 pending\n - a.png (image/png)\n - b.jpeg (image/jpeg)\n"
+    assert fx.core.images.pending_images_text([]) == "0 pending\n"
+    let hostile = [fx.core.images.PendingImage { path: "/tmp/shot\x1b[31m\x07.png", media_type: "image/png" }]
+    assert fx.core.images.pending_images_text(hostile) == "1 pending\n - shot\\x1b[31m\\x07.png (image/png)\n"
+    assert fx.core.images.manage_pending_action(" clear ") == .Clear
+    assert fx.core.images.manage_pending_action("") == .List
+    assert fx.core.images.path_basename("/tmp/a.png") == "a.png"
+    assert fx.core.images.path_basename("a.png") == "a.png"
+}
+
+// ---------------------------------------------------------------------------
+// clipboard_read
+// ---------------------------------------------------------------------------
+
+test "clipboard read: outcome mapping and text classification" {
+    assert fx.core.images.clipboard_outcome_is_text(.Text)
+    assert fx.core.images.clipboard_outcome_is_text(.NoText)
+    assert fx.core.images.clipboard_outcome_is_text(.TextFailed)
+    assert fx.core.images.clipboard_outcome_is_text(.TextRefused)
+    assert !fx.core.images.clipboard_outcome_is_text(.Image)
+    assert !fx.core.images.clipboard_outcome_is_text(.NoImage)
+    assert !fx.core.images.clipboard_outcome_is_text(.TimedOut)
+    assert !fx.core.images.clipboard_outcome_is_text(.Failed)
+    assert fx.core.images.clipboard_outcome_of_load(Option.None) == .Image
+    assert fx.core.images.clipboard_outcome_of_load(Option.Some(.NoClipboardImage)) == .NoImage
+    assert fx.core.images.clipboard_outcome_of_load(Option.Some(.TimedOut)) == .TimedOut
+    assert fx.core.images.clipboard_outcome_of_load(Option.Some(.Cancelled)) == .Failed
+    assert fx.core.images.clipboard_outcome_of_load(Option.Some(.Other)) == .Failed
+    assert fx.core.images.clipboard_text_outcome(Option.None, false) == .NoText
+    assert fx.core.images.clipboard_text_outcome(Option.Some(""), false) == .NoText
+    assert fx.core.images.clipboard_text_outcome(Option.Some("hello"), false) == .Text
+    assert fx.core.images.clipboard_text_outcome(Option.Some("hello"), true) == .TextFailed
+    assert fx.core.images.secret_guard_opened_since_press(1u32, 0u32)
+    assert !fx.core.images.secret_guard_opened_since_press(0u32, 0u32)
+    assert fx.core.images.clipboard_text_read_refused(1u32, 0u32, true)
+    assert !fx.core.images.clipboard_text_read_refused(1u32, 0u32, false)
+}
+
+test "clipboard read: one read at a time, taken once with what it was started for" {
+    let st = fx.core.images.clipboard_runtime_new()
+    assert fx.core.images.clipboard_runtime_start(mut st, false, .Notice) == .Unsupported
+    assert fx.core.images.clipboard_runtime_start(mut st, true, .Notice) == .Started
+    assert fx.core.images.clipboard_runtime_start(mut st, true, .PasteText) == .Busy
+    assert fx.core.images.clipboard_runtime_take(mut st) == Option.None
+    fx.core.images.clipboard_runtime_finish(mut st, .Image)
+    match fx.core.images.clipboard_runtime_take(mut st) {
+        .Some(finished) => {
+            assert finished.requester_open
+            assert finished.on_no_image == .Notice
+            assert finished.target == .Composer
+            assert finished.read == 1u64
+            assert !finished.key_field_opened
+            assert finished.outcome == .Image
+        }
+        .None => assert false,
+    }
+    assert fx.core.images.clipboard_runtime_take(mut st) == Option.None
+    assert fx.core.images.clipboard_runtime_start_text(mut st, .Search) == .Started
+    assert fx.core.images.clipboard_runtime_start_text(mut st, .Composer) == .Busy
+    fx.core.images.clipboard_runtime_finish(mut st, .NoImage)
+    match fx.core.images.clipboard_runtime_take(mut st) {
+        .Some(finished) => {
+            assert finished.target == .Search
+            assert finished.read == 2u64
+            assert finished.outcome == .NoImage
+        }
+        .None => assert false,
+    }
+}
+
+test "clipboard read: text continuation keeps its name and secret entries mark reads" {
+    let st = fx.core.images.clipboard_runtime_new()
+    assert fx.core.images.clipboard_runtime_start(mut st, true, .PasteText) == .Started
+    fx.core.images.clipboard_runtime_finish(mut st, .NoImage)
+    assert fx.core.images.clipboard_runtime_take(mut st) is .Some
+    assert fx.core.images.clipboard_runtime_continue_text(mut st) == .Started
+    fx.core.images.clipboard_runtime_finish(mut st, .NoText)
+    match fx.core.images.clipboard_runtime_take(mut st) {
+        .Some(finished) => {
+            assert finished.read == 1u64
+            assert finished.target == .Composer
+            assert finished.outcome == .NoText
+        }
+        .None => assert false,
+    }
+    fx.core.images.clipboard_runtime_note_key_entries_opened(mut st, 3u32)
+    assert !st.key_field_opened
+    assert fx.core.images.clipboard_runtime_start(mut st, true, .Notice) == .Started
+    fx.core.images.clipboard_runtime_note_key_entries_opened(mut st, 3u32)
+    assert !st.key_field_opened
+    fx.core.images.clipboard_runtime_note_key_entries_opened(mut st, 4u32)
+    assert st.key_field_opened
+    fx.core.images.clipboard_runtime_forget(mut st, true)
+    fx.core.images.clipboard_runtime_finish(mut st, .Image)
+    match fx.core.images.clipboard_runtime_take(mut st) {
+        .Some(finished) => {
+            assert finished.key_field_opened
+            assert !finished.requester_open
+        }
+        .None => assert false,
+    }
+}

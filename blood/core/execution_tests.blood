@@ -1,0 +1,2171 @@
+/// Tests for fx.core.execution, transcribed from upstream
+/// `src/core/execution/*.zig`, `src/core/runner/*.zig` and
+/// `src/core/child_env/child_env.zig` tests. Runtime file tests use temp dirs
+/// under /tmp/fx-parity/execution/.
+namespace fx.core.execution_tests
+
+const BASE: str = "/tmp/fx-parity/execution"
+const HOME_FOLDER: str = "/Users/example"
+
+fn ensure_base() needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(BASE.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn maybe_remove(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fs_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fs_make_dir_all(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fs_write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fs_symlink(target: str, link_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.symlink(target.clone(), link_path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    fx.core.util.read_text_opt(path.clone())
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    fx.core.util.exists(path.clone())
+}
+
+fn fs_hold_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return Option.None }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if locked { return Option.Some(move fd) }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    Option.None
+}
+
+fn fs_release_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+}
+
+fn expect_opt_str(got: Option<str>, want: Option<str>) {
+    match want.clone() {
+        .Some(b) => match got.clone() {
+            .Some(a) => assert a == b,
+            .None => assert false,
+        },
+        .None => assert got is .None,
+    }
+}
+
+fn expect_strs(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+fn expect_pairs(got: Vec<(str, str)>, want: Vec<(str, str)>) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i].0 == want[i].0
+        assert got[i].1 == want[i].1
+    }
+}
+
+fn expect_opt_u64(got: Option<u64>, want: Option<u64>) {
+    match want {
+        .Some(b) => match got {
+            .Some(a) => assert a == b,
+            .None => assert false,
+        },
+        .None => assert got is .None,
+    }
+}
+
+fn expect_opt_i64(got: Option<i64>, want: Option<i64>) {
+    match want {
+        .Some(b) => match got {
+            .Some(a) => assert a == b,
+            .None => assert false,
+        },
+        .None => assert got is .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. command contract
+// ---------------------------------------------------------------------------
+
+test "command contract: foreground result preserves envelopes metadata and json" {
+    let r = fx.core.execution.format_command_result(fx.core.execution.CommandResultSnapshot {
+        command: "printf hello".clone(),
+        cwd: "/tmp".clone(),
+        status: fx.core.execution.CommandStatus.ExitCode { code: 7i64 },
+        stdout_display: " hello\n".clone(),
+        stderr_display: " warn\n".clone(),
+        stdout_bytes: 7u64,
+        stderr_bytes: 6u64,
+        output_incomplete: false,
+        duration_ms: Option.Some(12u64),
+    })
+    assert r.output == "exit_code=7\n<stdout>\nhello\n</stdout>\n<stderr>\nwarn\n</stderr>\n"
+    let .Some(command) = r.command_result else { assert false; return }
+    assert command.command == "printf hello"
+    assert command.cwd == "/tmp"
+    assert command.exit_code == Option.Some(7i64)
+    assert command.signal is .None
+    assert command.duration_ms == Option.Some(12u64)
+    assert command.stdout_bytes == 7u64
+    assert command.stderr_bytes == 6u64
+    let json = fx.core.execution.command_result_to_json(command)
+    assert json == "{\"kind\":\"command\",\"command\":\"printf hello\",\"cwd\":\"/tmp\",\"exit_code\":7,\"signal\":null,\"timed_out\":false,\"duration_ms\":12,\"stdout_bytes\":7,\"stderr_bytes\":6,\"truncated\":false,\"output_file\":null,\"stdout_file\":null,\"stderr_file\":null}"
+
+    let empty = fx.core.execution.format_command_result(fx.core.execution.CommandResultSnapshot {
+        command: "cmd".clone(),
+        cwd: "/tmp".clone(),
+        status: fx.core.execution.CommandStatus.Finished,
+    })
+    assert empty.output == "process finished\n(no output)\n"
+
+    let indet = fx.core.execution.format_command_result(fx.core.execution.CommandResultSnapshot {
+        command: "printf effect > marker".clone(),
+        cwd: "/tmp".clone(),
+        status: fx.core.execution.CommandStatus.Indeterminate,
+        stdout_display: "observed output".clone(),
+        stdout_bytes: 15u64,
+    })
+    assert indet.output.contains("termination_indeterminate=true".clone())
+    assert indet.output.contains("do not retry unchanged".clone())
+    let .Some(c2) = indet.command_result else { assert false; return }
+    assert c2.termination_indeterminate
+    assert c2.exit_code is .None
+    assert c2.signal is .None
+    assert fx.core.execution.command_result_to_json(c2).contains("\"termination_indeterminate\":true".clone())
+
+    let incomplete = fx.core.execution.format_command_result(fx.core.execution.CommandResultSnapshot {
+        command: "printf effect > marker".clone(),
+        cwd: "/tmp".clone(),
+        status: fx.core.execution.CommandStatus.ExitCode { code: 0i64 },
+        stdout_display: "partial output".clone(),
+        stdout_bytes: 14u64,
+        output_incomplete: true,
+    })
+    let .Some(c3) = incomplete.command_result else { assert false; return }
+    assert c3.exit_code == Option.Some(0i64)
+    assert c3.output_incomplete
+    assert fx.core.execution.command_result_to_json(c3).contains("\"output_incomplete\":true".clone())
+}
+
+test "command contract: status lines and projection" {
+    assert fx.core.execution.status_line(fx.core.execution.CommandStatus.ExitCode { code: 3i64 }) == "exit_code=3\n"
+    assert fx.core.execution.status_line(fx.core.execution.CommandStatus.Signal { signal: 15u32 }) == "signal=15\n"
+    assert fx.core.execution.status_line(fx.core.execution.CommandStatus.Finished) == "process finished\n"
+    let p = fx.core.execution.project_status(fx.core.execution.CommandStatus.Signal { signal: 9u32 })
+    assert p.exit_code is .None
+    assert p.signal == Option.Some(9u32)
+    assert !p.termination_indeterminate
+}
+
+// ---------------------------------------------------------------------------
+// 2. managed execution contract
+// ---------------------------------------------------------------------------
+
+test "managed execution contract: completion requires status and drain in either order" {
+    let status = fx.core.execution.CommandStatus.ExitCode { code: 0i64 }
+    let first = fx.core.execution.transition(fx.core.execution.State.Running, fx.core.execution.CompletionBarrier {}, fx.core.execution.Event.ProcessTerminated { status: status })
+    assert !fx.core.execution.state_is_terminal(first.state)
+    let second = fx.core.execution.transition(first.state, first.barrier, fx.core.execution.Event.OutputDrained)
+    assert fx.core.execution.state_is_terminal(second.state)
+
+    let third = fx.core.execution.transition(fx.core.execution.State.Running, fx.core.execution.CompletionBarrier {}, fx.core.execution.Event.OutputDrained)
+    assert !fx.core.execution.state_is_terminal(third.state)
+    let fourth = fx.core.execution.transition(third.state, third.barrier, fx.core.execution.Event.ProcessTerminated { status: fx.core.execution.CommandStatus.Finished })
+    assert fx.core.execution.state_is_terminal(fourth.state)
+}
+
+test "managed execution contract: stop is idempotent and terminal absorbs later effects" {
+    let s1 = fx.core.execution.transition(fx.core.execution.State.Running, fx.core.execution.CompletionBarrier {}, fx.core.execution.Event.StopRequested)
+    assert s1.state is .Stopping
+    let s2 = fx.core.execution.transition(s1.state, s1.barrier, fx.core.execution.Event.StopRequested)
+    assert s2.state is .Stopping
+    let s3 = fx.core.execution.transition(s2.state, s2.barrier, fx.core.execution.Event.ProcessTerminated { status: fx.core.execution.CommandStatus.Signal { signal: 15u32 } })
+    assert !fx.core.execution.state_is_terminal(s3.state)
+    let s4 = fx.core.execution.transition(s3.state, s3.barrier, fx.core.execution.Event.OutputDrained)
+    assert fx.core.execution.state_is_terminal(s4.state)
+    match s4.state {
+        .Stopped { status } => assert status is .Some,
+        _ => assert false,
+    }
+    let absorbed = fx.core.execution.transition(s4.state, s4.barrier, fx.core.execution.Event.BackendLost)
+    assert absorbed.state is .Stopped
+}
+
+test "managed execution contract: capacity, presentation, cancellation decisions" {
+    assert fx.core.execution.MAX_LIVE_ENTRIES == 64u64
+    assert fx.core.execution.MAX_TOMBSTONES == 32u64
+    assert fx.core.execution.DEFAULT_YIELD_TIME_MS == 30000u64
+    assert fx.core.execution.MAX_YIELD_TIME_MS == 30000u64
+    assert fx.core.execution.MIN_CAPTURED_RUN_YIELD_TIME_MS == 10000u64
+    assert fx.core.execution.DEFAULT_WAIT_CEILING_MS == 5000u64
+    assert fx.core.execution.MAX_WAIT_CEILING_MS == 300000u64
+    assert fx.core.execution.MIN_CAPTURED_INTERACT_YIELD_TIME_MS == 30000u64
+    assert fx.core.execution.decide_admission(63u64) is .Admit
+    assert fx.core.execution.decide_admission(64u64) is .CapacityExhausted
+    assert fx.core.execution.initial_presentation(0u64) is .ReturnRunning
+    assert fx.core.execution.initial_presentation(1u64) is .ObserveInitially
+    assert fx.core.execution.cancellation_decision(fx.core.execution.CancellationPoint.BeforeSpawn) is .NoProcessEffect
+    assert fx.core.execution.cancellation_decision(fx.core.execution.CancellationPoint.AfterSpawnBeforePublication) is .StopAndJoinUnpublished
+    assert fx.core.execution.cancellation_decision(fx.core.execution.CancellationPoint.PublishedWait) is .DetachWaiter
+}
+
+test "managed execution contract: delivery state machine" {
+    let initial = fx.core.execution.DeliveryState { committed: 3u64, reservation: Option.None }
+    let reserved = fx.core.execution.delivery_prepare(initial, 11u64, 9u64)
+    assert reserved.error is .None
+    assert reserved.state.committed == 3u64
+    match reserved.state.reservation {
+        .Some(r) => {
+            assert r.waiter_id == 11u64
+            assert r.range.start == 3u64
+            assert r.range.end == 9u64
+        },
+        .None => assert false,
+    }
+    let busy = fx.core.execution.delivery_prepare(reserved.state.clone(), 12u64, 9u64)
+    assert busy.error is .Some
+    match busy.error {
+        .Some(e) => assert e is .ExecutionBusy,
+        .None => assert false,
+    }
+    let cancelled = fx.core.execution.delivery_cancel(reserved.state.clone(), 11u64)
+    assert cancelled.error is .None
+    assert cancelled.state.committed == 3u64
+    assert cancelled.state.reservation is .None
+    let bad_waiter = fx.core.execution.delivery_commit(reserved.state.clone(), 12u64)
+    assert bad_waiter.error is .Some
+    let replayed = fx.core.execution.delivery_prepare(cancelled.state.clone(), 12u64, 9u64)
+    assert replayed.error is .None
+    match replayed.state.reservation {
+        .Some(r) => {
+            assert r.waiter_id == 12u64
+            assert r.range.start == 3u64
+            assert r.range.end == 9u64
+        },
+        .None => assert false,
+    }
+    let committed = fx.core.execution.delivery_commit(replayed.state.clone(), 12u64)
+    assert committed.error is .None
+    assert committed.state.committed == 9u64
+    assert committed.state.reservation is .None
+    let invalid = fx.core.execution.delivery_prepare(fx.core.execution.DeliveryState { committed: 5u64, reservation: Option.None }, 1u64, 4u64)
+    match invalid.error {
+        .Some(e) => assert e is .InvalidOutputRange,
+        .None => assert false,
+    }
+}
+
+test "managed execution contract: tombstones contain terminal facts without authority" {
+    let ok = fx.core.execution.to_tombstone(
+        fx.core.execution.State.Completed { status: fx.core.execution.CommandStatus.ExitCode { code: 0i64 } },
+        fx.core.execution.DeliveryState { committed: 17u64, reservation: Option.None },
+    )
+    assert ok.error is .None
+    match ok.tombstone {
+        .Some(t) => {
+            assert t.terminal_state is .Completed
+            assert t.delivered_output_end == 17u64
+        },
+        .None => assert false,
+    }
+    let pending = fx.core.execution.to_tombstone(
+        fx.core.execution.State.Completed { status: fx.core.execution.CommandStatus.ExitCode { code: 0i64 } },
+        fx.core.execution.DeliveryState {
+            committed: 0u64,
+            reservation: Option.Some(fx.core.execution.Reservation { waiter_id: 1u64, range: fx.core.execution.OutputRange { start: 0u64, end: 1u64 } }),
+        },
+    )
+    match pending.error {
+        .Some(e) => assert e is .DeliveryPending,
+        .None => assert false,
+    }
+    let not_terminal = fx.core.execution.to_tombstone(
+        fx.core.execution.State.Running,
+        fx.core.execution.DeliveryState {},
+    )
+    match not_terminal.error {
+        .Some(e) => assert e is .NotTerminal,
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. quiet notice
+// ---------------------------------------------------------------------------
+
+test "quiet notice: due at the limit and clock that moves back reads as no time" {
+    assert !fx.core.execution.quiet_notice_due(1499u64, 1500u64)
+    assert fx.core.execution.quiet_notice_due(1500u64, 1500u64)
+    assert fx.core.execution.quiet_notice_due(1501u64, 1500u64)
+    assert fx.core.execution.quiet_ms(1000i64, 1000i64) == 0u64
+    assert fx.core.execution.quiet_ms(900i64, 1000i64) == 0u64
+    assert fx.core.execution.quiet_ms(1250i64, 1000i64) == 250u64
+    assert fx.core.execution.QUIET_DEFAULT_LIMIT_MS == 120000u64
+}
+
+test "quiet notice: only a running command carries time fields" {
+    assert fx.core.execution.quiet_times_for(false, 20000i64, 1000i64, 2000i64, 1500u64) is .None
+    match fx.core.execution.quiet_times_for(true, 2499i64, 1000i64, 1000i64, 1500u64) {
+        .Some(t) => {
+            assert t.running_ms == 1499u64
+            assert t.quiet_ms == 1499u64
+            assert !t.notice
+        },
+        .None => assert false,
+    }
+    match fx.core.execution.quiet_times_for(true, 3500i64, 1000i64, 2000i64, 1500u64) {
+        .Some(t) => {
+            assert t.running_ms == 2500u64
+            assert t.quiet_ms == 1500u64
+            assert t.notice
+        },
+        .None => assert false,
+    }
+    let d = fx.core.execution.quiet_activity_detail(fx.core.execution.QuietActivity { cpu: true, writes: true })
+    expect_opt_str(d, Option.Some("still active (using CPU and writing files)".clone()))
+    expect_opt_str(fx.core.execution.quiet_activity_detail(fx.core.execution.QuietActivity { cpu: true, writes: false }), Option.Some("still active (using CPU)".clone()))
+    expect_opt_str(fx.core.execution.quiet_activity_detail(fx.core.execution.QuietActivity { cpu: false, writes: true }), Option.Some("still active (writing files)".clone()))
+    expect_opt_str(fx.core.execution.quiet_activity_detail(fx.core.execution.QuietActivity {}), Option.None)
+}
+
+test "quiet notice: waits end at ceiling and crossings are reported only armed" {
+    let wait = fx.core.execution.quiet_begin_wait(10000i64, 9000i64, 20000u64, 1500u64)
+    assert wait.armed
+    assert fx.core.execution.quiet_poll(wait.clone(), 10499i64, 9000i64, 1500u64).end is .None
+    assert fx.core.execution.quiet_poll(wait.clone(), 10500i64, 9000i64, 1500u64).end is .None
+    assert fx.core.execution.quiet_poll(wait.clone(), 29999i64, 9000i64, 1500u64).end is .None
+    let at_ceiling = fx.core.execution.quiet_poll(wait.clone(), 30000i64, 9000i64, 1500u64)
+    assert at_ceiling.end is .Some
+    assert at_ceiling.crossed
+    let at_crossing = fx.core.execution.quiet_poll(wait.clone(), 10500i64, 9000i64, 1500u64)
+    assert !at_crossing.crossed
+    assert fx.core.execution.quiet_crossed_at(wait.clone(), 11000i64, 9500i64, 1500u64)
+    assert !fx.core.execution.quiet_crossed_at(wait.clone(), 10999i64, 9500i64, 1500u64)
+
+    // A wait that begins past the limit runs to its ceiling without a crossing.
+    let late = fx.core.execution.quiet_begin_wait(10000i64, 5000i64, 2000u64, 1500u64)
+    assert !late.armed
+    let early = fx.core.execution.quiet_poll(late.clone(), 10001i64, 5000i64, 1500u64)
+    assert early.end is .None
+    let before = fx.core.execution.quiet_poll(early.wait.clone(), 11999i64, 5000i64, 1500u64)
+    assert before.end is .None
+    let at = fx.core.execution.quiet_poll(before.wait.clone(), 12000i64, 5000i64, 1500u64)
+    assert at.end is .Some
+    assert !at.crossed
+
+    // Output during a wait arms it; a short ceiling ends without crossing.
+    let zero = fx.core.execution.quiet_begin_wait(10000i64, 10000i64, 0u64, 1500u64)
+    let zero_step = fx.core.execution.quiet_poll(zero, 10000i64, 10000i64, 1500u64)
+    assert zero_step.end is .Some
+    assert !zero_step.crossed
+}
+
+test "quiet notice: test limit takes only whole milliseconds in range" {
+    assert fx.core.execution.quiet_limit_from_value(Option.None) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("".clone())) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("fast".clone())) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("-5".clone())) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("99".clone())) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("100".clone())) == 100u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("1500".clone())) == 1500u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("120001".clone())) == 120000u64
+    assert fx.core.execution.quiet_limit_from_value(Option.Some("18446744073709551616".clone())) == 120000u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. command environment and permission identities
+// ---------------------------------------------------------------------------
+
+test "command environment: profile names and environment equality" {
+    let longest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+    let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+    assert fx.core.execution.is_profile_name(longest)
+    assert !fx.core.execution.is_profile_name(too_long)
+    assert !fx.core.execution.is_profile_name("".clone())
+    assert !fx.core.execution.is_profile_name("Work".clone())
+    assert fx.core.execution.is_profile_name("ok_-9".clone())
+    assert fx.core.execution.is_profile_name("default".clone())
+    assert fx.core.execution.DEFAULT_PROFILE_NAME == "default"
+    assert fx.core.execution.command_environment_eql(fx.core.execution.CommandEnvironment.Legacy, fx.core.execution.CommandEnvironment.Legacy)
+    assert fx.core.execution.command_environment_eql(fx.core.execution.CommandEnvironment.WorkspaceClean, fx.core.execution.CommandEnvironment.WorkspaceClean)
+    assert fx.core.execution.command_environment_eql(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }, fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() })
+    assert !fx.core.execution.command_environment_eql(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }, fx.core.execution.CommandEnvironment.Clean { path: "/bin/bash".clone() })
+    assert !fx.core.execution.command_environment_eql(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }, fx.core.execution.CommandEnvironment.User { path: "/bin/zsh".clone() })
+    assert !fx.core.execution.requires_shell_route(fx.core.execution.CommandEnvironment.Legacy)
+    assert fx.core.execution.requires_shell_route(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() })
+    assert fx.core.execution.requires_shell_route(fx.core.execution.CommandEnvironment.User { path: "/bin/zsh".clone() })
+    assert !fx.core.execution.requires_shell_route(fx.core.execution.CommandEnvironment.WorkspaceClean)
+}
+
+test "command environment: explicit permission identities bind profile and shell" {
+    let command = "printf 'a::b'".clone()
+    let clean = fx.core.execution.permission_command_identity(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }, command.clone())
+    let user = fx.core.execution.permission_command_identity(fx.core.execution.CommandEnvironment.User { path: "/bin/zsh".clone() }, command.clone())
+    let other_shell = fx.core.execution.permission_command_identity(fx.core.execution.CommandEnvironment.Clean { path: "/opt/bin::zsh".clone() }, command.clone())
+    assert clean != user
+    assert clean != other_shell
+    assert fx.core.execution.command_from_permission_identity(clean.clone()) == command
+    assert fx.core.execution.command_from_permission_identity(other_shell.clone()) == command
+    assert clean == "@fx-terminal-env:clean:8:/bin/zsh::printf 'a::b'"
+    let tty = fx.core.execution.tty_permission_command_identity(fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }, command.clone())
+    assert fx.core.execution.is_explicit_permission_command_identity(tty.clone())
+    assert clean != tty
+    assert fx.core.execution.command_from_permission_identity(tty.clone()) == command
+    let legacy = fx.core.execution.permission_command_identity(fx.core.execution.CommandEnvironment.Legacy, command.clone())
+    assert legacy == command
+    assert fx.core.execution.command_from_permission_identity(legacy.clone()) == command
+}
+
+test "command environment: placement identities keep local grants and separate sandbox grants" {
+    let base = "zig build test".clone()
+    let project = fx.core.execution.PermissionDestination.Project { id: "prj_1".clone() }
+    let local = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Local, Option.None, project.clone(), base.clone())
+    let remote = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Remote, Option.None, project.clone(), base.clone())
+    let isolated = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Isolated, Option.None, project.clone(), base.clone())
+    assert local == base
+    assert local != remote
+    assert local != isolated
+    assert remote != isolated
+    assert fx.core.execution.is_explicit_permission_command_identity(remote.clone())
+    assert fx.core.execution.is_explicit_permission_command_identity(isolated.clone())
+    assert remote == "@fx-placement:remote:prj_1:zig build test"
+    assert fx.core.execution.command_from_permission_identity(remote.clone()) == base
+    assert fx.core.execution.command_from_permission_identity(isolated.clone()) == base
+    let media = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Isolated, Option.Some("media".clone()), project.clone(), base.clone())
+    let open = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Isolated, Option.Some("open".clone()), project.clone(), base.clone())
+    let isolated_default = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Isolated, Option.Some("default".clone()), project.clone(), base.clone())
+    assert media == "@fx-placement:isolated/media:prj_1:zig build test"
+    assert media != open
+    assert isolated == isolated_default
+    assert fx.core.execution.command_from_permission_identity(media.clone()) == base
+    let other_project = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Remote, Option.None, fx.core.execution.PermissionDestination.Project { id: "prj_2".clone() }, base.clone())
+    let before_setup = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Remote, Option.None, fx.core.execution.PermissionDestination.Setup, base.clone())
+    let provider = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Remote, Option.None, fx.core.execution.PermissionDestination.Provider, base.clone())
+    assert remote != other_project
+    assert remote != before_setup
+    assert remote != provider
+    assert before_setup == "@fx-placement:remote:setup:zig build test"
+    assert fx.core.execution.command_from_permission_identity(before_setup.clone()) == base
+    assert fx.core.execution.command_from_permission_identity(provider.clone()) == base
+    let odd = fx.core.execution.placement_permission_command_identity(fx.core.execution.Placement.Remote, Option.None, fx.core.execution.PermissionDestination.Project { id: "a:b c".clone() }, base.clone())
+    assert odd == "@fx-placement:remote:a%3ab%20c:zig build test"
+    assert fx.core.execution.command_from_permission_identity(odd.clone()) == base
+    assert fx.core.execution.command_from_permission_identity("@fx-placement:isolated/Bad Name:ls".clone()) == "@fx-placement:isolated/Bad Name:ls"
+    assert fx.core.execution.command_from_permission_identity("@fx-placement:elsewhere:ls".clone()) == "@fx-placement:elsewhere:ls"
+}
+
+test "command environment: approval command keeps bytes and display reads in words" {
+    let user = fx.core.execution.format_approval_command(fx.core.execution.CommandEnvironment.User { path: "/bin/bash".clone() }, "touch x".clone())
+    assert user == "# shell.run profile=user shell=/bin/bash\ntouch x"
+    assert fx.core.execution.approval_display(user.clone()) == "# runs in your shell (/bin/bash)\ntouch x"
+    assert fx.core.execution.has_approval_environment_line(user.clone())
+    let clean = fx.core.execution.format_approval_command(fx.core.execution.CommandEnvironment.Clean { path: "/bin/sh".clone() }, "touch x".clone())
+    assert clean == "# shell.run profile=clean shell=/bin/sh\ntouch x"
+    assert fx.core.execution.approval_display(clean.clone()) == "# runs in a clean shell (/bin/sh)\ntouch x"
+    let ws = fx.core.execution.format_approval_command(fx.core.execution.CommandEnvironment.WorkspaceClean, "touch x".clone())
+    assert ws == "# shell.run profile=clean workspace=root-fixed\ntouch x"
+    assert fx.core.execution.approval_display(ws.clone()) == "# runs in a clean shell at the workspace root\ntouch x"
+    let legacy = fx.core.execution.format_approval_command(fx.core.execution.CommandEnvironment.Legacy, "touch x".clone())
+    assert legacy == "# shell.run profile=omitted (legacy)\ntouch x"
+    assert fx.core.execution.approval_display(legacy.clone()) == "# runs in the default shell\ntouch x"
+    let plain = "# shell.run is a comment\ntouch x".clone()
+    assert fx.core.execution.approval_display(plain.clone()) == plain
+    assert !fx.core.execution.has_approval_environment_line(plain.clone())
+    assert !fx.core.execution.has_approval_environment_line("# shell.run profile=user shell=/bin/bash".clone())
+}
+
+// ---------------------------------------------------------------------------
+// 5. child environment
+// ---------------------------------------------------------------------------
+
+fn env_pairs(env: Vec<(str, str)>, name: str) -> Option<str> {
+    fx.core.execution.env_lookup(env, name.clone())
+}
+
+test "child env: a program not told where it runs gets none of the chat, agent, outer chat, and fx path" {
+    let env: Vec<(str, str)> = []
+    env.push(("FX_SESSION_ID".clone(), "outer-chat".clone()))
+    env.push(("FX_AGENT".clone(), "outer-agent".clone()))
+    env.push(("FX_PARENT_SESSION_ID".clone(), "outer-parent".clone()))
+    env.push(("FX_BIN".clone(), "/outer/fx".clone()))
+    let out = fx.core.execution.child_env_apply(env, fx.core.execution.ChildIdentity {
+        session_id: Option.Some("chat-1".clone()),
+        agent: Option.Some("reviewer".clone()),
+        parent_session_id: Option.Some("outer-chat".clone()),
+        executable: Option.Some("/fx/bin/fx".clone()),
+        terminal_light: Option.None,
+    }, fx.core.execution.ChildTell { identity: false })
+    expect_opt_str(env_pairs(out.clone(), "AI_AGENT".clone()), Option.Some("fx".clone()))
+    expect_opt_str(env_pairs(out.clone(), "FX_SESSION_ID".clone()), Option.None)
+    expect_opt_str(env_pairs(out.clone(), "FX_AGENT".clone()), Option.None)
+    expect_opt_str(env_pairs(out.clone(), "FX_PARENT_SESSION_ID".clone()), Option.None)
+    expect_opt_str(env_pairs(out.clone(), "FX_BIN".clone()), Option.None)
+    assert env_pairs(out.clone(), "COLORFGBG".clone()) is .None
+}
+
+test "child env: told identity sets session, agent, outer chat, executable, colorfgbg, and removes bridges" {
+    let env: Vec<(str, str)> = []
+    env.push(("FX_SOCKET".clone(), "outer".clone()))
+    env.push(("FX_TOKEN".clone(), "outer".clone()))
+    env.push(("FX_MCP_CALL_SOCKET".clone(), "outer".clone()))
+    env.push(("FX_MCP_CALL_TOKEN".clone(), "outer".clone()))
+    env.push(("PATH".clone(), "/usr/bin".clone()))
+    let out = fx.core.execution.child_env_apply(env, fx.core.execution.ChildIdentity {
+        session_id: Option.Some("chat-1".clone()),
+        agent: Option.Some("reviewer".clone()),
+        parent_session_id: Option.Some("outer-chat".clone()),
+        executable: Option.Some("/fx/bin/fx".clone()),
+        terminal_light: Option.Some(true),
+    }, fx.core.execution.ChildTell { identity: true })
+    expect_opt_str(env_pairs(out.clone(), "FX_SESSION_ID".clone()), Option.Some("chat-1".clone()))
+    expect_opt_str(env_pairs(out.clone(), "FX_AGENT".clone()), Option.Some("reviewer".clone()))
+    expect_opt_str(env_pairs(out.clone(), "FX_PARENT_SESSION_ID".clone()), Option.Some("outer-chat".clone()))
+    expect_opt_str(env_pairs(out.clone(), "FX_BIN".clone()), Option.Some("/fx/bin/fx".clone()))
+    expect_opt_str(env_pairs(out.clone(), "COLORFGBG".clone()), Option.Some("0;15".clone()))
+    assert env_pairs(out.clone(), "FX_SOCKET".clone()) is .None
+    assert env_pairs(out.clone(), "FX_TOKEN".clone()) is .None
+    assert env_pairs(out.clone(), "FX_MCP_CALL_SOCKET".clone()) is .None
+    assert env_pairs(out.clone(), "FX_MCP_CALL_TOKEN".clone()) is .None
+    expect_opt_str(env_pairs(out.clone(), "PATH".clone()), Option.Some("/usr/bin".clone()))
+
+    // Dark terminal and no identity: COLORFGBG is left alone when unknown.
+    let keep: Vec<(str, str)> = []
+    keep.push(("COLORFGBG".clone(), "15;0".clone()))
+    keep.push(("FX_SOCKET".clone(), "person's own".clone()))
+    let dark = fx.core.execution.child_env_apply(keep, fx.core.execution.ChildIdentity { terminal_light: Option.Some(false) }, fx.core.execution.ChildTell { identity: false })
+    expect_opt_str(env_pairs(dark.clone(), "COLORFGBG".clone()), Option.Some("15;0".clone()))
+    // While not told where it runs, new names holding the older names' values are removed,
+    // and a person's own value of a new name passes through.
+    let outer: Vec<(str, str)> = []
+    outer.push(("FX_SOCKET".clone(), "s".clone()))
+    outer.push(("FX_TOKEN".clone(), "t".clone()))
+    outer.push(("FX_MCP_CALL_SOCKET".clone(), "s".clone()))
+    outer.push(("FX_MCP_CALL_TOKEN".clone(), "t".clone()))
+    let cleaned = fx.core.execution.child_env_apply(outer, fx.core.execution.ChildIdentity {}, fx.core.execution.ChildTell { identity: false })
+    assert env_pairs(cleaned.clone(), "FX_SOCKET".clone()) is .None
+    assert env_pairs(cleaned.clone(), "FX_TOKEN".clone()) is .None
+    assert env_pairs(cleaned.clone(), "FX_MCP_CALL_SOCKET".clone()) is .None
+    assert env_pairs(cleaned.clone(), "FX_MCP_CALL_TOKEN".clone()) is .None
+    let mine: Vec<(str, str)> = []
+    mine.push(("FX_SOCKET".clone(), "another-tool".clone()))
+    mine.push(("FX_MCP_CALL_SOCKET".clone(), "outer-s".clone()))
+    let own = fx.core.execution.child_env_apply(mine, fx.core.execution.ChildIdentity {}, fx.core.execution.ChildTell { identity: false })
+    expect_opt_str(env_pairs(own.clone(), "FX_SOCKET".clone()), Option.Some("another-tool".clone()))
+    assert env_pairs(own.clone(), "FX_MCP_CALL_SOCKET".clone()) is .None
+}
+
+test "child env: bridge access, given names, and session target" {
+    let given_off = fx.core.execution.given_bridge_names(fx.core.execution.ChildTell { identity: false })
+    assert given_off.len() == 1u64
+    assert given_off[0].socket == "FX_MCP_CALL_SOCKET"
+    assert given_off[0].token == "FX_MCP_CALL_TOKEN"
+    let given_on = fx.core.execution.given_bridge_names(fx.core.execution.ChildTell { identity: true })
+    assert given_on.len() == 2u64
+    assert given_on[0].socket == "FX_SOCKET"
+    assert given_on[1].socket == "FX_MCP_CALL_SOCKET"
+    assert fx.core.execution.child_is_bridge_name("FX_MCP_CALL_TOKEN".clone(), fx.core.execution.ChildTell { identity: false })
+    assert !fx.core.execution.child_is_bridge_name("FX_TOKEN".clone(), fx.core.execution.ChildTell { identity: false })
+    assert fx.core.execution.child_is_bridge_name("FX_TOKEN".clone(), fx.core.execution.ChildTell { identity: true })
+
+    let values: Vec<Option<str>> = []
+    values.push(Option.Some("s".clone()))
+    values.push(Option.Some("t".clone()))
+    values.push(Option.Some("s".clone()))
+    values.push(Option.Some("t".clone()))
+    let held_on = fx.core.execution.child_holds_access(fx.core.execution.ChildTell { identity: true }, values.clone())
+    for i in 0..4u64 { assert held_on[i] }
+    let values2: Vec<Option<str>> = []
+    values2.push(Option.Some("mine".clone()))
+    values2.push(Option.Some("mine".clone()))
+    values2.push(Option.Some("s".clone()))
+    values2.push(Option.Some("t".clone()))
+    let held_off = fx.core.execution.child_holds_access(fx.core.execution.ChildTell { identity: false }, values2.clone())
+    assert !held_off[0]
+    assert !held_off[1]
+    assert held_off[2]
+    assert held_off[3]
+
+    let top = fx.core.execution.child_session_target(fx.core.execution.ChildIdentity { session_id: Option.Some("chat-1".clone()) })
+    match top {
+        .Ok { target } => expect_opt_str(target, Option.Some("chat-1".clone())),
+        .InvalidSessionId => assert false,
+    }
+    let sub = fx.core.execution.child_session_target(fx.core.execution.ChildIdentity { session_id: Option.Some("chat-1".clone()), agent: Option.Some("reviewer/helper".clone()) })
+    match sub {
+        .Ok { target } => expect_opt_str(target, Option.Some("chat-1/reviewer/helper".clone())),
+        .InvalidSessionId => assert false,
+    }
+    let bad = fx.core.execution.child_session_target(fx.core.execution.ChildIdentity { session_id: Option.Some("a/b".clone()) })
+    assert bad is .InvalidSessionId
+    let none = fx.core.execution.child_session_target(fx.core.execution.ChildIdentity {})
+    match none {
+        .Ok { target } => expect_opt_str(target, Option.None),
+        .InvalidSessionId => assert false,
+    }
+}
+
+test "child env: secret verdict, keepable names, and removeSecrets ordering" {
+    let off = fx.core.execution.SecretRule {}
+    assert fx.core.execution.secret_verdict(off, "AI_GATEWAY_API_KEY".clone()) is .Pass
+    let on = fx.core.execution.SecretRule { remove: true }
+    assert fx.core.execution.is_secret_name("MY_KEY".clone())
+    assert fx.core.execution.is_secret_name("my_secret_thing".clone())
+    assert fx.core.execution.is_secret_name("GITHUB_TOKEN".clone())
+    assert fx.core.execution.is_secret_name("db_Password".clone())
+    assert !fx.core.execution.is_secret_name("PATH".clone())
+    assert fx.core.execution.secret_verdict(on.clone(), "AI_GATEWAY_API_KEY".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_KEY_0".clone()) is .KeptByFx
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_KEY_".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_KEY_SECRET".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_KEY_X".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "git_config_key_0".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_KEY_12".clone()) is .KeptByFx
+    assert fx.core.execution.secret_verdict(on.clone(), "GIT_CONFIG_VALUE_0".clone()) is .Pass
+    assert fx.core.execution.secret_verdict(on.clone(), "MONKEY".clone()) is .Removed
+    assert fx.core.execution.secret_verdict(on.clone(), "KE_Y".clone()) is .Pass
+    assert fx.core.execution.secret_verdict(on.clone(), "PATH".clone()) is .Pass
+    let kept = fx.core.execution.SecretRule { remove: true, keep: ["MY_TOKEN".clone()] }
+    assert fx.core.execution.secret_verdict(kept.clone(), "MY_TOKEN".clone()) is .KeptByYou
+    assert fx.core.execution.secret_verdict(kept.clone(), "MY_TOKEN_2".clone()) is .Removed
+    assert fx.core.execution.is_keepable_name("FOO_1".clone())
+    assert !fx.core.execution.is_keepable_name("1FOO".clone())
+    assert !fx.core.execution.is_keepable_name("A-B".clone())
+    assert !fx.core.execution.is_keepable_name("".clone())
+    let long_ok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+    let long_bad = "${long_ok}a"
+    assert fx.core.execution.is_keepable_name(long_ok.clone())
+    assert !fx.core.execution.is_keepable_name(long_bad.clone())
+
+    let env: Vec<(str, str)> = []
+    env.push(("PATH".clone(), "/usr/bin".clone()))
+    env.push(("OPENAI_API_KEY".clone(), "k".clone()))
+    env.push(("GIT_CONFIG_KEY_0".clone(), "core.x".clone()))
+    env.push(("HOME".clone(), "/home/example".clone()))
+    env.push(("NPM_TOKEN".clone(), "t".clone()))
+    env.push(("STRIPE_SECRET_KEY".clone(), "keep".clone()))
+    env.push(("LANG".clone(), "C".clone()))
+    let keep_one = fx.core.execution.SecretRule { remove: true, keep: ["STRIPE_SECRET_KEY".clone()] }
+    let removed = fx.core.execution.child_remove_secrets(env, keep_one.clone())
+    assert removed.counts.removed == 2u64
+    assert removed.counts.kept_by_fx == 1u64
+    assert removed.counts.kept_by_you == 1u64
+    expect_pairs(removed.env, [("PATH".clone(), "/usr/bin".clone()), ("GIT_CONFIG_KEY_0".clone(), "core.x".clone()), ("HOME".clone(), "/home/example".clone()), ("STRIPE_SECRET_KEY".clone(), "keep".clone()), ("LANG".clone(), "C".clone())])
+    let untouched: Vec<(str, str)> = []
+    untouched.push(("AI_GATEWAY_API_KEY".clone(), "k".clone()))
+    let off_result = fx.core.execution.child_remove_secrets(untouched, fx.core.execution.SecretRule {})
+    assert off_result.counts.removed == 0u64
+    assert off_result.env.len() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. shell planner, router, launch
+// ---------------------------------------------------------------------------
+
+test "shell planner: direct read-only families and approval reasons" {
+    let pwd = fx.core.execution.plan_command("pwd".clone(), "/workspace".clone(), false, "linux".clone(), true)
+    assert pwd.reason is .None
+    match pwd.direct {
+        .Some(plan) => {
+            assert plan.cwd == "/workspace"
+            assert plan.stages.len() == 1u64
+            assert plan.stages[0].executable == "/bin/pwd"
+            expect_strs(plan.stages[0].argv, ["/bin/pwd".clone(), "-P".clone()])
+        },
+        .None => assert false,
+    }
+    assert fx.core.execution.plan_command("printf x | wc -c".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+    assert fx.core.execution.plan_command("git status -s".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+    assert fx.core.execution.plan_command("ls -la".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+    assert fx.core.execution.plan_command("cat".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+    assert fx.core.execution.plan_command("head -n 5".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+    assert fx.core.execution.plan_command("grep -n foo".clone(), "/tmp".clone(), false, "linux".clone(), true).direct is .Some
+
+    let touch = fx.core.execution.plan_command("touch created.txt".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    assert touch.direct is .None
+    match touch.reason { .Some(r) => assert r is .FilesystemWrite, .None => assert false }
+    let redirect = fx.core.execution.plan_command("printf hi > out.txt".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match redirect.reason { .Some(r) => assert r is .FilesystemWrite, .None => assert false }
+    let dynamic = fx.core.execution.plan_command("echo $$HOME".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match dynamic.reason { .Some(r) => assert r is .DynamicShell, .None => assert false }
+    let unsupported = fx.core.execution.plan_command("echo a; echo b".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match unsupported.reason { .Some(r) => assert r is .UnsupportedShell, .None => assert false }
+    let curl = fx.core.execution.plan_command("curl https://example.com".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match curl.reason { .Some(r) => assert r is .NetworkAccess, .None => assert false }
+    let sudo = fx.core.execution.plan_command("sudo ls".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match sudo.reason { .Some(r) => assert r is .ProcessOrSystem, .None => assert false }
+    let unknown = fx.core.execution.plan_command("frobnicate".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match unknown.reason { .Some(r) => assert r is .UnknownCommand, .None => assert false }
+    let background = fx.core.execution.plan_command("pwd".clone(), "/tmp".clone(), true, "linux".clone(), true)
+    match background.reason { .Some(r) => assert r is .BackgroundProcess, .None => assert false }
+    let git_missing = fx.core.execution.plan_command("git status".clone(), "/tmp".clone(), false, "linux".clone(), false)
+    match git_missing.reason { .Some(r) => assert r is .UnsafeGit, .None => assert false }
+    let git_other = fx.core.execution.plan_command("git push".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match git_other.reason { .Some(r) => assert r is .CommandOwnedInput, .None => assert false }
+    let bad_arg = fx.core.execution.plan_command("pwd -L".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match bad_arg.reason { .Some(r) => assert r is .UnsupportedArgument, .None => assert false }
+    let empty = fx.core.execution.plan_command("   ".clone(), "/tmp".clone(), false, "linux".clone(), true)
+    match empty.reason { .Some(r) => assert r is .UnknownCommand, .None => assert false }
+}
+
+test "launch invocation: provider words are quoted and placements differ" {
+    assert fx.core.execution.quote_word("pwd".clone()) == "pwd"
+    assert fx.core.execution.quote_word("/opt/fx/vercel.sh".clone()) == "/opt/fx/vercel.sh"
+    assert fx.core.execution.quote_word("a b".clone()) == "'a b'"
+    assert fx.core.execution.quote_word("it's".clone()) == "'it'\\''s'"
+    let provider: Vec<str> = []
+    provider.push("/opt/fx/vercel.sh".clone())
+    let launch = fx.core.execution.RunnerLaunch {
+        provider: provider.clone(),
+        provider_args: [],
+        state_dir: "/tmp/state".clone(),
+        workspace_root: "/tmp".clone(),
+        env: [],
+        profiles: [],
+        grace_ms: 2500u32,
+        builtin: Option.None,
+    }
+    let remote = fx.core.execution.build_invocation(launch.clone(), "pwd".clone(), "/tmp".clone(), fx.core.execution.Placement.Remote, Option.None, Option.None)
+    match remote.command {
+        .Some(text) => assert text == "exec /opt/fx/vercel.sh run --mode remote --root /tmp --cwd /tmp --state /tmp/state -- pwd",
+        .None => assert false,
+    }
+    let local = fx.core.execution.build_invocation(launch.clone(), "pwd".clone(), "/tmp".clone(), fx.core.execution.Placement.Local, Option.None, Option.None)
+    match local.error {
+        .Some(e) => assert e is .LocalPlacement,
+        .None => assert false,
+    }
+    let profiles: Vec<fx.core.execution.RunnerProfile> = []
+    profiles.push(fx.core.execution.RunnerProfile { name: "media".clone(), args: ["--gpu".clone()] })
+    let isolated_launch = launch.clone()
+    isolated_launch.profiles = profiles
+    let iso = fx.core.execution.build_invocation(isolated_launch.clone(), "convert a".clone(), "/w".clone(), fx.core.execution.Placement.Isolated, Option.Some("media".clone()), Option.None)
+    match iso.command {
+        .Some(text) => assert text == "exec /opt/fx/vercel.sh run --mode isolated --root /tmp --cwd /w --state /tmp/state --profile media --gpu -- 'convert a'",
+        .None => assert false,
+    }
+    let missing = fx.core.execution.build_invocation(isolated_launch, "ls".clone(), "/w".clone(), fx.core.execution.Placement.Isolated, Option.Some("nope".clone()), Option.None)
+    match missing.error {
+        .Some(e) => assert e is .UnknownProfile,
+        .None => assert false,
+    }
+    let builtin = fx.core.execution.RunnerLaunch {
+        provider: ["/opt/fx/fx".clone(), "__fx_runner__".clone()],
+        builtin: Option.Some(fx.core.execution.RunnerBuiltin {
+            team_id: "team_1".clone(),
+            team_slug: "acme".clone(),
+            project_id: "prj_1".clone(),
+            project_name: "repo".clone(),
+            user_id: "usr_1".clone(),
+            token_sha256: "abc".clone(),
+            include: ["gen/out.json".clone()],
+            bring_back: [],
+            vcpus: Option.Some(4u8),
+        }),
+        state_dir: "/tmp/state".clone(),
+        workspace_root: "/tmp".clone(),
+        grace_ms: 2500u32,
+        env: [],
+        profiles: [],
+        provider_args: [],
+    }
+    let b = fx.core.execution.build_invocation(builtin, "zig build".clone(), "/tmp".clone(), fx.core.execution.Placement.Remote, Option.None, Option.Some(5000u64))
+    match b.command {
+        .Some(text) => assert text == "exec /opt/fx/fx __fx_runner__ run --contract 1 --mode remote --root /tmp --cwd /tmp --state /tmp/state --team team_1 --project prj_1 --token-sha256 abc --team-slug acme --project-name repo --user-id usr_1 --grace-ms 2500 --timeout-ms 5000 --include gen/out.json --vcpus 4 -- 'zig build'"
+        .None => assert false,
+    }
+}
+
+fn context(command: str) -> fx.core.execution.CommandContext {
+    fx.core.execution.CommandContext {
+        command: command.clone(),
+        resolved_cwd: "/tmp".clone(),
+        target_os: "linux".clone(),
+        environment: fx.core.execution.CommandEnvironment.Legacy,
+        execution_mode: fx.core.execution.CommandExecutionMode.Captured,
+        placement: fx.core.execution.Placement.Local,
+        placement_profile: Option.None,
+    }
+}
+
+fn direct_authority(ctx: fx.core.execution.CommandContext) -> fx.core.execution.ExecutionAuthority {
+    fx.core.execution.ExecutionAuthority.DirectOnly { fingerprint: fx.core.execution.admission_fingerprint_init(ctx) }
+}
+
+fn shell_authority(ctx: fx.core.execution.CommandContext, source: fx.core.execution.ShellAuthorizationSource) -> fx.core.execution.ExecutionAuthority {
+    fx.core.execution.ExecutionAuthority.ShellAllowed {
+        fingerprint: fx.core.execution.admission_fingerprint_init(ctx),
+        source: source,
+        grant_epoch: Option.None,
+    }
+}
+
+test "router: revalidates direct-only authority and rejects changed admission" {
+    let ctx = context("pwd".clone())
+    let route = fx.core.execution.prepare_authorized_route(ctx.clone(), direct_authority(ctx.clone()), true)
+    assert route.error is .None
+    match route.route {
+        .Some(r) => assert r.direct_read_only is .Some,
+        .None => assert false,
+    }
+    let changed = context("touch changed".clone())
+    let rejected = fx.core.execution.prepare_authorized_route(changed, direct_authority(ctx.clone()), true)
+    match rejected.error {
+        .Some(e) => assert e is .CommandAdmissionChanged,
+        .None => assert false,
+    }
+    let touch = context("touch created.txt".clone())
+    match fx.core.execution.prepare_authorized_route(touch.clone(), direct_authority(touch.clone()), true).error {
+        .Some(e) => assert e is .CommandAdmissionChanged,
+        .None => assert false,
+    }
+    let shell_touch = fx.core.execution.prepare_authorized_route(touch.clone(), shell_authority(touch.clone(), fx.core.execution.ShellAuthorizationSource.ConfiguredRule), true)
+    assert shell_touch.error is .None
+    match shell_touch.route {
+        .Some(r) => match r.approved_shell {
+            .Some(s) => {
+                assert s.reason is .FilesystemWrite
+                match s.source {
+                    .Some(src) => assert src is .ConfiguredRule,
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "router: direct grammar stays direct for every shell source" {
+    let ctx = context("pwd".clone())
+    let sources: Vec<fx.core.execution.ShellAuthorizationSource> = [
+        fx.core.execution.ShellAuthorizationSource.ConfiguredRule,
+        fx.core.execution.ShellAuthorizationSource.SessionGrant,
+        fx.core.execution.ShellAuthorizationSource.JsHost,
+        fx.core.execution.ShellAuthorizationSource.InteractiveOnce,
+        fx.core.execution.ShellAuthorizationSource.InteractiveAlways,
+        fx.core.execution.ShellAuthorizationSource.AutoMode,
+        fx.core.execution.ShellAuthorizationSource.AutoClassifier,
+        fx.core.execution.ShellAuthorizationSource.Yolo,
+        fx.core.execution.ShellAuthorizationSource.Hook,
+    ]
+    for source in sources {
+        let routed = fx.core.execution.prepare_authorized_route(ctx.clone(), shell_authority(ctx.clone(), source), true)
+        assert routed.error is .None
+        match routed.route {
+            .Some(r) => assert r.direct_read_only is .Some,
+            .None => assert false,
+        }
+    }
+}
+
+test "router: explicit profiles use the shell route and fingerprint mismatches are refused" {
+    let ctx = context("ls -l".clone())
+    let mut_clean = context("ls -l".clone())
+    mut_clean.environment = fx.core.execution.CommandEnvironment.Clean { path: "/bin/zsh".clone() }
+    let profiled = fx.core.execution.prepare_authorized_route(mut_clean.clone(), shell_authority(mut_clean.clone(), fx.core.execution.ShellAuthorizationSource.InteractiveOnce), true)
+    assert profiled.error is .None
+    match profiled.route {
+        .Some(r) => match r.approved_shell {
+            .Some(s) => assert s.reason is .DynamicShell,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // Changed fingerprint context (environment) mismatches shell authority.
+    let env_changed = fx.core.execution.prepare_authorized_route(mut_clean, shell_authority(ctx.clone(), fx.core.execution.ShellAuthorizationSource.InteractiveOnce), true)
+    match env_changed.error {
+        .Some(e) => assert e is .CommandAuthorityContextMismatch,
+        .None => assert false,
+    }
+    // cwd change mismatches.
+    let mut_other = ctx.clone()
+    mut_other.resolved_cwd = "/other".clone()
+    match fx.core.execution.prepare_authorized_route(mut_other, shell_authority(ctx.clone(), fx.core.execution.ShellAuthorizationSource.InteractiveOnce), true).error {
+        .Some(e) => assert e is .CommandAuthorityContextMismatch,
+        .None => assert false,
+    }
+    // target OS mismatch.
+    let mut_target = context("git status".clone())
+    mut_target.target_os = "macos".clone()
+    match fx.core.execution.route_validate_config_context(mut_target) {
+        .Some(e) => assert e is .CommandTargetMismatch,
+        .None => assert false,
+    }
+
+    // Foreground result limits: direct plans use the fixed limit; approved shells use the given one.
+    let direct_routed = fx.core.execution.prepare_authorized_route(context("pwd".clone()), direct_authority(context("pwd".clone())), true)
+    match direct_routed.route {
+        .Some(r) => assert fx.core.execution.foreground_result_comparison_limit(r, 1024u64) == fx.core.execution.DIRECT_OUTPUT_LIMIT_BYTES,
+        .None => assert false,
+    }
+    let touch = context("touch created.txt".clone())
+    let approved = fx.core.execution.prepare_authorized_route(touch.clone(), shell_authority(touch.clone(), fx.core.execution.ShellAuthorizationSource.InteractiveOnce), true)
+    match approved.route {
+        .Some(r) => assert fx.core.execution.foreground_result_comparison_limit(r, 1024u64) == 1024u64,
+        .None => assert false,
+    }
+}
+
+test "router: placed commands use provider invocation and refuse without a launch" {
+    let provider: Vec<str> = []
+    provider.push("/opt/fx/vercel.sh".clone())
+    let launch = fx.core.execution.RunnerLaunch {
+        provider: provider.clone(),
+        provider_args: [],
+        state_dir: "/tmp/state".clone(),
+        workspace_root: "/tmp".clone(),
+        env: [],
+        profiles: [],
+        grace_ms: 2500u32,
+        builtin: Option.None,
+    }
+    let mut_ctx = context("pwd".clone())
+    mut_ctx.placement = fx.core.execution.Placement.Remote
+    mut_ctx.sandbox = Option.Some(launch.clone())
+    let direct = fx.core.execution.prepare_authorized_route(mut_ctx.clone(), direct_authority(mut_ctx.clone()), true)
+    assert direct.error is .None
+    match direct.route {
+        .Some(r) => match r.approved_shell {
+            .Some(s) => {
+                match s.run_command {
+                    .Some(text) => assert text == "exec /opt/fx/vercel.sh run --mode remote --root /tmp --cwd /tmp --state /tmp/state -- pwd",
+                    .None => assert false,
+                }
+                assert s.termination_grace_ms == Option.Some(2500i64)
+                assert s.reason is .DynamicShell
+                assert s.source is .None
+                assert s.command_ctx.command == "pwd"
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let shell = fx.core.execution.prepare_authorized_route(mut_ctx.clone(), shell_authority(mut_ctx.clone(), fx.core.execution.ShellAuthorizationSource.ConfiguredRule), true)
+    assert shell.error is .None
+    let mut_no_launch = context("zig build test".clone())
+    mut_no_launch.placement = fx.core.execution.Placement.Isolated
+    let refused = fx.core.execution.prepare_authorized_route(mut_no_launch.clone(), direct_authority(mut_no_launch.clone()), true)
+    match refused.error {
+        .Some(e) => assert e is .SandboxUnavailable,
+        .None => assert false,
+    }
+    // A local command stays direct beside a sandbox launch.
+    let mut_local = context("pwd".clone())
+    mut_local.sandbox = Option.Some(launch.clone())
+    let local_routed = fx.core.execution.prepare_authorized_route(mut_local.clone(), direct_authority(mut_local.clone()), true)
+    assert local_routed.error is .None
+    match local_routed.route {
+        .Some(r) => assert r.direct_read_only is .Some,
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. sandbox config, fingerprint and placement decision
+// ---------------------------------------------------------------------------
+
+fn expect_rejected_config(text: str, home: str, message: str) {
+    let p = fx.core.execution.sandbox_config_parse(text.clone(), home.clone())
+    assert !p.ok
+    assert p.diagnostic == message
+}
+
+test "sandbox config: every schema error names the field it failed on" {
+    expect_rejected_config("not json".clone(), HOME_FOLDER.clone(), "config: not valid JSON".clone())
+    expect_rejected_config("[]".clone(), HOME_FOLDER.clone(), "config: must be a JSON object".clone())
+    expect_rejected_config("{\"grace\":1000}".clone(), HOME_FOLDER.clone(), "grace: unknown key".clone())
+    expect_rejected_config("{\"rules\":{}}".clone(), HOME_FOLDER.clone(), "rules: must be an array".clone())
+    expect_rejected_config("{\"rules\":[\"ls\"]}".clone(), HOME_FOLDER.clone(), "rules[0]: must be an object".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"runner\":\"local\",\"shell\":\"x\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].shell: unknown key".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"placement\":\"local\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].placement: unknown key".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].runner: required".clone())
+    expect_rejected_config("{\"rules\":[{\"runner\":\"local\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].command: required".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":1,\"runner\":\"local\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].command: must be a string".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"  \",\"runner\":\"local\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].command: must not be empty".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"runner\":\"local\"},{\"command\":\"ls\",\"runner\":\"local\"},{\"command\":\"ls\",\"runner\":\"sandbox\"}]}".clone(), HOME_FOLDER.clone(), "rules[2].runner: unknown runner \"sandbox\"".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"runner\":\"isolated:media\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].runner: profile \"media\" is not in profiles".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"runner\":\"isolated:Media\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].runner: profile name \"Media\" must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+    expect_rejected_config("{\"rules\":[{\"command\":\"ls\",\"runner\":\"isolated:\"}]}".clone(), HOME_FOLDER.clone(), "rules[0].runner: profile name \"\" must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+    expect_rejected_config("{\"grace_ms\":999}".clone(), HOME_FOLDER.clone(), "grace_ms: must be from 1000 to 60000".clone())
+    expect_rejected_config("{\"grace_ms\":60001}".clone(), HOME_FOLDER.clone(), "grace_ms: must be from 1000 to 60000".clone())
+    expect_rejected_config("{\"grace_ms\":1.5}".clone(), HOME_FOLDER.clone(), "grace_ms: must be an integer".clone())
+    expect_rejected_config("{\"grace_ms\":\"5000\"}".clone(), HOME_FOLDER.clone(), "grace_ms: must be an integer".clone())
+    expect_rejected_config("{\"provider\":\"sandbox\"}".clone(), HOME_FOLDER.clone(), "provider: must be an array of strings".clone())
+    expect_rejected_config("{\"provider\":[]}".clone(), HOME_FOLDER.clone(), "provider: must name a program".clone())
+    expect_rejected_config("{\"provider\":[1]}".clone(), HOME_FOLDER.clone(), "provider[0]: must be a string".clone())
+    expect_rejected_config("{\"provider\":[\"\"]}".clone(), HOME_FOLDER.clone(), "provider[0]: must not be empty".clone())
+    expect_rejected_config("{\"provider\":[\"/bin/x\",\"\"]}".clone(), HOME_FOLDER.clone(), "provider[1]: must not be empty".clone())
+    expect_rejected_config("{\"provider\":[\"bin/sandbox\"]}".clone(), HOME_FOLDER.clone(), "provider[0]: must be an absolute path or a bare program name".clone())
+    expect_rejected_config("{\"provider\":[\"/bin/sandbox/\"]}".clone(), HOME_FOLDER.clone(), "provider[0]: must name a program".clone())
+    expect_rejected_config("{\"provider\":[\"~/\"]}".clone(), HOME_FOLDER.clone(), "provider[0]: must name a program".clone())
+    expect_rejected_config("{\"provider\":[\"~/bin/sandbox\"]}".clone(), "".clone(), "provider[0]: ~/ needs a home folder".clone())
+    expect_rejected_config("{\"provider_args\":\"--json\"}".clone(), HOME_FOLDER.clone(), "provider_args: must be an array of strings".clone())
+    expect_rejected_config("{\"env\":\"PATH\"}".clone(), HOME_FOLDER.clone(), "env: must be an array of strings".clone())
+    expect_rejected_config("{\"env\":[\"1X\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"1X\" is not an environment variable name".clone())
+    expect_rejected_config("{\"env\":[\"A-B\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"A-B\" is not an environment variable name".clone())
+    expect_rejected_config("{\"env\":[\"\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"\" is not an environment variable name".clone())
+    expect_rejected_config("{\"env\":[\"PATH\",\"PATH\"]}".clone(), HOME_FOLDER.clone(), "env[1]: duplicate \"PATH\"".clone())
+    expect_rejected_config("{\"env\":[\"VERCEL_TOKEN\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"VERCEL_TOKEN\" is a Vercel token name, and env refuses it".clone())
+    expect_rejected_config("{\"env\":[\"PATH\",\"VERCEL_AUTH_TOKEN\"]}".clone(), HOME_FOLDER.clone(), "env[1]: \"VERCEL_AUTH_TOKEN\" is a Vercel token name, and env refuses it".clone())
+    expect_rejected_config("{\"env\":[\"VERCEL_OIDC_TOKEN\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"VERCEL_OIDC_TOKEN\" is a Vercel token name, and env refuses it".clone())
+    expect_rejected_config("{\"workspaces\":[]}".clone(), HOME_FOLDER.clone(), "workspaces: must be an object".clone())
+    expect_rejected_config("{\"workspaces\":{\"repo\":\"remote\"}}".clone(), HOME_FOLDER.clone(), "workspaces[\"repo\"]: folder must be absolute or start with ~/".clone())
+    expect_rejected_config("{\"workspaces\":{\"~/repo\":\"remote\"}}".clone(), "".clone(), "workspaces[\"~/repo\"]: ~/ needs a home folder".clone())
+    expect_rejected_config("{\"workspaces\":{\"/a/../b\":\"remote\"}}".clone(), HOME_FOLDER.clone(), "workspaces[\"/a/../b\"]: folder must not contain .. segments".clone())
+    expect_rejected_config("{\"workspaces\":{\"/a\":\"remote\",\"/a/\":\"local\"}}".clone(), HOME_FOLDER.clone(), "workspaces[\"/a/\"]: duplicate folder".clone())
+    expect_rejected_config("{\"workspaces\":{\"/a\":\"sandbox\"}}".clone(), HOME_FOLDER.clone(), "workspaces[\"/a\"]: unknown runner \"sandbox\"".clone())
+    expect_rejected_config("{\"workspaces\":{\"/a\":1}}".clone(), HOME_FOLDER.clone(), "workspaces[\"/a\"]: must be a runner string".clone())
+    expect_rejected_config("{\"profiles\":[]}".clone(), HOME_FOLDER.clone(), "profiles: must be an object".clone())
+    expect_rejected_config("{\"profiles\":{\"Media\":[]}}".clone(), HOME_FOLDER.clone(), "profiles[\"Media\"]: name must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+    expect_rejected_config("{\"profiles\":{\"media\":\"--gpu\"}}".clone(), HOME_FOLDER.clone(), "profiles[\"media\"]: must be an array of strings".clone())
+    expect_rejected_config("{\"remote\":\"x\"}".clone(), HOME_FOLDER.clone(), "remote: must be an object".clone())
+    expect_rejected_config("{\"remote\":{\"backend\":\"vercel\",\"extra\":\"x\"}}".clone(), HOME_FOLDER.clone(), "remote.extra: unknown key".clone())
+    expect_rejected_config("{\"remote\":{\"team_id\":\"t\"}}".clone(), HOME_FOLDER.clone(), "remote.backend: required".clone())
+    expect_rejected_config("{\"remote\":{\"backend\":\"aws\"}}".clone(), HOME_FOLDER.clone(), "remote.backend: must be \"vercel\"".clone())
+    expect_rejected_config("{\"remote\":{\"backend\":\"vercel\"}}".clone(), HOME_FOLDER.clone(), "remote.team_id: required".clone())
+    expect_rejected_config("{\"remote\":{\"backend\":\"vercel\",\"team_id\":1,\"team_slug\":\"s\",\"project_id\":\"p\",\"project_name\":\"n\",\"user_id\":\"u\",\"confirmed_at\":\"c\"}}".clone(), HOME_FOLDER.clone(), "remote.team_id: must be a string".clone())
+    expect_rejected_config("{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"t\",\"team_slug\":\"s\",\"project_id\":\"p\",\"project_name\":\"n\",\"user_id\":\"u\"}}".clone(), HOME_FOLDER.clone(), "remote.confirmed_at: required".clone())
+    expect_rejected_config("{\"include\":[]}".clone(), HOME_FOLDER.clone(), "include: must be an object".clone())
+    expect_rejected_config("{\"include\":{\"repo\":[]}}".clone(), HOME_FOLDER.clone(), "include[\"repo\"]: folder must be absolute or start with ~/".clone())
+    expect_rejected_config("{\"include\":{\"/a/../b\":[]}}".clone(), HOME_FOLDER.clone(), "include[\"/a/../b\"]: folder must not contain .. segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[],\"/a/\":[]}}".clone(), HOME_FOLDER.clone(), "include[\"/a/\"]: duplicate folder".clone())
+    expect_rejected_config("{\"include\":{\"/a\":\"x\"}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"]: must be an array of strings".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[1]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must be a string".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not be empty".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"/etc/hosts\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must be a relative path".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"b/../c\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain .. segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\".git/config\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain a .git component".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"x/.GIT/y\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain a .git component".clone())
+    expect_rejected_config("{\"bring_back\":{\"/a\":[\"/x\"]}}".clone(), HOME_FOLDER.clone(), "bring_back[\"/a\"][0]: must be a relative path".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\".\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain . segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"./a\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain . segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"a/./b\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain . segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"a//b\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not contain empty segments".clone())
+    expect_rejected_config("{\"include\":{\"/a\":[\"zig-out/bin/\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: must not end with /".clone())
+    expect_rejected_config("{\"bring_back\":{\"/a\":[\"out/\"]}}".clone(), HOME_FOLDER.clone(), "bring_back[\"/a\"][0]: must not end with /".clone())
+    expect_rejected_config("{\"bring_back\":{\"/a\":[\"./x\"]}}".clone(), HOME_FOLDER.clone(), "bring_back[\"/a\"][0]: must not contain . segments".clone())
+    expect_rejected_config("{\"vcpus\":3}".clone(), HOME_FOLDER.clone(), "vcpus: must be 1, 2, 4, 6, or 8".clone())
+    expect_rejected_config("{\"vcpus\":\"4\"}".clone(), HOME_FOLDER.clone(), "vcpus: must be 1, 2, 4, 6, or 8".clone())
+    expect_rejected_config("{\"vcpus\":10}".clone(), HOME_FOLDER.clone(), "vcpus: must be 1, 2, 4, 6, or 8".clone())
+}
+
+test "sandbox config: env and profile names keep their length limits" {
+    let name_64 = fx.core.util.repeat_ch("A".clone(), 64u64)
+    let env_ok = fx.core.execution.sandbox_config_parse("{\"env\":[\"${name_64}\"]}".clone(), HOME_FOLDER.clone())
+    assert env_ok.ok
+    assert env_ok.config.env.len() == 1u64
+    assert env_ok.config.env[0].len == 64u64
+    let name_65 = fx.core.util.repeat_ch("A".clone(), 65u64)
+    expect_rejected_config("{\"env\":[\"${name_65}\"]}".clone(), HOME_FOLDER.clone(), "env[0]: longer than 64 characters".clone())
+    let profile_40 = fx.core.util.repeat_ch("a".clone(), 40u64)
+    let profile_ok = fx.core.execution.sandbox_config_parse("{\"profiles\":{\"${profile_40}\":[]}}".clone(), HOME_FOLDER.clone())
+    assert profile_ok.ok
+    assert profile_ok.config.profiles[0].name.len == 40u64
+    let profile_41 = fx.core.util.repeat_ch("a".clone(), 41u64)
+    expect_rejected_config("{\"profiles\":{\"${profile_41}\":[]}}".clone(), HOME_FOLDER.clone(), "profiles[\"${profile_41}\"]: name must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+}
+
+test "sandbox config: env refuses each Vercel token name and keeps other Vercel names" {
+    let ok = fx.core.execution.sandbox_config_parse("{\"env\":[\"VERCEL_TOKEN_X\",\"VERCEL_PROJECT_ID\"]}".clone(), HOME_FOLDER.clone())
+    assert ok.ok
+    assert ok.config.env.len() == 2u64
+    assert ok.config.env[1] == "VERCEL_PROJECT_ID"
+    let names: Vec<str> = ["VERCEL_TOKEN".clone(), "VERCEL_AUTH_TOKEN".clone(), "VERCEL_OIDC_TOKEN".clone()]
+    for name in names {
+        expect_rejected_config("{\"env\":[\"${name}\"]}".clone(), HOME_FOLDER.clone(), "env[0]: \"${name}\" is a Vercel token name, and env refuses it".clone())
+    }
+}
+
+test "sandbox config: provider, args, grace, vcpus, full config and dot paths" {
+    let ok = fx.core.execution.sandbox_config_parse("{\"provider\":[\"~/bin/sandbox\",\"run\"],\"provider_args\":[\"--json\"],\"grace_ms\":2000,\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}],\"workspaces\":{\"/Users/example/repo\":\"remote\"},\"env\":[\"PATH\"],\"profiles\":{\"media\":[\"--gpu\"]},\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"},\"include\":{\"~/repo\":[\".env.local\"]},\"bring_back\":{\"~/repo\":[\"generated/out.json\"]},\"vcpus\":4}".clone(), HOME_FOLDER.clone())
+    assert ok.ok
+    let cfg = ok.config.clone()
+    assert cfg.grace_ms == 2000u32
+    assert cfg.rules.len() == 1u64
+    assert cfg.rules[0].pattern == "zig build*"
+    assert cfg.rules[0].target.placement is .Remote
+    assert cfg.workspaces.len() == 1u64
+    assert cfg.workspaces[0].folder == "/Users/example/repo"
+    assert cfg.env[0] == "PATH"
+    assert cfg.profiles[0].name == "media"
+    assert cfg.profiles[0].args[0] == "--gpu"
+    match cfg.remote {
+        .Some(r) => {
+            assert r.team_id == "team_1"
+            assert r.team_slug == "acme"
+            assert r.project_id == "prj_1"
+            assert r.project_name == "repo"
+            assert r.user_id == "usr_1"
+            assert r.confirmed_at == "2026-11-21T10:00:00Z"
+        },
+        .None => assert false,
+    }
+    match cfg.provider.clone() {
+        .Some(argv) => {
+            assert argv[0] == "/Users/example/bin/sandbox"
+            assert argv[1] == "run"
+        },
+        .None => assert false,
+    }
+    let inc = fx.core.execution.sandbox_include_for(cfg.clone(), "/Users/example/repo/app".clone())
+    assert inc.len() == 1u64
+    assert inc[0] == ".env.local"
+    let bb = fx.core.execution.sandbox_bring_back_for(cfg.clone(), "/Users/example/repo/app".clone())
+    assert bb.len() == 1u64
+    assert bb[0] == "generated/out.json"
+    assert cfg.vcpus == Option.Some(4u8)
+    assert cfg.provider_args[0] == "--json"
+
+    let empty = fx.core.execution.sandbox_config_parse("{}".clone(), HOME_FOLDER.clone())
+    assert empty.ok
+    assert empty.config.remote is .None
+    assert empty.config.include.len() == 0u64
+    assert empty.config.bring_back.len() == 0u64
+    assert empty.config.vcpus is .None
+    assert empty.config.provider is .None
+    assert empty.config.grace_ms == 5000u32
+    assert empty.config.rules.len() == 0u64
+    assert empty.config.workspaces.len() == 0u64
+    assert empty.config.env.len() == 0u64
+    assert empty.config.profiles.len() == 0u64
+
+    let dots = fx.core.execution.sandbox_config_parse("{\"include\":{\"/a\":[\"zig-out/bin\",\".env\",\"a/b.c\",\".github/workflows\"]}}".clone(), HOME_FOLDER.clone())
+    assert dots.ok
+    assert dots.config.include[0].paths.len() == 4u64
+    assert dots.config.include[0].paths[3] == ".github/workflows"
+    let bad_reps = fx.core.execution.sandbox_config_parse("{\"profiles\":{\"ok_-9\":[]},\"provider\":[\"sandbox\"]}".clone(), HOME_FOLDER.clone())
+    assert bad_reps.ok
+}
+
+test "sandbox config: include paths keep 1024 byte and 50 entry limits" {
+    let max_path = fx.core.util.repeat_ch("a".clone(), 1024u64)
+    let ok = fx.core.execution.sandbox_config_parse("{\"include\":{\"/a\":[\"${max_path}\"]}}".clone(), HOME_FOLDER.clone())
+    assert ok.ok
+    assert ok.config.include[0].paths[0].len == 1024u64
+    let too_long = fx.core.util.repeat_ch("a".clone(), 1025u64)
+    expect_rejected_config("{\"include\":{\"/a\":[\"${too_long}\"]}}".clone(), HOME_FOLDER.clone(), "include[\"/a\"][0]: longer than 1024 bytes".clone())
+    let fifty = fx.core.execution.sandbox_config_parse(path_list_text(50u64), HOME_FOLDER.clone())
+    assert fifty.ok
+    assert fifty.config.include[0].paths.len() == 50u64
+    expect_rejected_config(path_list_text(51u64), HOME_FOLDER.clone(), "include[\"/a\"]: must have at most 50 entries".clone())
+}
+
+fn path_list_text(count: u64) -> str {
+    let out = "{\"include\":{\"/a\":[".clone()
+    for i in 0..count {
+        if i > 0u64 { out.push(",") }
+        out.push("\"x\"")
+    }
+    out.push("]}}")
+    out
+}
+
+test "sandbox config: fingerprint ignores formatting, key order and remote, and changes with other keys" {
+    let absent = fx.core.execution.sandbox_fingerprint_without_remote(Option.None)
+    assert absent.ok
+    assert absent.hex == fx.core.execution.sandbox_absent_fingerprint()
+    assert absent.hex == fx.core.util.sha256_hex("{}".clone())
+    let a = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"grace_ms\":2000}".clone()))
+    let b = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{ \"grace_ms\" : 2000 , \"remote\":{\"backend\":\"vercel\"} }".clone()))
+    let c = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"grace_ms\":3000}".clone()))
+    let d = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"grace_ms\":2000,\"env\":[\"PATH\"]}".clone()))
+    assert a.ok && b.ok && c.ok && d.ok
+    assert a.hex == b.hex
+    assert a.hex != c.hex
+    assert a.hex != d.hex
+    assert a.hex != absent.hex
+    let bad = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("not json".clone()))
+    assert !bad.ok
+    let arr = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("[]".clone()))
+    assert !arr.ok
+    // key order inside nested objects does not change the fingerprint
+    let n1 = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"z\":{\"a\":1,\"b\":2}}".clone()))
+    let n2 = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"z\":{\"b\":2,\"a\":1}}".clone()))
+    assert n1.hex == n2.hex
+}
+
+test "sandbox config: includeFor and bringBackFor give the longest folder that covers the root" {
+    let parsed = fx.core.execution.sandbox_config_parse("{\"include\":{\"/Users/example/repo\":[\"a\"],\"/Users/example/repo/app\":[\"b\"]},\"bring_back\":{\"~/repo/\":[\"x\"]}}".clone(), HOME_FOLDER.clone())
+    assert parsed.ok
+    let cfg = parsed.config.clone()
+    let app = fx.core.execution.sandbox_include_for(cfg.clone(), "/Users/example/repo/app/src".clone())
+    assert app.len() == 1u64
+    assert app[0] == "b"
+    let lib = fx.core.execution.sandbox_include_for(cfg.clone(), "/Users/example/repo/lib".clone())
+    assert lib.len() == 1u64
+    assert lib[0] == "a"
+    assert fx.core.execution.sandbox_include_for(cfg.clone(), "/Users/example/repository".clone()).len() == 0u64
+    assert fx.core.execution.sandbox_include_for(cfg.clone(), "/elsewhere".clone()).len() == 0u64
+    let bb = fx.core.execution.sandbox_bring_back_for(cfg.clone(), "/Users/example/repo/app".clone())
+    assert bb.len() == 1u64
+    assert bb[0] == "x"
+    assert fx.core.execution.sandbox_bring_back_for(cfg.clone(), "/Users/example/other".clone()).len() == 0u64
+}
+
+fn floor_config() -> str {
+    "{\"workspaces\":{\"/w/untrusted\":\"isolated\"},\"rules\":[{\"command\":\"ls*\",\"runner\":\"remote\"},{\"command\":\"make*\",\"runner\":\"isolated:x\"}],\"profiles\":{\"x\":[\"--x\"]}}".clone()
+}
+
+fn repo_config() -> str {
+    "{\"workspaces\":{\"/w/repo\":\"remote\"},\"rules\":[{\"command\":\"git status*\",\"runner\":\"local\"},{\"command\":\"zig build*\",\"runner\":\"remote\"},{\"command\":\"make*\",\"runner\":\"isolated\"}]}".clone()
+}
+
+test "sandbox decide: gives the floor, rule, request, and folder default in that order" {
+    // floor_config cases
+    let fc = fx.core.execution.sandbox_config_parse(floor_config(), HOME_FOLDER.clone())
+    assert fc.ok
+    let fcfg = fc.config.clone()
+    let d1 = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "ls".clone(), Option.Some(fx.core.execution.DecideRequest.Local))
+    assert fx.core.execution.decide_describe_target(d1.target.clone()) == "isolated"
+    assert fx.core.execution.decide_describe_reason(d1.reason.clone()) == "floor /w/untrusted"
+    let d2 = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "ls".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(d2.target.clone()) == "isolated"
+    let d3 = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "make all".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(d3.target.clone()) == "isolated:x"
+    assert fx.core.execution.decide_describe_reason(d3.reason.clone()) == "floor /w/untrusted"
+    let d4 = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "make all".clone(), Option.None)
+    assert fx.core.execution.decide_describe_target(d4.target.clone()) == "isolated:x"
+    assert fx.core.execution.decide_describe_reason(d4.reason.clone()) == "none"
+    let d5 = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "ls".clone(), Option.None)
+    assert fx.core.execution.decide_describe_target(d5.target.clone()) == "isolated"
+    assert fx.core.execution.decide_describe_reason(d5.reason.clone()) == "none"
+
+    // repo_config cases
+    let rc = fx.core.execution.sandbox_config_parse(repo_config(), HOME_FOLDER.clone())
+    assert rc.ok
+    let rcfg = rc.config.clone()
+    let r1 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo/app".clone(), "zig build test".clone(), Option.Some(fx.core.execution.DecideRequest.Local))
+    assert fx.core.execution.decide_describe_target(r1.target.clone()) == "remote"
+    assert fx.core.execution.decide_describe_reason(r1.reason.clone()) == "rule zig build*"
+    let r2 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo/app".clone(), "zig build test".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(r2.target.clone()) == "remote"
+    assert fx.core.execution.decide_describe_reason(r2.reason.clone()) == "none"
+    let r3 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo".clone(), "git status -s".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(r3.target.clone()) == "local"
+    assert fx.core.execution.decide_describe_reason(r3.reason.clone()) == "rule git status*"
+    let r4 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo".clone(), "npm test".clone(), Option.Some(fx.core.execution.DecideRequest.Local))
+    assert fx.core.execution.decide_describe_target(r4.target.clone()) == "local"
+    assert fx.core.execution.decide_describe_reason(r4.reason.clone()) == "none"
+    let r5 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo".clone(), "npm test".clone(), Option.None)
+    assert fx.core.execution.decide_describe_target(r5.target.clone()) == "remote"
+    let r6 = fx.core.execution.decide_command(rcfg.clone(), "/w/repo".clone(), "make all".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(r6.target.clone()) == "isolated"
+    assert fx.core.execution.decide_describe_reason(r6.reason.clone()) == "rule make*"
+
+    // empty_config cases
+    let ec = fx.core.execution.sandbox_config_parse("{}".clone(), HOME_FOLDER.clone())
+    assert ec.ok
+    let ecfg = ec.config.clone()
+    let e1 = fx.core.execution.decide_command(ecfg.clone(), "/w/other".clone(), "ls".clone(), Option.Some(fx.core.execution.DecideRequest.Remote))
+    assert fx.core.execution.decide_describe_target(e1.target.clone()) == "remote"
+    let e2 = fx.core.execution.decide_command(ecfg.clone(), "/w/other".clone(), "ls".clone(), Option.None)
+    assert fx.core.execution.decide_describe_target(e2.target.clone()) == "local"
+    let e3 = fx.core.execution.decide_command(ecfg.clone(), "/w/other".clone(), "ls".clone(), Option.Some(fx.core.execution.DecideRequest.Local))
+    assert fx.core.execution.decide_describe_target(e3.target.clone()) == "local"
+    assert fx.core.execution.decide_describe_reason(e3.reason.clone()) == "none"
+}
+
+test "sandbox decide: ~ expands, longest folder, first rule, isolated floor, trimming, isolated:default" {
+    let tilde = fx.core.execution.sandbox_config_parse("{\"workspaces\":{\"~/repo/\":\"remote\"}}".clone(), "/Users/example/".clone())
+    assert tilde.ok
+    assert tilde.config.workspaces[0].folder == "/Users/example/repo"
+    let t = fx.core.execution.decide_command(tilde.config.clone(), "/Users/example/repo/app".clone(), "ls".clone(), Option.None)
+    assert t.target.placement is .Remote
+
+    let longest = fx.core.execution.sandbox_config_parse("{\"workspaces\":{\"/Users/example/repo\":\"remote\",\"/Users/example/repo/app\":\"isolated\"}}".clone(), HOME_FOLDER.clone())
+    assert longest.ok
+    let lcfg = longest.config.clone()
+    assert fx.core.execution.decide_command(lcfg.clone(), "/Users/example/repo/app/src".clone(), "ls".clone(), Option.None).target.placement is .Isolated
+    assert fx.core.execution.decide_command(lcfg.clone(), "/Users/example/repo/lib".clone(), "ls".clone(), Option.None).target.placement is .Remote
+    assert fx.core.execution.decide_command(lcfg.clone(), "/Users/example/repo".clone(), "ls".clone(), Option.None).target.placement is .Remote
+    assert fx.core.execution.decide_command(lcfg.clone(), "/Users/example/repository".clone(), "ls".clone(), Option.None).target.placement is .Local
+
+    let fr = fx.core.execution.sandbox_config_parse("{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"},{\"command\":\"zig*\",\"runner\":\"isolated\"}]}".clone(), HOME_FOLDER.clone())
+    assert fr.ok
+    assert fx.core.execution.decide_command(fr.config.clone(), "/Users/example/repo".clone(), "zig build test".clone(), Option.None).target.placement is .Remote
+    assert fx.core.execution.decide_command(fr.config.clone(), "/Users/example/repo".clone(), "zig fmt src".clone(), Option.None).target.placement is .Isolated
+    assert fx.core.execution.decide_command(fr.config.clone(), "/Users/example/repo".clone(), "git status".clone(), Option.None).target.placement is .Local
+
+    let fl = fx.core.execution.sandbox_config_parse("{\"workspaces\":{\"/w/untrusted\":\"isolated\"},\"rules\":[{\"command\":\"ls*\",\"runner\":\"local\"},{\"command\":\"ls*\",\"runner\":\"remote\"},{\"command\":\"make*\",\"runner\":\"isolated:x\"},{\"command\":\"make*\",\"runner\":\"local\"}],\"profiles\":{\"x\":[\"--x\"]}}".clone(), HOME_FOLDER.clone())
+    assert fl.ok
+    let fcfg = fl.config.clone()
+    let ls = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "ls -la".clone(), Option.None).target
+    assert ls.placement is .Isolated
+    assert ls.profile is .None
+    let make = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "make all".clone(), Option.None).target
+    assert make.placement is .Isolated
+    expect_opt_str(make.profile, Option.Some("x".clone()))
+    let other = fx.core.execution.decide_command(fcfg.clone(), "/w/untrusted/app".clone(), "rm -rf build".clone(), Option.None).target
+    assert other.placement is .Isolated
+    assert other.profile is .None
+    let trusted = fx.core.execution.decide_command(fcfg.clone(), "/w/trusted".clone(), "ls -la".clone(), Option.None).target
+    assert trusted.placement is .Local
+
+    let trimmed = fx.core.execution.sandbox_config_parse("{\"rules\":[{\"command\":\"  git status  \",\"runner\":\"remote\"},{\"command\":\"npm test*\",\"runner\":\"isolated:default\"}]}".clone(), HOME_FOLDER.clone())
+    assert trimmed.ok
+    assert fx.core.execution.decide_command(trimmed.config.clone(), "/Users/example/repo".clone(), "\n\tgit status\t".clone(), Option.None).target.placement is .Remote
+    let npm = fx.core.execution.decide_command(trimmed.config.clone(), "/Users/example/repo".clone(), "  npm test --watch ".clone(), Option.None).target
+    assert npm.placement is .Isolated
+    assert npm.profile is .None
+    assert fx.core.execution.decide_command(trimmed.config.clone(), "/Users/example/repo".clone(), "git status -s".clone(), Option.None).target.placement is .Local
+
+    let iso_profile = fx.core.execution.sandbox_config_parse("{\"profiles\":{\"media\":[]},\"rules\":[{\"command\":\"convert *\",\"runner\":\"isolated:media\"},{\"command\":\"ls\",\"runner\":\"isolated:default\"}]}".clone(), HOME_FOLDER.clone())
+    assert iso_profile.ok
+    let convert = fx.core.execution.decide_command(iso_profile.config.clone(), "/Users/example/repo".clone(), "convert a.png b.jpg".clone(), Option.None).target
+    assert convert.placement is .Isolated
+    expect_opt_str(convert.profile, Option.Some("media".clone()))
+    let ls2 = fx.core.execution.decide_command(iso_profile.config.clone(), "/Users/example/repo".clone(), "ls".clone(), Option.None).target
+    assert ls2.placement is .Isolated
+    assert ls2.profile is .None
+
+    // reason lines and host lines
+    expect_opt_str(fx.core.execution.decide_reason_line(Option.Some(fx.core.execution.DecideReason.Floor { folder: "/w/untrusted".clone() }), "isolated".clone()), Option.Some("fx: ran isolated because of your folder rule for /w/untrusted".clone()))
+    expect_opt_str(fx.core.execution.decide_reason_line(Option.Some(fx.core.execution.DecideReason.Rule { pattern: "echo*".clone() }), "local".clone()), Option.Some("fx: ran on local because of your rule for echo*".clone()))
+    expect_opt_str(fx.core.execution.decide_reason_line(Option.None, "local".clone()), Option.None)
+    assert fx.core.execution.decide_timeout_line(1000u64) == "fx: timed out after 1000 ms"
+    assert fx.core.execution.decide_force_stop_line() == "fx: force stop: the remote command may still run in the sandbox"
+}
+
+// ---------------------------------------------------------------------------
+// 8. config write decisions (spec U9)
+// ---------------------------------------------------------------------------
+
+fn test_destination() -> fx.core.execution.SetupDestination {
+    fx.core.execution.SetupDestination {
+        team: fx.core.execution.VercelTeam { id: "team_1".clone(), slug: "acme".clone(), name: "Acme".clone() },
+        project: fx.core.execution.VercelProject { id: "prj_1".clone(), name: "repo".clone() },
+        user_id: "usr_1".clone(),
+    }
+}
+
+fn other_destination() -> fx.core.execution.SetupDestination {
+    fx.core.execution.SetupDestination {
+        team: fx.core.execution.VercelTeam { id: "team_2".clone(), slug: "other".clone(), name: "Other".clone() },
+        project: fx.core.execution.VercelProject { id: "prj_2".clone(), name: "repo2".clone() },
+        user_id: "usr_1".clone(),
+    }
+}
+
+fn loaded_remote_of(d: fx.core.execution.SetupDestination) -> fx.core.execution.LoadedRemote {
+    fx.core.execution.LoadedRemote {
+        team_id: d.team.id.clone(),
+        team_slug: d.team.slug.clone(),
+        project_id: d.project.id.clone(),
+        project_name: d.project.name.clone(),
+        user_id: d.user_id.clone(),
+    }
+}
+
+const LOADED_TEXT: str = "{\"grace_ms\":2000}"
+const SAME_REMOTE_TEXT: str = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}"
+const OTHER_REMOTE_TEXT: str = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_2\",\"team_slug\":\"other\",\"project_id\":\"prj_2\",\"project_name\":\"repo2\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}"
+
+fn loaded_fp() -> str {
+    fx.core.execution.sandbox_fingerprint_without_remote(Option.Some(LOADED_TEXT.clone())).hex
+}
+
+test "config write: isoTime formats whole UTC seconds and rejects out-of-range clocks" {
+    expect_opt_str(fx.core.execution.iso_time(1_800_000_000i64), Option.Some("2027-01-15T08:00:00Z".clone()))
+    expect_opt_str(fx.core.execution.iso_time(0i64), Option.Some("1970-01-01T00:00:00Z".clone()))
+    expect_opt_str(fx.core.execution.iso_time(-1i64), Option.None)
+    expect_opt_str(fx.core.execution.iso_time(253402300799i64), Option.Some("9999-12-31T23:59:59Z".clone()))
+    expect_opt_str(fx.core.execution.iso_time(253402300800i64), Option.None)
+    assert fx.core.execution.config_symlink_refusal_text("/fx/sandbox/config.json".clone()) == "/fx/sandbox/config.json is a symbolic link; fx does not write through links. Replace it with a regular file, or add the remote section by hand."
+}
+
+test "config write: decision writes, keeps, detects stale changes and invalid files" {
+    let d = test_destination()
+    let path = "/fx/sandbox/config.json".clone()
+    let at = "2026-11-21T10:00:00Z".clone()
+
+    let written = fx.core.execution.write_remote_decision(loaded_fp(), Option.None, d.clone(), Option.Some(LOADED_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert written.result is .Written
+    match written.text {
+        .Some(text) => {
+            assert text.contains("\"grace_ms\": 2000".clone()) || text.contains("\"grace_ms\":2000".clone())
+            assert text.contains("\"team_id\": \"team_1\"".clone()) || text.contains("\"team_id\":\"team_1\"".clone())
+            assert text.ends_with("\n".clone())
+            let reparsed = fx.core.execution.sandbox_config_parse(text.clone(), HOME_FOLDER.clone())
+            assert reparsed.ok
+            match reparsed.config.remote {
+                .Some(r) => {
+                    assert r.team_id == "team_1"
+                    assert r.project_id == "prj_1"
+                    assert r.confirmed_at == "2026-11-21T10:00:00Z"
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    // A missing file is written from scratch.
+    let fresh = fx.core.execution.write_remote_decision(fx.core.execution.sandbox_absent_fingerprint(), Option.None, d.clone(), Option.None, HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert fresh.result is .Written
+
+    // Other keys changed since this process loaded the file.
+    let stale = fx.core.execution.write_remote_decision(loaded_fp(), Option.None, d.clone(), Option.Some("{\"grace_ms\":3000}".clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert stale.result is .ConfigChanged
+
+    // Current remote is not the loaded one: same destination is kept, another conflicts.
+    let kept = fx.core.execution.write_remote_decision(loaded_fp(), Option.None, d.clone(), Option.Some(SAME_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert kept.result is .Kept
+    let conflict = fx.core.execution.write_remote_decision(loaded_fp(), Option.None, d.clone(), Option.Some(OTHER_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert conflict.result is .ConfigChanged
+    // The file's remote is the one this process has, so the destination replaces it.
+    let replace = fx.core.execution.write_remote_decision(loaded_fp(), Option.Some(loaded_remote_of(d.clone())), d.clone(), Option.Some(SAME_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert replace.result is .Written
+    // Current remote is not the loaded one, but equals the destination: kept.
+    let changed_dest = fx.core.execution.write_remote_decision(loaded_fp(), Option.Some(loaded_remote_of(other_destination())), d.clone(), Option.Some(SAME_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert changed_dest.result is .Kept
+    // Current remote is neither the loaded one nor the destination: conflict.
+    let conflict_dest = fx.core.execution.write_remote_decision(loaded_fp(), Option.Some(loaded_remote_of(d.clone())), d.clone(), Option.Some(OTHER_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert conflict_dest.result is .ConfigChanged
+    // The file's remote is the loaded one, so the destination replaces it.
+    let same_as_loaded = fx.core.execution.write_remote_decision(loaded_fp(), Option.Some(loaded_remote_of(other_destination())), d.clone(), Option.Some(OTHER_REMOTE_TEXT.clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    assert same_as_loaded.result is .Written
+
+    // Invalid config text is refused with the file's path and diagnostic.
+    let invalid = fx.core.execution.write_remote_decision(loaded_fp(), Option.None, d.clone(), Option.Some("not json".clone()), HOME_FOLDER.clone(), path.clone(), at.clone())
+    match invalid.result {
+        .Invalid { message } => assert message == "/fx/sandbox/config.json: config: not valid JSON",
+        _ => assert false,
+    }
+}
+
+test "config write: real file write under lock, symlink refusal, lock busy, stale temps" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        ensure_base()
+        let root = "${BASE}/write-home".clone()
+        let sandbox_dir = "${root}/sandbox".clone()
+        fs_remove_tree(root.clone())
+        fs_make_dir_all(sandbox_dir.clone())
+        let paths = fx.core.execution.ConfigWritePaths { fx_home: root.clone(), home: "/Users/example".clone() }
+        let config_path = "${sandbox_dir}/config.json".clone()
+        let d = test_destination()
+
+        // Write the remote key into a fresh config.
+        let first = fx.core.execution.write_remote_file(paths.clone(), fx.core.execution.sandbox_absent_fingerprint(), Option.None, d.clone(), 1_800_000_000i64, 0u64)
+        assert first is .Written
+        let text = fs_read_text_opt(config_path.clone()) ?? "".clone()
+        assert !text.is_empty()
+        assert text.contains("\"team_id\"".clone())
+        assert text.contains("2027-01-15T08:00:00Z".clone())
+
+        // Loaded fingerprint of the file now matches, loaded remote matches: rewrite succeeds.
+        let fp = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some(text.clone()))
+        assert fp.ok
+        let second = fx.core.execution.write_remote_file(paths.clone(), fp.hex.clone(), Option.Some(loaded_remote_of(d.clone())), d.clone(), 1_800_000_001i64, 0u64)
+        assert second is .Written
+        let text2 = fs_read_text_opt(config_path.clone()) ?? "".clone()
+        assert text2.contains("2027-01-15T08:00:01Z".clone())
+
+        // Stale change: loaded fingerprint of a different config -> ConfigChanged.
+        let stale_fp = fx.core.execution.sandbox_fingerprint_without_remote(Option.Some("{\"grace_ms\":1234}".clone())).hex
+        let stale = fx.core.execution.write_remote_file(paths.clone(), stale_fp, Option.None, d.clone(), 1_800_000_002i64, 0u64)
+        assert stale is .ConfigChanged
+
+        // A fresh leftover temp file is not stale and stays.
+        let temp_path = "${sandbox_dir}/.config.json.tmp.keep".clone()
+        fs_write(temp_path.clone(), "x".clone())
+        let now_s = fx.core.util.now_ms() / 1000i64
+        assert fx.core.execution.remove_stale_config_temps(sandbox_dir.clone(), now_s) == 0u64
+        assert fs_exists(temp_path.clone())
+        maybe_remove(temp_path.clone())
+
+        // Holding config.lock makes a zero-wait write fail with write_lock_busy.
+        let lock_path = "${sandbox_dir}/config.lock".clone()
+        match fs_hold_lock(lock_path.clone()) {
+            .Some(fd) => {
+                let busy = fx.core.execution.write_remote_file(paths.clone(), fx.core.execution.sandbox_absent_fingerprint(), Option.None, d.clone(), 1_800_000_003i64, 0u64)
+                match busy {
+                    .Failed { reason } => assert reason is .WriteLockBusy,
+                    _ => assert false,
+                }
+                fs_release_lock(move fd)
+            },
+            .None => assert false,
+        }
+
+        // A symlinked config.json is refused and never written through.
+        let link_root = "${BASE}/write-link".clone()
+        let link_sandbox = "${link_root}/sandbox".clone()
+        fs_remove_tree(link_root.clone())
+        fs_make_dir_all(link_sandbox.clone())
+        let real_target = "${link_root}/real.json".clone()
+        fs_write(real_target.clone(), "{\"grace_ms\":2000}".clone())
+        fs_symlink(real_target.clone(), "${link_sandbox}/config.json".clone())
+        let link_paths = fx.core.execution.ConfigWritePaths { fx_home: link_root.clone(), home: "/Users/example".clone() }
+        let linked = fx.core.execution.write_remote_file(link_paths.clone(), loaded_fp(), Option.None, d.clone(), 1_800_000_004i64, 0u64)
+        match linked {
+            .Invalid { message } => assert message == fx.core.execution.config_symlink_refusal_text("${link_sandbox}/config.json".clone()),
+            _ => assert false,
+        }
+        let real_text = fs_read_text_opt(real_target.clone()) ?? "".clone()
+        assert real_text == "{\"grace_ms\":2000}"
+        fs_remove_tree(link_root.clone())
+        fs_remove_tree(root.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. runner setup state machine (src/core/runner/setup.zig)
+// ---------------------------------------------------------------------------
+
+fn su_team_one() -> fx.core.execution.VercelTeam {
+    fx.core.execution.VercelTeam { id: "team_1".clone(), slug: "one".clone(), name: "One".clone() }
+}
+
+fn su_web() -> fx.core.execution.VercelProject {
+    fx.core.execution.VercelProject { id: "prj_web".clone(), name: "web".clone() }
+}
+
+fn su_sandbox() -> fx.core.execution.VercelProject {
+    fx.core.execution.VercelProject { id: "prj_sandbox".clone(), name: "fx-sandbox".clone() }
+}
+
+fn su_arrival(login: fx.core.execution.SetupLogin, config: fx.core.execution.SetupConfig) -> fx.core.execution.SetupEvent {
+    fx.core.execution.SetupEvent.Arrival { arrival: fx.core.execution.SetupArrival {
+        caller: fx.core.execution.SetupCaller.Main,
+        channel: fx.core.execution.SetupChannel.Form,
+        login: login.clone(),
+        config: config.clone(),
+    } }
+}
+
+fn su_remote_matching(user_id: str, consent: fx.core.execution.SetupConsent) -> fx.core.execution.SetupConfig {
+    fx.core.execution.SetupConfig.Remote { state: fx.core.execution.RemoteState { user_id: user_id.clone(), matches_intent: true, consent: consent } }
+}
+
+fn su_copy_prompt_with(project: Option<fx.core.execution.VercelProject>, now_ms: i64) -> fx.core.execution.SetupTransition {
+    let started = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, fx.core.execution.SetupConfig.Absent))
+    fx.core.execution.setup_step(started.state, fx.core.execution.SetupEvent.Discovered { team: su_team_one(), project: project.clone(), now_ms: now_ms })
+}
+
+fn su_decision_kind(d: fx.core.execution.SetupDecision) -> str {
+    match d {
+        .None => "none".clone(),
+        .Wait => "wait".clone(),
+        .Ready => "ready".clone(),
+        .NeedUser => "need_user".clone(),
+        .Discover { .. } => "discover".clone(),
+        .AskCopy { .. } => "ask_copy".clone(),
+        .CreateProject { .. } => "create_project".clone(),
+        .Write { .. } => "write".clone(),
+        .Refuse { .. } => "refuse".clone(),
+        .Canceled => "canceled".clone(),
+        .HungUp => "hung_up".clone(),
+    }
+}
+
+fn su_refusal_kind(t: fx.core.execution.SetupTransition) -> str {
+    match t.decision {
+        .Refuse { refusal } => match refusal {
+            .NoLogin => "no_login".clone(),
+            .LoginExpired => "login_expired".clone(),
+            .SubAgent => "sub_agent".clone(),
+            .NoChannel => "no_channel".clone(),
+            .Declined => "declined".clone(),
+            .NoAnswer => "no_answer".clone(),
+            .ConfigChanged => "config_changed".clone(),
+            .ConfigInvalid { .. } => "config_invalid".clone(),
+            .WorkspaceUnresolved { .. } => "workspace_unresolved".clone(),
+            .NoTeam { .. } => "no_team".clone(),
+            .ProjectNotFound { .. } => "project_not_found".clone(),
+            .ProjectCreateFailed { .. } => "project_create_failed".clone(),
+            .SetupFailed { .. } => "setup_failed".clone(),
+        },
+        _ => "not_refuse".clone(),
+    }
+}
+
+fn su_state_kind(s: fx.core.execution.SetupState) -> str {
+    match s {
+        .Idle { mark } => match mark {
+            .None => "idle_none".clone(),
+            .Declined => "idle_declined".clone(),
+            .NoAnswer => "idle_no_answer".clone(),
+        },
+        .Discovering { .. } => "discovering".clone(),
+        .CopyPrompt { .. } => "copy_prompt".clone(),
+        .Creating { .. } => "creating".clone(),
+        .Writing { .. } => "writing".clone(),
+        .WritingCanceled { .. } => "writing_canceled".clone(),
+    }
+}
+
+fn su_step_failed(t: fx.core.execution.SetupTransition, step_name: str, want_reason: str) -> bool {
+    match t.decision {
+        .Refuse { refusal } => match refusal {
+            .SetupFailed { failure } => {
+                let reason_name = match failure.reason {
+                    .Api { .. } => "api".clone(),
+                    .BadAnswer => "bad_answer".clone(),
+                    .WriteFailed => "write_failed".clone(),
+                    .WriteLockBusy => "write_lock_busy".clone(),
+                    .PromptFailed => "prompt_failed".clone(),
+                }
+                failure.step == step_name && reason_name == want_reason
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+test "runner setup: a call without a login or with expired/rejected login refuses with no prompt" {
+    let t = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.None, fx.core.execution.SetupConfig.Absent))
+    assert su_refusal_kind(t.clone()) == "no_login"
+    assert su_state_kind(t.state) == "idle_none"
+    let expired = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.Expired, fx.core.execution.SetupConfig.Absent))
+    assert su_refusal_kind(expired.clone()) == "login_expired"
+    assert su_state_kind(expired.state) == "idle_none"
+    let rejected = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.Rejected, fx.core.execution.SetupConfig.Absent))
+    assert su_refusal_kind(rejected.clone()) == "login_expired"
+    assert su_state_kind(rejected.state) == "idle_none"
+}
+
+test "runner setup: R4 before R5 refuses sub-agent and no-channel before reading the user" {
+    let sub = fx.core.execution.SetupEvent.Arrival { arrival: fx.core.execution.SetupArrival {
+        caller: fx.core.execution.SetupCaller.SubAgent,
+        channel: fx.core.execution.SetupChannel.Form,
+        login: fx.core.execution.SetupLogin.Present,
+        config: fx.core.execution.SetupConfig.Absent,
+    } }
+    let t1 = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), sub.clone())
+    assert su_refusal_kind(t1) == "sub_agent"
+    let headless = fx.core.execution.SetupEvent.Arrival { arrival: fx.core.execution.SetupArrival {
+        caller: fx.core.execution.SetupCaller.Main,
+        channel: fx.core.execution.SetupChannel.None,
+        login: fx.core.execution.SetupLogin.Present,
+        config: fx.core.execution.SetupConfig.Absent,
+    } }
+    let t2 = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), headless)
+    assert su_refusal_kind(t2) == "no_channel"
+}
+
+test "runner setup: a remote needs the login user, and a declined mark refuses without asking" {
+    let present = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.Present, su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Matches)))
+    assert su_decision_kind(present.decision) == "need_user"
+    assert su_state_kind(present.state) == "idle_none"
+    let declined_state = fx.core.execution.SetupState.Idle { mark: fx.core.execution.SetupMark.Declined }
+    let declined = fx.core.execution.setup_step(declined_state, su_arrival(fx.core.execution.SetupLogin.Present, fx.core.execution.SetupConfig.Absent))
+    assert su_refusal_kind(declined) == "declined"
+}
+
+test "runner setup: ready requires matching user, intent, and consent" {
+    let ready = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Matches)))
+    assert su_decision_kind(ready.decision) == "ready"
+    let other_user = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Matches)))
+    assert su_decision_kind(other_user.decision) == "discover"
+    let no_consent = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Missing)))
+    assert su_decision_kind(no_consent.decision) == "discover"
+    // Consent is checked before caller and channel, so a sub-agent with consent is ready.
+    let sub_ready = fx.core.execution.SetupEvent.Arrival { arrival: fx.core.execution.SetupArrival {
+        caller: fx.core.execution.SetupCaller.SubAgent,
+        channel: fx.core.execution.SetupChannel.None,
+        login: fx.core.execution.SetupLogin.User { id: "user_alice".clone() },
+        config: su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Matches),
+    } }
+    let t = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), sub_ready)
+    assert su_decision_kind(t.decision) == "ready"
+    let sub_no_consent = fx.core.execution.SetupEvent.Arrival { arrival: fx.core.execution.SetupArrival {
+        caller: fx.core.execution.SetupCaller.SubAgent,
+        channel: fx.core.execution.SetupChannel.None,
+        login: fx.core.execution.SetupLogin.User { id: "user_alice".clone() },
+        config: su_remote_matching("user_alice".clone(), fx.core.execution.SetupConsent.Missing),
+    } }
+    assert su_refusal_kind(fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), sub_no_consent)) == "sub_agent"
+}
+
+test "runner setup: discovery opens the copy prompt, or refuses without a mark" {
+    let started = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(started.decision) == "discover"
+    assert su_state_kind(started.state) == "discovering"
+    let found = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.Discovered { team: su_team_one(), project: Option.Some(su_web()), now_ms: 100i64 })
+    assert su_state_kind(found.state) == "copy_prompt"
+    assert su_decision_kind(found.decision) == "ask_copy"
+    match found.decision {
+        .AskCopy { ask } => {
+            assert ask.team.id == "team_1"
+            assert ask.project_name == "web"
+        },
+        _ => assert false,
+    }
+    let found_no_project = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.Discovered { team: su_team_one(), project: Option.None, now_ms: 100i64 })
+    match found_no_project.decision {
+        .AskCopy { ask } => assert ask.project_name == "fx-sandbox",
+        _ => assert false,
+    }
+    let refused = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.DiscoverRefused { refusal: fx.core.execution.SetupRefusal.NoChannel })
+    assert su_refusal_kind(refused.clone()) == "no_channel"
+    assert su_state_kind(refused.state) == "idle_none"
+    let api = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.RestFailed { failure: fx.core.execution.VercelFailure { step: "list teams".clone(), reason: fx.core.execution.VercelFailureReason.Timeout } })
+    assert su_step_failed(api, "list teams".clone(), "api".clone())
+    let rejected = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.RestRejected)
+    assert su_refusal_kind(rejected) == "login_expired"
+}
+
+test "runner setup: a second call waits during discovery, copy prompt, create, and write" {
+    let started = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, fx.core.execution.SetupConfig.Absent))
+    let second = fx.core.execution.setup_step(started.state.clone(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(second.decision) == "wait"
+    assert su_state_kind(second.state) == "discovering"
+    let asking = su_copy_prompt_with(Option.Some(su_web()), 0i64)
+    let wait_copy = fx.core.execution.setup_step(asking.state.clone(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(wait_copy.decision) == "wait"
+    assert su_state_kind(wait_copy.state) == "copy_prompt"
+    let creating = fx.core.execution.setup_step(su_copy_prompt_with(Option.None, 0i64).state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    assert su_state_kind(creating.state) == "creating"
+    assert su_decision_kind(creating.decision) == "create_project"
+    let wait_create = fx.core.execution.setup_step(creating.state.clone(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(wait_create.decision) == "wait"
+    let write_t = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    assert su_state_kind(write_t.state) == "writing"
+    assert su_decision_kind(write_t.decision) == "write"
+    let wait_write = fx.core.execution.setup_step(write_t.state.clone(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(wait_write.decision) == "wait"
+    assert su_state_kind(wait_write.state) == "writing"
+}
+
+test "runner setup: no Vercel write before yes; no and dismissed set the mark without a write" {
+    let asking = su_copy_prompt_with(Option.Some(su_web()), 0i64)
+    let yes = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    match yes.decision {
+        .Write { destination } => {
+            assert destination.team.id == "team_1"
+            assert destination.project.id == "prj_web"
+            assert destination.user_id == "user_alice"
+        },
+        _ => assert false,
+    }
+    let no = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.No })
+    assert su_refusal_kind(no.clone()) == "declined"
+    assert su_state_kind(no.state) == "idle_declined"
+    let dismissed = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Dismissed })
+    assert su_refusal_kind(dismissed.clone()) == "declined"
+    assert su_state_kind(dismissed.state) == "idle_declined"
+
+    // A create prompt after `project_created` writes with the created project.
+    let creating = fx.core.execution.setup_step(su_copy_prompt_with(Option.None, 0i64).state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    let created = fx.core.execution.setup_step(creating.state.clone(), fx.core.execution.SetupEvent.ProjectCreated { project: su_sandbox() })
+    match created.decision {
+        .Write { destination } => {
+            assert destination.project.id == "prj_sandbox"
+            assert destination.project.name == "fx-sandbox"
+        },
+        _ => assert false,
+    }
+    let create_failed = fx.core.execution.setup_step(creating.state.clone(), fx.core.execution.SetupEvent.RestFailed { failure: fx.core.execution.VercelFailure { step: "create project".clone(), reason: fx.core.execution.VercelFailureReason.Status { code: 500u16 } } })
+    assert su_refusal_kind(create_failed) == "project_create_failed"
+}
+
+test "runner setup: the copy prompt times out at 15 minutes with the no_answer mark" {
+    let asking = su_copy_prompt_with(Option.Some(su_web()), 1000i64)
+    let before = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Tick { now_ms: 1000i64 + fx.core.execution.SETUP_QUESTION_LIMIT_MS - 1i64 })
+    assert su_decision_kind(before.decision) == "none"
+    assert su_state_kind(before.state) == "copy_prompt"
+    let at = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Tick { now_ms: 1000i64 + fx.core.execution.SETUP_QUESTION_LIMIT_MS })
+    assert su_refusal_kind(at.clone()) == "no_answer"
+    assert su_state_kind(at.state) == "idle_no_answer"
+}
+
+test "runner setup: early cancel ends canceled without writing; waiter cancel keeps the state" {
+    let started = fx.core.execution.setup_step(fx.core.execution.setup_initial_state(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_alice".clone() }, fx.core.execution.SetupConfig.Absent))
+    let cancel_discover = fx.core.execution.setup_step(started.state.clone(), fx.core.execution.SetupEvent.OwnerCanceled)
+    assert su_decision_kind(cancel_discover.clone().decision) == "canceled"
+    assert su_state_kind(cancel_discover.state) == "idle_none"
+    let asking = su_copy_prompt_with(Option.Some(su_web()), 0i64)
+    let cancel_ask = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.OwnerCanceled)
+    assert su_decision_kind(cancel_ask.clone().decision) == "canceled"
+    assert su_state_kind(cancel_ask.state) == "idle_none"
+    let creating = fx.core.execution.setup_step(su_copy_prompt_with(Option.None, 0i64).state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    let cancel_create = fx.core.execution.setup_step(creating.state.clone(), fx.core.execution.SetupEvent.OwnerCanceled)
+    assert su_decision_kind(cancel_create.clone().decision) == "canceled"
+    assert su_state_kind(cancel_create.state) == "idle_none"
+    let write_t = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    let canceled_write = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.OwnerCanceled)
+    assert su_state_kind(canceled_write.state) == "writing_canceled"
+    assert su_decision_kind(canceled_write.decision) == "none"
+    let finished = fx.core.execution.setup_step(canceled_write.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Written })
+    assert su_decision_kind(finished.clone().decision) == "canceled"
+    assert su_state_kind(finished.state) == "idle_none"
+    let waiter = fx.core.execution.setup_step(started.state.clone(), su_arrival(fx.core.execution.SetupLogin.User { id: "user_bob".clone() }, fx.core.execution.SetupConfig.Absent))
+    assert su_decision_kind(waiter.decision) == "wait"
+    let waiter_canceled = fx.core.execution.setup_step(waiter.state.clone(), fx.core.execution.SetupEvent.WaiterCanceled)
+    assert su_decision_kind(waiter_canceled.clone().decision) == "canceled"
+    assert su_state_kind(waiter_canceled.state) == "discovering"
+}
+
+test "runner setup: prompt failure and write outcomes map cleanly" {
+    let asking = su_copy_prompt_with(Option.Some(su_web()), 0i64)
+    let bad = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Invalid })
+    assert su_step_failed(bad.clone(), "copy".clone(), "bad_answer".clone())
+    assert su_state_kind(bad.state) == "idle_none"
+    let failed = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.PromptFailed)
+    assert su_step_failed(failed.clone(), "copy".clone(), "prompt_failed".clone())
+    assert su_state_kind(failed.state) == "idle_none"
+    let hung = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.TerminalHungUp)
+    assert su_decision_kind(hung.clone().decision) == "hung_up"
+    assert su_state_kind(hung.state) == "idle_none"
+    let write_t = fx.core.execution.setup_step(asking.state.clone(), fx.core.execution.SetupEvent.Answered { answer: fx.core.execution.SetupAnswer.Yes })
+    let written = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Written })
+    assert su_decision_kind(written.clone().decision) == "ready"
+    assert su_state_kind(written.state) == "idle_none"
+    let kept = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Kept })
+    assert su_decision_kind(kept.decision) == "ready"
+    let changed = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.ConfigChanged })
+    assert su_refusal_kind(changed.clone()) == "config_changed"
+    assert su_state_kind(changed.state) == "idle_none"
+    let invalid = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Invalid { message: "reason".clone() } })
+    assert su_refusal_kind(invalid) == "config_invalid"
+    let failed_write = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Failed { reason: fx.core.execution.SetupReason.WriteFailed } })
+    assert su_step_failed(failed_write, "write".clone(), "write_failed".clone())
+    let busy = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Failed { reason: fx.core.execution.SetupReason.WriteLockBusy } })
+    assert su_step_failed(busy, "write".clone(), "write_lock_busy".clone())
+    let canceled = fx.core.execution.setup_step(write_t.state.clone(), fx.core.execution.SetupEvent.WriteDone { result: fx.core.execution.SetupWriteResult.Canceled })
+    assert su_decision_kind(canceled.decision) == "canceled"
+    let new_turn = fx.core.execution.setup_step(fx.core.execution.SetupState.Idle { mark: fx.core.execution.SetupMark.NoAnswer }, fx.core.execution.SetupEvent.NewTurn)
+    assert su_state_kind(new_turn.state) == "idle_none"
+}
+
+// ---------------------------------------------------------------------------
+// 10. process identity and pure process-tree decisions
+// ---------------------------------------------------------------------------
+
+test "process identity: tokens are canonical and macOS tokens carry their start time" {
+    let linux_tok = fx.core.execution.parse_process_instance_token("linux:00112233445566778899aabbccddeeff:12345".clone())
+    match linux_tok {
+        .Some(t) => {
+            assert t.text == "linux:00112233445566778899aabbccddeeff:12345"
+            assert t.macos_start is .None
+            assert fx.core.execution.process_token_eql(t.clone(), t.clone())
+        },
+        .None => assert false,
+    }
+    assert fx.core.execution.parse_process_instance_token("linux:00112233445566778899AABBCCDDEEFF:12345".clone()) is .None
+    let mac = fx.core.execution.parse_process_instance_token("macos:00112233445566778899aabbccddeeff:1795769402:695677".clone())
+    match mac {
+        .Some(t) => match t.macos_start {
+            .Some(s) => {
+                assert s.seconds == 1795769402u64
+                assert s.microseconds == 695677u64
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert fx.core.execution.parse_process_instance_token("".clone()) is .None
+    assert fx.core.execution.parse_process_instance_token("linux:short:1".clone()) is .None
+    assert fx.core.execution.parse_process_instance_token("linux:00112233445566778899aabbccddeeff:01".clone()) is .None
+    assert fx.core.execution.parse_process_instance_token("linux:00112233445566778899aabbccddeeff:1:2".clone()) is .None
+    assert fx.core.execution.parse_process_instance_token("windows:00112233445566778899aabbccddeeff:1".clone()) is .None
+    assert fx.core.execution.parse_process_instance_token("linux:00112233445566778899aabbccddeeff:A".clone()) is .None
+    let long = fx.core.util.repeat_ch("a".clone(), 129u64)
+    assert fx.core.execution.parse_process_instance_token(long) is .None
+}
+
+test "process tree: activity growth, completion standing, start bounds, and signals" {
+    let g = fx.core.execution.compare_activity(fx.core.execution.ActivitySample { cpu_time: 1000u64, write_bytes: 10u64 }, fx.core.execution.ActivitySample { cpu_time: 9_999_999u64 + 1000u64 - 1u64, write_bytes: 10u64 })
+    assert !g.cpu
+    assert !g.writes
+    let g2 = fx.core.execution.compare_activity(fx.core.execution.ActivitySample { cpu_time: 1000u64, write_bytes: 10u64 }, fx.core.execution.ActivitySample { cpu_time: 1000u64 + 10_000_000u64, write_bytes: 11u64 })
+    assert g2.cpu
+    assert g2.writes
+    let g3 = fx.core.execution.compare_activity(fx.core.execution.ActivitySample { cpu_time: 5000u64, write_bytes: 20u64 }, fx.core.execution.ActivitySample { cpu_time: 1000u64, write_bytes: 20u64 })
+    assert !g3.cpu
+    assert !g3.writes
+
+    assert fx.core.execution.completion_standing(7i64, fx.core.execution.SessionInspection.Found { pid: 7i64 }) is .Attached
+    assert fx.core.execution.completion_standing(7i64, fx.core.execution.SessionInspection.Found { pid: 8i64 }) is .Detached
+    assert fx.core.execution.completion_standing(7i64, fx.core.execution.SessionInspection.Vanished) is .Gone
+    assert fx.core.execution.completion_standing(7i64, fx.core.execution.SessionInspection.Unavailable) is .Attached
+
+    assert fx.core.execution.could_belong_by_start(Option.None, Option.None)
+    assert fx.core.execution.could_belong_by_start(Option.None, Option.Some(5u64))
+    assert fx.core.execution.could_belong_by_start(Option.Some(10u64), Option.Some(10u64))
+    assert fx.core.execution.could_belong_by_start(Option.Some(10u64), Option.Some(11u64))
+    assert !fx.core.execution.could_belong_by_start(Option.Some(10u64), Option.Some(9u64))
+    assert !fx.core.execution.could_belong_by_start(Option.Some(10u64), Option.None)
+    assert fx.core.execution.darwin_start_time_us(2u64, 3u64) == 2000003u64
+    assert fx.core.execution.darwin_start_time_us(18446744073709u64 + 1u64, 0u64) == 18446744073709551615u64
+    assert fx.core.execution.darwin_start_time_us(18446744073709u64, 999999999u64) == 18446744073709551615u64
+
+    assert fx.core.execution.should_signal_process(Option.Some(41i64), Option.None)
+    assert !fx.core.execution.should_signal_process(Option.Some(41i64), Option.Some(41i64))
+    assert fx.core.execution.should_signal_process(Option.Some(42i64), Option.Some(41i64))
+    assert !fx.core.execution.should_signal_process(Option.None, Option.Some(41i64))
+
+    assert fx.core.execution.linux_state_has_exited(90u8)
+    assert fx.core.execution.linux_state_has_exited(88u8)
+    assert fx.core.execution.linux_state_has_exited(120u8)
+    assert !fx.core.execution.linux_state_has_exited(82u8)
+    assert !fx.core.execution.linux_state_has_exited(83u8)
+
+    assert fx.core.execution.reports_exit(1i32)
+    assert fx.core.execution.reports_exit(2i32)
+    assert fx.core.execution.reports_exit(3i32)
+    assert !fx.core.execution.reports_exit(0i32)
+    assert !fx.core.execution.reports_exit(5i32)
+    assert fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.Alive, Option.None)
+    assert !fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.NotFound, Option.None)
+    assert fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.PermissionDenied, Option.None)
+    assert fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.PermissionDenied, Option.Some(1u64))
+    assert !fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.PermissionDenied, Option.Some(0u64))
+    assert fx.core.execution.process_group_alive_from_probe(fx.core.execution.GroupProbeResult.OtherError, Option.Some(0u64))
+}
+
+test "process tree: linux stat parse, proc io write bytes and tick conversions" {
+    // Fields: pid (comm with spaces) state ppid ... utime stime cutime cstime ... starttime
+    let stat = "1234 (my prog) Z 777 1 1 0 -1 4194560 100 0 0 0 5 6 7 8 20 0 1 0 98765 1000 0 0".clone()
+    match fx.core.execution.parse_linux_stat(stat.clone()) {
+        .Some(p) => {
+            assert p.parent_pid == 777i64
+            assert p.zombie
+            assert p.start_ticks == 98765u64
+            assert p.utime_ticks == 5u64
+            assert p.stime_ticks == 6u64
+            assert p.cutime_ticks == 7u64
+            assert p.cstime_ticks == 8u64
+        },
+        .None => assert false,
+    }
+    assert fx.core.execution.parse_linux_stat("no paren".clone()) is .None
+    assert fx.core.execution.parse_linux_stat("1234 (prog) R 777 1".clone()) is .None
+    let running = "1234 (prog) R 777 1 1 0 -1 4194560 100 0 0 0 5 6 7 8 20 0 1 0 98765 1000 0 0".clone()
+    match fx.core.execution.parse_linux_stat(running) {
+        .Some(p) => assert !p.zombie,
+        .None => assert false,
+    }
+
+    assert fx.core.execution.parse_linux_proc_io_write_bytes("rchar: 100\nwrite_bytes: 4096\nwchar: 500\n".clone()) == 4096u64
+    assert fx.core.execution.parse_linux_proc_io_write_bytes("rchar: 1\n".clone()) == 0u64
+    assert fx.core.execution.parse_linux_proc_io_write_bytes("write_bytes: nope\n".clone()) == 0u64
+
+    assert fx.core.execution.linux_clock_ticks_to_ns(100u64, 100u64) == 1000000000u64
+    assert fx.core.execution.linux_clock_ticks_to_ns(0u64, 100u64) == 0u64
+    assert fx.core.execution.linux_clock_ticks_to_ns(5u64, 0u64) == 0u64
+    assert fx.core.execution.linux_clock_ticks_to_ns(1u64, 100u64) == 10000000u64
+    assert fx.core.execution.linux_clock_ticks_to_ns(18446744073709551615u64, 100u64) == 18446744073709551615u64
+    assert fx.core.execution.mach_ticks_to_ns(0u64, 1u32, 1u32) == 0u64
+    assert fx.core.execution.mach_ticks_to_ns(10u64, 1u32, 0u32) == 0u64
+    assert fx.core.execution.mach_ticks_to_ns(120u64, 125u32, 3u32) == 5000u64
+    assert fx.core.execution.mach_ticks_to_ns(18446744073709551615u64, 2u32, 1u32) == 18446744073709551615u64
+}
+
+// ---------------------------------------------------------------------------
+// 11. managed execution and command runner pure decisions
+// ---------------------------------------------------------------------------
+
+test "managed execution decisions: host notes, output delta, cut sequence, status, worker errors" {
+    assert fx.core.execution.timeout_note(fx.core.execution.Placement.Local, Option.Some(1000u64)) is .None
+    assert fx.core.execution.force_stop_note(fx.core.execution.Placement.Local) is .None
+    assert fx.core.execution.timeout_note(fx.core.execution.Placement.Remote, Option.None) is .None
+    match fx.core.execution.timeout_note(fx.core.execution.Placement.Remote, Option.Some(1000u64)) {
+        .Some(n) => match n {
+            .TimedOut { timeout_ms } => assert timeout_ms == 1000u64,
+            .ForceStopped => assert false,
+        },
+        .None => assert false,
+    }
+    match fx.core.execution.force_stop_note(fx.core.execution.Placement.Isolated) {
+        .Some(n) => assert n is .ForceStopped,
+        .None => assert false,
+    }
+
+    expect_opt_str(fx.core.execution.model_output_delta("{\"output_delta\":\"hello\"}".clone()), Option.Some("hello".clone()))
+    expect_opt_str(fx.core.execution.model_output_delta("{\"output_delta\":5}".clone()), Option.None)
+    expect_opt_str(fx.core.execution.model_output_delta("[]".clone()), Option.None)
+    expect_opt_str(fx.core.execution.model_output_delta("not json".clone()), Option.None)
+
+    assert fx.core.execution.without_cut_sequence("hello".clone()) == "hello"
+    let accented = "héllo".clone()
+    assert fx.core.execution.without_cut_sequence(accented.clone()) == accented
+    let emoji = "ok😀".clone()
+    assert fx.core.execution.without_cut_sequence(emoji.clone()) == emoji
+    assert fx.core.execution.without_cut_sequence("".clone()) == ""
+}
+
+test "managed execution decisions: status from result, worker errors, settle bound, preview limit, switches" {
+    assert fx.core.execution.status_from_result(Option.None) is .Indeterminate
+    assert fx.core.execution.status_from_result(Option.Some(fx.core.execution.ForegroundStatusProjection { termination_indeterminate: true })) is .Indeterminate
+    match fx.core.execution.status_from_result(Option.Some(fx.core.execution.ForegroundStatusProjection { exit_code: Option.Some(7i64) })) {
+        .ExitCode { code } => assert code == 7i64,
+        _ => assert false,
+    }
+    match fx.core.execution.status_from_result(Option.Some(fx.core.execution.ForegroundStatusProjection { signal: Option.Some(9u32) })) {
+        .Signal { signal } => assert signal == 9u32,
+        _ => assert false,
+    }
+    assert fx.core.execution.status_from_result(Option.Some(fx.core.execution.ForegroundStatusProjection {})) is .Finished
+
+    assert fx.core.execution.state_for_worker_error(fx.core.execution.WorkerError.Cancelled, fx.core.execution.State.Stopping) is .Lost
+    assert fx.core.execution.state_for_worker_error(fx.core.execution.WorkerError.TimeoutExpired, fx.core.execution.State.Running) is .Stopped
+    assert fx.core.execution.state_for_worker_error(fx.core.execution.WorkerError.Unexpected, fx.core.execution.State.Stopping) is .Lost
+    assert fx.core.execution.state_for_worker_error(fx.core.execution.WorkerError.CancelledBeforeExecution, fx.core.execution.State.Stopping) is .Stopped
+    assert fx.core.execution.state_for_worker_error(fx.core.execution.WorkerError.CancelledBeforeExecution, fx.core.execution.State.Running) is .Lost
+
+    assert !fx.core.execution.stop_wait_expired(1000i64, 999i64, 100i64)
+    assert !fx.core.execution.stop_wait_expired(1000i64, 1099i64, 100i64)
+    assert fx.core.execution.stop_wait_expired(1000i64, 1100i64, 100i64)
+
+    assert fx.core.execution.contract_state_from_snapshot(fx.core.execution.SnapshotState.Running) is .Running
+    assert fx.core.execution.contract_state_from_snapshot(fx.core.execution.SnapshotState.Lost) is .Lost
+    match fx.core.execution.contract_state_from_snapshot(fx.core.execution.SnapshotState.Completed { status: fx.core.execution.CommandStatus.Finished }) {
+        .Completed { .. } => assert true,
+        _ => assert false,
+    }
+    match fx.core.execution.contract_state_from_snapshot(fx.core.execution.SnapshotState.Stopped { status: Option.None }) {
+        .Stopped { status } => assert status is .None,
+        _ => assert false,
+    }
+
+    assert fx.core.execution.stream_preview_limit(0u64) == 0u64
+    assert fx.core.execution.stream_preview_limit(1u64) == 1u64
+    assert fx.core.execution.stream_preview_limit(4096u64) == 2048u64
+
+    assert !fx.core.execution.test_switch_on(Option.None)
+    assert !fx.core.execution.test_switch_on(Option.Some("".clone()))
+    assert !fx.core.execution.test_switch_on(Option.Some("  ".clone()))
+    assert !fx.core.execution.test_switch_on(Option.Some("0".clone()))
+    assert !fx.core.execution.test_switch_on(Option.Some("false".clone()))
+    assert !fx.core.execution.test_switch_on(Option.Some("FALSE".clone()))
+    assert fx.core.execution.test_switch_on(Option.Some("1".clone()))
+    assert fx.core.execution.test_switch_on(Option.Some(" true ".clone()))
+    assert fx.core.execution.indeterminate_after_exit_forced(Option.Some("1".clone()))
+    assert fx.core.execution.output_incomplete_after_exit_forced(Option.Some("yes".clone()))
+}
+
+test "managed execution decisions: steer yield grace and due" {
+    assert fx.core.execution.CAPTURED_WAIT_POLL_MS == 10i64
+    assert fx.core.execution.DEFAULT_STEER_YIELD_GRACE_MS == 1000i64
+    assert fx.core.execution.steer_yield_grace_from_value(Option.None) == 1000i64
+    assert fx.core.execution.steer_yield_grace_from_value(Option.Some("fast".clone())) == 1000i64
+    assert fx.core.execution.steer_yield_grace_from_value(Option.Some("-5".clone())) == 1000i64
+    assert fx.core.execution.steer_yield_grace_from_value(Option.Some("0".clone())) == 0i64
+    assert fx.core.execution.steer_yield_grace_from_value(Option.Some("1500".clone())) == 1500i64
+    assert !fx.core.execution.steer_yield_due(false, 1000i64, 5000i64, 1000i64)
+    assert fx.core.execution.steer_yield_due(true, 1000i64, 2000i64, 1000i64)
+    assert !fx.core.execution.steer_yield_due(true, 1000i64, 1999i64, 1000i64)
+}
+
+test "command runner decisions: termination plans, requests, deadlines and settle" {
+    let pg_force = fx.core.execution.termination_signal_plan(fx.core.execution.TerminationProtocol.ProcessGroup, fx.core.execution.TerminationIntent.Force)
+    assert pg_force.scope is .ProcessGroup
+    assert pg_force.signal == fx.core.execution.SIG_KILL
+    let pg_coop = fx.core.execution.termination_signal_plan(fx.core.execution.TerminationProtocol.ProcessGroup, fx.core.execution.TerminationIntent.Cooperative)
+    assert pg_coop.signal == fx.core.execution.SIG_TERM
+    let sup_coop = fx.core.execution.termination_signal_plan(fx.core.execution.TerminationProtocol.ForegroundSupervisor, fx.core.execution.TerminationIntent.Cooperative)
+    assert sup_coop.scope is .ProcessGroup
+    assert sup_coop.signal == fx.core.execution.SIG_TERM
+    let sup_force = fx.core.execution.termination_signal_plan(fx.core.execution.TerminationProtocol.ForegroundSupervisor, fx.core.execution.TerminationIntent.Force)
+    assert sup_force.scope is .Supervisor
+    assert sup_force.signal == fx.core.execution.SIG_USR1
+
+    assert fx.core.execution.deadline_request(fx.core.execution.TimeoutStop.Force) is .Force
+    assert fx.core.execution.deadline_request(fx.core.execution.TimeoutStop.Graceful) is .Graceful
+    assert fx.core.execution.timeout_intent(fx.core.execution.TimeoutStop.Force) is .Force
+    assert fx.core.execution.timeout_intent(fx.core.execution.TimeoutStop.Graceful) is .Cooperative
+
+    assert fx.core.execution.merge_foreground_session_termination_request(fx.core.execution.ForegroundTerminationRequest.None, fx.core.execution.SIG_TERM) is .Graceful
+    assert fx.core.execution.merge_foreground_session_termination_request(fx.core.execution.ForegroundTerminationRequest.None, fx.core.execution.SIG_USR1) is .Force
+    assert fx.core.execution.merge_foreground_session_termination_request(fx.core.execution.ForegroundTerminationRequest.Force, fx.core.execution.SIG_TERM) is .Force
+    assert fx.core.execution.merge_foreground_session_termination_request(fx.core.execution.ForegroundTerminationRequest.Graceful, fx.core.execution.SIG_TERM) is .Graceful
+
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.None, Option.None, false, 100i64, 700i64) is .None
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.Graceful, Option.None, true, 100i64, 700i64) is .None
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.Force, Option.None, false, 100i64, 700i64) is .Force
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.Graceful, Option.None, false, 100i64, 700i64) is .BeginGraceful
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.Graceful, Option.Some(1000i64), false, 1699i64, 700i64) is .None
+    assert fx.core.execution.decide_foreground_termination_action(fx.core.execution.ForegroundTerminationRequest.Graceful, Option.Some(1000i64), false, 1700i64, 700i64) is .Force
+
+    assert fx.core.execution.foreground_request_at_deadline(fx.core.execution.ForegroundTerminationRequest.None, false, Option.None, 0i64, fx.core.execution.ForegroundTerminationRequest.None) is .Force
+    assert fx.core.execution.foreground_request_at_deadline(fx.core.execution.ForegroundTerminationRequest.Graceful, true, Option.Some(10i64), 100i64, fx.core.execution.ForegroundTerminationRequest.Force) is .Graceful
+    assert fx.core.execution.foreground_request_at_deadline(fx.core.execution.ForegroundTerminationRequest.None, true, Option.Some(10i64), 10i64, fx.core.execution.ForegroundTerminationRequest.Graceful) is .Graceful
+    assert fx.core.execution.foreground_request_at_deadline(fx.core.execution.ForegroundTerminationRequest.None, true, Option.Some(10i64), 9i64, fx.core.execution.ForegroundTerminationRequest.Graceful) is .None
+    assert fx.core.execution.foreground_request_at_deadline(fx.core.execution.ForegroundTerminationRequest.None, true, Option.None, 100i64, fx.core.execution.ForegroundTerminationRequest.Force) is .None
+
+    assert fx.core.execution.parent_termination_escalation_ms(Option.None) == 800i64
+    assert fx.core.execution.parent_termination_escalation_ms(Option.Some(1500i64)) == 1600i64
+    expect_opt_i64(fx.core.execution.foreground_supervisor_fallback_deadline_ms(Option.None), Option.None)
+    expect_opt_i64(fx.core.execution.foreground_supervisor_fallback_deadline_ms(Option.Some(1000i64)), Option.Some(1200i64))
+
+    let parsed = fx.core.execution.parse_foreground_session_control("1000:2500:graceful".clone())
+    match parsed {
+        .Some(c) => {
+            expect_opt_i64(c.deadline_ms, Option.Some(1000i64))
+            assert c.termination_grace_ms == 2500i64
+            assert c.at_deadline is .Graceful
+        },
+        .None => assert false,
+    }
+    match fx.core.execution.parse_foreground_session_control("none".clone()) {
+        .Some(c) => {
+            expect_opt_i64(c.deadline_ms, Option.None)
+            assert c.termination_grace_ms == 700i64
+            assert c.at_deadline is .Force
+        },
+        .None => assert false,
+    }
+    assert fx.core.execution.parse_foreground_session_control("1000:0".clone()) is .None
+    assert fx.core.execution.parse_foreground_session_control("1000:10:other".clone()) is .None
+    assert fx.core.execution.parse_foreground_session_control("x".clone()) is .None
+    assert fx.core.execution.parse_foreground_session_control("1:2:3:4".clone()) is .None
+    assert fx.core.execution.parse_foreground_session_control("1000:bogus".clone()) is .None
+
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.Some(1000i64), Option.None, fx.core.execution.ForegroundTerminationRequest.Force), Option.Some("1000".clone()))
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.Some(1000i64), Option.Some(2500i64), fx.core.execution.ForegroundTerminationRequest.Force), Option.Some("1000:2500".clone()))
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.None, Option.None, fx.core.execution.ForegroundTerminationRequest.Graceful), Option.Some("none:700:graceful".clone()))
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.None, Option.Some(1000i64), fx.core.execution.ForegroundTerminationRequest.Graceful), Option.Some("none:1000:graceful".clone()))
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.None, Option.Some(0i64), fx.core.execution.ForegroundTerminationRequest.Force), Option.None)
+    expect_opt_str(fx.core.execution.format_foreground_session_control(Option.None, Option.Some(0i64), fx.core.execution.ForegroundTerminationRequest.Graceful), Option.None)
+
+    assert !fx.core.execution.termination_settle_expired(Option.None, true, 9999i64)
+    assert !fx.core.execution.termination_settle_expired(Option.Some(1000i64), false, 9999i64)
+    assert !fx.core.execution.termination_settle_expired(Option.Some(1000i64), true, 5999i64)
+    assert fx.core.execution.termination_settle_expired(Option.Some(1000i64), true, 6000i64)
+
+    assert fx.core.execution.shell_quote("abc".clone()) == "'abc'"
+    assert fx.core.execution.shell_quote("it's".clone()) == "'it'\\''s'"
+    assert fx.core.execution.shell_quote("".clone()) == "''"
+}
+
+test "command runner decisions: map termination error, reconcile and pending source" {
+    assert fx.core.execution.map_termination_error(fx.core.execution.TerminationSource.Natural, false, fx.core.execution.TerminationError.Other { name: "x".clone() }) is .Other
+    assert fx.core.execution.map_termination_error(fx.core.execution.TerminationSource.Natural, true, fx.core.execution.TerminationError.Other { name: "x".clone() }) is .Cancelled
+    assert fx.core.execution.map_termination_error(fx.core.execution.TerminationSource.TimedOut, false, fx.core.execution.TerminationError.Cancelled) is .TimeoutExpired
+    assert fx.core.execution.map_termination_error(fx.core.execution.TerminationSource.Cancelled, false, fx.core.execution.TerminationError.TimeoutExpired) is .Cancelled
+
+    assert fx.core.execution.reconcile_foreground_termination_source(fx.core.execution.TerminationSource.Natural, Option.Some(100i64), 99i64) is .Natural
+    assert fx.core.execution.reconcile_foreground_termination_source(fx.core.execution.TerminationSource.Natural, Option.Some(100i64), 100i64) is .TimedOut
+    assert fx.core.execution.reconcile_foreground_termination_source(fx.core.execution.TerminationSource.Natural, Option.None, 100i64) is .Natural
+    assert fx.core.execution.reconcile_foreground_termination_source(fx.core.execution.TerminationSource.Cancelled, Option.Some(100i64), 100i64) is .Cancelled
+
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ProcessGroup, true, Option.Some(100i64), 50i64) is .Cancelled
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ProcessGroup, false, Option.Some(100i64), 100i64) is .TimedOut
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ProcessGroup, false, Option.Some(100i64), 99i64) is .Natural
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ProcessGroup, false, Option.None, 99i64) is .Natural
+    // Supervisor fallback deadline (deadline + 200 ms) counts as timed_out before cancel.
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ForegroundSupervisor, true, Option.Some(100i64), 300i64) is .TimedOut
+    assert fx.core.execution.pending_termination_source(fx.core.execution.TerminationProtocol.ForegroundSupervisor, true, Option.Some(100i64), 299i64) is .Cancelled
+}
+
+// EXECUTION_TESTS_APPEND_MARKER

@@ -1,0 +1,268 @@
+/// Unit tests for fx.core.notifications (transcribed from upstream tests in
+/// src/core/notifications/notification_contract.zig, sound.zig,
+/// src/core/file_links/file_links.zig, src/core/wait/wait.zig). Real cue
+/// cache files under /tmp/fx-parity/hosts-misc/.
+namespace fx.core.notifications_tests
+
+const BASE: str = "/tmp/fx-parity/hosts-misc"
+
+fn reset_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path.clone())? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.make_dir_all(path.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+test "notification contract defaults and cue names" {
+    let prefs = fx.core.notifications.Preferences {}
+    assert !prefs.turn_end && !prefs.attention_required && !prefs.max
+    let n = fx.core.notifications.Notification { kind: fx.core.notifications.Kind.TurnEnd }
+    assert n.cue is fx.core.notifications.Cue.Success
+    assert !n.monitor_events_only
+    let cues = [fx.core.notifications.Cue.Success, fx.core.notifications.Cue.Error, fx.core.notifications.Cue.Bloom, fx.core.notifications.Cue.Press, fx.core.notifications.Cue.Click, fx.core.notifications.Cue.Release, fx.core.notifications.Cue.Toggle]
+    let names = ["success".clone(), "error".clone(), "bloom".clone(), "press".clone(), "click".clone(), "release".clone(), "toggle".clone()]
+    for i in 0..cues.len() {
+        assert fx.core.notifications.cue_name(cues[i]) == names[i]
+        assert fx.core.notifications.materialized_name(cues[i]) == "fx-${names[i]}.caf"
+    }
+    assert fx.core.notifications.default_enabled("macos".clone())
+    assert !fx.core.notifications.default_enabled("linux".clone())
+    assert !fx.core.notifications.default_enabled("windows".clone())
+    // TMPDIR path join with and without a trailing slash.
+    assert fx.core.notifications.sound_path("/tmp/dir/".clone(), fx.core.notifications.Cue.Success) == "/tmp/dir/fx-success.caf"
+    assert fx.core.notifications.sound_path("/tmp/dir".clone(), fx.core.notifications.Cue.Error) == "/tmp/dir/fx-error.caf"
+    assert fx.core.notifications.sound_path("".clone(), fx.core.notifications.Cue.Click) == "/tmp/fx-click.caf"
+}
+
+test "cue file write replaces a symlink without modifying its target" {
+    provide { std.sys.SystemFs } {
+        let root = "${BASE}/cue-symlink".clone()
+        reset_dir(root.clone())
+        let victim = "${root}/victim.txt".clone()
+        let cue_path = "${root}/cue.wav".clone()
+        let _ = try { std.sys.Fs.write(victim.clone(), std.bytes.of_str("original".clone()))? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.symlink("victim.txt".clone(), cue_path.clone())? } catch { std.sys.IoError { .. } => () }
+        assert fx.core.notifications.write_cue_file(cue_path.clone(), std.bytes.of_str("replacement".clone()))
+        let victim_read: Option<str> = try { Option.Some(std.sys.Fs.read_text(victim.clone())?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        match victim_read {
+            .Some(v) => assert v == "original",
+            .None => assert false,
+        }
+        let st = try { std.sys.Fs.lstat(cue_path.clone())? } catch { std.sys.IoError { .. } => return }
+        assert st.kind is std.sys.FileKind.File
+        let cue_read: Option<str> = try { Option.Some(std.sys.Fs.read_text(cue_path.clone())?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        match cue_read {
+            .Some(v) => assert v == "replacement",
+            .None => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "cue cache match verifies content, not only size" {
+    provide { std.sys.SystemFs } {
+        let root = "${BASE}/cue-match".clone()
+        reset_dir(root.clone())
+        let cue_path = "${root}/cue.wav".clone()
+        // Wrong content of the same length does not match.
+        let _ = try { std.sys.Fs.write(cue_path.clone(), std.bytes.of_str("wrong".clone()))? } catch { std.sys.IoError { .. } => () }
+        assert !fx.core.notifications.cue_file_matches(cue_path.clone(), std.bytes.of_str("sound".clone()))
+        assert fx.core.notifications.write_cue_file(cue_path.clone(), std.bytes.of_str("sound".clone()))
+        assert fx.core.notifications.cue_file_matches(cue_path.clone(), std.bytes.of_str("sound".clone()))
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "cue file match reads each chunk edge exactly" {
+    provide { std.sys.SystemFs } {
+        let root = "${BASE}/cue-chunks".clone()
+        reset_dir(root.clone())
+        let cue_path = "${root}/cue.wav".clone()
+        let sizes = [0u64, 4095u64, 4096u64, 4097u64]
+        for size in sizes {
+            let expected_text = fx.core.util.repeat_ch("a".clone(), size)
+            let expected_vec: Vec<u8> = std.bytes.of_str(expected_text.clone())
+            assert fx.core.notifications.write_cue_file(cue_path.clone(), expected_vec.clone())
+            assert fx.core.notifications.cue_file_matches(cue_path.clone(), expected_vec.clone())
+            if size > 0u64 {
+                let wrong_text = "${fx.core.util.repeat_ch("a".clone(), size - 1u64)}b"
+                let wrong_vec: Vec<u8> = std.bytes.of_str(wrong_text.clone())
+                assert !fx.core.notifications.cue_file_matches(cue_path.clone(), wrong_vec)
+            }
+        }
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "macOS sound plays the materialized chime and falls back to one bell" {
+    let ok = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, false, true, true, true)
+    assert ok.sound_path_requests == 1u64
+    assert ok.spawn_count == 1u64
+    assert ok.waiter_count == 1u64
+    assert ok.reap_count == 1u64
+    assert ok.bell_count == 0u64
+    assert fx.core.notifications.macos_play_argv("/tmp/fx-success.caf".clone())[0] == "/usr/bin/afplay"
+    assert fx.core.notifications.macos_play_argv("/tmp/fx-success.caf".clone())[1] == "/tmp/fx-success.caf"
+
+    let missing = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, false, false, true, true)
+    assert missing.sound_path_requests == 1u64
+    assert missing.spawn_count == 0u64
+    assert missing.bell_count == 1u64
+
+    let spawn_fail = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, false, true, false, true)
+    assert spawn_fail.spawn_count == 1u64
+    assert spawn_fail.waiter_count == 0u64
+    assert spawn_fail.reap_count == 0u64
+    assert spawn_fail.bell_count == 1u64
+
+    let waiter_fail = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, false, true, true, false)
+    assert waiter_fail.waiter_count == 1u64
+    assert waiter_fail.reap_count == 1u64
+    assert waiter_fail.bell_count == 0u64
+
+    let linux = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Linux, false, true, true, true)
+    assert linux.sound_path_requests == 0u64
+    assert linux.spawn_count == 0u64
+    assert linux.bell_count == 1u64
+}
+
+test "attention notifications always emit one bell and macOS also plays the chime" {
+    let macos_attention = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, true, true, true, true)
+    assert macos_attention.sound_path_requests == 1u64
+    assert macos_attention.spawn_count == 1u64
+    assert macos_attention.waiter_count == 1u64
+    assert macos_attention.reap_count == 1u64
+    assert macos_attention.bell_count == 1u64
+
+    let missing = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, true, false, true, true)
+    assert missing.spawn_count == 0u64
+    assert missing.bell_count == 1u64
+
+    let spawn_fail = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Macos, true, true, false, true)
+    assert spawn_fail.spawn_count == 1u64
+    assert spawn_fail.waiter_count == 0u64
+    assert spawn_fail.bell_count == 1u64
+
+    let linux_attention = fx.core.notifications.simulate_play(fx.core.notifications.SoundPlatform.Linux, true, true, true, true)
+    assert linux_attention.sound_path_requests == 0u64
+    assert linux_attention.spawn_count == 0u64
+    assert linux_attention.bell_count == 1u64
+
+    assert fx.core.notifications.sound_platform("macos".clone()) is fx.core.notifications.SoundPlatform.Macos
+    assert fx.core.notifications.sound_platform("linux".clone()) is fx.core.notifications.SoundPlatform.Linux
+    assert fx.core.notifications.sound_platform("windows".clone()) is fx.core.notifications.SoundPlatform.Unsupported
+    assert fx.core.notifications.MACOS_PLAYER_PATH == "/usr/bin/afplay"
+}
+
+test "file links separate locations from literal path characters" {
+    let urls = ["a.ts#L899".clone(), "a.ts:42:8".clone(), "a.ts#L42C8".clone(), "a.ts#42:8".clone(), "a.ts#L42-L58".clone(), "a#b.ts".clone(), "a.ts#L0".clone(), "a.ts#L4294967296".clone(), "a.ts#L58-L42".clone()]
+    let paths = ["a.ts".clone(), "a.ts".clone(), "a.ts".clone(), "a.ts".clone(), "a.ts".clone(), "a#b.ts".clone(), "a.ts#L0".clone(), "a.ts#L4294967296".clone(), "a.ts#L58-L42".clone()]
+    let frags = ["#899".clone(), "#42:8".clone(), "#42:8".clone(), "#42:8".clone(), "#42:1-58.1".clone(), "".clone(), "".clone(), "".clone(), "".clone()]
+    for i in 0..urls.len() {
+        let target = fx.core.notifications.location(urls[i].clone())
+        assert target.path == paths[i]
+        assert fx.core.notifications.location_fragment(target, true) == frags[i]
+    }
+    let ranged = fx.core.notifications.location("a.ts#L42-L58".clone())
+    assert fx.core.notifications.location_fragment(ranged, false) == "#42"
+    let prefixed = fx.core.notifications.location("file:///a.ts#L42".clone())
+    assert prefixed.path == "/a.ts"
+    assert fx.core.notifications.location_fragment(prefixed, true) == "#42"
+    // Literal path characters outside a location.
+    assert fx.core.notifications.location("a:b.ts".clone()).path == "a:b.ts"
+    assert fx.core.notifications.location("a.ts#L42-L58".clone()).end == Option.Some(58u32)
+    assert fx.core.notifications.positive("0".clone()) is .None
+    assert fx.core.notifications.positive("4294967296".clone()) is .None
+    assert fx.core.notifications.positive("42".clone()) == Option.Some(42u32)
+    assert fx.core.notifications.positive("4a".clone()) is .None
+}
+
+test "file link addresses escape path bytes only and fit the terminal including link parameters" {
+    match fx.core.notifications.address("/a #%é.ts".clone()) {
+        .Some(uri) => assert uri == "file:///a%20%23%25%C3%A9.ts",
+        .None => assert false,
+    }
+    // Boundary: "8;;file://".len is 10; max_string_bytes is 4096.
+    let fits_path = fx.core.util.repeat_ch("/".clone(), 4086u64)
+    let over_path = fx.core.util.repeat_ch("/".clone(), 4087u64)
+    assert fx.core.notifications.address(fits_path.clone()) is .Some
+    assert fx.core.notifications.address(over_path.clone()) is .None
+    assert fx.core.notifications.link_fits("id=x".clone(), "file:///a.ts#42".clone())
+    assert !fx.core.notifications.link_fits(fx.core.util.repeat_ch("p".clone(), 4090u64), "file:///a.ts".clone())
+    // Terminal link target lookup.
+    match fx.core.notifications.target_uri(Option.Some("file:///w/a.ts".clone()), "a.ts#L42".clone(), "".clone(), false) {
+        .Some(uri) => assert uri == "file:///w/a.ts#42",
+        .None => assert false,
+    }
+    match fx.core.notifications.target_uri(Option.Some("file:///w/a.ts".clone()), "a.ts".clone(), "".clone(), false) {
+        .Some(uri) => assert uri == "file:///w/a.ts",
+        .None => assert false,
+    }
+    assert fx.core.notifications.target_uri(Option.None, "a.ts#L42".clone(), "".clone(), false) is .None
+}
+
+test "file link safety checks and safe-open extensions" {
+    assert fx.core.notifications.link_opens_safely("a.ts".clone())
+    assert fx.core.notifications.link_opens_safely("script.sh".clone())
+    assert !fx.core.notifications.link_opens_safely("run.app".clone())
+    assert !fx.core.notifications.link_opens_safely("RUN.APP".clone())
+    assert !fx.core.notifications.link_opens_safely("noext".clone())
+    assert !fx.core.notifications.link_opens_safely(".bashrc".clone())
+    assert !fx.core.notifications.link_opens_safely("x.command".clone())
+    assert !fx.core.notifications.link_opens_safely("x.kext".clone())
+    assert fx.core.notifications.path_extension("a.ts".clone()) == ".ts"
+    assert fx.core.notifications.path_extension("dir.x/file".clone()) == ""
+    assert fx.core.notifications.path_extension("a.".clone()) == "."
+    assert fx.core.notifications.path_extension(".foo".clone()) == ""
+    assert fx.core.notifications.web("https://example.com".clone())
+    assert fx.core.notifications.web("HTTP://example.com".clone())
+    assert !fx.core.notifications.web("ftp://example.com".clone())
+    assert !fx.core.notifications.web("httpx://example.com".clone())
+    assert fx.core.notifications.path_inside("/w".clone(), "/w/a".clone())
+    assert fx.core.notifications.path_inside("/w".clone(), "/w".clone())
+    assert !fx.core.notifications.path_inside("/w".clone(), "/w2".clone())
+    assert !fx.core.notifications.path_inside("".clone(), "/w".clone())
+
+    let root = "/workspace".clone()
+    assert fx.core.notifications.resolve_candidate_checks(root.clone(), "src/a.ts".clone()) == Option.Some("src/a.ts".clone())
+    assert fx.core.notifications.resolve_candidate_checks(root.clone(), "src/a%20b.ts".clone()) == Option.Some("src/a b.ts".clone())
+    assert fx.core.notifications.resolve_candidate_checks(root.clone(), "/workspace/a.ts".clone()) == Option.Some("/workspace/a.ts".clone())
+    let rejected = ["a?b.ts".clone(), "C:\\a.ts".clone(), "//etc/passwd".clone(), " a.ts".clone(), "a\u{2026}b.ts".clone(), "src/../a.ts".clone(), "/etc/a.ts".clone(), "src/run.app".clone(), "src/noext".clone(), "a\x01b.ts".clone()]
+    for encoded in rejected {
+        assert fx.core.notifications.resolve_candidate_checks(root.clone(), encoded.clone()) is .None
+    }
+}
+
+test "wait state keeps its start and turn waits clear at settle and end" {
+    let first = fx.core.notifications.wait_begin(Option.None, fx.core.notifications.WaitName.ReadingKeychain, 1000i64)
+    assert first.name is fx.core.notifications.WaitName.ReadingKeychain
+    assert first.started_ms == 1000i64
+    let same = fx.core.notifications.wait_begin(Option.Some(fx.core.notifications.Wait { name: first.name, started_ms: 1000i64 }), fx.core.notifications.WaitName.ReadingKeychain, 4000i64)
+    assert same.started_ms == 1000i64
+    let next = fx.core.notifications.wait_begin(Option.Some(fx.core.notifications.Wait { name: first.name, started_ms: 1000i64 }), fx.core.notifications.WaitName.LoadingSkills, 4000i64)
+    assert next.name is fx.core.notifications.WaitName.LoadingSkills
+    assert next.started_ms == 4000i64
+
+    let start = fx.core.notifications.TurnWait {}
+    assert fx.core.notifications.turn_wait_current(start) is .None
+    let began = fx.core.notifications.turn_wait_begin(start, 1000i64)
+    match fx.core.notifications.turn_wait_current(began) {
+        .Some(w) => {
+            assert w.name is fx.core.notifications.WaitName.StartingTurn
+            assert w.started_ms == 1000i64
+        },
+        .None => assert false,
+    }
+    let settled = fx.core.notifications.turn_wait_settle(began)
+    assert fx.core.notifications.turn_wait_current(settled) is .None
+    let began2 = fx.core.notifications.turn_wait_begin(settled, 2000i64)
+    let ended = fx.core.notifications.turn_wait_end(began2)
+    assert fx.core.notifications.turn_wait_current(ended) is .None
+
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.StartingTurn) == "starting_turn"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.ReadingKeychain) == "reading_keychain"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.RefreshingSignIn) == "refreshing_sign_in"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.SwitchingProvider) == "switching_provider"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.SwitchingTeam) == "switching_team"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.CheckingTokenPass) == "checking_token_pass"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.LoadingSkills) == "loading_skills"
+    assert fx.core.notifications.wait_name_text(fx.core.notifications.WaitName.LoadingMcpConfig) == "loading_mcp_config"
+}

@@ -1,0 +1,2354 @@
+/// Terminal UI: screen cell/style model, input decoding, inline rendering,
+/// alternate-screen surfaces and the multiline composer. Pure functions with
+/// golden expectations transcribed from upstream `src/ui/terminal/terminal.zig`,
+/// `src/ui/input/terminal_action_decoder.zig` and `src/core/app/app_lifecycle.zig`.
+namespace fx.cli.tui
+
+// ---------------------------------------------------------------------------
+// Terminal escape contracts (terminal.zig, app_lifecycle.zig)
+// ---------------------------------------------------------------------------
+
+pub const ALT_ENTER: str = "\x1b[?1049h"
+pub const ALT_LEAVE: str = "\x1b[?1049l"
+pub const KITTY_PUSH: str = "\x1b[>1u"
+pub const KITTY_POP: str = "\x1b[<u"
+pub const MOUSE_ENTER: str = "\x1b[?1000h\x1b[?1006h"
+pub const MOUSE_LEAVE: str = "\x1b[?1000l\x1b[?1006l"
+pub const BRACKETED_PASTE_ON: str = "\x1b[?2004h"
+pub const BRACKETED_PASTE_OFF: str = "\x1b[?2004l"
+pub const PASTE_EVENTS_ON: str = "\x1b[?5522h"
+pub const PASTE_EVENTS_OFF: str = "\x1b[?5522l"
+pub const THEME_NOTIFY_ON: str = "\x1b[?2031h"
+pub const THEME_NOTIFY_OFF: str = "\x1b[?2031l"
+pub const FG_RESET: str = "\x1b]110\x1b\\"
+pub const BG_RESET: str = "\x1b]111\x1b\\"
+pub const PROGRAM_STATUS_CLEAR: str = "\x1b]7501;state=clear\x1b\\"
+pub const PROGRESS_CLEAR: str = "\x1b]9;4;0;0\x1b\\"
+pub const CURSOR_SHOW: str = "\x1b[?25h"
+pub const CURSOR_HIDE: str = "\x1b[?25l"
+
+/// Upstream interactiveModeEnableSequenceWithPasteEvents (terminal.zig:116).
+pub fn interactive_enable_sequence(tmux: bool, paste_events: bool) -> str {
+    if tmux { return "\x1b[>4;2m\x1b[?2004h\x1b[?7l".clone() }
+    if paste_events { return "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l".clone() }
+    "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l".clone()
+}
+
+/// Upstream bracketedPasteRearmSequence (terminal.zig:129).
+pub fn bracketed_paste_rearm_sequence(tmux: bool, paste_events: bool) -> str {
+    if !tmux && paste_events { return "\x1b[?2004h\x1b[?5522h".clone() }
+    BRACKETED_PASTE_ON.clone()
+}
+
+/// Upstream themeColorsResetSequence (terminal.zig:37).
+pub fn theme_colors_reset_sequence(foreground: bool, background: bool) -> str {
+    if foreground && background { return "${FG_RESET}${BG_RESET}".clone() }
+    if foreground { return FG_RESET.clone() }
+    if background { return BG_RESET.clone() }
+    "".clone()
+}
+
+/// Upstream alternateScreenEnterSequence (terminal.zig:69).
+pub fn alt_enter_sequence(kitty_keyboard_active: bool) -> str {
+    if kitty_keyboard_active { return "${ALT_ENTER}${KITTY_PUSH}".clone() }
+    ALT_ENTER.clone()
+}
+
+/// Upstream alternateScreenLeaveSequence (terminal.zig:75): mouse tracking
+/// leaves before the keyboard stack pops, then the alternate screen leaves.
+pub fn alt_leave_sequence(mouse_tracking_active: bool, kitty_keyboard_active: bool) -> str {
+    if mouse_tracking_active {
+        if kitty_keyboard_active { return "${MOUSE_LEAVE}${KITTY_POP}${ALT_LEAVE}".clone() }
+        return "${MOUSE_LEAVE}${ALT_LEAVE}".clone()
+    }
+    if kitty_keyboard_active { return "${KITTY_POP}${ALT_LEAVE}".clone() }
+    ALT_LEAVE.clone()
+}
+
+/// Upstream alternateScreenFrameRestoreSequence (terminal.zig:92).
+pub fn alt_frame_restore_sequence(mouse_tracking_active: bool, kitty_keyboard_active: bool) -> str {
+    "${alt_leave_sequence(mouse_tracking_active, kitty_keyboard_active)}${CURSOR_HIDE}"
+}
+
+/// Upstream normal_exit_restore (app_lifecycle.zig:57-59): disables every
+/// mode fx turned on, clears program status, pops the keyboard stack and
+/// restores modifyOtherKeys.
+pub fn normal_exit_restore_sequence() -> str {
+    "${THEME_NOTIFY_OFF}\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l${BRACKETED_PASTE_OFF}${FG_RESET}${BG_RESET}${PROGRAM_STATUS_CLEAR}${PASTE_EVENTS_OFF}${KITTY_POP}\x1b[>4;0m".clone()
+}
+
+/// Upstream abnormal_exit_restore (app_lifecycle.zig:53).
+pub fn abnormal_exit_restore_sequence() -> str {
+    "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>${KITTY_POP}${ALT_LEAVE}\x1b[?7h\x1b[4l\x1b7\x1b[?6l\x1b8\x1b[0m${CURSOR_SHOW}${THEME_NOTIFY_OFF}${BRACKETED_PASTE_OFF}${FG_RESET}${BG_RESET}${PROGRAM_STATUS_CLEAR}${PASTE_EVENTS_OFF}${KITTY_POP}\x1b[>4;0m\n".clone()
+}
+
+/// Alternate-screen owner, matching `shell_runtime.AlternateScreenOwner`.
+pub const OWNER_NONE: str = "none"
+pub const OWNER_FILE_APPROVAL: str = "file_approval"
+pub const OWNER_FULL_TRANSCRIPT: str = "full_transcript"
+pub const OWNER_CATALOG: str = "catalog"
+
+pub fn alt_owner_allows(current: str, next: str) -> bool {
+    if next == OWNER_NONE { return true }
+    current == OWNER_NONE || current == next
+}
+
+// ---------------------------------------------------------------------------
+// Screen cell and style model
+// ---------------------------------------------------------------------------
+
+pub struct TuiStyle {
+    pub fg: str = "",
+    pub bg: str = "",
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub reverse: bool = false,
+    pub strike: bool = false,
+    pub link: str = "",
+}
+
+pub struct TuiCell {
+    pub ch: str = " ",
+    pub style: TuiStyle = TuiStyle {},
+}
+
+pub struct TuiScreen {
+    pub cols: u64 = 80u64,
+    pub rows: u64 = 24u64,
+    pub cells: Vec<TuiCell> = [],
+    pub cursor_row: u64 = 0u64,
+    pub cursor_col: u64 = 0u64,
+    pub cursor_visible: bool = true,
+    pub alt_active: bool = false,
+    pub bracketed_paste: bool = true,
+    pub mouse_tracking: bool = false,
+    pub focus_tracking: bool = false,
+    pub kitty_keyboard: bool = false,
+}
+
+pub fn screen_new(cols: u64, rows: u64) -> TuiScreen {
+    let c = if cols == 0u64 { 1u64 } else if cols > 4096u64 { 4096u64 } else { cols }
+    let r = if rows == 0u64 { 1u64 } else if rows > 1024u64 { 1024u64 } else { rows }
+    let cells: Vec<TuiCell> = []
+    for _ in 0..(c * r) { cells.push(TuiCell {}) }
+    TuiScreen { cols: c, rows: r, cells: cells }
+}
+
+pub fn screen_clear(mut g: TuiScreen) {
+    for i in 0..(g.cols * g.rows) { g.cells[i] = TuiCell {} }
+    g.cursor_row = 0u64
+    g.cursor_col = 0u64
+}
+
+pub fn screen_put(mut g: TuiScreen, row: u64, col: u64, text: str, style: TuiStyle) {
+    if row >= g.rows { return }
+    let mut_c = col
+    for ch in text.chars() {
+        let s: str = ""
+        s.push_scalar(ch)
+        if s == "\n" { return }
+        if mut_c >= g.cols { return }
+        let idx = row * g.cols + mut_c
+        g.cells[idx] = TuiCell { ch: s.clone(), style: style.clone() }
+        mut_c += 1u64
+    }
+}
+
+pub fn screen_line(mut g: TuiScreen, row: u64, text: str, style: TuiStyle) {
+    screen_put(mut g, row, 0u64, text.clone(), style.clone())
+}
+
+pub fn screen_resize(mut g: TuiScreen, cols: u64, rows: u64) {
+    let ng = screen_new(cols, rows)
+    let cr = if g.rows < ng.rows { g.rows } else { ng.rows }
+    let cc = if g.cols < ng.cols { g.cols } else { ng.cols }
+    let out: Vec<TuiCell> = []
+    for _ in 0..(ng.cols * ng.rows) { out.push(TuiCell {}) }
+    for r in 0..cr {
+        for c in 0..cc {
+            out[r * ng.cols + c] = g.cells[r * g.cols + c].clone()
+        }
+    }
+    g.cols = ng.cols
+    g.rows = ng.rows
+    g.cells = out
+    if g.cursor_row >= g.rows { g.cursor_row = g.rows - 1u64 }
+    if g.cursor_col >= g.cols { g.cursor_col = g.cols - 1u64 }
+}
+
+fn tui_spaces(n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+pub fn style_to_sgr(style: TuiStyle) -> str {
+    let codes: str = ""
+    if style.bold { push_codes(mut codes, "1") }
+    if style.dim { push_codes(mut codes, "2") }
+    if style.italic { push_codes(mut codes, "3") }
+    if style.underline { push_codes(mut codes, "4") }
+    if style.reverse { push_codes(mut codes, "7") }
+    if style.strike { push_codes(mut codes, "9") }
+    if !style.fg.is_empty() {
+        if style.fg.starts_with("#") { push_codes(mut codes, "38;2;${hex_r(style.fg.clone())};${hex_g(style.fg.clone())};${hex_b(style.fg.clone())}") }
+        else { push_codes(mut codes, fg_code(style.fg.clone())) }
+    }
+    if !style.bg.is_empty() {
+        if style.bg.starts_with("#") { push_codes(mut codes, "48;2;${hex_r(style.bg.clone())};${hex_g(style.bg.clone())};${hex_b(style.bg.clone())}") }
+        else { push_codes(mut codes, bg_code(style.bg.clone())) }
+    }
+    if codes.is_empty() { return "".clone() }
+    "\x1b[${codes}m"
+}
+
+fn push_codes(mut codes: str, code: str) {
+    if !codes.is_empty() { codes.push(";") }
+    codes.push(code)
+}
+
+fn role_code(role: str) -> str {
+    if role == "heading" { return "1;35" }
+    if role == "accent" { return "36" }
+    if role == "code" { return "33" }
+    if role == "link" { return "4;36" }
+    if role == "muted" { return "2" }
+    if role == "quote" { return "3" }
+    if role == "rule" { return "2" }
+    if role == "bullet" { return "36" }
+    if role == "table" { return "37" }
+    if role == "border" { return "2" }
+    if role == "success" { return "32" }
+    if role == "warning" { return "33" }
+    if role == "error" { return "31" }
+    if role == "info" { return "36" }
+    "0"
+}
+
+fn fg_code(name: str) -> str {
+    let r = role_code(name.clone())
+    if r == "0" { return "39" }
+    if r == "31" { return "31" }
+    if r == "32" { return "32" }
+    if r == "33" { return "33" }
+    if r == "35" || r == "1;35" { return "35" }
+    if r == "36" || r == "4;36" { return "36" }
+    if r == "37" { return "37" }
+    "2"
+}
+
+fn bg_code(name: str) -> str {
+    if name == "error" { return "41" }
+    if name == "success" { return "42" }
+    if name == "warning" { return "43" }
+    if name == "accent" || name == "info" { return "46" }
+    "40"
+}
+
+fn hex_nibble(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_u64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_u64() }
+    0u64
+}
+
+fn hex_pair(s: str, at: u64) -> u64 {
+    if at + 1u64 >= s.len { return 0u64 }
+    hex_nibble(s.byte(at)) * 16u64 + hex_nibble(s.byte(at + 1u64))
+}
+
+fn hex_r(c: str) -> u64 { if c.len >= 7u64 { hex_pair(c.clone(), 1u64) } else { 0u64 } }
+fn hex_g(c: str) -> u64 { if c.len >= 7u64 { hex_pair(c.clone(), 3u64) } else { 0u64 } }
+fn hex_b(c: str) -> u64 { if c.len >= 7u64 { hex_pair(c.clone(), 5u64) } else { 0u64 } }
+
+fn style_is_default(s: TuiStyle) -> bool {
+    s.fg.is_empty() && s.bg.is_empty() && !s.bold && !s.dim && !s.italic && !s.underline && !s.reverse && !s.strike && s.link.is_empty()
+}
+
+fn style_same(a: TuiStyle, b: TuiStyle) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.bold == b.bold && a.dim == b.dim && a.italic == b.italic && a.underline == b.underline && a.reverse == b.reverse && a.strike == b.strike && a.link == b.link
+}
+
+fn screen_row_ansi(g: TuiScreen, row: u64) -> str {
+    let out: str = ""
+    let run: str = ""
+    let cur_style = TuiStyle {}
+    let first = true
+    for c in 0..g.cols {
+        let cell = g.cells[row * g.cols + c].clone()
+        if first || !style_same(cur_style.clone(), cell.style.clone()) {
+            if !first && !style_is_default(cur_style.clone()) { out.push("\x1b[0m") }
+            if !style_is_default(cell.style.clone()) { out.push(style_to_sgr(cell.style.clone())) }
+            cur_style = cell.style.clone()
+            first = false
+        }
+        out.push(cell.ch.clone())
+    }
+    if !style_is_default(cur_style) { out.push("\x1b[0m") }
+    let _ = run
+    out
+}
+
+/// Full repaint of a screen: home, clear, one line per row, then the cursor
+/// position (1-based) and visibility.
+pub fn screen_to_ansi(g: TuiScreen) -> str {
+    let out: str = "\x1b[H\x1b[2J"
+    for r in 0..g.rows {
+        out.push(screen_row_ansi(g.clone(), r.clone()))
+        if r + 1u64 < g.rows { out.push("\r\n") }
+    }
+    out.push("\x1b[${g.cursor_row + 1u64};${g.cursor_col + 1u64}H")
+    if g.cursor_visible { out.push(CURSOR_SHOW) } else { out.push(CURSOR_HIDE) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Input decoding (keys, modifiers, chords, paste, mouse, focus)
+// ---------------------------------------------------------------------------
+
+pub struct TuiKey {
+    pub kind: str = "key",
+    pub text: str = "",
+    pub name: str = "",
+    pub chord: str = "",
+    pub remapped_byte: i64 = -1i64,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub super: bool = false,
+    pub button: i64 = 0i64,
+    pub x: i64 = 0i64,
+    pub y: i64 = 0i64,
+    pub pressed: bool = false,
+    pub wheel: bool = false,
+}
+
+fn chord_letter(cp: u64) -> str {
+    if cp >= 97u64 && cp <= 122u64 { return scalar_str(cp) }
+    if cp >= 65u64 && cp <= 90u64 { return scalar_str(cp + 32u64) }
+    scalar_str(cp)
+}
+
+fn scalar_str(cp: u64) -> str {
+    let s: str = ""
+    s.push_scalar(cp.to_u32())
+    s
+}
+
+fn chord_with(cp: u64, mod_param: u64) -> str {
+    if mod_param <= 1u64 { return "".clone() }
+    let mask = mod_param - 1u64
+    let ctrl = (mask & 4u64) != 0u64
+    let alt = (mask & 2u64) != 0u64
+    let shift = (mask & 1u64) != 0u64
+    let sup = (mask & 8u64) != 0u64
+    let out: str = ""
+    if ctrl { out.push("ctrl") }
+    if alt {
+        if !out.is_empty() { out.push("+") }
+        out.push("alt")
+    }
+    if shift {
+        if !out.is_empty() { out.push("+") }
+        out.push("shift")
+    }
+    if sup {
+        if !out.is_empty() { out.push("+") }
+        out.push("super")
+    }
+    if !out.is_empty() { out.push("+") }
+    out.push(chord_letter(cp.clone()))
+    out
+}
+
+fn ctrl_remap(cp: u64, mod_param: u64) -> i64 {
+    if mod_param > 1u64 && ((mod_param - 1u64) & 4u64) != 0u64 && cp >= 97u64 && cp <= 122u64 {
+        return (cp - 96u64).to_i64()
+    }
+    -1i64
+}
+
+fn key_named(name: str, mod_param: u64) -> TuiKey {
+    let k = TuiKey { kind: "key".clone(), name: name.clone() }
+    if mod_param <= 1u64 && name.starts_with("f") { k.chord = name.clone() }
+    else { k.chord = chord_with_name(name.clone(), mod_param.clone()) }
+    k
+}
+
+fn chord_with_name(name: str, mod_param: u64) -> str {
+    if mod_param <= 1u64 { return "".clone() }
+    let mask = mod_param - 1u64
+    let out: str = ""
+    if (mask & 4u64) != 0u64 { out.push("ctrl") }
+    if (mask & 2u64) != 0u64 {
+        if !out.is_empty() { out.push("+") }
+        out.push("alt")
+    }
+    if (mask & 1u64) != 0u64 {
+        if !out.is_empty() { out.push("+") }
+        out.push("shift")
+    }
+    if (mask & 8u64) != 0u64 {
+        if !out.is_empty() { out.push("+") }
+        out.push("super")
+    }
+    if !out.is_empty() { out.push("+") }
+    out.push(name)
+    out
+}
+
+fn first_param(params: str) -> u64 {
+    let p = params.split(";")
+    if p.len() == 0u64 { return 0u64 }
+    let first = p[0].clone()
+    let colon = first.split(":")
+    if colon.len() == 0u64 { return 0u64 }
+    fx.core.util.parse_u64_opt(colon[0].clone()) ?? 0u64
+}
+
+fn param_at(params: str, index: u64) -> u64 {
+    let p = params.split(";")
+    if index >= p.len() { return 0u64 }
+    let part = p[index].clone()
+    let colon = part.split(":")
+    if colon.len() == 0u64 { return 0u64 }
+    fx.core.util.parse_u64_opt(colon[0].clone()) ?? 0u64
+}
+
+fn has_colon_event(params: str, index: u64) -> bool {
+    let p = params.split(";")
+    if index >= p.len() { return false }
+    let part = p[index].clone()
+    part.contains(":")
+}
+
+fn decode_csi(params: str, final_b: u8) -> TuiKey {
+    if params.starts_with("<") {
+        // SGR mouse: <b;x;yM/m
+        let body = params[1u64..].clone()
+        let parts = body.split(";")
+        let b = if parts.len() >= 1u64 { fx.core.util.parse_u64_opt(parts[0].clone()) ?? 0u64 } else { 0u64 }
+        let x = if parts.len() >= 2u64 { fx.core.util.parse_u64_opt(parts[1].clone()) ?? 0u64 } else { 0u64 }
+        let y = if parts.len() >= 3u64 { fx.core.util.parse_u64_opt(parts[2].clone()) ?? 0u64 } else { 0u64 }
+        // Wheel events: 64 up, 65 down, 66 left, 67 right (modifier bits above 67).
+        let base = b % 64u64
+        if base >= 0u64 && b >= 64u64 && b < 68u64 {
+            let wn = if b == 64u64 { "wheel_up".clone() } else if b == 65u64 { "wheel_down".clone() } else if b == 66u64 { "wheel_left".clone() } else { "wheel_right".clone() }
+            return TuiKey { kind: "mouse".clone(), name: wn, button: b.to_i64(), x: x.to_i64(), y: y.to_i64(), pressed: true, wheel: true }
+        }
+        return TuiKey { kind: "mouse".clone(), button: b.to_i64(), x: x.to_i64(), y: y.to_i64(), pressed: final_b == 77u8 }
+    }
+    if params.starts_with("?") || params.starts_with(">") {
+        return TuiKey { kind: "ignore".clone() }
+    }
+    if final_b == 117u8 {
+        // CSI u keyboard protocol: codepoint;modifier[:event]u
+        let cp = first_param(params.clone())
+        let modp = param_at(params.clone(), 1u64)
+        if has_colon_event(params.clone(), 1u64) {
+            // key release events are ignored (terminal_action_decoder.zig:1704).
+            return TuiKey { kind: "ignore".clone() }
+        }
+        let chord = chord_with(cp.clone(), modp.clone())
+        if cp >= 48u64 && cp <= 57u64 {
+            return TuiKey { kind: "ignore".clone(), chord: chord }
+        }
+        let remap = ctrl_remap(cp.clone(), modp.clone())
+        if remap >= 0i64 {
+            return TuiKey { kind: "control".clone(), chord: chord, remapped_byte: remap }
+        }
+        if cp == 27u64 { return TuiKey { kind: "key".clone(), name: "escape".clone(), chord: chord } }
+        if cp == 13u64 { return TuiKey { kind: "key".clone(), name: "enter".clone(), chord: chord } }
+        if cp == 9u64 { return TuiKey { kind: "key".clone(), name: "tab".clone(), chord: chord } }
+        if cp == 127u64 { return TuiKey { kind: "key".clone(), name: "backspace".clone(), chord: chord } }
+        return TuiKey { kind: "text".clone(), text: scalar_str(cp), chord: chord }
+    }
+    if final_b == 126u8 {
+        // x~ sequence: 27;mod;cp~ is modifyOtherKeys.
+        let p0 = first_param(params.clone())
+        if p0 == 27u64 {
+            let modp = param_at(params.clone(), 1u64)
+            let cp = param_at(params.clone(), 2u64)
+            let chord = chord_with(cp.clone(), modp.clone())
+            let remap = ctrl_remap(cp.clone(), modp.clone())
+            if remap >= 0i64 { return TuiKey { kind: "control".clone(), chord: chord, remapped_byte: remap } }
+            return TuiKey { kind: "ignore".clone(), chord: chord }
+        }
+        let modp = param_at(params.clone(), 1u64)
+        if p0 == 1u64 { return key_named("home".clone(), modp) }
+        if p0 == 2u64 { return key_named("insert".clone(), modp) }
+        if p0 == 3u64 { return key_named("delete".clone(), modp) }
+        if p0 == 4u64 { return key_named("end".clone(), modp) }
+        if p0 == 5u64 { return key_named("page_up".clone(), modp) }
+        if p0 == 6u64 { return key_named("page_down".clone(), modp) }
+        if p0 == 15u64 { return key_named("f5".clone(), modp) }
+        if p0 == 17u64 { return key_named("f6".clone(), modp) }
+        if p0 == 18u64 { return key_named("f7".clone(), modp) }
+        if p0 == 19u64 { return key_named("f8".clone(), modp) }
+        if p0 == 20u64 { return key_named("f9".clone(), modp) }
+        if p0 == 21u64 { return key_named("f10".clone(), modp) }
+        if p0 == 23u64 { return key_named("f11".clone(), modp) }
+        if p0 == 24u64 { return key_named("f12".clone(), modp) }
+        return TuiKey { kind: "ignore".clone() }
+    }
+    let modp = param_at(params.clone(), 1u64)
+    if final_b == 65u8 { return key_named("up".clone(), modp) }
+    if final_b == 66u8 { return key_named("down".clone(), modp) }
+    if final_b == 67u8 { return key_named("right".clone(), modp) }
+    if final_b == 68u8 { return key_named("left".clone(), modp) }
+    if final_b == 72u8 { return key_named("home".clone(), modp) }
+    if final_b == 70u8 { return key_named("end".clone(), modp) }
+    if final_b == 90u8 { return key_named("tab".clone(), modp) }
+    if final_b == 80u8 { return key_named("f1".clone(), modp) }
+    if final_b == 81u8 { return key_named("f2".clone(), modp) }
+    if final_b == 82u8 { return key_named("f3".clone(), modp) }
+    if final_b == 83u8 { return key_named("f4".clone(), modp) }
+    TuiKey { kind: "ignore".clone() }
+}
+
+/// Decodes raw terminal bytes into key/paste/mouse/focus events.
+pub fn decode_input(bytes: str) -> Vec<TuiKey> {
+    let out: Vec<TuiKey> = []
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes.byte(i.clone())
+        if b == 27u8 {
+            if i + 1u64 >= bytes.len {
+                out.push(TuiKey { kind: "key".clone(), name: "escape".clone() })
+                i += 1u64
+                continue
+            }
+            let nb = bytes.byte(i + 1u64)
+            if nb == 91u8 {
+                // CSI
+                let j: u64 = i + 2u64
+                while j < bytes.len {
+                    let c = bytes.byte(j.clone())
+                    if c >= 64u8 && c <= 126u8 { break }
+                    j += 1u64
+                }
+                if j >= bytes.len {
+                    out.push(TuiKey { kind: "ignore".clone() })
+                    i = j
+                    continue
+                }
+                let params = bytes[i + 2u64..j].clone()
+                let final_b = bytes.byte(j.clone())
+                if params == "200" && final_b == 126u8 {
+                    // bracketed paste until ESC [ 201 ~
+                    let start = j + 1u64
+                    let mut_end = start
+                    let mut_k: u64 = start
+                    while mut_k + 6u64 <= bytes.len {
+                        if bytes[mut_k..mut_k + 6u64].clone() == "\x1b[201~" { mut_end = mut_k; break }
+                        mut_k += 1u64
+                    }
+                    if mut_end == start && (mut_k + 5u64 > bytes.len) {
+                        out.push(TuiKey { kind: "paste".clone(), text: bytes[start..bytes.len].clone() })
+                        i = bytes.len
+                        continue
+                    }
+                    out.push(TuiKey { kind: "paste".clone(), text: bytes[start..mut_end].clone() })
+                    i = mut_end + 6u64
+                    continue
+                }
+                out.push(decode_csi(params, final_b))
+                i = j + 1u64
+                continue
+            }
+            if nb == 79u8 {
+                // SS3: ESC O P/Q/R/S/A/B/C/D/H/F
+                if i + 2u64 >= bytes.len { out.push(TuiKey { kind: "ignore".clone() }); i += 2u64; continue }
+                let c = bytes.byte(i + 2u64)
+                if c == 80u8 { out.push(TuiKey { kind: "ignore".clone(), chord: "f1".clone(), name: "f1".clone() }) }
+                else if c == 81u8 { out.push(TuiKey { kind: "ignore".clone(), chord: "f2".clone(), name: "f2".clone() }) }
+                else if c == 82u8 { out.push(TuiKey { kind: "ignore".clone(), chord: "f3".clone(), name: "f3".clone() }) }
+                else if c == 83u8 { out.push(TuiKey { kind: "ignore".clone(), chord: "f4".clone(), name: "f4".clone() }) }
+                else if c == 65u8 { out.push(TuiKey { kind: "key".clone(), name: "up".clone() }) }
+                else if c == 66u8 { out.push(TuiKey { kind: "key".clone(), name: "down".clone() }) }
+                else if c == 67u8 { out.push(TuiKey { kind: "key".clone(), name: "right".clone() }) }
+                else if c == 68u8 { out.push(TuiKey { kind: "key".clone(), name: "left".clone() }) }
+                else if c == 72u8 { out.push(TuiKey { kind: "key".clone(), name: "home".clone() }) }
+                else if c == 70u8 { out.push(TuiKey { kind: "key".clone(), name: "end".clone() }) }
+                else { out.push(TuiKey { kind: "ignore".clone() }) }
+                i += 3u64
+                continue
+            }
+            if nb == 93u8 || nb == 80u8 || nb == 95u8 || nb == 94u8 {
+                // OSC / DCS / APC / PM: skip to BEL or ST.
+                let mut_k: u64 = i + 2u64
+                while mut_k < bytes.len {
+                    let c = bytes.byte(mut_k.clone())
+                    if c == 7u8 { mut_k += 1u64; break }
+                    if c == 27u8 && mut_k + 1u64 < bytes.len && bytes.byte(mut_k + 1u64) == 92u8 { mut_k += 2u64; break }
+                    mut_k += 1u64
+                }
+                out.push(TuiKey { kind: "ignore".clone() })
+                i = mut_k
+                continue
+            }
+            if nb == 27u8 {
+                // Doubled Escape: meta-prefixed report, names no chord.
+                out.push(TuiKey { kind: "ignore".clone() })
+                i += 2u64
+                continue
+            }
+            // Alt + byte
+            let mut_k = TuiKey { kind: "text".clone(), text: scalar_str(nb.to_u64()), alt: true }
+            mut_k.chord = "alt+${scalar_str(nb.to_u64())}"
+            out.push(mut_k)
+            i += 2u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            out.push(TuiKey { kind: "key".clone(), name: "enter".clone() })
+            i += 1u64
+            continue
+        }
+        if b == 9u8 {
+            out.push(TuiKey { kind: "key".clone(), name: "tab".clone() })
+            i += 1u64
+            continue
+        }
+        if b == 127u8 || b == 8u8 {
+            out.push(TuiKey { kind: "key".clone(), name: "backspace".clone() })
+            i += 1u64
+            continue
+        }
+        if b == 3u8 {
+            out.push(TuiKey { kind: "key".clone(), name: "ctrl+c".clone(), chord: "ctrl+c".clone(), ctrl: true })
+            i += 1u64
+            continue
+        }
+        if b == 6u8 {
+            let k = TuiKey { kind: "control".clone(), chord: "ctrl+f".clone(), remapped_byte: 6i64, ctrl: true }
+            out.push(k)
+            i += 1u64
+            continue
+        }
+        if b >= 1u8 && b <= 26u8 {
+            let letter = (97u8 + b - 1u8).to_u64()
+            let k = TuiKey { kind: "control".clone(), chord: "ctrl+${scalar_str(letter.clone())}", remapped_byte: b.to_i64(), ctrl: true }
+            out.push(k)
+            i += 1u64
+            continue
+        }
+        if b < 32u8 {
+            out.push(TuiKey { kind: "ignore".clone() })
+            i += 1u64
+            continue
+        }
+        let mut_len: u64 = 1u64
+        if b >= 240u8 && b <= 244u8 { mut_len = 4u64 }
+        else if b >= 224u8 && b < 240u8 { mut_len = 3u64 }
+        else if b >= 194u8 && b < 224u8 { mut_len = 2u64 }
+        if i + mut_len > bytes.len { mut_len = bytes.len - i }
+        out.push(TuiKey { kind: "text".clone(), text: bytes[i..i + mut_len].clone() })
+        i += mut_len
+    }
+    out
+}
+
+pub fn decode_first(bytes: str) -> TuiKey {
+    let keys = decode_input(bytes.clone())
+    if keys.len() == 0u64 { return TuiKey { kind: "ignore".clone() } }
+    keys[0u64].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Composer: multiline input, editing, history, completion popup, paste
+// ---------------------------------------------------------------------------
+
+pub struct Composer {
+    pub text: str = "",
+    pub cursor: u64 = 0u64,
+    pub history: Vec<str> = [],
+    pub history_pos: u64 = 0u64,
+    pub popup_open: bool = false,
+    pub popup_items: Vec<str> = [],
+    pub popup_index: u64 = 0u64,
+    pub pasted_blocks: u64 = 0u64,
+    pub kill_ring: Vec<str> = [],
+    pub kill_index: u64 = 0u64,
+    pub search_query: str = "",
+    pub reopen_draft: str = "",
+    pub last_yank: str = "",
+}
+
+pub fn composer_new() -> Composer {
+    Composer {}
+}
+
+pub fn composer_set(mut c: Composer, text: str) {
+    c.text = text.clone()
+    c.cursor = text.len
+}
+
+pub fn composer_insert(mut c: Composer, text: str) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    c.text = "${c.text[0..pos].clone()}${text.clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = pos + text.len
+    c.popup_open = false
+}
+
+pub fn composer_backspace(mut c: Composer) {
+    if c.cursor == 0u64 { return }
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    c.text = "${c.text[0..pos - 1u64].clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = pos - 1u64
+    c.popup_open = false
+}
+
+pub fn composer_delete(mut c: Composer) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    if pos >= c.text.len { return }
+    c.text = "${c.text[0..pos].clone()}${c.text[pos + 1u64..].clone()}".clone()
+    c.popup_open = false
+}
+
+pub fn composer_move_left(mut c: Composer) {
+    if c.cursor > 0u64 { c.cursor -= 1u64 }
+}
+
+pub fn composer_move_right(mut c: Composer) {
+    if c.cursor < c.text.len { c.cursor += 1u64 }
+}
+
+fn line_start_of(text: str, pos_in: u64) -> u64 {
+    let pos = if pos_in > text.len { text.len } else { pos_in }
+    let mut_p = pos
+    while mut_p > 0u64 {
+        if text.byte(mut_p - 1u64) == 10u8 { break }
+        mut_p -= 1u64
+    }
+    mut_p
+}
+
+fn line_end_of(text: str, pos_in: u64) -> u64 {
+    let pos = if pos_in > text.len { text.len } else { pos_in }
+    let mut_p = pos
+    while mut_p < text.len {
+        if text.byte(mut_p) == 10u8 { break }
+        mut_p += 1u64
+    }
+    mut_p
+}
+
+pub fn composer_home(mut c: Composer) {
+    c.cursor = line_start_of(c.text.clone(), c.cursor.clone())
+}
+
+pub fn composer_end(mut c: Composer) {
+    c.cursor = line_end_of(c.text.clone(), c.cursor.clone())
+}
+
+/// ctrl+k: delete from the cursor to the end of the current line (killed).
+pub fn composer_delete_to_line_end(mut c: Composer) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    let end = line_end_of(c.text.clone(), pos.clone())
+    let killed = c.text[pos.clone()..end.clone()].clone()
+    if !killed.is_empty() { composer_kill(mut c, killed) }
+    c.text = "${c.text[0..pos].clone()}${c.text[end..].clone()}".clone()
+}
+
+/// ctrl+u: delete from the start of the line to the cursor (killed).
+pub fn composer_delete_to_line_start(mut c: Composer) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    let start = line_start_of(c.text.clone(), pos.clone())
+    if start >= pos { return }
+    let killed = c.text[start.clone()..pos.clone()].clone()
+    composer_kill(mut c, killed)
+    c.text = "${c.text[0..start.clone()].clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = start
+}
+
+fn is_space_byte_at(text: str, i: u64) -> bool {
+    if i >= text.len { return false }
+    let b = text.byte(i)
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn em_dash_starts_at(text: str, i: u64) -> bool {
+    i + 2u64 < text.len && text.byte(i) == 226u8 && text.byte(i + 1u64) == 128u8 && text.byte(i + 2u64) == 148u8
+}
+
+fn em_dash_ends_at(text: str, end: u64) -> bool {
+    end >= 3u64 && text.byte(end - 3u64) == 226u8 && text.byte(end - 2u64) == 128u8 && text.byte(end - 1u64) == 148u8
+}
+
+fn word_byte_at(text: str, i: u64) -> bool {
+    if i >= text.len { return false }
+    if em_dash_starts_at(text.clone(), i.clone()) { return false }
+    let b = text.byte(i.clone())
+    if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 39u8 { return true }
+    b >= 128u8
+}
+
+fn word_before(text: str, end: u64) -> bool {
+    if end == 0u64 { return false }
+    if em_dash_ends_at(text.clone(), end.clone()) { return false }
+    word_byte_at(text.clone(), end - 1u64)
+}
+
+/// Byte index where the word to the left of `pos` starts.
+pub fn composer_word_left_boundary(text: str, pos_in: u64) -> u64 {
+    let pos = if pos_in > text.len { text.len } else { pos_in }
+    let mut_p = pos
+    if word_before(text.clone(), mut_p.clone()) {
+        while mut_p > 0u64 && word_before(text.clone(), mut_p.clone()) { mut_p -= 1u64 }
+    } else {
+        while mut_p > 0u64 && !word_before(text.clone(), mut_p.clone()) && !(mut_p > 0u64 && text.byte(mut_p - 1u64) == 10u8) { mut_p -= 1u64 }
+        while mut_p > 0u64 && word_before(text.clone(), mut_p.clone()) { mut_p -= 1u64 }
+    }
+    mut_p
+}
+
+/// Byte index where the word to the right of `pos` ends.
+pub fn composer_word_right_boundary(text: str, pos_in: u64) -> u64 {
+    let pos = if pos_in > text.len { text.len } else { pos_in }
+    let mut_p = pos
+    if word_byte_at(text.clone(), mut_p.clone()) {
+        while mut_p < text.len && word_byte_at(text.clone(), mut_p.clone()) { mut_p += 1u64 }
+    } else {
+        while mut_p < text.len && !word_byte_at(text.clone(), mut_p.clone()) && text.byte(mut_p) != 10u8 { mut_p += 1u64 }
+        while mut_p < text.len && word_byte_at(text.clone(), mut_p.clone()) { mut_p += 1u64 }
+    }
+    mut_p
+}
+
+pub fn composer_kill(mut c: Composer, killed: str) {
+    if killed.is_empty() { return }
+    if c.kill_ring.len() >= 32u64 { c.kill_ring = [] }
+    c.kill_ring.push(killed.clone())
+    c.kill_index = c.kill_ring.len() - 1u64
+    c.last_yank = killed.clone()
+}
+
+pub fn composer_delete_word_left(mut c: Composer) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    if pos == 0u64 { return }
+    let start = composer_word_left_boundary(c.text.clone(), pos.clone())
+    if start >= pos { return }
+    composer_kill(mut c, c.text[start.clone()..pos.clone()].clone())
+    c.text = "${c.text[0..start.clone()].clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = start
+}
+
+pub fn composer_delete_word_right(mut c: Composer) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    if pos >= c.text.len { return }
+    let end = composer_word_right_boundary(c.text.clone(), pos.clone())
+    if end <= pos { return }
+    composer_kill(mut c, c.text[pos.clone()..end.clone()].clone())
+    c.text = "${c.text[0..pos.clone()].clone()}${c.text[end..].clone()}".clone()
+}
+
+pub fn composer_yank(mut c: Composer) -> bool {
+    if c.kill_ring.len() == 0u64 { return false }
+    if c.kill_index >= c.kill_ring.len() { c.kill_index = c.kill_ring.len() - 1u64 }
+    let piece = c.kill_ring[c.kill_index].clone()
+    composer_insert(mut c, piece.clone())
+    c.last_yank = piece
+    true
+}
+
+/// alt+y: replace the just-yanked text with the previous kill.
+pub fn composer_yank_pop(mut c: Composer) -> bool {
+    if c.kill_ring.len() < 2u64 || c.last_yank.is_empty() { return false }
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    if pos < c.last_yank.len || c.text[pos - c.last_yank.len..pos].clone() != c.last_yank { return false }
+    let mut_next = if c.kill_index == 0u64 { c.kill_ring.len() - 1u64 } else { c.kill_index - 1u64 }
+    c.kill_index = mut_next
+    let piece = c.kill_ring[mut_next].clone()
+    let start = pos - c.last_yank.len
+    c.text = "${c.text[0..start].clone()}${piece.clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = start + piece.len
+    c.last_yank = piece
+    true
+}
+
+pub fn composer_move_vertical(mut c: Composer, dir: i64) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    let col = pos - line_start_of(c.text.clone(), pos.clone())
+    if dir < 0i64 {
+        let ls = line_start_of(c.text.clone(), pos.clone())
+        if ls == 0u64 { return }
+        let prev_end = ls - 1u64
+        let prev_start = line_start_of(c.text.clone(), prev_end.clone())
+        let prev_len = prev_end - prev_start
+        c.cursor = prev_start + (if col > prev_len { prev_len } else { col })
+    } else {
+        let le = line_end_of(c.text.clone(), pos.clone())
+        if le >= c.text.len { return }
+        let next_start = le + 1u64
+        let next_end = line_end_of(c.text.clone(), next_start.clone())
+        let next_len = next_end - next_start
+        c.cursor = next_start + (if col > next_len { next_len } else { col })
+    }
+}
+
+pub fn composer_paste(mut c: Composer, text: str) {
+    // Multi-line paste is inserted verbatim; the composer renders it as one
+    // block marker so a paste cannot submit a prompt.
+    composer_insert(mut c, text.clone())
+    c.pasted_blocks += 1u64
+}
+
+pub const MAX_PROMPT_HISTORY: u64 = 100u64
+
+pub fn composer_submit(mut c: Composer) -> str {
+    let out = c.text.trim().clone()
+    if !out.is_empty() {
+        let same_as_last = c.history.len() > 0u64 && c.history[c.history.len() - 1u64] == out
+        if !same_as_last {
+            c.history.push(out.clone())
+            if c.history.len() > MAX_PROMPT_HISTORY {
+                let trimmed: Vec<str> = []
+                for i in 1..c.history.len() { trimmed.push(c.history[i].clone()) }
+                c.history = trimmed
+            }
+        }
+        c.history_pos = c.history.len()
+    }
+    c.text = "".clone()
+    c.cursor = 0u64
+    c.popup_open = false
+    c.pasted_blocks = 0u64
+    out
+}
+
+pub fn composer_history_prev(mut c: Composer) -> bool {
+    if c.history.len() == 0u64 || c.history_pos == 0u64 { return false }
+    c.history_pos -= 1u64
+    composer_set(mut c, c.history[c.history_pos].clone())
+    true
+}
+
+pub fn composer_history_next(mut c: Composer) -> bool {
+    if c.history_pos + 1u64 >= c.history.len() {
+        c.history_pos = c.history.len()
+        composer_set(mut c, "".clone())
+        return false
+    }
+    c.history_pos += 1u64
+    composer_set(mut c, c.history[c.history_pos].clone())
+    true
+}
+
+pub fn composer_update_completion(mut c: Composer, items: Vec<str>) {
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    let ls = line_start_of(c.text.clone(), pos.clone())
+    let word = c.text[ls..pos].clone()
+    let matches: Vec<str> = []
+    for it in items {
+        if word.is_empty() || it.starts_with(word.clone()) { matches.push(it.clone()) }
+    }
+    c.popup_items = matches
+    c.popup_open = c.popup_items.len() > 0u64 && !word.is_empty()
+    c.popup_index = 0u64
+}
+
+pub fn composer_accept_completion(mut c: Composer) -> bool {
+    if !c.popup_open || c.popup_items.len() == 0u64 { return false }
+    let pick = c.popup_items[c.popup_index].clone()
+    let pos = if c.cursor > c.text.len { c.text.len } else { c.cursor }
+    let ls = line_start_of(c.text.clone(), pos.clone())
+    c.text = "${c.text[0..ls].clone()}${pick.clone()}${c.text[pos..].clone()}".clone()
+    c.cursor = ls + pick.len
+    c.popup_open = false
+    true
+}
+
+pub fn composer_popup_next(mut c: Composer) {
+    if c.popup_items.len() > 0u64 {
+        c.popup_index = (c.popup_index + 1u64) % c.popup_items.len()
+    }
+}
+
+/// Applies one decoded key to the composer. Returns "submit", "cancel",
+/// "complete", "popup_next", "history_prev", "history_next" or "".
+pub fn composer_apply_key(mut c: Composer, k: TuiKey) -> str {
+    if k.kind == "paste" {
+        composer_paste(mut c, k.text.clone())
+        return "".clone()
+    }
+    if k.kind == "text" {
+        if k.alt && fx.core.util.ascii_lower_str(k.text.clone()) == "d" { composer_delete_word_right(mut c); return "".clone() }
+        composer_insert(mut c, k.text.clone())
+        return "".clone()
+    }
+    if k.kind == "control" {
+        if k.remapped_byte == 6i64 { composer_move_right(mut c); return "".clone() }
+        if k.chord == "ctrl+a" { composer_home(mut c); return "".clone() }
+        if k.chord == "ctrl+e" { composer_end(mut c); return "".clone() }
+        if k.chord == "ctrl+k" { composer_delete_to_line_end(mut c); return "".clone() }
+        if k.chord == "ctrl+u" { composer_delete_to_line_start(mut c); return "".clone() }
+        if k.chord == "ctrl+w" { composer_delete_word_left(mut c); return "".clone() }
+        if k.chord == "ctrl+y" { if composer_yank(mut c) { return "yank".clone() }; return "".clone() }
+        if k.chord == "alt+y" || k.chord == "alt+d" || k.chord == "alt+backspace" { if k.chord == "alt+d" { composer_delete_word_right(mut c) } else if k.chord == "alt+backspace" { composer_delete_word_left(mut c) } else { let _ = composer_yank_pop(mut c) }; return "".clone() }
+        if k.chord == "ctrl+p" { return if composer_history_prev(mut c) { "history_prev".clone() } else { "".clone() } }
+        if k.chord == "ctrl+n" { return if composer_history_next(mut c) { "history_next".clone() } else { "".clone() } }
+        return "".clone()
+    }
+    if k.kind != "key" { return "".clone() }
+    if k.chord == "ctrl+c" { return "cancel".clone() }
+    if k.chord == "alt+d" { composer_delete_word_right(mut c); return "".clone() }
+    if k.chord == "alt+y" { let _ = composer_yank_pop(mut c); return "".clone() }
+    if k.chord == "ctrl+y" { if composer_yank(mut c) { return "yank".clone() }; return "".clone() }
+    let name = k.name.clone()
+    if name == "enter" {
+        let _ = composer_submit(mut c)
+        return "submit".clone()
+    }
+    if name == "backspace" && k.alt { composer_delete_word_left(mut c); return "".clone() }
+    if name == "delete" && k.alt { composer_delete_word_right(mut c); return "".clone() }
+    if name == "backspace" { composer_backspace(mut c); return "".clone() }
+    if name == "delete" { composer_delete(mut c); return "".clone() }
+    if name == "left" { composer_move_left(mut c); return "".clone() }
+    if name == "right" { composer_move_right(mut c); return "".clone() }
+    if name == "home" { composer_home(mut c); return "".clone() }
+    if name == "end" { composer_end(mut c); return "".clone() }
+    if name == "up" {
+        if c.popup_open { composer_popup_next(mut c); return "popup_next".clone() }
+        if composer_history_prev(mut c) { return "history_prev".clone() }
+        composer_move_vertical(mut c, -1i64)
+        return "".clone()
+    }
+    if name == "down" {
+        if c.popup_open { composer_popup_next(mut c); return "popup_next".clone() }
+        if composer_history_next(mut c) { return "history_next".clone() }
+        composer_move_vertical(mut c, 1i64)
+        return "".clone()
+    }
+    if name == "tab" {
+        if composer_accept_completion(mut c) { return "complete".clone() }
+        composer_insert(mut c, "  ".clone())
+        return "".clone()
+    }
+    "".clone()
+}
+
+pub fn composer_lines(c: Composer) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in c.text.split("\n") { out.push(l.clone()) }
+    out
+}
+
+pub fn composer_render(c: Composer, width: u64, pal: fx.core.util.ThemePalette) -> str {
+    let out: str = ""
+    let lines = composer_lines(c.clone())
+    for i in 0..lines.len() {
+        let prefix = if i == 0u64 { "> " } else { "  " }
+        let line = if pal.enabled && pal.text.len > 0u64 && pal.text != "\x1b[0m" { "${pal.text}${prefix}${lines[i]}${ansi_reset()}" } else { "${prefix}${lines[i]}" }
+        out.push(clip_ansi(line.clone(), width.clone()))
+        if i + 1u64 < lines.len() { out.push("\n") }
+    }
+    if c.popup_open {
+        out.push("\n")
+        for i in 0..c.popup_items.len() {
+            let mark = if i == c.popup_index { "▸ " } else { "  " }
+            out.push("${mark}${c.popup_items[i]}\n")
+        }
+    }
+    out
+}
+
+fn ansi_reset() -> str { "\x1b[0m".clone() }
+
+fn clip_utf8_len(b: u8) -> u64 {
+    if b < 128u8 { return 1u64 }
+    if b >= 194u8 && b <= 223u8 { return 2u64 }
+    if b >= 224u8 && b <= 239u8 { return 3u64 }
+    if b >= 240u8 && b <= 244u8 { return 4u64 }
+    1u64
+}
+
+fn clip_codepoint(s: str, i: u64, n: u64) -> u64 {
+    let b0 = s.byte(i.clone()).to_u64()
+    if n == 1u64 { return b0 }
+    let b1 = s.byte(i + 1u64).to_u64()
+    if n == 2u64 { return ((b0 - 192u64) << 6u64) | (b1 - 128u64) }
+    let b2 = s.byte(i + 2u64).to_u64()
+    if n == 3u64 { return ((b0 - 224u64) << 12u64) | ((b1 - 128u64) << 6u64) | (b2 - 128u64) }
+    let b3 = s.byte(i + 3u64).to_u64()
+    (((b0 - 240u64) << 18u64) | ((b1 - 128u64) << 12u64) | ((b2 - 128u64) << 6u64) | (b3 - 128u64))
+}
+
+fn clip_char_width(cp: u64) -> u64 {
+    if cp == 0u64 { return 0u64 }
+    if cp >= 0x0300u64 && cp <= 0x036Fu64 { return 0u64 }
+    if cp >= 0x1AB0u64 && cp <= 0x1AFFu64 { return 0u64 }
+    if cp >= 0x1DC0u64 && cp <= 0x1DFFu64 { return 0u64 }
+    if cp >= 0x200Bu64 && cp <= 0x200Fu64 { return 0u64 }
+    if cp >= 0x20D0u64 && cp <= 0x20FFu64 { return 0u64 }
+    if cp >= 0xFE00u64 && cp <= 0xFE0Fu64 { return 0u64 }
+    if cp >= 0xFE20u64 && cp <= 0xFE2Fu64 { return 0u64 }
+    if cp >= 0x1100u64 && cp <= 0x115Fu64 { return 2u64 }
+    if cp >= 0x2E80u64 && cp <= 0x303Eu64 { return 2u64 }
+    if cp >= 0x3040u64 && cp <= 0xA4CFu64 { return 2u64 }
+    if cp >= 0xAC00u64 && cp <= 0xD7A3u64 { return 2u64 }
+    if cp >= 0xF900u64 && cp <= 0xFAFFu64 { return 2u64 }
+    if cp >= 0xFE30u64 && cp <= 0xFE4Fu64 { return 2u64 }
+    if cp >= 0xFF00u64 && cp <= 0xFF60u64 { return 2u64 }
+    if cp >= 0xFFE0u64 && cp <= 0xFFE6u64 { return 2u64 }
+    if cp >= 0x1F300u64 && cp <= 0x1FAFFu64 { return 2u64 }
+    if cp >= 0x20000u64 && cp <= 0x3FFFDu64 { return 2u64 }
+    1u64
+}
+
+fn clip_ansi(s: str, width: u64) -> str {
+    // Visible width ignores SGR/OSC sequences and counts display cells per
+    // scalar, never slicing inside a multi-byte UTF-8 scalar.
+    let out: str = ""
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i.clone())
+        if b == 27u8 {
+            if i + 1u64 < s.len && s.byte(i + 1u64) == 91u8 {
+                let j: u64 = i + 2u64
+                while j < s.len {
+                    let c = s.byte(j.clone())
+                    if c >= 64u8 && c <= 126u8 { break }
+                    j += 1u64
+                }
+                let stop = if j < s.len { j + 1u64 } else { s.len }
+                out.push(s[i..stop].clone())
+                i = stop
+                continue
+            }
+            if i + 1u64 < s.len && s.byte(i + 1u64) == 93u8 {
+                let j: u64 = i + 2u64
+                while j < s.len {
+                    let c = s.byte(j.clone())
+                    if c == 7u8 { j += 1u64; break }
+                    if c == 27u8 && j + 1u64 < s.len && s.byte(j + 1u64) == 92u8 { j += 2u64; break }
+                    j += 1u64
+                }
+                out.push(s[i..j].clone())
+                i = j
+                continue
+            }
+        }
+        let n0 = clip_utf8_len(b)
+        let n = if i + n0 <= s.len { n0 } else { 1u64 }
+        if n == 1u64 && b >= 128u8 {
+            // Stray continuation byte: skip without slicing an invalid scalar.
+            i += 1u64
+            continue
+        }
+        let cp = clip_codepoint(s.clone(), i.clone(), n.clone())
+        let w = clip_char_width(cp)
+        if w > 0u64 && vis + w > width { i += n; continue }
+        out.push(s[i..i + n].clone())
+        vis += w
+        i += n
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline renderer (scrollback transcript pieces)
+// ---------------------------------------------------------------------------
+
+pub fn render_notice(pal: fx.core.util.ThemePalette, text: str) -> str {
+    if pal.enabled && pal.muted.len > 0u64 && pal.muted != ansi_reset() {
+        return "${pal.muted}${text}${ansi_reset()}\n".clone()
+    }
+    "${text}\n".clone()
+}
+
+pub fn render_error_notice(pal: fx.core.util.ThemePalette, text: str) -> str {
+    if pal.enabled && pal.error.len > 0u64 && pal.error != ansi_reset() {
+        return "${pal.error}fx: ${text}${ansi_reset()}\n".clone()
+    }
+    "fx: ${text}\n".clone()
+}
+
+pub fn render_streaming(pal: fx.core.util.ThemePalette, text: str, partial: bool) -> str {
+    if !partial { return text.clone() }
+    if pal.enabled && pal.muted.len > 0u64 && pal.muted != ansi_reset() {
+        return "${text}${pal.muted}▍${ansi_reset()}".clone()
+    }
+    "${text}▍".clone()
+}
+
+pub fn render_inline_markdown(text: str, width: u64, theme: str, no_color: bool) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    fx.core.util.render_markdown(text.clone(), width.clone(), theme.clone(), no_color)
+}
+
+pub struct ToolCallView {
+    pub name: str = "",
+    pub summary: str = "",
+    pub detail: str = "",
+    pub expanded: bool = false,
+    pub failed: bool = false,
+    pub running: bool = false,
+}
+
+/// Tool call in the inline transcript: collapsed shows one status line;
+/// expanded adds the indented detail block.
+pub fn render_tool_call(v: ToolCallView, pal: fx.core.util.ThemePalette, width: u64) -> str {
+    let status = if v.running { "…" } else if v.failed { "✗" } else { "✓" }
+    let role = if v.failed { pal.error.clone() } else if v.running { pal.warning.clone() } else { pal.success.clone() }
+    let marker = if v.expanded { "▾" } else { "▸" }
+    let head = "${marker} ${status} ${v.name}"
+    let line = if v.summary.is_empty() { head } else { "${head} ${v.summary}" }
+    let out: str = ""
+    if pal.enabled && role.len > 0u64 && role != ansi_reset() {
+        out.push("${role}${clip_ansi(line.clone(), width.clone())}${ansi_reset()}\n")
+    } else {
+        out.push("${clip_ansi(line.clone(), width.clone())}\n")
+    }
+    if v.expanded && !v.detail.is_empty() {
+        for l in v.detail.split("\n") {
+            let row = "  │ ${l}"
+            if pal.enabled && pal.muted.len > 0u64 && pal.muted != ansi_reset() {
+                out.push("${pal.muted}${clip_ansi(row.clone(), width.clone())}${ansi_reset()}\n")
+            } else {
+                out.push("${clip_ansi(row.clone(), width.clone())}\n")
+            }
+        }
+    }
+    out
+}
+
+/// Unified diff with upstream-style colors: added green, removed red,
+/// hunk markers cyan, headers muted.
+pub fn render_diff(diff_text: str, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out: str = ""
+    let all_lines = diff_text.split("\n")
+    let count = if all_lines.len() > 0u64 && all_lines[all_lines.len() - 1u64].is_empty() { all_lines.len() - 1u64 } else { all_lines.len() }
+    for li in 0..count {
+        let l = all_lines[li].clone()
+        let colored = if no_color || !pal.enabled {
+            l.clone()
+        } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") || l.starts_with("index ") {
+            "${pal.muted}${l}${ansi_reset()}"
+        } else if l.starts_with("@@") {
+            "${pal.info}${l}${ansi_reset()}"
+        } else if l.starts_with("+") {
+            "${pal.success}${l}${ansi_reset()}"
+        } else if l.starts_with("-") {
+            "${pal.error}${l}${ansi_reset()}"
+        } else {
+            l.clone()
+        }
+        out.push(colored)
+        out.push("\n")
+    }
+    out
+}
+
+pub struct AskView {
+    pub title: str = "",
+    pub prompt: str = "",
+    pub options: Vec<str> = [],
+    pub selected: u64 = 0u64,
+}
+
+pub fn render_ask(v: AskView, pal: fx.core.util.ThemePalette, width: u64) -> str {
+    let out: str = ""
+    let title = if v.title.is_empty() { "fx needs your input".clone() } else { v.title.clone() }
+    if pal.enabled && pal.heading.len > 0u64 && pal.heading != ansi_reset() {
+        out.push("${pal.heading}${title}${ansi_reset()}\n")
+    } else {
+        out.push("${title}\n")
+    }
+    for l in v.prompt.split("\n") {
+        out.push("${clip_ansi(l.clone(), width.clone())}\n")
+    }
+    for i in 0..v.options.len() {
+        let mark = if i == v.selected { "❯" } else { " " }
+        let row = "${mark} ${i + 1u64}. ${v.options[i]}"
+        if i == v.selected && pal.enabled && pal.accent.len > 0u64 && pal.accent != ansi_reset() {
+            out.push("${pal.accent}${clip_ansi(row.clone(), width.clone())}${ansi_reset()}\n")
+        } else {
+            out.push("${clip_ansi(row.clone(), width.clone())}\n")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Alternate-screen surfaces
+// ---------------------------------------------------------------------------
+
+pub fn render_approval_screen(path: str, diff_text: str, pal: fx.core.util.ThemePalette, width: u64, height: u64, no_color: bool) -> str {
+    let out: str = alt_enter_sequence(true)
+    let title = "Approve changes to ${path}"
+    out.push("\x1b[H\x1b[2J")
+    if pal.enabled && !no_color && pal.heading.len > 0u64 && pal.heading != ansi_reset() {
+        out.push("${pal.heading}${clip_ansi(title.clone(), width.clone())}${ansi_reset()}\n")
+    } else {
+        out.push("${clip_ansi(title.clone(), width.clone())}\n")
+    }
+    let rows = if height > 3u64 { height - 3u64 } else { 1u64 }
+    let shown: u64 = 0u64
+    for l in diff_text.split("\n") {
+        if shown >= rows { break }
+        out.push(render_diff("${l}\n".clone(), pal.clone(), no_color.clone()))
+        shown += 1u64
+    }
+    out.push("\n[y] approve  [n] reject  [a] always  [esc] cancel\n")
+    out
+}
+
+pub fn render_transcript_screen(lines: Vec<str>, pal: fx.core.util.ThemePalette, width: u64, height: u64, scroll_from_end: u64) -> str {
+    let out: str = alt_enter_sequence(true)
+    out.push("\x1b[H\x1b[2J")
+    let rows = if height > 1u64 { height - 1u64 } else { 1u64 }
+    let total = lines.len()
+    let offset = if scroll_from_end > total { total } else { scroll_from_end }
+    let start = if total > offset + rows { total - offset - rows } else { 0u64 }
+    let end = if start + rows < total - offset { start + rows } else { total - offset }
+    for i in start..end {
+        out.push("${clip_ansi(lines[i], width.clone())}\n")
+    }
+    let footer = "-- transcript ${end}/${total} --"
+    if pal.enabled && pal.muted.len > 0u64 && pal.muted != ansi_reset() {
+        out.push("${pal.muted}${footer}${ansi_reset()}")
+    } else {
+        out.push(footer)
+    }
+    out
+}
+
+pub fn render_catalog_screen(title: str, items: Vec<str>, query: str, selected: u64, pal: fx.core.util.ThemePalette, width: u64, height: u64) -> str {
+    let out: str = alt_enter_sequence(true)
+    out.push("\x1b[H\x1b[2J")
+    let head = if query.is_empty() { title.clone() } else { "${title}  /${query}".clone() }
+    out.push("${clip_ansi(head.clone(), width.clone())}\n")
+    let filtered: Vec<str> = []
+    for it in items {
+        if query.is_empty() || it.contains(query.clone()) { filtered.push(it.clone()) }
+    }
+    let rows = if height > 3u64 { height - 3u64 } else { 1u64 }
+    let shown = if filtered.len() > rows { rows } else { filtered.len() }
+    for i in 0..shown {
+        let mark = if i == selected { "❯" } else { " " }
+        let row = "${mark} ${filtered[i]}"
+        if i == selected && pal.enabled && pal.accent.len > 0u64 && pal.accent != ansi_reset() {
+            out.push("${pal.accent}${clip_ansi(row.clone(), width.clone())}${ansi_reset()}\n")
+        } else {
+            out.push("${clip_ansi(row.clone(), width.clone())}\n")
+        }
+    }
+    out.push("enter select  esc close  type to filter")
+    out
+}
+
+/// Leaves the alternate screen and restores modes (owner-released).
+pub fn leave_alt_screen(mouse_tracking_active: bool, kitty_keyboard_active: bool) -> str {
+    alt_leave_sequence(mouse_tracking_active.clone(), kitty_keyboard_active)
+}
+
+// ---------------------------------------------------------------------------
+// REPL entry point (wired in cli/main.blood run_interactive_cfg)
+// ---------------------------------------------------------------------------
+
+/// Enters the REPL alternate screen: saves cursor, enters alt screen with
+/// keyboard protocol, turns on bracketed paste, hides the cursor for the
+/// initial paint, and returns the frame.
+pub fn repl_alt_enter(pal: fx.core.util.ThemePalette, provider: str, model: str, mode: str, theme: str, width: u64, height: u64, transcript: Vec<str>, sidebar: Vec<str>, input: str) -> str {
+    let g = screen_new(width.clone(), height.clone())
+    g.alt_active = true
+    g.kitty_keyboard = true
+    let title = "𝒇x ${fx.core.types.VERSION}  ${provider}/${model}  mode=${mode}  theme=${theme}"
+    let title_style = TuiStyle { fg: "heading".clone(), bold: pal.enabled }
+    screen_line(mut g, 0u64, title.clone(), title_style)
+    let side_w = if width >= 80u64 && height >= 10u64 { width / 4u64 } else { 0u64 }
+    let main_w = if side_w > 0u64 { width - side_w - 1u64 } else { width }
+    let body_rows = if height > 3u64 { height - 3u64 } else { 1u64 }
+    let tr_start = if transcript.len() > body_rows { transcript.len() - body_rows } else { 0u64 }
+    for r in 0..body_rows {
+        let line = if tr_start + r < transcript.len() { transcript[tr_start + r].clone() } else { "".clone() }
+        screen_put(mut g, 1u64 + r, 0u64, line.clone(), TuiStyle {})
+        if side_w > 0u64 {
+            screen_put(mut g, 1u64 + r, main_w, "│".clone(), TuiStyle { fg: "border".clone() })
+            let sline = if r < sidebar.len() { sidebar[r].clone() } else { "".clone() }
+            screen_put(mut g, 1u64 + r, main_w + 1u64, sline.clone(), TuiStyle { fg: "muted".clone() })
+        }
+    }
+    let rule_row = height - 2u64
+    let rule = tui_repeat("─", width.clone())
+    screen_line(mut g, rule_row, rule, TuiStyle { fg: "accent".clone() })
+    screen_line(mut g, height - 1u64, "> ${input}", TuiStyle { fg: "text".clone() })
+    g.cursor_row = height - 1u64
+    g.cursor_col = if input.len + 2u64 < width { input.len + 2u64 } else { width - 1u64 }
+    g.cursor_visible = true
+    "${alt_enter_sequence(true)}\x1b[?2004h\x1b[2J${screen_to_ansi(g)}".clone()
+}
+
+pub fn repl_alt_leave() -> str {
+    "${alt_leave_sequence(false, true)}${BRACKETED_PASTE_OFF}${CURSOR_SHOW}".clone()
+}
+
+fn tui_repeat(ch: str, n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push(ch.clone()) }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 TUI surface helpers: approval scroll, transcript search, grid diff
+// ---------------------------------------------------------------------------
+
+/// Applies one key to an approval diff review's scroll offset (lines from the
+/// top), clamped to `0..total_lines-1`. Supports arrows, j/k, PgUp/PgDn,
+/// space/b, g/G, Home/End and mouse wheel up/down.
+pub fn approval_scroll_key(scroll_in: i64, total_lines: u64, page: u64, k: TuiKey) -> i64 {
+    let max_off = if total_lines > 0u64 { (total_lines - 1u64).to_i64() } else { 0i64 }
+    let step = if page == 0u64 { 10i64 } else { page.to_i64() }
+    let mut_s = scroll_in
+    if k.wheel && k.name == "wheel_up" { mut_s -= 3i64 }
+    else if k.wheel && k.name == "wheel_down" { mut_s += 3i64 }
+    else if k.name == "up" || k.chord == "ctrl+p" || k.text == "k" { mut_s -= 1i64 }
+    else if k.name == "down" || k.chord == "ctrl+n" || k.text == "j" { mut_s += 1i64 }
+    else if k.name == "page_up" || k.text == "b" { mut_s -= step }
+    else if k.name == "page_down" || k.text == " " { mut_s += step }
+    else if k.name == "home" || k.text == "g" { mut_s = 0i64 }
+    else if k.name == "end" || k.text == "G" { mut_s = max_off }
+    if mut_s < 0i64 { mut_s = 0i64 }
+    if mut_s > max_off { mut_s = max_off }
+    mut_s
+}
+
+/// The approval diff review at `scroll`, with a search query highlighting the
+/// footer and a scroll range indicator when the diff is taller than the view.
+pub fn render_approval_screen_scrolled(path: str, diff_text: str, pal: fx.core.util.ThemePalette, width: u64, height: u64, no_color: bool, scroll_in: u64, search: str) -> str {
+    let out: str = alt_enter_sequence(true)
+    let title = "Approve changes to ${path}"
+    out.push("\x1b[H\x1b[2J")
+    if pal.enabled && !no_color && pal.heading.len() > 0u64 && pal.heading != ansi_reset() {
+        out.push("${pal.heading}${clip_ansi(title.clone(), width.clone())}${ansi_reset()}\n")
+    } else {
+        out.push("${clip_ansi(title.clone(), width.clone())}\n")
+    }
+    let lines: Vec<str> = []
+    for l in diff_text.split("\n") { lines.push(l.clone()) }
+    let total = lines.len()
+    let max_off = if total > 0u64 { total - 1u64 } else { 0u64 }
+    let mut_scroll = if scroll_in > max_off { max_off } else { scroll_in }
+    let rows = if height > 4u64 { height - 4u64 } else { 1u64 }
+    let end = if mut_scroll + rows < total { mut_scroll + rows } else { total }
+    for i in mut_scroll..end {
+        out.push(render_diff("${lines[i]}\n".clone(), pal.clone(), no_color.clone()))
+    }
+    let mut_footer = "".clone()
+    if total > rows {
+        mut_footer.push("-- ${mut_scroll + 1u64}-${end}/${total} --\n")
+    }
+    if !search.is_empty() {
+        let matches = transcript_search(lines.clone(), search.clone())
+        mut_footer.push("search: ${fx.core.util.terminal_safe(search.clone())} (${matches.len()} matches)\n")
+    }
+    out.push(mut_footer.clone())
+    out.push("\n[↑/↓ PgUp/PgDn] scroll  [y] approve  [n] reject  [a] always  [esc] cancel\n")
+    out
+}
+
+/// Indices of lines containing `query`, case-insensitively (upstream transcript
+/// search).
+pub fn transcript_search(lines: Vec<str>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = fx.core.util.ascii_lower_str(query.trim())
+    if needle.is_empty() { return out }
+    for i in 0..lines.len() {
+        let low = fx.core.util.ascii_lower_str(lines[i].clone())
+        if low.contains(needle.clone()) { out.push(i) }
+    }
+    out
+}
+
+/// Next (+1) or previous (-1) match index from the current cursor (`-1` before
+/// the first). Returns `-1` when there are no matches.
+pub fn transcript_search_step(current: i64, matches: Vec<u64>, forward: bool) -> i64 {
+    if matches.len() == 0u64 { return -1i64 }
+    let n = matches.len().to_i64()
+    if forward {
+        let mut_next = current + 1i64
+        if mut_next >= n { mut_next = 0i64 }
+        return mut_next
+    }
+    let mut_prev = if current <= 0i64 { n - 1i64 } else { current - 1i64 }
+    if mut_prev < 0i64 { mut_prev = n - 1i64 }
+    mut_prev
+}
+
+/// Full transcript search view: only matching lines (contextless filter) with
+/// the selected match marked, and a match counter in the footer.
+pub fn render_transcript_screen_search(lines: Vec<str>, pal: fx.core.util.ThemePalette, width: u64, height: u64, query: str, match_index: i64) -> str {
+    let out: str = alt_enter_sequence(true)
+    out.push("\x1b[H\x1b[2J")
+    let matches = transcript_search(lines.clone(), query.clone())
+    let rows = if height > 2u64 { height - 2u64 } else { 1u64 }
+    let total = lines.len()
+    if matches.len() == 0u64 {
+        // Filtered scroll view fallback (same as no query).
+        return render_transcript_screen(lines.clone(), pal.clone(), width.clone(), height.clone(), 0u64)
+    }
+    let shown = if matches.len() > rows { rows } else { matches.len() }
+    for k in 0..shown {
+        let line_idx = matches[k]
+        let mark = if k.to_i64() == match_index { "❯ " } else { "  " }
+        let row = "${mark}${lines[line_idx]}"
+        if k.to_i64() == match_index && pal.enabled && pal.accent.len > 0u64 && pal.accent != ansi_reset() {
+            out.push("${pal.accent}${clip_ansi(row.clone(), width.clone())}${ansi_reset()}\n")
+        } else {
+            out.push("${clip_ansi(row.clone(), width.clone())}\n")
+        }
+    }
+    let footer = "-- transcript search ${fx.core.util.terminal_safe(query)} ${if match_index < 0i64 { 0 } else { match_index + 1i64 }}/${matches.len()} of ${total} --"
+    if pal.enabled && pal.muted.len() > 0u64 && pal.muted != ansi_reset() {
+        out.push("${pal.muted}${footer}${ansi_reset()}")
+    } else {
+        out.push(footer)
+    }
+    out
+}
+
+/// Incremental grid diff: emits only changed cells (coalesced into styled
+/// runs) when both screens share dimensions, or a full repaint on resize.
+pub fn screen_diff_to_ansi(prev: TuiScreen, next: TuiScreen) -> str {
+    if prev.cols != next.cols || prev.rows != next.rows { return screen_to_ansi(next.clone()) }
+    let out: str = ""
+    for r in 0..next.rows {
+        let c: u64 = 0u64
+        while c < next.cols {
+            let idx = r * next.cols + c
+            let a = prev.cells[idx].clone()
+            let b = next.cells[idx].clone()
+            if a.ch == b.ch && style_same(a.style.clone(), b.style.clone()) { c += 1u64; continue }
+            out.push("\x1b[${r + 1u64};${c + 1u64}H")
+            let style = b.style.clone()
+            if !style_is_default(style.clone()) { out.push(style_to_sgr(style.clone())) }
+            out.push(b.ch.clone())
+            c += 1u64
+            while c < next.cols {
+                let idx2 = r * next.cols + c
+                let a2 = prev.cells[idx2].clone()
+                let b2 = next.cells[idx2].clone()
+                if a2.ch == b2.ch && style_same(a2.style.clone(), b2.style.clone()) { break }
+                if !style_same(style.clone(), b2.style.clone()) { break }
+                out.push(b2.ch.clone())
+                c += 1u64
+            }
+            if !style_is_default(style.clone()) { out.push("\x1b[0m") }
+        }
+    }
+    out.push("\x1b[${next.cursor_row + 1u64};${next.cursor_col + 1u64}H")
+    if next.cursor_visible { out.push("\x1b[?25h") } else { out.push("\x1b[?25l") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Footer menu frame and row composition (src/ui/footer/menu_frame.zig,
+// row_text.zig). Shared layout for inline catalog menus: a gray title row
+// with an optional `< tab >`, a blank row, a fixed-height list with a `↓ N
+// more` row, empty message/hint, content-sized columns with shrinking gaps and
+// a flex column that clips or drops its last column.
+
+pub const TUI_MENU_MAX_COLUMNS: u64 = 4u64
+pub const TUI_MENU_ROW_INDENT: u64 = 2u64
+pub const TUI_MENU_WIDE_GAP: u64 = 6u64
+pub const TUI_MENU_NARROW_GAP: u64 = 2u64
+pub const TUI_MENU_MIN_FLEX_WIDTH: u64 = 16u64
+pub const TUI_MENU_HEADER_ROWS: u64 = 2u64
+
+pub struct TuiMenuSpec {
+    pub title: str = ""
+    pub active_tab: str = ""
+    pub column_count: u64 = 1u64
+    pub flex_column: i64 = -1i64
+    pub item_count: u64 = 0u64
+    pub selected: u64 = 0u64
+    pub window_start: u64 = 0u64
+    pub list_cap: u64 = 1u64
+    pub empty_message: str = ""
+    pub empty_hint: str = ""
+}
+
+pub struct TuiMenuLayout {
+    pub show_header: bool = false
+    pub row_count: u64 = 0u64
+    pub list_rows: u64 = 0u64
+    pub visible_items: u64 = 0u64
+    pub window_start: u64 = 0u64
+    pub hidden_below: u64 = 0u64
+}
+
+pub fn tui_menu_visible_with_more(count: u64, rows: u64) -> u64 {
+    if count > rows && rows > 1u64 { return rows - 1u64 }
+    if count < rows { count } else { rows }
+}
+
+pub fn tui_menu_update_edge_start(current_start: u64, count: u64, selected: u64, max_rows: u64) -> u64 {
+    if count == 0u64 || max_rows == 0u64 { return 0u64 }
+    if count <= max_rows { return 0u64 }
+    let clamped = if selected < count { selected } else { count - 1u64 }
+    let max_start = count - max_rows
+    let mut_start = if current_start < max_start { current_start } else { max_start }
+    if clamped < mut_start { return clamped }
+    if clamped >= mut_start + max_rows { return clamped - max_rows + 1u64 }
+    mut_start
+}
+
+pub fn tui_menu_layout(item_count: u64, selected: u64, window_start: u64, list_cap: u64, row_budget: u64) -> TuiMenuLayout {
+    if row_budget == 0u64 { return TuiMenuLayout {} }
+    let show_header = row_budget > TUI_MENU_HEADER_ROWS
+    let header = if show_header { TUI_MENU_HEADER_ROWS } else { 0u64 }
+    let cap = if list_cap < 1u64 { 1u64 } else { list_cap }
+    let room = row_budget - header
+    let list_rows = if cap < room { cap } else { room }
+    let mut_out = TuiMenuLayout { show_header: show_header, row_count: header + list_rows, list_rows: list_rows }
+    if item_count == 0u64 { return mut_out }
+    let visible = tui_menu_visible_with_more(item_count, list_rows)
+    let clamped = if selected < item_count { selected } else { item_count - 1u64 }
+    let start = tui_menu_update_edge_start(window_start, item_count, clamped, visible)
+    mut_out.visible_items = visible
+    mut_out.window_start = start
+    let shown_end = start + visible
+    mut_out.hidden_below = if item_count > shown_end { item_count - shown_end } else { 0u64 }
+    mut_out
+}
+
+fn tui_visible_cells(s: str) -> u64 {
+    let vis = 0u64
+    let i = 0u64
+    while i < s.len {
+        let b = s.byte(i.clone())
+        if b == 27u8 {
+            if i + 1u64 < s.len && s.byte(i + 1u64) == 91u8 {
+                let j = i + 2u64
+                while j < s.len {
+                    let c = s.byte(j.clone())
+                    if c >= 64u8 && c <= 126u8 { break }
+                    j += 1u64
+                }
+                i = if j < s.len { j + 1u64 } else { s.len }
+                continue
+            }
+            if i + 1u64 < s.len && s.byte(i + 1u64) == 93u8 {
+                let j = i + 2u64
+                while j < s.len {
+                    let c = s.byte(j.clone())
+                    if c == 7u8 { j += 1u64; break }
+                    if c == 27u8 && j + 1u64 < s.len && s.byte(j + 1u64) == 92u8 { j += 2u64; break }
+                    j += 1u64
+                }
+                i = j
+                continue
+            }
+        }
+        let n0 = clip_utf8_len(b)
+        let n = if i + n0 <= s.len { n0 } else { 1u64 }
+        if n == 1u64 && b >= 128u8 { i += 1u64; continue }
+        let cp = clip_codepoint(s.clone(), i.clone(), n.clone())
+        vis += clip_char_width(cp)
+        i += n
+    }
+    vis
+}
+
+fn tui_dim_style(pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    if !no_color && pal.enabled && pal.muted.len > 0u64 && pal.muted != ansi_reset() { return pal.muted.clone() }
+    "".clone()
+}
+
+fn tui_accent_style(pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    if !no_color && pal.enabled && pal.accent.len > 0u64 && pal.accent != ansi_reset() { return pal.accent.clone() }
+    "".clone()
+}
+
+pub fn tui_menu_measure_columns(cells: Vec<str>, item_count: u64, columns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cols = if columns < TUI_MENU_MAX_COLUMNS { columns } else { TUI_MENU_MAX_COLUMNS }
+    for _ in 0..cols { out.push(0u64) }
+    for item in 0..item_count {
+        for c in 0..cols {
+            let idx = item * columns + c
+            let cell = if idx < cells.len() { cells[idx].clone() } else { "".clone() }
+            let w = tui_visible_cells(cell)
+            if w > out[c] { out[c] = w }
+        }
+    }
+    out
+}
+
+fn tui_menu_needed_width(widths: Vec<u64>, columns: u64, gap: u64) -> u64 {
+    let total = 0u64
+    let drawn = 0u64
+    for c in 0..columns {
+        if widths[c] == 0u64 { continue }
+        total += widths[c]
+        drawn += 1u64
+    }
+    if drawn > 1u64 { total += gap * (drawn - 1u64) }
+    total
+}
+
+/// Column fit: shrink gaps 6 -> 2, then drop the last column when the flex
+/// column would fall below 16 cells, then clip the flex column.
+pub fn tui_menu_fit_columns(widths_in: Vec<u64>, columns_in: u64, flex_column: i64, available: u64) -> (Vec<u64>, u64, u64) {
+    let cols = if columns_in < TUI_MENU_MAX_COLUMNS { columns_in } else { TUI_MENU_MAX_COLUMNS }
+    let widths: Vec<u64> = []
+    for c in 0..TUI_MENU_MAX_COLUMNS { widths.push(if c < widths_in.len() { widths_in[c] } else { 0u64 }) }
+    let mut_columns = cols
+    let mut_gap = TUI_MENU_WIDE_GAP
+    if cols <= 1u64 {
+        if cols == 1u64 && widths[0] > available { widths[0] = available }
+        return (widths, mut_gap, mut_columns)
+    }
+    while mut_gap > TUI_MENU_NARROW_GAP && tui_menu_needed_width(widths.clone(), mut_columns, mut_gap) > available {
+        mut_gap -= 1u64
+    }
+    if flex_column < 0i64 || flex_column.to_u64() >= cols { return (widths, mut_gap, mut_columns) }
+    let flex = flex_column.to_u64()
+    let mut_needed = tui_menu_needed_width(widths.clone(), mut_columns, mut_gap)
+    if mut_needed <= available { return (widths, mut_gap, mut_columns) }
+    if flex + 1u64 < mut_columns && widths[flex] > 0u64 {
+        let cut = mut_needed - available
+        let remaining = if widths[flex] > cut { widths[flex] - cut } else { 0u64 }
+        if remaining < TUI_MENU_MIN_FLEX_WIDTH {
+            mut_columns -= 1u64
+            mut_needed = tui_menu_needed_width(widths.clone(), mut_columns, mut_gap)
+            if mut_needed <= available { return (widths, mut_gap, mut_columns) }
+        }
+    }
+    let cut2 = mut_needed - available
+    widths[flex] = if widths[flex] > cut2 { widths[flex] - cut2 } else { 0u64 }
+    (widths, mut_gap, mut_columns)
+}
+
+pub fn tui_menu_compose_title_row(title: str, active_tab: str, width: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out = "".clone()
+    if width == 0u64 { return out }
+    let budget = width - 1u64
+    let dim = tui_dim_style(pal.clone(), no_color.clone())
+    out.push(dim.clone())
+    out.push(clip_ansi(title, budget.clone()))
+    if !dim.is_empty() { out.push(ansi_reset()) }
+    if active_tab.is_empty() { return out }
+    let used = tui_visible_cells(out.clone())
+    let decoration = 7u64
+    if used + decoration >= budget { return out }
+    out.push("   ")
+    let accent = tui_accent_style(pal, no_color)
+    out.push(accent.clone())
+    out.push("< ")
+    out.push(clip_ansi(active_tab, budget - used - decoration))
+    out.push(" >")
+    if !accent.is_empty() { out.push(ansi_reset()) }
+    out
+}
+
+pub fn tui_menu_compose_message_row(text: str, width: u64, indent: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out = "".clone()
+    if width == 0u64 { return out }
+    let budget = width - 1u64
+    let drawn_indent = if budget > indent { indent } else { 0u64 }
+    let dim = tui_dim_style(pal, no_color)
+    out.push(dim.clone())
+    out.push(tui_spaces(drawn_indent))
+    out.push(clip_ansi(text, budget - drawn_indent))
+    if !dim.is_empty() { out.push(ansi_reset()) }
+    out
+}
+
+fn tui_menu_last_drawn(widths: Vec<u64>, columns: u64) -> i64 {
+    let c = columns
+    while c > 0u64 {
+        c -= 1u64
+        if widths[c] > 0u64 { return c.to_i64() }
+    }
+    -1i64
+}
+
+fn tui_menu_item_row(cells: Vec<str>, item: u64, widths: Vec<u64>, gap: u64, columns: u64, selected: bool, budget: u64, indent: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out = "".clone()
+    let style = if selected { tui_accent_style(pal.clone(), no_color.clone()) } else { tui_dim_style(pal.clone(), no_color.clone()) }
+    out.push(style.clone())
+    out.push(tui_spaces(indent))
+    let last = tui_menu_last_drawn(widths.clone(), columns)
+    if last < 0i64 {
+        if !style.is_empty() { out.push(ansi_reset()) }
+        return out
+    }
+    let last_u = last.to_u64()
+    let mut_col = indent
+    for c in 0..last_u + 1u64 {
+        if widths[c] == 0u64 { continue }
+        if mut_col >= budget { break }
+        let idx = item * columns + c
+        let cell = if idx < cells.len() { cells[idx].clone() } else { "".clone() }
+        if !cell.is_empty() {
+            let cur = tui_visible_cells(out.clone())
+            if cur < mut_col { out.push(tui_spaces(mut_col - cur)) }
+            let room = budget - mut_col
+            let cell_budget = if c == last_u { room } else { if widths[c] < room { widths[c] } else { room } }
+            out.push(clip_ansi(cell, cell_budget))
+        }
+        mut_col += widths[c] + gap
+    }
+    if !style.is_empty() { out.push(ansi_reset()) }
+    out
+}
+
+/// Renders every row of an inline catalog menu frame: title (+ `< tab >`),
+/// blank header row, visible items styled selected/accent vs dim, `↓ N more`
+/// when items hide below the window, and the empty message/hint pair.
+pub fn tui_menu_render_rows(spec: TuiMenuSpec, cells: Vec<str>, row_budget: u64, width: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> Vec<str> {
+    let rows: Vec<str> = []
+    let layout = tui_menu_layout(spec.item_count, spec.selected, spec.window_start, spec.list_cap, row_budget)
+    if layout.row_count == 0u64 { return rows }
+    if width == 0u64 {
+        for _ in 0..layout.row_count { rows.push("".clone()) }
+        return rows
+    }
+    let budget = width - 1u64
+    let indent = if budget > TUI_MENU_ROW_INDENT { TUI_MENU_ROW_INDENT } else { 0u64 }
+    let widths = tui_menu_measure_columns(cells.clone(), spec.item_count, spec.column_count)
+    let fit = tui_menu_fit_columns(widths, spec.column_count, spec.flex_column, budget - indent)
+    let fit_widths = fit.0
+    let gap = fit.1
+    let drawn_cols = fit.2
+    let sel = if spec.item_count > 0u64 { if spec.selected < spec.item_count { spec.selected } else { spec.item_count - 1u64 } } else { 0u64 }
+    for index in 0..layout.row_count {
+        let mut_list_index = index
+        if layout.show_header {
+            if index == 0u64 { rows.push(tui_menu_compose_title_row(spec.title.clone(), spec.active_tab.clone(), width, pal.clone(), no_color.clone())); continue }
+            if index == 1u64 { rows.push("".clone()); continue }
+            mut_list_index = index - TUI_MENU_HEADER_ROWS
+        }
+        if spec.item_count == 0u64 {
+            let text = if mut_list_index == 0u64 { spec.empty_message.clone() } else if mut_list_index == 1u64 { spec.empty_hint.clone() } else { "".clone() }
+            if text.is_empty() { rows.push("".clone()) } else { rows.push(tui_menu_compose_message_row(text, width, indent, pal.clone(), no_color.clone())) }
+            continue
+        }
+        if mut_list_index < layout.visible_items {
+            let item = layout.window_start + mut_list_index
+            rows.push(tui_menu_item_row(cells.clone(), item, fit_widths.clone(), gap, drawn_cols, item == sel, budget, indent, pal.clone(), no_color.clone()))
+            continue
+        }
+        if mut_list_index + 1u64 == layout.list_rows && layout.hidden_below > 0u64 {
+            rows.push(tui_menu_compose_message_row("↓ ${layout.hidden_below} more", width, indent, pal.clone(), no_color.clone()))
+        } else {
+            rows.push("".clone())
+        }
+    }
+    rows
+}
+
+/// Footer divider row: a dim `─` rule across `width` columns.
+pub fn tui_compose_divider_row(width: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out = "".clone()
+    let style = tui_dim_style(pal, no_color)
+    out.push(style.clone())
+    for _ in 0..width { out.push("─") }
+    if !style.is_empty() { out.push(ansi_reset()) }
+    out
+}
+
+/// Footer fact row: dim label after `indent`, spaces to `value_col`, then the
+/// value in `value_style` clipped to the remaining width.
+pub fn tui_compose_fact_row(label: str, value: str, width: u64, value_col: u64, value_style: str, indent: u64, pal: fx.core.util.ThemePalette, no_color: bool) -> str {
+    let out = "".clone()
+    let dim = tui_dim_style(pal, no_color)
+    out.push(dim.clone())
+    if width > 4u64 { out.push(tui_spaces(indent)) }
+    let col = if value_col < width { value_col } else { width }
+    let label_budget = if col > indent { col - indent } else { 0u64 }
+    out.push(clip_ansi(label, label_budget))
+    let cur = tui_visible_cells(out.clone())
+    if cur < col { out.push(tui_spaces(col - cur)) }
+    if !dim.is_empty() { out.push(ansi_reset()) }
+    out.push(value_style.clone())
+    let room = if width > col { width - col } else { 0u64 }
+    out.push(clip_ansi(value, room))
+    out.push(ansi_reset())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Vercel team readiness (src/core/team_readiness/team_readiness.zig) and the
+// login team picker raw-key decoder + row frames (login_flow.zig pickRow,
+// pickerFrame, TeamPickerKeyDecoder).
+// ---------------------------------------------------------------------------
+
+pub const TEAM_MAX_TRIES_PER_TEAM: u64 = 2u64
+pub const TEAM_RETRY_WAIT_MS: u64 = 1000u64
+pub const TEAM_MAX_CHECKED_TEAMS: u64 = 16u64
+pub const TEAM_MAX_CHECKS_IN_FLIGHT: u64 = 4u64
+pub const TEAM_MAX_CHECK_WAIT_MS: u64 = 4000u64
+
+/// One team as `/v2/teams` describes it (`team_readiness.Listed`).
+pub struct TeamListed {
+    pub limited: bool = false,
+    pub limited_by_scope: bool = false,
+    pub limited_by_mfa: bool = false,
+    pub limited_by_invalidated: bool = false,
+    pub saml_enforced: bool = false,
+}
+
+/// The answer to one model list request for a team (`team_readiness.Answer`).
+pub struct TeamAnswer {
+    /// "models", "http_status" or "no_answer".
+    pub kind: str = "no_answer",
+    pub models: u64 = 0u64,
+    pub http_status: u64 = 0u64,
+}
+
+/// What fx knows about one team (`team_readiness.State`).
+pub struct TeamState {
+    /// "unchecked", "usable", "refused", "needs_team_sign_in" or "busy".
+    pub kind: str = "unchecked",
+    /// Refusal reason: "no_access", "login_not_accepted_here", "no_models",
+    /// "refused" (empty unless kind is refused).
+    pub reason: str = "",
+    pub http_status: u64 = 0u64,
+    pub saml: bool = false,
+}
+
+pub struct TeamNext {
+    /// "settled" or "retry".
+    pub kind: str = "settled",
+    pub state: TeamState = TeamState {},
+    pub retry_after_ms: u64 = 0u64,
+}
+
+pub fn team_state_unchecked() -> TeamState { TeamState { kind: "unchecked".clone() } }
+
+/// `fromList`: a `limited` team needs a sign-in and gets no request; every
+/// other team is asked.
+pub fn team_from_list(listed: TeamListed) -> TeamState {
+    if !listed.limited { return TeamState { kind: "unchecked".clone() } }
+    TeamState { kind: "needs_team_sign_in".clone(), saml: listed.saml_enforced }
+}
+
+/// `afterAnswer`: turns the answer to request `tries_before + 1` into a
+/// state, or a retry while a passing failure has tries left.
+pub fn team_after_answer(tries_before: u64, answer: TeamAnswer) -> TeamNext {
+    if answer.kind == "models" {
+        if answer.models > 0u64 { return TeamNext { kind: "settled".clone(), state: TeamState { kind: "usable".clone() } } }
+        return TeamNext { kind: "settled".clone(), state: TeamState { kind: "refused".clone(), reason: "no_models".clone(), http_status: 200u64 } }
+    }
+    let mut_status: u64 = 0u64
+    if answer.kind == "http_status" {
+        let status = answer.http_status.clone()
+        if status == 401u64 { return TeamNext { kind: "settled".clone(), state: TeamState { kind: "refused".clone(), reason: "login_not_accepted_here".clone(), http_status: 401u64 } } }
+        if status == 403u64 { return TeamNext { kind: "settled".clone(), state: TeamState { kind: "refused".clone(), reason: "no_access".clone(), http_status: 403u64 } } }
+        if status == 429u64 || (status >= 500u64 && status <= 599u64) {
+            mut_status = status
+        } else {
+            return TeamNext { kind: "settled".clone(), state: TeamState { kind: "refused".clone(), reason: "refused".clone(), http_status: status } }
+        }
+    }
+    if tries_before + 1u64 < TEAM_MAX_TRIES_PER_TEAM {
+        return TeamNext { kind: "retry".clone(), retry_after_ms: TEAM_RETRY_WAIT_MS }
+    }
+    TeamNext { kind: "settled".clone(), state: TeamState { kind: "busy".clone(), http_status: mut_status } }
+}
+
+/// Whether the list may offer this row as the default (`State.offerable`).
+pub fn team_state_offerable(s: TeamState) -> bool {
+    s.kind == "unchecked" || s.kind == "usable" || s.kind == "busy"
+}
+
+/// `loginRefusedEverywhere`: AI Gateway refused the login itself when every
+/// team fx asked about answered 401.
+pub fn team_login_refused_everywhere(states: Vec<TeamState>) -> bool {
+    let mut_asked: u64 = 0u64
+    for s in states {
+        if s.kind == "needs_team_sign_in" { continue }
+        if s.kind == "refused" {
+            if s.reason != "login_not_accepted_here" { return false }
+            mut_asked += 1u64
+            continue
+        }
+        return false
+    }
+    mut_asked > 0u64
+}
+
+/// `defaultIndex`: the saved team when fx can use it, else the first it can
+/// use, else a team that needs a sign-in, else the saved team (or 0).
+pub fn team_default_index(states: Vec<TeamState>, saved: Option<u64>) -> u64 {
+    match saved {
+        .Some(i) => if i < states.len() && team_state_offerable(states[i].clone()) { return i },
+        .None => (),
+    }
+    for i in 0..states.len() {
+        if team_state_offerable(states[i].clone()) { return i }
+    }
+    match saved {
+        .Some(i) => if i < states.len() && states[i].kind == "needs_team_sign_in" { return i },
+        .None => (),
+    }
+    for i in 0..states.len() {
+        if states[i].kind == "needs_team_sign_in" { return i }
+    }
+    match saved {
+        .Some(i) => if i < states.len() { i } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// `rowMark`: the mark a team row shows, or "" for a team fx can use or has
+/// not asked about.
+pub fn team_row_mark(s: TeamState) -> str {
+    if s.kind == "usable" || s.kind == "unchecked" { return "".clone() }
+    if s.kind == "busy" { return "AI Gateway busy".clone() }
+    if s.kind == "needs_team_sign_in" { return if s.saml { "needs SSO sign-in".clone() } else { "needs sign-in".clone() } }
+    if s.kind == "refused" {
+        if s.reason == "no_access" { return "no access".clone() }
+        if s.reason == "login_not_accepted_here" { return "no access (HTTP 401)".clone() }
+        if s.reason == "no_models" { return "no models".clone() }
+        return "refused by AI Gateway".clone()
+    }
+    "".clone()
+}
+
+/// `pickPlan`: "switch_now", "switch_with_warning", "check_first",
+/// "show_refusal" or "sign_in_to_team".
+pub fn team_pick_plan(s: TeamState) -> str {
+    if s.kind == "usable" { return "switch_now".clone() }
+    if s.kind == "busy" { return "switch_with_warning".clone() }
+    if s.kind == "unchecked" { return "check_first".clone() }
+    if s.kind == "refused" { return "show_refusal".clone() }
+    if s.kind == "needs_team_sign_in" { return "sign_in_to_team".clone() }
+    "show_refusal".clone()
+}
+
+/// `afterTeamSignIn`: "select", "select_with_warning", "keep_old_still_limited",
+/// "keep_old_refused" or "keep_old_team_missing".
+pub fn team_after_team_sign_in(target: Option<TeamState>) -> str {
+    match target {
+        .Some(s) => {
+            if s.kind == "usable" { return "select".clone() }
+            if s.kind == "busy" || s.kind == "unchecked" { return "select_with_warning".clone() }
+            if s.kind == "needs_team_sign_in" { return "keep_old_still_limited".clone() }
+            "keep_old_refused".clone()
+        },
+        .None => "keep_old_team_missing".clone(),
+    }
+}
+
+/// `afterSignIn`: a new login replaces a saved one only when AI Gateway serves
+/// its team; with no saved login it is always saved.
+pub fn team_after_sign_in(had_login: bool, target: Option<TeamState>) -> str {
+    if !had_login { return "select".clone() }
+    match target {
+        .Some(s) => {
+            if s.kind == "usable" { return "select".clone() }
+            if s.kind == "busy" || s.kind == "unchecked" { return "keep_old_not_checked".clone() }
+            if s.kind == "needs_team_sign_in" { return "keep_old_still_limited".clone() }
+            "keep_old_refused".clone()
+        },
+        .None => "keep_old_team_missing".clone(),
+    }
+}
+
+/// `savesNewLogin`: whether a sign-in plan saves the new login.
+pub fn team_saves_new_login(plan: str) -> bool {
+    plan == "select" || plan == "select_with_warning"
+}
+
+/// `lostWithNewLogin`: whether a team the old login could use is lost with
+/// the new one.
+pub fn team_lost_with_new_login(with_old: TeamState, with_new: Option<TeamState>) -> bool {
+    if with_old.kind != "usable" { return false }
+    match with_new {
+        .None => true,
+        .Some(s) => s.kind == "refused" || s.kind == "needs_team_sign_in",
+    }
+}
+
+/// `TeamPickerKey`: "up", "down", "enter", "cancel", "number" or "ignored".
+pub struct PickerKey {
+    pub kind: str = "ignored",
+    pub number: u64 = 0u64,
+}
+
+pub struct PickerDecoder {
+    /// "idle", "esc", "ss3", "csi" or "in_paste".
+    pub state: str = "idle",
+    pub csi: str = "",
+    pub csi_overflow: bool = false,
+    pub paste_end_match: u64 = 0u64,
+    pub paste_dropped_bytes: u64 = 0u64,
+}
+
+pub fn picker_decoder_new() -> PickerDecoder { PickerDecoder {} }
+
+fn picker_key(kind: str) -> PickerKey { PickerKey { kind: kind.clone() } }
+
+pub fn picker_needs_escape_timeout(d: PickerDecoder) -> bool { d.state == "esc" }
+
+/// An Esc awaiting the rest of a sequence ends the picker (cancel).
+pub fn picker_flush_escape_timeout(mut d: PickerDecoder) -> Option<PickerKey> {
+    if d.state != "esc" { return Option.None }
+    d.state = "idle".clone()
+    Option.Some(picker_key("cancel".clone()))
+}
+
+/// Feeds one input byte to the login picker decoder (`TeamPickerKeyDecoder.feed`).
+pub fn picker_decoder_feed(mut d: PickerDecoder, byte: u8) -> Option<PickerKey> {
+    let paste_end = "\x1b[201~"
+    if d.state == "idle" {
+        if byte == 27u8 { d.state = "esc".clone(); return Option.None }
+        if byte == 13u8 || byte == 10u8 { return Option.Some(picker_key("enter".clone())) }
+        if byte == 3u8 || byte == 4u8 { return Option.Some(picker_key("cancel".clone())) }
+        if byte >= 49u8 && byte <= 57u8 { return Option.Some(PickerKey { kind: "number".clone(), number: (byte - 48u8).to_u64() }) }
+        return Option.Some(picker_key("ignored".clone()))
+    }
+    if d.state == "esc" {
+        if byte == 91u8 { d.state = "csi".clone(); d.csi = "".clone(); d.csi_overflow = false; return Option.None }
+        if byte == 79u8 { d.state = "ss3".clone(); return Option.None }
+        if byte == 27u8 || byte == 3u8 || byte == 4u8 { d.state = "idle".clone(); return Option.Some(picker_key("cancel".clone())) }
+        d.state = "idle".clone()
+        return Option.Some(picker_key("ignored".clone()))
+    }
+    if d.state == "ss3" {
+        d.state = "idle".clone()
+        if byte == 65u8 { return Option.Some(picker_key("up".clone())) }
+        if byte == 66u8 { return Option.Some(picker_key("down".clone())) }
+        if byte == 3u8 || byte == 4u8 { return Option.Some(picker_key("cancel".clone())) }
+        if byte == 27u8 { d.state = "esc".clone(); return Option.None }
+        return Option.Some(picker_key("ignored".clone()))
+    }
+    if d.state == "csi" {
+        if byte == 3u8 || byte == 4u8 {
+            d.state = "idle".clone(); d.csi = "".clone(); d.csi_overflow = false
+            return Option.Some(picker_key("cancel".clone()))
+        }
+        if byte == 27u8 {
+            d.state = "esc".clone(); d.csi = "".clone(); d.csi_overflow = false
+            return Option.None
+        }
+        if byte >= 0x20u8 && byte <= 0x3fu8 {
+            if d.csi.len < 16u64 { d.csi.push_byte(byte) } else { d.csi_overflow = true }
+            return Option.None
+        }
+        if byte >= 0x40u8 && byte <= 0x7eu8 {
+            let len0 = d.csi.clone()
+            let overflow = d.csi_overflow
+            d.csi = "".clone()
+            d.csi_overflow = false
+            d.state = "idle".clone()
+            if !overflow && len0.is_empty() {
+                if byte == 65u8 { return Option.Some(picker_key("up".clone())) }
+                if byte == 66u8 { return Option.Some(picker_key("down".clone())) }
+            }
+            if !overflow && byte == 126u8 && len0 == "200" {
+                d.state = "in_paste".clone()
+                d.paste_end_match = 0u64
+                d.paste_dropped_bytes = 0u64
+                return Option.None
+            }
+            return Option.Some(picker_key("ignored".clone()))
+        }
+        d.state = "idle".clone(); d.csi = "".clone(); d.csi_overflow = false
+        return Option.Some(picker_key("ignored".clone()))
+    }
+    // in_paste: drop pasted bytes until the bracketed paste end.
+    if byte == 3u8 || byte == 4u8 {
+        d.state = "idle".clone(); d.paste_end_match = 0u64; d.paste_dropped_bytes = 0u64
+        return Option.Some(picker_key("cancel".clone()))
+    }
+    if byte == paste_end.byte(d.paste_end_match.clone()) {
+        d.paste_end_match += 1u64
+        if d.paste_end_match == paste_end.len {
+            d.state = "idle".clone(); d.paste_end_match = 0u64; d.paste_dropped_bytes = 0u64
+            return Option.Some(picker_key("ignored".clone()))
+        }
+        return Option.None
+    }
+    d.paste_dropped_bytes += d.paste_end_match
+    if byte == paste_end.byte(0u64) {
+        d.paste_end_match = 1u64
+    } else {
+        d.paste_end_match = 0u64
+        d.paste_dropped_bytes += 1u64
+    }
+    Option.None
+}
+
+/// Display cells of a row (no ANSI in picker rows), matching `clip_ansi`.
+pub fn picker_visible_width(s: str) -> u64 {
+    let mut_vis: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i.clone())
+        let n0 = clip_utf8_len(b)
+        let n = if i + n0 <= s.len { n0 } else { 1u64 }
+        if n == 1u64 && b >= 128u8 { i += 1u64; continue }
+        let cp = clip_codepoint(s.clone(), i.clone(), n.clone())
+        mut_vis += clip_char_width(cp)
+        i += n
+    }
+    mut_vis
+}
+
+pub struct PickerLine {
+    pub head: str = "",
+    pub row: str = "",
+    pub cut: bool = false,
+}
+
+/// `pickerLine`: one row with its number ("  › " on the picked row), cut to
+/// `cols - 1` cells with a "…" when too wide.
+pub fn picker_line(row: str, index: u64, selected: bool, cols: u64) -> PickerLine {
+    let head = if selected { "  › ${index + 1u64}. ".clone() } else { "    ${index + 1u64}. ".clone() }
+    let line_width = if cols > 0u64 { cols - 1u64 } else { 0u64 }
+    if picker_visible_width(head.clone()) + picker_visible_width(row.clone()) <= line_width {
+        return PickerLine { head: head, row: row.clone(), cut: false }
+    }
+    if line_width == 0u64 { return PickerLine {} }
+    let room = line_width - 1u64
+    let shown_head = clip_ansi(head.clone(), room.clone())
+    let hw = picker_visible_width(shown_head.clone())
+    let left = if room > hw { room - hw } else { 0u64 }
+    PickerLine { head: shown_head, row: clip_ansi(row.clone(), left), cut: true }
+}
+
+/// `PickerLine.wrappedLines`: how many lines a row takes on a terminal of
+/// `cols` columns that wraps it.
+pub fn picker_line_wrapped_lines(line: PickerLine, cols: u64) -> u64 {
+    if cols == 0u64 { return 1u64 }
+    let parts: Vec<str> = [line.head.clone(), line.row.clone(), if line.cut { "…".clone() } else { "".clone() }]
+    let mut_lines: u64 = 1u64
+    let mut_col: u64 = 0u64
+    for part in parts {
+        let i: u64 = 0u64
+        while i < part.len {
+            let b = part.byte(i.clone())
+            let n0 = clip_utf8_len(b)
+            let n = if i + n0 <= part.len { n0 } else { 1u64 }
+            if n == 1u64 && b >= 128u8 { i += 1u64; continue }
+            let cp = clip_codepoint(part.clone(), i.clone(), n.clone())
+            let w = clip_char_width(cp)
+            if w > 0u64 {
+                if mut_col > 0u64 && mut_col + w > cols {
+                    mut_lines += 1u64
+                    mut_col = 0u64
+                }
+                mut_col += w
+            }
+            i += n
+        }
+    }
+    mut_lines
+}
+
+/// `pickerFrame`: numbered rows with `selected` marked; after the first frame
+/// (whose width `drawn_cols` names) it moves the cursor up over the rows drawn
+/// at that width and clears them.
+pub fn picker_frame(rows: Vec<str>, selected: u64, drawn_cols: Option<u64>, cols: u64) -> str {
+    let out = "".clone()
+    match drawn_cols {
+        .Some(old_cols) => {
+            let mut_lines: u64 = 0u64
+            for i in 0..rows.len() {
+                mut_lines += picker_line_wrapped_lines(picker_line(rows[i].clone(), i, false, old_cols.clone()), cols.clone())
+            }
+            out.push("\x1b[${mut_lines}A\r\x1b[J")
+        },
+        .None => (),
+    }
+    for i in 0..rows.len() {
+        let line = picker_line(rows[i].clone(), i, i == selected, cols.clone())
+        out.push("\x1b[2K${line.head}${line.row}${if line.cut { "…" } else { "" }}\n")
+    }
+    out
+}
+
+pub struct PickerStep {
+    pub selected: u64 = 0u64,
+    pub done: bool = false,
+    pub cancelled: bool = false,
+    pub choice: u64 = 0u64,
+}
+
+/// `pickRow`'s key handling: Up/Down wrap, Enter picks the selected row, a
+/// number picks that row, Ctrl+C/Ctrl+D/Esc cancel.
+pub fn picker_apply_key(rows_len: u64, selected_in: u64, key: PickerKey) -> PickerStep {
+    let out = PickerStep { selected: selected_in.clone() }
+    if rows_len == 0u64 {
+        out.done = true
+        out.cancelled = true
+        return out
+    }
+    if key.kind == "up" {
+        out.selected = if selected_in == 0u64 { rows_len - 1u64 } else { selected_in - 1u64 }
+        return out
+    }
+    if key.kind == "down" {
+        out.selected = if selected_in + 1u64 == rows_len { 0u64 } else { selected_in + 1u64 }
+        return out
+    }
+    if key.kind == "enter" {
+        out.done = true
+        out.choice = out.selected.clone()
+        return out
+    }
+    if key.kind == "cancel" {
+        out.done = true
+        out.cancelled = true
+        return out
+    }
+    if key.kind == "number" {
+        if key.number >= 1u64 && key.number <= rows_len {
+            out.done = true
+            out.choice = key.number - 1u64
+        }
+    }
+    out
+}
+
+/// The default `pickRow` pick when the default index is past the rows.
+pub fn picker_initial_selected(rows_len: u64, default_in: u64) -> u64 {
+    if rows_len == 0u64 { return 0u64 }
+    if default_in >= rows_len { rows_len - 1u64 } else { default_in }
+}
+
+/// Transcript hyperlink target for a file link in a reply: runs the
+/// `fx.core.notifications` candidate checks (inside the workspace root, safe
+/// extension, link address text), builds the OSC 8 file URI (`address`) and
+/// appends the `#L`/`#L:C`/`#L:1-E.1` location fragment (`location`,
+/// `location_fragment`, `target_uri`). None drops the link.
+pub fn transcript_link_uri(workspace_root: str, encoded: str, params: str, range_supported: bool) -> Option<str> {
+    let .Some(candidate) = fx.core.notifications.resolve_candidate_checks(workspace_root.clone(), encoded.clone()) else { return Option.None }
+    let mut_path = candidate.clone()
+    let mut_suffix = "".clone()
+    match fx.core.util.find_opt(candidate.clone(), "#".clone()) {
+        .Some(pos) => { mut_path = candidate[0..pos].clone(); mut_suffix = candidate[pos..candidate.len].clone() },
+        .None => (),
+    }
+    let abs = if mut_path.starts_with("/".clone()) { mut_path.clone() } else { "${workspace_root}/${mut_path}".clone() }
+    let addr_opt = fx.core.notifications.address(abs.clone())
+    let .Some(base) = addr_opt else { return Option.None }
+    fx.core.notifications.target_uri(Option.Some(base), "${abs}${mut_suffix}".clone(), params, range_supported)
+}
+
+/// Whether a transcript link target may be opened (`link_opens_safely`) and
+/// its URI fits the terminal string limit (`link_fits`).
+pub fn transcript_link_allowed(name: str, params: str, uri: str) -> bool {
+    fx.core.notifications.link_opens_safely(name.clone()) && fx.core.notifications.link_fits(params, uri)
+}
+
+/// One styled line of untrusted text, indented.
+pub fn tui_compose_text_row(text: str, width: u64, style: str, indent: u64) -> str {
+    let out = "".clone()
+    out.push(style.clone())
+    if indent > 0u64 {
+        let pad = if indent < width { indent } else { width }
+        out.push(tui_spaces(pad))
+    }
+    let room = if width > indent { width - indent } else { 0u64 }
+    out.push(clip_ansi(text, room))
+    out.push(ansi_reset())
+    out
+}

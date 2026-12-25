@@ -1,0 +1,324 @@
+/// Tests for the `fx mcp call` bridge socket shell (cli/bridge.blood).
+namespace fx.cli.bridge_tests
+
+test "bridge wire: request parse, router dispatch and refusal messages match upstream" {
+    // Folder naming: fx-mcp- and 16 lowercase hex digits only.
+    assert fx.cli.bridge.bridge_is_folder_name("fx-mcp-0123456789abcdef".clone())
+    assert !fx.cli.bridge.bridge_is_folder_name("fx-mcp-0123456789abcde".clone())
+    assert !fx.cli.bridge.bridge_is_folder_name("fx-mcp-0123456789ABCDEF".clone())
+    assert !fx.cli.bridge.bridge_is_folder_name("fx-mcp-0123456789abcdef0".clone())
+    assert !fx.cli.bridge.bridge_is_folder_name("other-0123456789abcdef".clone())
+    let folder = fx.cli.bridge.bridge_folder_path("/tmp".clone(), "0123456789abcdef".clone())
+    assert folder == "/tmp/fx-mcp-0123456789abcdef"
+    assert fx.cli.bridge.bridge_socket_path(folder.clone()) == "/tmp/fx-mcp-0123456789abcdef/s"
+    assert fx.cli.bridge.bridge_live_path(folder.clone()) == "/tmp/fx-mcp-0123456789abcdef/live"
+
+    let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let router = fx.cli.bridge.BridgeRouter {
+        tokens: [tok.clone()],
+        tools: [
+            fx.cli.bridge.BridgeTool { name: "mcp_linear_list_issues".clone(), server: "linear".clone(), description: "List issues".clone() },
+            fx.cli.bridge.BridgeTool { name: "mcp_slack_post".clone(), server: "slack".clone(), description: "Post a message".clone() },
+        ],
+        fx_version: "0.0.21".clone(),
+        session_id: "s1".clone(),
+        agent: "main".clone(),
+        workspace_root: "/w".clone(),
+    }
+
+    // Malformed and wrong-version requests are refused with the upstream wire reasons and texts.
+    let mal = fx.cli.bridge.bridge_router_dispatch(router.clone(), "not json".clone())
+    match mal.reply {
+        .Some(r) => {
+            assert r.status == "refused" && r.reason == "malformed"
+            assert r.body == "The request was not an fx mcp call request. Send requests with the fx that started the session."
+        },
+        .None => assert false,
+    }
+    let v2 = fx.cli.bridge.bridge_router_dispatch(router.clone(), "{\"v\":2,\"token\":\"${tok}\",\"op\":\"hello\"}".clone())
+    match v2.reply {
+        .Some(r) => { assert r.status == "refused" && r.reason == "unsupported_version" },
+        .None => assert false,
+    }
+    let badtok = fx.cli.bridge.bridge_router_dispatch(router.clone(), "{\"v\":1,\"token\":\"${tok}\",\"op\":\"call\",\"tool\":\"x\",\"arguments\":{}}".clone().replace(tok.clone(), "1111111111111111111111111111111111111111111111111111111111111111"))
+    match badtok.reply {
+        .Some(r) => {
+            assert r.status == "refused" && r.reason == "unauthorized"
+            assert r.body == "This command was not started by fx's shell tool, or it has ended."
+        },
+        .None => assert false,
+    }
+
+    // Context ops: hello carries the protocol, ops and limits; info adds session facts.
+    let hello = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_context_json(tok.clone(), "hello".clone()).trim().clone())
+    match hello.reply {
+        .Some(r) => {
+            assert r.status == "ok"
+            assert r.body.contains("\"protocol\":1")
+            assert r.body.contains("\"request_bytes\":1048576")
+            assert !r.body.contains("session_id")
+        },
+        .None => assert false,
+    }
+    let info = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_context_json(tok.clone(), "info".clone()).trim().clone())
+    match info.reply {
+        .Some(r) => { assert r.body.contains("\"session_id\":\"s1\"") && r.body.contains("\"workspace_root\":\"/w\"") },
+        .None => assert false,
+    }
+    let status = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "status".clone(), "text".clone(), "linking 3/7".clone()).trim().clone())
+    match status.reply {
+        .Some(r) => assert r.status == "ok" && r.body == "",
+        .None => assert false,
+    }
+
+    // Lookups: list, search and help bodies are deterministic text lines.
+    let list = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "list".clone(), "server".clone(), "linear".clone()).trim().clone())
+    match list.reply {
+        .Some(r) => {
+            assert r.status == "ok"
+            assert r.body == "mcp_linear_list_issues: List issues\n"
+        },
+        .None => assert false,
+    }
+    let search = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "search".clone(), "query".clone(), "message".clone()).trim().clone())
+    match search.reply {
+        .Some(r) => assert r.body == "mcp_slack_post: Post a message\n",
+        .None => assert false,
+    }
+    let help = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "help".clone(), "tool".clone(), "mcp_slack_post".clone()).trim().clone())
+    match help.reply {
+        .Some(r) => assert r.body == "mcp_slack_post: Post a message\n",
+        .None => assert false,
+    }
+    let missing = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "help".clone(), "tool".clone(), "nope".clone()).trim().clone())
+    match missing.reply {
+        .Some(r) => assert r.body == "No tool named nope.\n",
+        .None => assert false,
+    }
+
+    // An authorized call is not answered here: the host executes it.
+    let call = fx.cli.bridge.bridge_router_dispatch(router.clone(), fx.core.mcp.mcp_bridge_call_json(tok.clone(), "mcp_linear_list_issues".clone(), "{\"team\":\"t\"}".clone()).trim().clone())
+    assert call.call_pending && call.tool == "mcp_linear_list_issues" && call.arguments.contains("\"team\"")
+    assert call.reply is .None
+
+    // Request parsing rules: missing tool, non-object arguments and bad tokens are invalid.
+    assert !fx.cli.bridge.bridge_parse_request("{\"v\":1,\"token\":\"${tok}\",\"op\":\"call\",\"arguments\":{}}".clone()).valid
+    assert !fx.cli.bridge.bridge_parse_request("{\"v\":1,\"token\":\"${tok}\",\"op\":\"call\",\"tool\":\"x\",\"arguments\":[]}".clone()).valid
+    assert !fx.cli.bridge.bridge_parse_request("{\"v\":1,\"token\":\"short\",\"op\":\"hello\"}".clone()).valid
+    assert fx.cli.bridge.bridge_parse_request("{\"v\":1,\"token\":\"${tok}\",\"op\":\"status\",\"text\":\"ok\"}".clone()).valid
+
+    // Reply header shape (upstream wire.writeHeader).
+    let okh = fx.cli.bridge.bridge_reply_header(fx.cli.bridge.BridgeReply { status: "ok".clone(), body: "abc".clone() })
+    assert okh == "{\"v\":1,\"status\":\"ok\",\"bytes\":3}\n"
+    let ref = fx.cli.bridge.bridge_reply_header(fx.cli.bridge.BridgeReply { status: "refused".clone(), reason: "busy".clone(), body: "x".clone() })
+    assert ref == "{\"v\":1,\"status\":\"refused\",\"reason\":\"busy\",\"bytes\":1}\n"
+    let big = fx.cli.bridge.bridge_reply_header(fx.cli.bridge.BridgeReply { status: "failed".clone(), too_large: true, body: "".clone() })
+    assert big == "{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":0}\n"
+    // The header the client parser reads back matches.
+    let parsed = fx.core.mcp.mcp_bridge_parse_header(okh.trim().clone())
+    assert parsed.error.is_empty() && parsed.ok && parsed.status == "ok" && parsed.bytes == 3u64
+
+    // Client without access, or an unreachable path, reports the fallback kinds.
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let no_access = fx.cli.bridge.bridge_client_call(Option.None, "{}".clone())
+        assert no_access.kind == "no_access"
+        let bad_path = fx.cli.bridge.bridge_client_call(Option.Some(fx.core.mcp.BridgeAccess { socket_path: "/tmp/fx-bridge-no-such-socket/xx/s".clone(), token_text: tok.clone(), token_name: "FX_TOKEN".clone() }), "{}".clone())
+        assert bad_path.kind == "unreachable"
+    }
+}
+
+test "bridge socket: start, accept, serve one lookup, stop and sweep stale folders" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Net.Live, std.os.Libc } {
+        let root = "/tmp/fxbridge-t1"
+        fx.core.util.remove_tree(root.clone())
+        fx.core.util.make_dir_all(root.clone())?
+        // A killed fx's folder: socket file exists, live file lock is free.
+        let stale = "${root}/fx-mcp-0000000000000001"
+        fx.core.util.make_dir_all(stale.clone())?
+        fx.core.util.write_text("${stale}/live".clone(), "".clone())?
+        let lst_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_listen("${stale}/s".clone(), 4i32)?) } catch { _ => Option.None }
+        let .Some(lst) = lst_opt else { assert false; return }
+        let raw = std.os.into_raw(move lst)
+        let lfd = std.os.from_raw(raw)
+        let _ = try { std.os.close(lfd)? } catch { _ => () }
+        assert fx.core.util.exists("${stale}/s".clone())
+        assert fx.cli.bridge.bridge_sweep(root.clone()) == 1u64
+        assert !fx.core.util.exists(stale.clone())
+
+        // Live bridge: start creates the folder, locks `live`, listens on `s`.
+        let server = fx.cli.bridge.bridge_server_start(root.clone())
+        assert !server.dir.is_empty()
+        assert !server.socket_path.is_empty()
+        assert fx.core.util.exists(server.socket_path.clone())
+        assert fx.core.util.exists(server.live_path.clone())
+        // A running bridge's lock keeps sweep away from its folder.
+        assert fx.cli.bridge.bridge_sweep(root.clone()) == 0u64
+        assert fx.core.util.exists(server.dir.clone())
+
+        // One connection: connect, send a list request, accept and serve, read the reply.
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let router = fx.cli.bridge.BridgeRouter {
+            tokens: [tok.clone()],
+            tools: [fx.cli.bridge.BridgeTool { name: "mcp_linear_list_issues".clone(), server: "linear".clone(), description: "List issues".clone() }],
+            fx_version: "0.0.21".clone(),
+        }
+        let c_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect(server.socket_path.clone())?) } catch { _ => Option.None }
+        let .Some(client) = c_opt else { assert false; fx.cli.bridge.bridge_server_stop(server.clone()); return }
+        let req_line = fx.core.mcp.mcp_bridge_lookup_json(tok.clone(), "list".clone(), "server".clone(), "linear".clone())
+        let sent: bool = try { std.os.write_all(client, std.bytes.of_str(req_line.clone()))?; true } catch { _ => false }
+        assert sent
+        let accepted = fx.cli.bridge.bridge_server_accept(server.clone())
+        let .Some(conn) = accepted else { assert false; std.os.close(move client)?; fx.cli.bridge.bridge_server_stop(server); return }
+        let served = fx.cli.bridge.bridge_serve_connection(conn, router.clone())
+        assert served.call_pending == false
+        match served.reply {
+            .Some(r) => {
+                assert r.status == "ok"
+                assert r.body == "mcp_linear_list_issues: List issues\n"
+            },
+            .None => assert false,
+        }
+        fx.cli.bridge.bridge_fd_close(move conn)
+        let header_line = fx.cli.bridge.bridge_read_line(client, 4096u64)
+        assert header_line.contains("\"status\":\"ok\"") && header_line.contains("\"bytes\":36")
+        fx.cli.bridge.bridge_fd_close(move client)
+        // stop removes the listener, live lock, socket and folder.
+        fx.cli.bridge.bridge_server_stop(server.clone())
+        assert !fx.core.util.exists(server.dir.clone())
+        assert fx.cli.bridge.bridge_sweep(root.clone()) == 0u64
+        fx.core.util.remove_tree(root)
+    }
+}
+
+test "bridge __fx_runner__ argument grammar, refusals and login check match upstream" {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let base: Vec<str> = ["run".clone(), "--contract".clone(), "1".clone(), "--mode".clone(), "remote".clone(), "--root".clone(), "/w/repo".clone(), "--cwd".clone(), "/w/repo".clone(), "--state".clone(), "/w/state/0123456789abcdef".clone(), "--team".clone(), "team_1".clone(), "--project".clone(), "prj_1".clone(), "--team-slug".clone(), "ts".clone(), "--project-name".clone(), "pn".clone(), "--user-id".clone(), "u1".clone(), "--grace-ms".clone(), "0".clone(), "--token-sha256".clone(), digest.clone(), "--".clone(), "true".clone()]
+    let ok = fx.cli.fx_runner_parse(base.clone())
+    assert ok.kind == "ok"
+    assert ok.command.mode == "remote" && ok.command.command == "true" && ok.command.grace_ms == 0i64
+    assert ok.command.token_sha256 == digest
+    // Repeated flags, extra command words, --flag=value and unknown flags are refused.
+    let mut_dup: Vec<str> = []
+    for w in base.clone() {
+        if w == "--" {
+            mut_dup.push("--mode".clone())
+            mut_dup.push("remote".clone())
+        }
+        mut_dup.push(w.clone())
+    }
+    let dup = fx.cli.fx_runner_parse(mut_dup)
+    assert dup.kind == "bad_arguments" && dup.detail == "--mode is given twice"
+    let mut_two: Vec<str> = base.clone()
+    mut_two.push("extra".clone())
+    let two = fx.cli.fx_runner_parse(mut_two)
+    assert two.kind == "bad_arguments" && two.detail == "the command must follow -- as exactly one word"
+    let mut_eq: Vec<str> = ["run".clone(), "--contract".clone(), "1".clone(), "--mode=remote".clone(), "--".clone(), "x".clone()]
+    let eq = fx.cli.fx_runner_parse(mut_eq.clone())
+    assert eq.kind == "bad_arguments"
+    // Contract is checked first: a missing or different --contract is the upgrade refusal.
+    let no_contract = fx.cli.fx_runner_parse(["run".clone(), "--mode".clone(), "remote".clone(), "--".clone(), "true".clone()])
+    assert no_contract.kind == "contract"
+    assert fx.cli.fx_runner_refusal_text(no_contract.clone()) == "fx: did not run: fx was updated while this session ran. Run the command again.\n"
+    let bad_contract = fx.cli.fx_runner_parse(["run".clone(), "--contract".clone(), "2".clone(), "--".clone(), "true".clone()])
+    assert bad_contract.kind == "contract"
+    let wrong_first = fx.cli.fx_runner_parse(["go".clone(), "--contract".clone(), "1".clone(), "--".clone(), "true".clone()])
+    assert wrong_first.kind == "bad_arguments" && wrong_first.detail == "the first word after the subcommand is not run"
+    // Missing required flag, relative path, bad repo key, bad token digest, bad numbers.
+    let mut_missing: Vec<str> = []
+    for w in base.clone() {
+        if w == "--user-id" || w == "u1" { continue }
+        mut_missing.push(w.clone())
+    }
+    let missing = fx.cli.fx_runner_parse(mut_missing)
+    assert missing.kind == "bad_arguments" && missing.detail == "--user-id is missing"
+    // --include path validation (upstream validatePath diagnostics).
+    let mut_inc: Vec<str> = []
+    mut_inc.push("run".clone())
+    mut_inc.push("--contract".clone())
+    mut_inc.push("1".clone())
+    mut_inc.push("--include".clone())
+    mut_inc.push("../x".clone())
+    let inc = fx.cli.fx_runner_parse(mut_inc)
+    assert inc.kind == "bad_arguments" && inc.detail == "--include: must not contain .. segments"
+    let mut_abs: Vec<str> = []
+    mut_abs.push("run".clone())
+    mut_abs.push("--contract".clone())
+    mut_abs.push("1".clone())
+    mut_abs.push("--bring-back".clone())
+    mut_abs.push("/etc/passwd".clone())
+    let absr = fx.cli.fx_runner_parse(mut_abs)
+    assert absr.kind == "bad_arguments" && absr.detail == "--bring-back: must be a relative path"
+    // The login check reads VERCEL_TOKEN and compares the SHA-256 of its bytes.
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("VERCEL_TOKEN", "fx-runner-test-token".clone())
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/tmp/fxbridge-t-noauth".clone())
+        std.sys.Env.Test.set("HOME", "/tmp/fxbridge-t-nohome".clone())
+        let actual = fx.core.util.sha256_hex("fx-runner-test-token".clone())
+        assert fx.cli.fx_runner_check_login(actual.clone())
+        assert !fx.cli.fx_runner_check_login(digest.clone())
+        std.sys.Env.Test.set("VERCEL_TOKEN", "".clone())
+        assert !fx.cli.fx_runner_check_login(actual)
+    }
+}
+
+test "bridge host serves a shared session bridge over its socket" {
+    // Host side (upstream core/tool_bridge/bridge.zig `Bridge`): the session
+    // bridge answers `hello`/`info`/`status` from its shared owner table and
+    // refuses a revoked command token; the wire is
+    // `mcp_bridge_reply_header_line` + body.
+    let wire = fx.cli.bridge.bridge_reply_wire(fx.core.mcp.AgentBridgeReply { status: "ok".clone(), body: "hi".clone() })
+    assert wire == "{\"v\":1,\"status\":\"ok\",\"bytes\":2}\nhi"
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Null, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), std.os.Libc } {
+        let root = "/tmp/fxbridge-t-shared"
+        fx.core.util.remove_tree(root.clone())
+        fx.core.util.make_dir_all(root.clone())?
+        std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+        std.sys.Env.Test.set("HOME", "${root}/home".clone())
+        let server = fx.cli.bridge.bridge_server_start(root.clone())
+        assert !server.dir.is_empty()
+        fx.cli.bridge.bridge_server_set_nonblocking(server.clone())
+        let bridge = std.sync.Shared.new_mutex<fx.core.mcp.AgentBridge>(fx.core.agent.agent_bridge_begin("0.0.21".clone(), "sess-bridge-1".clone(), "main".clone(), "/w/ws".clone(), server.socket_path.clone(), true))
+        // A shell command registers an owner in the shared table; its child env
+        // names the session socket and the command token.
+        let reg_env = fx.cli.bridge.bridge_shared_command_begin(bridge, "sess-bridge-1".clone())
+        let reg = reg_env.0
+        let envs = reg_env.1
+        assert reg.owner == "cmd-0" && !reg.token.is_empty()
+        assert envs.len() == 2u64
+        assert envs[0].name == "FX_MCP_CALL_SOCKET" && envs[0].value == server.socket_path
+        assert envs[1].name == "FX_MCP_CALL_TOKEN" && envs[1].value == reg.token
+        // First connection: info answers with the session facts.
+        let c_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect(server.socket_path.clone())?) } catch { _ => Option.None }
+        let .Some(client) = c_opt else { assert false; return }
+        let req = fx.core.mcp.mcp_bridge_context_json(reg.token.clone(), "info".clone())
+        let sent: bool = try { std.os.write_all(client, std.bytes.of_str(req.clone()))?; true } catch { _ => false }
+        assert sent
+        let polled = fx.cli.bridge.bridge_serve_poll(server.clone(), bridge, "auto".clone(), "sess-bridge-1".clone())
+        assert polled.accepted
+        let .Some(reply) = polled.reply else { assert false; return }
+        assert reply.status == "ok"
+        assert reply.body.contains("\"fx_version\":\"0.0.21\"") && reply.body.contains("\"session_id\":\"sess-bridge-1\"") && reply.body.contains("\"agent\":\"main\"")
+        let header_line = fx.cli.bridge.bridge_read_line(client, 4096u64)
+        assert header_line.contains("\"status\":\"ok\"") && header_line.contains("\"bytes\":${reply.body.len}")
+        fx.cli.bridge.bridge_fd_close(move client)
+        // Ending the command revokes its token: the next request is refused.
+        let _effs = fx.cli.bridge.bridge_shared_command_end(bridge, reg.owner.clone())
+        let c2_opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect(server.socket_path.clone())?) } catch { _ => Option.None }
+        let .Some(c2) = c2_opt else { assert false; return }
+        let req2 = fx.core.mcp.mcp_bridge_context_json(reg.token.clone(), "info".clone())
+        let sent2: bool = try { std.os.write_all(c2, std.bytes.of_str(req2.clone()))?; true } catch { _ => false }
+        assert sent2
+        let polled2 = fx.cli.bridge.bridge_serve_poll(server.clone(), bridge, "auto".clone(), "sess-bridge-1".clone())
+        assert polled2.accepted
+        match polled2.reply {
+            .Some(r2) => assert r2.status == "refused" && r2.reason == "unauthorized",
+            .None => assert false,
+        }
+        fx.cli.bridge.bridge_fd_close(move c2)
+        // Stop removes the listener, lock, socket and folder.
+        std.sync.Shared.release_mutex<fx.core.mcp.AgentBridge>(move bridge)
+        fx.cli.bridge.bridge_server_stop(server.clone())
+        assert !fx.core.util.exists(server.dir.clone())
+        fx.core.util.remove_tree(root)
+    }
+}
