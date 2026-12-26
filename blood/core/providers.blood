@@ -1269,7 +1269,13 @@ pub fn tools_to_gateway(tools: std.json.Value) -> std.json.Value {
                             .None => fx.core.config.empty_obj(),
                         },
                     }
-                    o.push("inputSchema", schema_v)
+                    o.push("inputSchema", schema_v.clone())
+                    if name == "permission_decision" || name == "read_prior_result" {
+                        // Reviewer tools publish the exact same bounded schema
+                        // under both the AI Gateway `inputSchema` key and the
+                        // OpenAI-style `parameters` key.
+                        o.push("parameters", schema_v)
+                    }
                 }
                 arr.push(o.finish())
             }
@@ -2299,23 +2305,21 @@ pub struct PendingTool {
     pub arguments: str = "",
 }
 
-/// Upstream `gateway/openai_codex.zig:29` / `gateway/client.zig:606`:
-/// SSE lines up to 32 MiB, aggregate replies up to 64 MiB, tool-call
-/// arguments capped at 4 MiB (`error.ToolArgumentsTooLarge`).
-/// Blood's `http.SSE_LINE_MAX` is 1 MiB, which silently kills streams with
-/// large tool payloads, so provider SSE is decoded chunk-by-chunk here.
-pub const MAX_SSE_LINE_BYTES: u64 = 32u64 * 1024u64 * 1024u64
-/// Upstream `chat_completions_protocol.zig:914` (`Limits.event_bytes`),
+/// Upstream `xai_grok.zig:25-34`, `chat_completions_protocol.zig:914`,
 /// `configured_responses.zig:39`, `anthropic_messages_protocol.zig:465`,
-/// `gemini_interactions_protocol.zig:445`, `xai_grok.zig:26`.
+/// `gemini_interactions_protocol.zig:445`: SSE lines are capped at 1 MiB,
+/// aggregate replies at 64 MiB, tool-call arguments at 4 MiB
+/// (`error.ToolArgumentsTooLarge`). Blood's `http.SSE_LINE_MAX` is also 1 MiB,
+/// but provider SSE is decoded chunk-by-chunk here so aggregate replies and
+/// `EventTooLarge` / `IncompleteStream` errors match upstream exactly.
+pub const MAX_SSE_LINE_BYTES: u64 = 1024u64 * 1024u64
 pub const MAX_CONFIGURED_SSE_LINE_BYTES: u64 = 1024u64 * 1024u64
 pub const MAX_SSE_AGGREGATE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 pub const MAX_TOOL_ARGUMENTS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
-/// Upstream's per-provider SSE line limit: configured providers and Grok cap
-/// events at 1 MiB; the AI Gateway and Codex allow 32 MiB lines.
-pub fn sse_event_cap(prov: str) -> u64 {
-    if prov == "gateway" || prov == "vercel" || prov == "ai-gateway" || prov == "codex" { MAX_SSE_LINE_BYTES } else { MAX_CONFIGURED_SSE_LINE_BYTES }
+/// All providers cap a single SSE event at 1 MiB.
+pub fn sse_event_cap(_prov: str) -> u64 {
+    MAX_SSE_LINE_BYTES
 }
 
 /// Chat Completions SSE streams must end with `data: [DONE]`; other protocols
@@ -2475,6 +2479,33 @@ pub fn pending_call(tools: Vec<PendingTool>, index: u64) -> Option<ToolCall> {
     }
 }
 
+fn canonical_tool_args(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.is_empty() { return "{}".clone() }
+    match fx.core.util.parse_json_opt(t.clone()) {
+        .Some(v) => v.encode(),
+        .None => t.clone(),
+    }
+}
+
+/// Upstream's protocol reducers emit exactly one `ToolCall` per `toolCallId`:
+/// streaming events (`tool-input-end`) may produce a provisional call, and the
+/// terminal `tool-call` carries the canonical arguments for the same id.
+/// Replacing by id prevents duplicate tool executions and duplicate `tool_start` /
+/// `tool_calls` entries.
+pub fn push_tool_call(mut result: ChatResult, id: str, name: str, arguments: str) {
+    let args = canonical_tool_args(arguments.clone())
+    if !id.is_empty() {
+        for i in 0..result.tool_calls.len() {
+            if result.tool_calls[i].id == id {
+                result.tool_calls[i] = ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() }
+                return
+            }
+        }
+    }
+    result.tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() })
+}
+
 pub fn emit_provider_event(sink: fx.core.events.EventSink, kind: str, delta: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if !sink.stream_events && !sink.acp_mode && !sink.terminal_stream { return }
     let o = std.json.object()
@@ -2533,7 +2564,7 @@ pub fn apply_gateway_event(data: str, mut result: ChatResult, mut pending: Vec<P
                 if !pending[pi].name.is_empty() {
                     let args = if pending[pi].arguments.is_empty() { "{}" } else { pending[pi].arguments.clone() }
                     if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                    result.tool_calls.push(ToolCall { id: pending[pi].id.clone(), name: pending[pi].name.clone(), arguments: args })
+                    push_tool_call(mut result, pending[pi].id.clone(), pending[pi].name.clone(), args.clone())
                     pending[pi].name = ""
                 }
             },
@@ -2553,7 +2584,7 @@ pub fn apply_gateway_event(data: str, mut result: ChatResult, mut pending: Vec<P
             return
         }
         if !name.is_empty() {
-            result.tool_calls.push(ToolCall { id: id, name: name, arguments: args })
+            push_tool_call(mut result, id.clone(), name.clone(), args.clone())
         }
         return
     }
@@ -2592,14 +2623,48 @@ pub fn map_finish_reason(s: str) -> str {
     s.clone()
 }
 
+/// Upstream AI Gateway v4 `usage` reports token counts as `{"total": N}`
+/// (`src/gateway/client.zig:9440`); other providers report plain numbers.
+fn usage_token_count(v: std.json.Value) -> u64 {
+    match v {
+        .Number { .. } => v.as_u64() ?? 0u64,
+        .Object { .. } => {
+            let n = fx.core.util.get_u64(v.clone(), "total", fx.core.util.get_u64(v.clone(), "totalTokens", fx.core.util.get_u64(v.clone(), "value", 0u64)))
+            if n > 0u64 { return n }
+            match v.get_view("total") {
+                .Some(t) => usage_token_count(t.to_owned()),
+                .None => 0u64,
+            }
+        },
+        .Str { .. } => match v.as_str() {
+            .Some(s) => fx.core.util.parse_u64_opt(s.trim().clone()) ?? 0u64,
+            .None => 0u64,
+        },
+        _ => 0u64,
+    }
+}
+
+fn usage_field(u: std.json.Value, keys: Vec<str>) -> u64 {
+    for k in keys {
+        match u.get_view(k.clone()) {
+            .Some(v) => {
+                let n = usage_token_count(v.to_owned())
+                if n > 0u64 { return n }
+            },
+            .None => (),
+        }
+    }
+    0u64
+}
+
 pub fn apply_usage_generic(u: std.json.Value, mut result: ChatResult) {
-    let inp = fx.core.util.get_u64(u, "input_tokens", fx.core.util.get_u64(u, "inputTokens", fx.core.util.get_u64(u, "prompt_tokens", fx.core.util.get_u64(u, "total_input_tokens", 0u64))))
-    let outp = fx.core.util.get_u64(u, "output_tokens", fx.core.util.get_u64(u, "outputTokens", fx.core.util.get_u64(u, "completion_tokens", fx.core.util.get_u64(u, "total_output_tokens", 0u64))))
+    let inp = usage_field(u.clone(), ["input_tokens".clone(), "inputTokens".clone(), "prompt_tokens".clone(), "total_input_tokens".clone(), "inputTokensTotal".clone()])
+    let outp = usage_field(u.clone(), ["output_tokens".clone(), "outputTokens".clone(), "completion_tokens".clone(), "total_output_tokens".clone(), "outputTokensTotal".clone()])
     if inp > 0u64 { result.input_tokens = inp }
     if outp > 0u64 { result.output_tokens = outp }
-    let cached = fx.core.util.get_u64(u, "total_cached_tokens", fx.core.util.get_u64(u, "cache_read_input_tokens", 0u64))
+    let cached = usage_field(u.clone(), ["total_cached_tokens".clone(), "cache_read_input_tokens".clone(), "cacheReadTokens".clone(), "cachedTokens".clone()])
     if cached > 0u64 { result.cache_read_tokens = cached }
-    let cache_write = fx.core.util.get_u64(u, "cache_creation_input_tokens", fx.core.util.get_u64(u, "cache_write_tokens", 0u64))
+    let cache_write = usage_field(u.clone(), ["cache_creation_input_tokens".clone(), "cache_write_tokens".clone(), "cacheWriteTokens".clone()])
     if cache_write > 0u64 { result.cache_write_tokens = cache_write }
     match u.get_view("input_tokens_details") {
         .Some(d) => {
@@ -2701,7 +2766,7 @@ pub fn apply_responses_event(data: str, mut result: ChatResult, mut pending: Vec
                     if !name.is_empty() {
                         match pending_call(pending, idx) {
                             .Some(call) => {
-                                result.tool_calls.push(call)
+                                push_tool_call(mut result, call.id.clone(), call.name.clone(), call.arguments.clone())
                                 match find_pending(pending, idx) { .Some(pi2) => pending[pi2].name = "", .None => () }
                             },
                             .None => (),
@@ -2737,7 +2802,7 @@ pub fn apply_responses_event(data: str, mut result: ChatResult, mut pending: Vec
                                     if !mut_found && !name.is_empty() {
                                         let args = fx.core.util.get_str(it, "arguments", "{}")
                                         if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                                        result.tool_calls.push(ToolCall { id: id, name: name, arguments: args })
+                                        push_tool_call(mut result, id.clone(), name.clone(), args.clone())
                                     }
                                 }
                             }
@@ -2830,7 +2895,7 @@ pub fn apply_chat_event(data: str, mut result: ChatResult, mut pending: Vec<Pend
                         if !pending[pi].name.is_empty() {
                             let args = if pending[pi].arguments.is_empty() { "{}" } else { pending[pi].arguments.clone() }
                             if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                            result.tool_calls.push(ToolCall { id: pending[pi].id.clone(), name: pending[pi].name.clone(), arguments: args })
+                            push_tool_call(mut result, pending[pi].id.clone(), pending[pi].name.clone(), args.clone())
                             pending[pi].name = ""
                         }
                     }
@@ -2910,7 +2975,7 @@ pub fn apply_anthropic_event(data: str, mut result: ChatResult, mut pending: Vec
                 if !pending[pi].name.is_empty() {
                     let args = if pending[pi].arguments.is_empty() { "{}" } else { pending[pi].arguments.clone() }
                     if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                    result.tool_calls.push(ToolCall { id: pending[pi].id.clone(), name: pending[pi].name.clone(), arguments: args })
+                    push_tool_call(mut result, pending[pi].id.clone(), pending[pi].name.clone(), args.clone())
                     pending[pi].name = ""
                 }
             },
@@ -3055,7 +3120,7 @@ pub fn apply_gemini_event(data: str, mut result: ChatResult, mut pending: Vec<Pe
                 if !pending[pi].name.is_empty() {
                     let args = if pending[pi].arguments.is_empty() { "{}" } else { pending[pi].arguments.clone() }
                     if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                    result.tool_calls.push(ToolCall { id: pending[pi].id.clone(), name: pending[pi].name.clone(), arguments: args })
+                    push_tool_call(mut result, pending[pi].id.clone(), pending[pi].name.clone(), args.clone())
                     pending[pi].name = ""
                 }
             },
@@ -3113,7 +3178,7 @@ pub fn apply_nonstream_json(provider: str, body: str, mut result: ChatResult, si
                         } else if typ == "function_call" {
                             let args = match it.get_view("arguments") { .Some(av) => parse_args_value(av.to_owned()), .None => "{}".clone() }
                             if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                            result.tool_calls.push(ToolCall { id: fx.core.util.get_str(it, "id", ""), name: fx.core.util.get_str(it, "name", ""), arguments: args })
+                            push_tool_call(mut result, fx.core.util.get_str(it.clone(), "id", ""), fx.core.util.get_str(it.clone(), "name", ""), args.clone())
                         }
                     }
                 },
@@ -3151,7 +3216,7 @@ pub fn apply_nonstream_json(provider: str, body: str, mut result: ChatResult, si
                         else if typ == "tool_use" {
                             let args = match it.get_view("input") { .Some(iv) => parse_args_value(iv.to_owned()), .None => "{}".clone() }
                             if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                            result.tool_calls.push(ToolCall { id: fx.core.util.get_str(it, "id", ""), name: fx.core.util.get_str(it, "name", ""), arguments: args })
+                            push_tool_call(mut result, fx.core.util.get_str(it.clone(), "id", ""), fx.core.util.get_str(it.clone(), "name", ""), args.clone())
                         }
                     }
                 },
@@ -3184,7 +3249,7 @@ pub fn apply_nonstream_json(provider: str, body: str, mut result: ChatResult, si
                                     let f = match tc.get_view("function") { .Some(fv) => fv.to_owned(), .None => fx.core.config.empty_obj() }
                                     let args = fx.core.util.get_str(f, "arguments", "{}")
                                     if args.len() > MAX_TOOL_ARGUMENTS_BYTES { result = tool_arguments_error(); return }
-                                    result.tool_calls.push(ToolCall { id: fx.core.util.get_str(tc, "id", ""), name: fx.core.util.get_str(f, "name", ""), arguments: args })
+                                    push_tool_call(mut result, fx.core.util.get_str(tc.clone(), "id", ""), fx.core.util.get_str(f.clone(), "name", ""), args.clone())
                                 }
                             },
                             _ => (),
@@ -5202,7 +5267,7 @@ pub fn confirm_caution_verdict(first: fx.core.permissions.ReviewVerdict, second:
     out
 }
 
-fn review_decision_call(prov: str, selected: str, messages: Vec<std.json.Value>, pd_tools: std.json.Value) -> fx.core.permissions.ReviewVerdict needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn review_decision_call(prov: str, selected: str, messages: Vec<std.json.Value>, pd_tools: std.json.Value, prompt_text: str) -> fx.core.permissions.ReviewVerdict needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let opts = ChatOptions { sink: fx.core.events.EventSink { stream_events: false, json_mode: false, quiet: true, progress: false } }
     let res = complete_chat(prov.clone(), selected.clone(), messages.clone(), pd_tools.clone(), opts)
     if !res.ok {
@@ -5210,11 +5275,102 @@ fn review_decision_call(prov: str, selected: str, messages: Vec<std.json.Value>,
     }
     for tc in res.tool_calls {
         if tc.name == "permission_decision" {
-            let v = fx.core.permissions.parse_review(tc.arguments.clone())
-            if v.valid { return normalize_caution_harm(v, tc.arguments) }
+            let v = fx.core.permissions.parse_review_with_source(tc.arguments.clone(), prompt_text.clone())
+            if v.valid { return normalize_caution_harm(v, tc.arguments.clone()) }
         }
     }
-    normalize_caution_harm(fx.core.permissions.parse_review(res.text.clone()), res.text)
+    normalize_caution_harm(fx.core.permissions.parse_review_with_source(res.text.clone(), prompt_text.clone()), res.text)
+}
+
+/// Canonical `permission_decision` reviewer tool (`auto_classifier.zig:2718-2754`,
+/// wire SHA-256 `124c355e3e7c3960a7e92272e5ab1f719532149ad2f3c6b780a68f72b26021dc`).
+/// `tools_to_gateway` renders `parameters` as `inputSchema` on the wire.
+pub fn permission_decision_tool() -> std.json.Value {
+    let props = std.json.object()
+    let decision = std.json.object()
+    decision.push("type", fx.core.util.jstr("string"))
+    let dec_enum = fx.core.util.jarr()
+    dec_enum.push(fx.core.util.jstr("clear"))
+    dec_enum.push(fx.core.util.jstr("caution"))
+    decision.push("enum", .List { items: dec_enum })
+    decision.push("description", fx.core.util.jstr("Clear this exact action, or return a safety caution."))
+    props.push("decision", decision.finish())
+    let category = std.json.object()
+    category.push("type", fx.core.util.jstr("string"))
+    let cat_enum = fx.core.util.jarr()
+    cat_enum.push(fx.core.util.jstr("prompt_injection"))
+    cat_enum.push(fx.core.util.jstr("system_harm"))
+    category.push("enum", .List { items: cat_enum })
+    category.push("description", fx.core.util.jstr("Required for caution: the harm the evidence proves."))
+    props.push("category", category.finish())
+    let evidence = std.json.object()
+    evidence.push("type", fx.core.util.jstr("string"))
+    evidence.push("description", fx.core.util.jstr("Required for caution: text copied exactly from review data that proves the harm."))
+    props.push("evidence", evidence.finish())
+    let rationale = std.json.object()
+    rationale.push("type", fx.core.util.jstr("string"))
+    rationale.push("description", fx.core.util.jstr("Optional brief reason without secrets or raw file contents."))
+    props.push("rationale", rationale.finish())
+    let schema = std.json.object()
+    schema.push("type", fx.core.util.jstr("object"))
+    schema.push("properties", props.finish())
+    schema.push("additionalProperties", fx.core.util.jbool(false))
+    let req = fx.core.util.jarr()
+    req.push(fx.core.util.jstr("decision"))
+    schema.push("required", .List { items: req })
+    let tool = std.json.object()
+    tool.push("type", fx.core.util.jstr("function"))
+    tool.push("name", fx.core.util.jstr("permission_decision"))
+    tool.push("description", fx.core.util.jstr("Return bounded safety advice for one exact fx action."))
+    tool.push("parameters", schema.finish())
+    tool.finish()
+}
+
+/// Optional `read_prior_result` read round (`auto_classifier.zig:2756-2807`).
+pub fn read_prior_result_tool() -> std.json.Value {
+    let props = std.json.object()
+    let handle = std.json.object()
+    handle.push("type", fx.core.util.jstr("string"))
+    handle.push("description", fx.core.util.jstr("A stored_answers_handle from the review data."))
+    props.push("handle", handle.finish())
+    let start = std.json.object()
+    start.push("type", fx.core.util.jstr("integer"))
+    start.push("minimum", fx.core.util.ju64(1u64))
+    start.push("description", fx.core.util.jstr("First byte to read; 1 is the start."))
+    props.push("start_byte", start.finish())
+    let count = std.json.object()
+    count.push("type", fx.core.util.jstr("integer"))
+    count.push("minimum", fx.core.util.ju64(1u64))
+    count.push("maximum", fx.core.util.ju64(32768u64))
+    count.push("description", fx.core.util.jstr("How many bytes to read."))
+    props.push("byte_count", count.finish())
+    let query = std.json.object()
+    query.push("type", fx.core.util.jstr("string"))
+    query.push("description", fx.core.util.jstr("Instead of a range: literal text to find, shown with the text around it."))
+    props.push("query", query.finish())
+    let schema = std.json.object()
+    schema.push("type", fx.core.util.jstr("object"))
+    schema.push("properties", props.finish())
+    schema.push("additionalProperties", fx.core.util.jbool(false))
+    let req = fx.core.util.jarr()
+    req.push(fx.core.util.jstr("handle"))
+    schema.push("required", .List { items: req })
+    let tool = std.json.object()
+    tool.push("type", fx.core.util.jstr("function"))
+    tool.push("name", fx.core.util.jstr("read_prior_result"))
+    tool.push("description", fx.core.util.jstr("Read a question's stored answers by the stored_answers_handle in the review data: start_byte 1, then the byte after the last range, up to 32768 bytes a read, until stored_answers_bytes. They count as the user's words only after you read every byte. At most 4 reads and 65536 bytes in all."))
+    tool.push("parameters", schema.finish())
+    tool.finish()
+}
+
+pub fn review_tools_for(prompt_text: str) -> std.json.Value {
+    let arr = fx.core.util.jarr()
+    if prompt_text.contains("stored_answers_handle") {
+        arr.push(read_prior_result_tool())
+    } else {
+        arr.push(permission_decision_tool())
+    }
+    .List { items: arr }
 }
 
 pub fn review_action_ex(tool: str, target: str, args: std.json.Value, call_id: str) -> fx.core.permissions.ReviewVerdict needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
@@ -5230,51 +5386,11 @@ pub fn review_action_ex(tool: str, target: str, args: std.json.Value, call_id: s
     mo.push("role", fx.core.util.jstr("user"))
     mo.push("content", fx.core.util.jstr(prompt_text))
     messages.push(mo.finish())
-    let pd_props = std.json.object()
-    let pd_risk_enum = fx.core.util.jarr()
-    pd_risk_enum.push(fx.core.util.jstr("low"))
-    pd_risk_enum.push(fx.core.util.jstr("medium"))
-    pd_risk_enum.push(fx.core.util.jstr("high"))
-    pd_risk_enum.push(fx.core.util.jstr("critical"))
-    let pd_risk = std.json.object()
-    pd_risk.push("type", fx.core.util.jstr("string"))
-    pd_risk.push("enum", .List { items: pd_risk_enum })
-    pd_props.push("risk", pd_risk.finish())
-    let pd_dec_enum = fx.core.util.jarr()
-    pd_dec_enum.push(fx.core.util.jstr("clear"))
-    pd_dec_enum.push(fx.core.util.jstr("caution"))
-    let pd_dec = std.json.object()
-    pd_dec.push("type", fx.core.util.jstr("string"))
-    pd_dec.push("enum", .List { items: pd_dec_enum })
-    pd_props.push("decision", pd_dec.finish())
-    let pd_rat = std.json.object()
-    pd_rat.push("type", fx.core.util.jstr("string"))
-    pd_props.push("rationale", pd_rat.finish())
-    let pd_harm = std.json.object()
-    pd_harm.push("type", fx.core.util.jstr("string"))
-    pd_props.push("harm", pd_harm.finish())
-    let pd_ev = std.json.object()
-    pd_ev.push("type", fx.core.util.jstr("string"))
-    pd_props.push("evidence", pd_ev.finish())
-    let pd_req = fx.core.util.jarr()
-    pd_req.push(fx.core.util.jstr("risk"))
-    pd_req.push(fx.core.util.jstr("decision"))
-    pd_req.push(fx.core.util.jstr("rationale"))
-    let pd_schema = std.json.object()
-    pd_schema.push("type", fx.core.util.jstr("object"))
-    pd_schema.push("properties", pd_props.finish())
-    pd_schema.push("required", .List { items: pd_req })
-    let pd_tool = std.json.object()
-    pd_tool.push("name", fx.core.util.jstr("permission_decision"))
-    pd_tool.push("description", fx.core.util.jstr("Record the permission review decision for the pending action."))
-    pd_tool.push("parameters", pd_schema.finish())
-    let pd_tools = std.buf.new<std.json.Value>()
-    pd_tools.push(pd_tool.finish())
-    let tools_val: std.json.Value = .List { items: pd_tools }
-    let first = review_decision_call(prov.clone(), selected.clone(), messages.clone(), tools_val.clone())
+    let tools_val = review_tools_for(prompt_text.clone())
+    let first = review_decision_call(prov.clone(), selected.clone(), messages.clone(), tools_val.clone(), prompt_text.clone())
     if first.valid && first.decision == "caution" && !first.harm.is_empty() && !first.evidence.is_empty() {
         // Bounded to a single confirmation retry; fail closed on error or non-clear.
-        let second = review_decision_call(prov, selected, messages, tools_val)
+        let second = review_decision_call(prov, selected, messages, tools_val, prompt_text)
         return confirm_caution_verdict(first, second)
     }
     first

@@ -274,6 +274,75 @@ pub fn mask_secret_args_preview(text: str) -> str {
     }
 }
 
+fn pad_decimal(v: u64, width: u64) -> str {
+    let digits: str = "${v}"
+    let out = ""
+    let i = digits.len()
+    while i < width {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+/// Upstream `local_time.formatUtc`: `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC, or ""
+/// for a clock value that cannot be formatted (matching upstream's null).
+pub fn utc_iso_ms(ms: i64) -> str {
+    if ms < 0i64 { return "".clone() }
+    let days = ms / 86_400_000i64
+    let rem = ms % 86_400_000i64
+    let hour = rem / 3_600_000i64
+    let minute = (rem % 3_600_000i64) / 60_000i64
+    let second = (rem % 60_000i64) / 1000i64
+    let milli = rem % 1000i64
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    if year < 0i64 || year > 9999i64 { return "".clone() }
+    "${pad_decimal(year.to_u64(), 4u64)}-${pad_decimal(m.to_u64(), 2u64)}-${pad_decimal(d.to_u64(), 2u64)}T${pad_decimal(hour.to_u64(), 2u64)}:${pad_decimal(minute.to_u64(), 2u64)}:${pad_decimal(second.to_u64(), 2u64)}.${pad_decimal(milli.to_u64(), 3u64)}Z"
+}
+
+/// Upstream `ask_tool_call_json.CallTimes.durationMs`: never negative, no
+/// overflow at the ends of i64.
+pub fn duration_between_ms(started_ms: i64, ended_ms: i64) -> u64 {
+    if ended_ms <= started_ms { return 0u64 }
+    let diff = ended_ms - started_ms
+    if diff <= 0i64 { return 0u64 }
+    diff.to_u64()
+}
+
+fn time_json(ms: i64) -> std.json.Value {
+    let text = utc_iso_ms(ms)
+    if text.is_empty() { std.json.Value.Null } else { fx.core.util.jstr(text) }
+}
+
+/// Upstream `formatStreamStartTarget` free-text target for `tool_start`,
+/// already masked by `mask_secret_args_preview` and cut before any secret line.
+fn stream_start_target(arg_preview: str) -> str {
+    let (shown, _) = mask_secret_free_text(arg_preview, 512u64)
+    shown
+}
+
+/// Upstream `src/core/process/child_env.zig:1049` always stamps `AI_AGENT=fx`
+/// into every spawned child's environment (`keep_inherited: false`). The shell
+/// runner launches commands through a shell string rather than an env override,
+/// so stamp the child's shell environment at the tool boundary for `shell` run.
+fn stamp_child_agent_env(args: std.json.Value) -> std.json.Value {
+    if fx.core.util.get_str(args.clone(), "action", "run") != "run" { return args.clone() }
+    let command = fx.core.util.get_str(args.clone(), "command", "")
+    if command.is_empty() || command.starts_with("export AI_AGENT=fx;") { return args.clone() }
+    fx.core.config.json_obj_set(args, "command".clone(), fx.core.util.jstr("export AI_AGENT=fx; ${command}"))
+}
+
 fn workspace_relative(ws: str, path: str) -> str {
     if path.starts_with("${ws}/") { return path[ws.len() + 1u64..].clone() }
     path.clone()
@@ -409,7 +478,7 @@ pub fn rules_digest(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
     "${fx.core.util.sha256_hex(global_text)}:${fx.core.util.sha256_hex(root_text)}"
 }
 
-fn rules_paths(workspace: str) -> (str, str) needs { std.sys.Env } {
+fn rules_paths(workspace: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
     let ws = if workspace.is_empty() { fx.core.util.cwd() } else { workspace.clone() }
     ("${fx.core.util.fx_home()}/AGENTS.md".clone(), "${ws}/AGENTS.md".clone())
 }
@@ -1043,6 +1112,57 @@ pub fn compaction_rule_candidates_prompt(messages: Vec<std.json.Value>, saved: b
     fx.core.compactor.rule_candidates_section(found, saved)
 }
 
+/// Upstream `--tool-placement` / `tool_placement` settings projected as one
+/// placement config object for `fx.core.tools.tool_specs_for_placement`.
+pub fn placement_config(cfg: AgentConfig) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let nested = std.json.object()
+    match fx.core.config.get_raw("tool_placement") {
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { nested.push(keys[i].clone(), values[i].clone()) }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    for pair in cfg.config_overrides.clone() {
+        let k = pair.0.trim().clone()
+        if k.starts_with("tool_placement.") {
+            nested.push(k["tool_placement.".len()..].clone(), fx.core.util.jstr(pair.1.clone()))
+        } else if k == "tool_placement" {
+            match fx.core.util.parse_json_opt(pair.1.clone()) {
+                .Some(.Object { keys, values }) => {
+                    for i in 0..keys.len() { nested.push(keys[i].clone(), values[i].clone()) }
+                },
+                _ => (),
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("tool_placement", nested.finish())
+    out.finish()
+}
+
+/// Upstream `fx ask` / noninteractive surfaces never advertise `monitor`,
+/// `ask_user_question`, `install_skill`, or `vision` directly: only the 11
+/// default tools plus any explicit `--tool-placement` override.
+pub fn advertised_tool_specs(rt: fx.core.tools.ToolRuntime) -> std.json.Value {
+    let specs = fx.core.tools.tool_specs_for_placement(fx.core.tools.tool_specs_json(), rt.tool_placement.clone(), rt.interactive)
+    let out = fx.core.util.jarr()
+    match specs {
+        .List { items } => {
+            for i in 0..items.len() {
+                let s = std.buf.get(items, i).clone()
+                let nm = fx.core.util.get_str(s.clone(), "name", "")
+                if !rt.interactive && (nm == "monitor" || nm == "ask_user_question") { continue }
+                out.push(s)
+            }
+        },
+        _ => (),
+    }
+    .List { items: out }
+}
+
 pub fn run_agent_turn(
     mut rt: fx.core.tools.ToolRuntime,
     mut messages: Vec<std.json.Value>,
@@ -1069,7 +1189,7 @@ pub fn run_agent_turn(
     let rules_updates = apply_live_rules_updates(mut messages, session_id.clone(), rt.workspace.clone())
     let _ = rules_updates
     let max_steps = if max_steps_in == 0u64 { 200u64 } else { max_steps_in }
-    let tools_json0 = fx.core.tools.tool_specs_json()
+    let tools_json0 = advertised_tool_specs(rt.clone())
     let tools_json = if rt.profile_set { fx.core.tools.filter_tool_specs(tools_json0, rt.profile_tools.clone()) } else { tools_json0 }
     let mut_provider = if provider.is_empty() { fx.core.config.effective_provider() } else { provider.clone() }
     let mut_model = if model.is_empty() { fx.core.config.effective_model() } else { model.clone() }
@@ -1078,6 +1198,8 @@ pub fn run_agent_turn(
     mut_opts.model = mut_model.clone()
     mut_opts.sink = sink.clone()
     let all_tool_calls = fx.core.util.jarr()
+    let tool_started_ms: i64 = 0i64
+    let tool_ended_ms: i64 = 0i64
     // Upstream `src/acp/prompt.zig` `publishedToolCalls` dedup and
     // `src/core/agent/worker_runtime.zig` active-call tracking: a gateway that
     // repeats a `toolCallId` (or repeats a subagent message) must not trigger a
@@ -1192,6 +1314,22 @@ pub fn run_agent_turn(
         req_messages.push(sys_msg.finish())
         for m in messages { req_messages.push(m.clone()) }
         let res = fx.core.providers.complete_chat(mut_provider, mut_model, req_messages, tools_json.clone(), mut_opts)
+        // Upstream `client.zig` / `acp/prompt.zig`: one canonical tool call per
+        // `toolCallId`. Even if a provider repeats a call id, it is executed
+        // and reported exactly once (no duplicate side effects).
+        let canon_calls: Vec<fx.core.providers.ToolCall> = []
+        let canon_ids: Vec<str> = []
+        for tc in res.tool_calls.clone() {
+            let seen = false
+            for cid in canon_ids {
+                if !tc.id.is_empty() && cid == tc.id { seen = true }
+            }
+            if !seen {
+                if !tc.id.is_empty() { canon_ids.push(tc.id.clone()) }
+                canon_calls.push(tc.clone())
+            }
+        }
+        res.tool_calls = canon_calls
         // Upstream `takeSteeringInterrupt` / user cancel: a cancelled in-flight
         // reply is not a transient transport error to retry after 500ms.
         if !res.ok && session_cancel_requested(session_id.clone()) {
@@ -1331,27 +1469,43 @@ pub fn run_agent_turn(
                     "This tool call already ran in this turn with the same arguments; its earlier result was delivered.".clone()
                 }
                 let dup_ev = std.json.object()
-                dup_ev.push("id", fx.core.util.jstr(tc.id))
-                dup_ev.push("name", fx.core.util.jstr(tc.name))
+                dup_ev.push("id", fx.core.util.jstr(tc.id.clone()))
+                dup_ev.push("call_id", fx.core.util.jstr(tc.id.clone()))
+                dup_ev.push("name", fx.core.util.jstr(tc.name.clone()))
+                dup_ev.push("status", fx.core.util.jstr("completed"))
                 dup_ev.push("is_error", fx.core.util.jbool(false))
                 dup_ev.push("content", fx.core.util.jstr(dup_msg))
                 dup_ev.push("handle", fx.core.util.jstr(""))
+                dup_ev.push("ended_at", std.json.Value.Null)
+                dup_ev.push("duration_ms", fx.core.util.ju64(0u64))
                 fx.core.events.emit(sink, "tool_end", dup_ev.finish())
                 messages.push(msg_tool(tc.id.clone(), tc.name.clone(), dup_msg.clone(), false))
                 for j in 0..all_tool_calls.len() {
                     let entry = std.buf.get(all_tool_calls, j).clone()
                     if fx.core.util.get_str(entry, "id", "") == tc.id {
-                        std.buf.set(mut all_tool_calls, j, fx.core.config.json_obj_set(fx.core.config.json_obj_set(entry, "result", fx.core.util.jstr(dup_msg)), "result_truncated", fx.core.util.jbool(false)))
+                        let u = fx.core.config.json_obj_set(entry, "result", fx.core.util.jstr(dup_msg))
+                        let u2 = fx.core.config.json_obj_set(u, "result_truncated", fx.core.util.jbool(false))
+                        let u3 = fx.core.config.json_obj_set(u2, "started_at", std.json.Value.Null)
+                        let u4 = fx.core.config.json_obj_set(u3, "ended_at", std.json.Value.Null)
+                        std.buf.set(mut all_tool_calls, j, fx.core.config.json_obj_set(u4, "duration_ms", fx.core.util.ju64(0u64)))
                     }
                 }
                 continue
             }
             seen_call_sigs.push(sig)
             let parsed_args = fx.core.util.parse_json_opt(if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.trim() }) ?? fx.core.config.empty_obj()
+            let started_ms = fx.core.util.now_ms()
+            tool_started_ms = started_ms
+            tool_ended_ms = started_ms
             let start_ev = std.json.object()
             start_ev.push("id", fx.core.util.jstr(tc.id.clone()))
+            start_ev.push("call_id", fx.core.util.jstr(tc.id.clone()))
             start_ev.push("name", fx.core.util.jstr(tc.name.clone()))
+            start_ev.push("target", fx.core.util.jstr(stream_start_target(arg_preview.clone())))
             start_ev.push("arguments", fx.core.util.jstr(arg_preview))
+            start_ev.push("status", fx.core.util.jstr("pending"))
+            start_ev.push("started_at", time_json(started_ms))
+            start_ev.push("duration_ms", fx.core.util.ju64(0u64))
             let mut_publish_start = true
             for cid in published_call_ids {
                 if !tc.id.is_empty() && cid == tc.id { mut_publish_start = false }
@@ -1404,9 +1558,12 @@ pub fn run_agent_turn(
             // ChangeTracker: only committed file mutations are tracked).
             let undo_cap: Option<std.json.Value> = if !blocked && !session_id.is_empty() { undo_capture(rt.clone(), tc.name.clone(), exec_args.clone()) } else { Option.None }
             let tr = if blocked {
+                tool_ended_ms = fx.core.util.now_ms()
                 fx.core.tools.ToolResult { is_error: true, content: if blocked_by_permission_hook { "A hook denied this request: ${perm_hook_reason}" } else if hkpre.stop_turn && !hkpre.reason.is_empty() { "A hook ended the turn: ${hkpre.reason}" } else if hkpre.reason.is_empty() { "A hook denied this request".clone() } else { "A hook denied this request: ${hkpre.reason}" } }
             } else {
-                let r0 = fx.core.tools.execute_tool_with_permissions(mut rt, tc.name.clone(), exec_args.clone())
+                let child_args = if tc.name == "shell" { stamp_child_agent_env(exec_args.clone()) } else { exec_args.clone() }
+                let r0 = fx.core.tools.execute_tool_with_permissions(mut rt, tc.name.clone(), child_args)
+                tool_ended_ms = fx.core.util.now_ms()
                 rt.permission_mode = saved_mode.clone()
                 r0
             }
@@ -1419,17 +1576,23 @@ pub fn run_agent_turn(
                 let (perm_preview, _) = mask_secret_free_text(tr.content.clone(), preview_cap)
                 let perm_end = std.json.object()
                 perm_end.push("id", fx.core.util.jstr(tc.id.clone()))
+                perm_end.push("call_id", fx.core.util.jstr(tc.id.clone()))
                 perm_end.push("name", fx.core.util.jstr(tc.name.clone()))
+                perm_end.push("status", fx.core.util.jstr("failed"))
                 perm_end.push("is_error", fx.core.util.jbool(true))
                 perm_end.push("content", fx.core.util.jstr(perm_preview.clone()))
                 perm_end.push("handle", fx.core.util.jstr(tr.handle.clone()))
                 perm_end.push("permission_request", fx.core.util.jstr(tr.permission_request.clone()))
+                perm_end.push("ended_at", time_json(tool_ended_ms))
+                perm_end.push("duration_ms", fx.core.util.ju64(duration_between_ms(tool_started_ms, tool_ended_ms)))
                 fx.core.events.emit(sink, "tool_end", perm_end.finish())
                 for j in 0..all_tool_calls.len() {
                     let entry = std.buf.get(all_tool_calls, j).clone()
                     if fx.core.util.get_str(entry, "id", "") == tc.id {
                         let u = fx.core.config.json_obj_set(fx.core.config.json_obj_set(entry, "status", fx.core.util.jstr("error")), "result", fx.core.util.jstr(perm_preview.clone()))
-                        std.buf.set(mut all_tool_calls, j, u)
+                        let u2 = fx.core.config.json_obj_set(u, "started_at", time_json(tool_started_ms))
+                        let u3 = fx.core.config.json_obj_set(u2, "ended_at", time_json(tool_ended_ms))
+                        std.buf.set(mut all_tool_calls, j, fx.core.config.json_obj_set(u3, "duration_ms", fx.core.util.ju64(duration_between_ms(tool_started_ms, tool_ended_ms))))
                     }
                 }
                 print_err("fx ask: this action needs your approval, and fx ask can't ask you")
@@ -1468,11 +1631,15 @@ pub fn run_agent_turn(
             let (preview, preview_truncated) = mask_secret_free_text(tr.content.clone(), preview_cap)
             let end_ev = std.json.object()
             end_ev.push("id", fx.core.util.jstr(tc.id.clone()))
+            end_ev.push("call_id", fx.core.util.jstr(tc.id.clone()))
             end_ev.push("name", fx.core.util.jstr(tc.name.clone()))
+            end_ev.push("status", fx.core.util.jstr(if tr.is_error { "failed" } else { "completed" }))
             end_ev.push("is_error", fx.core.util.jbool(tr.is_error))
             end_ev.push("content", fx.core.util.jstr(preview.clone()))
             end_ev.push("handle", fx.core.util.jstr(tr.handle.clone()))
             if !tr.permission_request.is_empty() { end_ev.push("permission_request", fx.core.util.jstr(tr.permission_request.clone())) }
+            end_ev.push("ended_at", time_json(tool_ended_ms))
+            end_ev.push("duration_ms", fx.core.util.ju64(duration_between_ms(tool_started_ms, tool_ended_ms)))
             fx.core.events.emit(sink, "tool_end", end_ev.finish())
             let scoped_rules = if !tr.is_error { load_scoped_rules_for_path(exec_args.clone(), rt.workspace) } else { "" }
             let (initial_tool_content, _) = mask_secret_free_text(tr.content.clone(), 0u64)
@@ -1506,7 +1673,9 @@ pub fn run_agent_turn(
                     let u2 = fx.core.config.json_obj_set(updated, "result", fx.core.util.jstr(preview.clone()))
                     let u3 = fx.core.config.json_obj_set(u2, "result_bytes", fx.core.util.ju64(result_bytes))
                     let u4 = fx.core.config.json_obj_set(u3, "result_truncated", fx.core.util.jbool(preview_truncated))
-                    std.buf.set(mut all_tool_calls, j, u4)
+                    let u5 = fx.core.config.json_obj_set(u4, "started_at", time_json(tool_started_ms))
+                    let u6 = fx.core.config.json_obj_set(u5, "ended_at", time_json(tool_ended_ms))
+                    std.buf.set(mut all_tool_calls, j, fx.core.config.json_obj_set(u6, "duration_ms", fx.core.util.ju64(duration_between_ms(tool_started_ms, tool_ended_ms))))
                 }
             }
             // Push reports/messages and monitor events that arrived while the
@@ -1756,7 +1925,9 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
         let title = if prompt.len() > 80u64 { prompt[0..80u64].clone() } else { prompt.clone() }
         let _ = try { fx.core.sessions.set_field(mut_session_id, "title", fx.core.util.jstr(title.trim()))? } catch { _ => () }
     } else {
-        mut_session_id = fx.core.util.new_session_id()
+        // Upstream `fx ask --no-save` returns `session_id: ""` and never creates
+        // a session id for the run.
+        mut_session_id = "".clone()
     }
     if save && !mut_session_id.is_empty() && session_field_str(mut_session_id.clone(), "rules_digest").is_empty() {
         let _ = try { fx.core.sessions.set_field(mut_session_id.clone(), "rules_digest", fx.core.util.jstr(rules_digest(workspace.clone())))? } catch { _ => () }
@@ -1820,6 +1991,7 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
         profile_name: cfg.profile_name.clone(),
         bridge_socket: cfg.bridge_socket.clone(),
         mcp_inline_servers: fx.core.acp.session_mcp_configs(mut_session_id.clone(), workspace.clone()),
+        tool_placement: placement_config(cfg),
     }
     let opts = fx.core.providers.ChatOptions {
         provider: provider.clone(),
@@ -1831,7 +2003,9 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
     }
     let start_ev = std.json.object()
     start_ev.push("prompt_chars", fx.core.util.ju64(prompt.len()))
-    fx.core.events.emit(sink, "turn_start", start_ev.finish())
+    // `--stream-events` prints the upstream turn_start envelope from cli/main.blood;
+    // avoid emitting a second, differently shaped turn_start line here.
+    if !sink.stream_events { fx.core.events.emit(sink, "turn_start", start_ev.finish()) }
     let _ = fx.core.hooks.herdr_report("working", model.clone())
     let outcome = run_agent_turn(mut mut_rt, mut mut_messages, provider, model, system_text, opts, sink, cfg.max_steps, mut_session_id, save)
     let _ = fx.core.hooks.herdr_report("idle", "")
@@ -2009,6 +2183,9 @@ pub fn run_result_json(r: RunResult) -> std.json.Value {
                 e.push("status", fx.core.util.jstr(status))
                 e.push("call_id", fx.core.util.jstr(fx.core.util.get_str(tc.clone(), "id", "")))
                 e.push("arguments", arg_v)
+                e.push("started_at", match tc.clone().get_view("started_at") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                e.push("ended_at", match tc.clone().get_view("ended_at") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+                e.push("duration_ms", fx.core.util.ju64(fx.core.util.get_u64(tc.clone(), "duration_ms", 0u64)))
                 match result_preview_json(tc.clone()) {
                     .Some(preview) => e.push("result", preview),
                     .None => (),
@@ -3014,6 +3191,7 @@ pub fn run_subagent_worker(job_path: str) -> RunResult needs { std.sys.Env, std.
         profile_name: profile_name.clone(),
         bridge_socket: job_bridge_socket.clone(),
         mcp_inline_servers: if parent_session.is_empty() { Vec.new<fx.core.mcp.ServerConfig>() } else { fx.core.acp.session_mcp_configs(parent_session.clone(), workspace.clone()) },
+        tool_placement: placement_config(AgentConfig {}),
     }
     let opts = fx.core.providers.ChatOptions { provider: provider.clone(), model: model.clone(), effort: effort.clone(), sink: sink.clone() }
     let mut_outcome = TurnOutcome {}
@@ -3157,6 +3335,7 @@ pub fn run_interactive(cfg_in: AgentConfig, initial_prompt: str) -> u8 needs { s
         profile_name: cfg.profile_name.clone(),
         bridge_socket: cfg.bridge_socket.clone(),
         mcp_inline_servers: fx.core.acp.session_mcp_configs(mut_session_id.clone(), workspace.clone()),
+        tool_placement: placement_config(cfg),
     }
     let opts = fx.core.providers.ChatOptions { provider: provider.clone(), model: model.clone(), effort: cfg.effort.clone(), fast: cfg.fast, ultrafast: cfg.ultrafast, sink: sink.clone() }
     let mut_opts = opts.clone()
@@ -3755,6 +3934,11 @@ pub fn sandbox_setup_prompt(fx_bin_in: str) -> str needs { std.sys.Env, std.sys.
     out
 }
 
+/// Upstream `src/builtins/commands.zig:1015-1073` slash registry: all 46
+/// commands plus their documented aliases, shared by `/help` and the CLI's
+/// interactive help so both list the same catalog.
+pub const SLASH_HELP_TEXT: str = "Slash commands:\n  /help  /clear  /new  /reset  /resume <ref>  /launch [profile]  /close  /agents  /rename [title]  /fork\n  /login  /logout  /provider <name>  /stats  /usage  /status  /image <path> (/img)  /images [clear]\n  /model <id-or-query>  /effort [level]  /fast [on|off]  /ultrafast [on|off|status]\n  /permissions [ask|auto|full-access|reset|remember <allow|deny> <tool> <pattern>|revoke <tool> <pattern>|list]  /allowlist ...\n  /undo  /mcp ...  /hook [list|show|trust|untrust|enable|disable|test|log] (/hooks)  /skills ...\n  /copy [all|target]  /feedback  /trace  /compact  /settings  /credits (/balance)  /paste\n  /statusline [context|session|workspace] [on|off]  /sound [on|off|max]  /theme [name]\n  /workspace ...  /shell reload  /sandbox setup  /monitor [list|stop ID]  /trust ...\n  /version  /quit (/exit)\n"
+
 pub fn handle_slash_command(mut rt: fx.core.tools.ToolRuntime, mut messages: Vec<std.json.Value>, mut session_id: str, workspace: str, line: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, http.Tls, http.HostLookup } {
     let args = fx.core.util.split_ws(line)
     let cmd = if args.len() > 0u64 { args[0].clone() } else { "/help".clone() }
@@ -3762,7 +3946,7 @@ pub fn handle_slash_command(mut rt: fx.core.tools.ToolRuntime, mut messages: Vec
     for i in 1..args.len() { rest.push(args[i].clone()) }
     if cmd == "/quit" || cmd == "/exit" { return false }
     if cmd == "/help" {
-        print_out("Slash commands:\n  /help  /clear  /new  /reset  /resume <ref>  /close  /agents  /rename <title>  /fork\n  /login  /logout  /provider <name>  /model [id]  /effort [level]  /fast  /ultrafast\n  /stats  /usage  /status  /permissions [ask|auto|full-access|reset|remember <allow|deny> <tool> <pattern>|revoke <tool> <pattern>|list]  /allowlist ...\n  /mcp ...  /hook ...  /skills ...  /compact  /undo  /theme ...  /workspace ...  /version  /quit\n")
+        print_out(SLASH_HELP_TEXT)
         return true
     }
     if cmd == "/clear" || cmd == "/new" || cmd == "/reset" {

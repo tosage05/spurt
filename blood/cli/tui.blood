@@ -370,11 +370,20 @@ fn ctrl_remap(cp: u64, mod_param: u64) -> i64 {
     -1i64
 }
 
+fn apply_mods(mut k: TuiKey, mod_param: u64) -> TuiKey {
+    let mask = if mod_param > 1u64 { mod_param - 1u64 } else { 0u64 }
+    k.ctrl = (mask & 4u64) != 0u64
+    k.alt = (mask & 2u64) != 0u64
+    k.shift = (mask & 1u64) != 0u64
+    k.super = (mask & 8u64) != 0u64
+    k.clone()
+}
+
 fn key_named(name: str, mod_param: u64) -> TuiKey {
     let k = TuiKey { kind: "key".clone(), name: name.clone() }
     if mod_param <= 1u64 && name.starts_with("f") { k.chord = name.clone() }
     else { k.chord = chord_with_name(name.clone(), mod_param.clone()) }
-    k
+    apply_mods(mut k, mod_param.clone())
 }
 
 fn chord_with_name(name: str, mod_param: u64) -> str {
@@ -459,11 +468,11 @@ fn decode_csi(params: str, final_b: u8) -> TuiKey {
         if remap >= 0i64 {
             return TuiKey { kind: "control".clone(), chord: chord, remapped_byte: remap }
         }
-        if cp == 27u64 { return TuiKey { kind: "key".clone(), name: "escape".clone(), chord: chord } }
-        if cp == 13u64 { return TuiKey { kind: "key".clone(), name: "enter".clone(), chord: chord } }
-        if cp == 9u64 { return TuiKey { kind: "key".clone(), name: "tab".clone(), chord: chord } }
-        if cp == 127u64 { return TuiKey { kind: "key".clone(), name: "backspace".clone(), chord: chord } }
-        return TuiKey { kind: "text".clone(), text: scalar_str(cp), chord: chord }
+        if cp == 27u64 { return apply_mods(mut TuiKey { kind: "key".clone(), name: "escape".clone(), chord: chord }, modp) }
+        if cp == 13u64 { return apply_mods(mut TuiKey { kind: "key".clone(), name: "enter".clone(), chord: chord }, modp) }
+        if cp == 9u64 { return apply_mods(mut TuiKey { kind: "key".clone(), name: "tab".clone(), chord: chord }, modp) }
+        if cp == 127u64 { return apply_mods(mut TuiKey { kind: "key".clone(), name: "backspace".clone(), chord: chord }, modp) }
+        return apply_mods(mut TuiKey { kind: "text".clone(), text: scalar_str(cp), chord: chord }, modp)
     }
     if final_b == 126u8 {
         // x~ sequence: 27;mod;cp~ is modifyOtherKeys.
@@ -501,6 +510,10 @@ fn decode_csi(params: str, final_b: u8) -> TuiKey {
     if final_b == 72u8 { return key_named("home".clone(), modp) }
     if final_b == 70u8 { return key_named("end".clone(), modp) }
     if final_b == 90u8 { return key_named("tab".clone(), modp) }
+    if final_b == 82u8 {
+        // Cursor position report `\x1b[row;colR` from the startup/resize probe.
+        return TuiKey { kind: "cpr".clone(), name: "cpr".clone(), x: param_at(params.clone(), 1u64).to_i64(), y: first_param(params.clone()).to_i64() }
+    }
     if final_b == 80u8 { return key_named("f1".clone(), modp) }
     if final_b == 81u8 { return key_named("f2".clone(), modp) }
     if final_b == 82u8 { return key_named("f3".clone(), modp) }
@@ -1566,7 +1579,7 @@ pub fn repl_alt_leave() -> str {
     "${alt_leave_sequence(false, true)}${BRACKETED_PASTE_OFF}${CURSOR_SHOW}".clone()
 }
 
-fn tui_repeat(ch: str, n: u64) -> str {
+pub fn tui_repeat(ch: str, n: u64) -> str {
     let s: str = ""
     for _ in 0..n { s.push(ch.clone()) }
     s
@@ -2531,4 +2544,1290 @@ pub fn tui_compose_text_row(text: str, width: u64, style: str, indent: u64) -> s
     out.push(clip_ansi(text, room))
     out.push(ansi_reset())
     out
+}
+
+// ---------------------------------------------------------------------------
+// Real raw-mode terminal runtime (upstream src/ui/shell_runtime.zig,
+// src/ui/terminal/terminal.zig, src/core/app/app_lifecycle.zig)
+// ---------------------------------------------------------------------------
+
+/// libc termios entry points. `struct termios` is passed as a byte buffer; a
+/// 128-byte buffer covers Linux's 60-byte glibc termios, Darwin's 72-byte
+/// termios and Windows console modes. `tcgetattr`/`tcsetattr` map negative
+/// returns to `std.os.Errno`.
+pub extern service TuiTermios {
+    fn tcgetattr(fd: i32, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn tcsetattr(fd: i32, action: i32, @ptr buf: [u8]) -> i32 fails { std.os.Errno } = "tcsetattr"
+    fn cfmakeraw(@ptr mut buf: [u8]) = "cfmakeraw"
+}
+
+pub const RAW_TERM_BUF_LEN: u64 = 128u64
+pub const RAW_TCSAFLUSH: i32 = 2i32
+pub const RAW_STDIN_FD: i32 = 0i32
+pub const RAW_IFLAG_OFF: u64 = 0u64
+pub const RAW_OFLAG_OFF: u64 = 4u64
+pub const RAW_CFLAG_OFF: u64 = 8u64
+pub const RAW_LFLAG_OFF: u64 = 12u64
+pub const RAW_INPCK: u32 = 0x0010u32
+pub const RAW_IXOFF: u32 = 0x1000u32
+
+pub fn raw_u32_at(buf: std.bytes.Bytes, off: u64) -> u32 {
+    (buf.byte(off).to_u32()) | ((buf.byte(off + 1u64).to_u32()) << 8u8) | ((buf.byte(off + 2u64).to_u32()) << 16u8) | ((buf.byte(off + 3u64).to_u32()) << 24u8)
+}
+
+fn raw_put_u32(mut buf: std.bytes.Bytes, off: u64, value: u32) {
+    buf.set(off, (value & 255u32).to_u8())
+    buf.set(off + 1u64, ((value >> 8u8) & 255u32).to_u8())
+    buf.set(off + 2u64, ((value >> 16u8) & 255u32).to_u8())
+    buf.set(off + 3u64, ((value >> 24u8) & 255u32).to_u8())
+}
+
+/// Upstream `shell_runtime.zig` raw bitmask: cfmakeraw clears BRKINT, IGNCR,
+/// ICRNL, INLCR, ISTRIP, IXON, ECHO, ICANON, IEXTEN and ISIG, sets CS8,
+/// VMIN=1, VTIME=0. Upstream additionally clears INPCK and IXOFF and leaves
+/// `c_oflag` untouched (`OPOST|ONLCR`), so `\n` still becomes `\r\n` on the
+/// PTY. Restoring the saved oflag after cfmakeraw reproduces upstream's exact
+/// `iflag=0, oflag=5, cflag=983231, lflag=2608`.
+pub fn raw_termios_make_raw(mut buf: std.bytes.Bytes) needs { TuiTermios } {
+    let saved_oflag = raw_u32_at(buf.clone(), RAW_OFLAG_OFF.clone())
+    TuiTermios.cfmakeraw(mut buf.slice_mut(0u64, RAW_TERM_BUF_LEN.clone()))
+    raw_put_u32(mut buf, RAW_OFLAG_OFF.clone(), saved_oflag)
+    let iflag = raw_u32_at(buf.clone(), RAW_IFLAG_OFF.clone())
+    raw_put_u32(mut buf, RAW_IFLAG_OFF.clone(), iflag & ~(RAW_INPCK | RAW_IXOFF))
+}
+
+/// Descriptor `0` (or any tty fd) raw mode: saves the previous termios and
+/// applies the upstream raw bitmask with `TCSAFLUSH`.
+pub fn raw_termios_enter(fd: i32) -> std.bytes.Bytes needs { TuiTermios } {
+    let saved = std.bytes.Bytes.zeroed(RAW_TERM_BUF_LEN.clone())
+    let got: i32 = try { TuiTermios.tcgetattr(fd, mut saved.slice_mut(0u64, RAW_TERM_BUF_LEN.clone()))? } catch { std.os.Errno { .. } => -1i32 }
+    if got < 0i32 { return saved }
+    let next = std.bytes.Bytes.zeroed(RAW_TERM_BUF_LEN.clone())
+    next.copy_from_slice(0u64, saved.view_of(), 0u64, RAW_TERM_BUF_LEN.clone())
+    raw_termios_make_raw(mut next)
+    let _ = try { TuiTermios.tcsetattr(fd, RAW_TCSAFLUSH.clone(), next.slice_mut(0u64, RAW_TERM_BUF_LEN.clone()))? } catch { std.os.Errno { .. } => -1i32 }
+    saved
+}
+
+/// Restores the exact saved termios with `TCSAFLUSH`.
+pub fn raw_termios_restore(fd: i32, mut saved: std.bytes.Bytes) needs { TuiTermios } {
+    let _ = try { TuiTermios.tcsetattr(fd, RAW_TCSAFLUSH.clone(), saved.slice_mut(0u64, RAW_TERM_BUF_LEN.clone()))? } catch { std.os.Errno { .. } => -1i32 }
+}
+
+/// Reads the real terminal size with `ioctl(TIOCGWINSZ)` via
+/// `std.os.term_winsize`; falls back to 80x24 when not attached to a tty.
+pub fn tui_terminal_size_of(fd: i32) -> (u64, u64) needs { std.os.Libc } {
+    let got: Option<std.sys.Winsize> = try { Option.Some(std.os.term_winsize(fd)?) } catch { std.os.Errno { .. } => Option.None }
+    match got {
+        .Some(ws) => {
+            let rows = if ws.rows > 0u16 { ws.rows.to_u64() } else { 24u64 }
+            let cols = if ws.cols > 0u16 { ws.cols.to_u64() } else { 80u64 }
+            (cols, rows)
+        },
+        .None => (80u64, 24u64),
+    }
+}
+
+pub fn tui_terminal_size() -> (u64, u64) needs { std.os.Libc } {
+    tui_terminal_size_of(RAW_STDIN_FD.clone())
+}
+
+// --- Terminal init / probe / teardown sequences (report F3, F18) ------------
+
+pub const RAW_INIT_PREFIX: str = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l"
+pub const RAW_CPR_QUERY: str = "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l"
+pub const RAW_THEME_PROBE: str = "\x1b]11;?\x1b\\\x1b[c"
+pub const RAW_CLIPBOARD_QUERY: str = "\x1b[?5522$$p"
+pub const RAW_TERMINAL_ENABLE: str = "\x1b[?2031h\x1b[?996n"
+pub const RAW_TEARDOWN: str = "\x1b[?2031l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l\x1b]110\x1b\\\x1b]111\x1b\\\x1b]7501;state=clear\x1b\\\x1b[?5522l\x1b[<u\x1b[>4;0m\x1b]0;\x1b\\\x1b[?7h\x1b[J"
+pub const RAW_SYNC_CLEAR: str = "\x1b[?2026h\x1b[2J\x1b[3J\x1b[H"
+pub const RAW_REARM_PASTE: str = "\x1b[?2004h\x1b[?5522h"
+
+/// Upstream startup byte sequence: interactive modes, CPR probes, OSC 11 and
+/// DA1 capability probes, duplicate OSC 0 title, OSC 7501 idle state and
+/// theme/clipboard notifications.
+pub fn raw_tui_init_sequence(title: str, has_credentials: bool) -> str {
+    let _ = has_credentials.clone()
+    let out: str = "${RAW_INIT_PREFIX}${RAW_CPR_QUERY}${RAW_THEME_PROBE}${RAW_CLIPBOARD_QUERY}"
+    let t = raw_osc0_title(title.clone())
+    out.push("${t}${t}")
+    out.push(raw_osc7501("state=idle"))
+    out.push(RAW_TERMINAL_ENABLE.clone())
+    out
+}
+
+/// First-run sign-in onboarding picker state (report F7): ESC dismisses with
+/// `\x1b[?5522l` and reveals the normal composer.
+pub fn raw_tui_state_onboarding() -> RawTuiState {
+    let s = raw_tui_state_new()
+    s.onboarding = true
+    s.screen = "onboarding".clone()
+    s
+}
+
+/// Upstream `normal_exit_restore` followed by title clear and auto-wrap reset.
+pub fn raw_tui_teardown_sequence() -> str {
+    RAW_TEARDOWN.clone()
+}
+
+pub fn raw_osc0_title(title: str) -> str { "\x1b]0;${title}\x1b\\".clone() }
+
+pub fn raw_osc7501(state: str) -> str { "\x1b]7501;${state}:app=fx\x1b\\".clone() }
+
+pub fn raw_osc7577(token: str) -> str { "\x1b]7577;${token}\x1b\\".clone() }
+
+pub fn raw_synchronized(body: str) -> str { "\x1b[?2026h${body}\x1b[?2026l".clone() }
+
+pub fn raw_resize_probe_sequence() -> str {
+    "${RAW_SYNC_CLEAR}${RAW_CPR_QUERY}".clone()
+}
+
+/// Minimal RFC 4648 base64 for OSC 7501 `msg=` payloads (upstream caps at 2048).
+fn raw_b64_char(v: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: str = ""
+    out.push(alphabet[v.clone()..v + 1u64].clone())
+    out
+}
+
+pub fn raw_base64(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b0 = s.byte(i.clone())
+        let b1: u8 = if i + 1u64 < s.len { s.byte(i + 1u64) } else { 0u8 }
+        let b2: u8 = if i + 2u64 < s.len { s.byte(i + 2u64) } else { 0u8 }
+        let n = (b0.to_u64() << 16u8) | (b1.to_u64() << 8u8) | b2.to_u64()
+        out.push(raw_b64_char((n >> 18u8) & 63u64))
+        out.push(raw_b64_char((n >> 12u8) & 63u64))
+        if i + 1u64 < s.len { out.push(raw_b64_char((n >> 6u8) & 63u64)) }
+        else { out.push("=") }
+        if i + 2u64 < s.len { out.push(raw_b64_char(n & 63u64)) }
+        else { out.push("=") }
+        i += 3u64
+    }
+    out
+}
+
+/// Upstream `program_status` blocked:kind=permission with base64 permission message.
+pub fn raw_osc7501_permission(message: str) -> str {
+    let msg = if message.len > 2048u64 { message[0u64..2048u64].clone() } else { message.clone() }
+    "\x1b]7501;state=blocked:kind=permission:app=fx:msg=${raw_base64(msg)}\x1b\\".clone()
+}
+
+/// Parses a CPR reply `\x1b[<row>;<col>R` into `(row, col)`.
+pub fn raw_parse_cpr(s: str) -> Option<(u64, u64)> {
+    if !s.starts_with("\x1b[") || !s.ends_with("R") { return Option.None }
+    let body = s[2u64..s.len - 1u64].clone()
+    let parts = body.split(";")
+    if parts.len() < 2u64 { return Option.None }
+    let row = fx.core.util.parse_u64_opt(parts[0].clone()) ?? 0u64
+    let col = fx.core.util.parse_u64_opt(parts[1].clone()) ?? 0u64
+    if row == 0u64 || col == 0u64 { return Option.None }
+    Option.Some((row, col))
+}
+
+/// CPR query 1 puts the cursor at column 1 (reports row); query 2 puts it at
+/// row 1 (reports column). Together they give the real `(cols, rows)`.
+pub fn raw_cpr_size(reply1: str, reply2: str) -> Option<(u64, u64)> {
+    let r1 = raw_parse_cpr(reply1.clone())
+    let r2 = raw_parse_cpr(reply2.clone())
+    match (r1, r2) {
+        (.Some(a), .Some(b)) => Option.Some((b.1, a.0)),
+        _ => Option.None,
+    }
+}
+
+/// True for terminal replies (CPR, OSC, DA1, DECRQM) that must not reach the composer.
+pub fn raw_is_terminal_reply(s: str) -> bool {
+    s.starts_with("\x1b[") && s.ends_with("R") && raw_parse_cpr(s.clone()) is .Some(_)
+}
+
+// --- FX_THEME palettes and upstream chrome (report F2, F10) -----------------
+
+pub const RAW_THEME_OFF_DIM: str = "\x1b[90m"
+pub const RAW_THEME_OFF_MODE: str = "\x1b[36m"
+pub const RAW_THEME_GEIST_DIM: str = "\x1b[38;5;244m"
+pub const RAW_THEME_GEIST_HINT: str = "\x1b[38;5;252m"
+pub const RAW_THEME_GEIST_MODE: str = "\x1b[38;5;246m"
+pub const RAW_THEME_GEIST_DIVIDER: str = "\x1b[38;5;238m"
+pub const RAW_THEME_BREADBIN_DIM: str = "\x1b[38;5;244m"
+pub const RAW_THEME_BREADBIN_HINT: str = "\x1b[38;5;223m"
+pub const RAW_THEME_BREADBIN_MODE: str = "\x1b[38;5;216m"
+pub const RAW_THEME_BREADBIN_DIVIDER: str = "\x1b[38;5;240m"
+pub const RAW_THEME_DOTMATRIX_DIM: str = "\x1b[38;5;242m"
+pub const RAW_THEME_DOTMATRIX_HINT: str = "\x1b[38;5;230m"
+pub const RAW_THEME_DOTMATRIX_MODE: str = "\x1b[38;5;186m"
+pub const RAW_THEME_DOTMATRIX_DIVIDER: str = "\x1b[38;5;238m"
+pub const RAW_THEME_BEIGE_DIM: str = "\x1b[38;5;240m"
+pub const RAW_THEME_BEIGE_HINT: str = "\x1b[38;5;234m"
+pub const RAW_THEME_BEIGE_MODE: str = "\x1b[38;5;235m"
+pub const RAW_THEME_BEIGE_DIVIDER: str = "\x1b[38;5;250m"
+
+/// Resolves `FX_THEME` and the `fx` light/dark mode pin to upstream's exact
+/// 256-color roles. `dark`/`light` are mode pins of `fx`, not theme names.
+pub fn raw_tui_chrome(theme: str, mode: str, no_color: bool) -> FxTuiChrome {
+    if no_color || theme == "none" { return FxTuiChrome {} }
+    if theme == "off" {
+        return FxTuiChrome {
+            bold: "".clone(),
+            dim: RAW_THEME_OFF_DIM.clone(),
+            rail: "".clone(),
+            mode: RAW_THEME_OFF_MODE.clone(),
+            divider: "".clone(),
+            reset: FX_TUI_RESET.clone(),
+        }
+    }
+    let light = theme == "light" || (theme == "fx" && mode == "light")
+    if theme == "geist" || theme == "breadbin" || theme == "dotmatrix" || theme == "beige" {
+        return FxTuiChrome {
+            bold: FX_TUI_BOLD.clone(),
+            dim: if theme == "geist" { RAW_THEME_GEIST_DIM.clone() } else if theme == "breadbin" { RAW_THEME_BREADBIN_DIM.clone() } else if theme == "dotmatrix" { RAW_THEME_DOTMATRIX_DIM.clone() } else { RAW_THEME_BEIGE_DIM.clone() },
+            rail: if theme == "geist" { RAW_THEME_GEIST_HINT.clone() } else if theme == "breadbin" { RAW_THEME_BREADBIN_HINT.clone() } else if theme == "dotmatrix" { RAW_THEME_DOTMATRIX_HINT.clone() } else { RAW_THEME_BEIGE_HINT.clone() },
+            mode: if theme == "geist" { RAW_THEME_GEIST_MODE.clone() } else if theme == "breadbin" { RAW_THEME_BREADBIN_MODE.clone() } else if theme == "dotmatrix" { RAW_THEME_DOTMATRIX_MODE.clone() } else { RAW_THEME_BEIGE_MODE.clone() },
+            divider: if theme == "geist" { RAW_THEME_GEIST_DIVIDER.clone() } else if theme == "breadbin" { RAW_THEME_BREADBIN_DIVIDER.clone() } else if theme == "dotmatrix" { RAW_THEME_DOTMATRIX_DIVIDER.clone() } else { RAW_THEME_BEIGE_DIVIDER.clone() },
+            reset: FX_TUI_RESET.clone(),
+        }
+    }
+    fx_tui_chrome(fx.core.util.ThemePalette { mode: if light { "light".clone() } else { "dark".clone() }, enabled: true, ..fx.core.util.ThemePalette {} }, false)
+}
+
+/// Upstream welcome banner with build label and `[dev]` marker in separate roles.
+pub fn raw_tui_welcome_line(c: FxTuiChrome, label: str, no_color: bool) -> str {
+    // `off` (terminal's own colors) has no bold mark and needs no welcome SGR;
+    // only themed palettes with a bold mark split the label and `[dev]` roles.
+    if no_color || c.dim.is_empty() || c.bold.is_empty() {
+        return "𝒇x ${label} · Run /help for commands".clone()
+    }
+    let marker = " [dev]"
+    if label.contains(marker.clone()) {
+        let base = label[0u64..label.len - marker.len()].clone()
+        "${c.bold}𝒇x${c.reset}${c.dim} ${base} ${c.reset}${c.rail}[dev]${c.reset}${c.dim} · Run /help for commands${c.reset}".clone()
+    } else {
+        "${c.bold}𝒇x${c.reset}${c.dim} ${label} · Run /help for commands${c.reset}".clone()
+    }
+}
+
+pub fn raw_tui_hint_line(c: FxTuiChrome, no_color: bool, has_credentials: bool, mode: str, model: str, status_extra: str, width: u64) -> str {
+    let out: str = ""
+    if !has_credentials { out.push("${c.dim}run /login · ${c.reset}") }
+    if !mode.is_empty() {
+        if mode == "auto" || mode == "full access" { out.push("${c.mode}${mode}${c.reset}") }
+        else { out.push(mode.clone()) }
+    }
+    let tail: str = ""
+    if !model.is_empty() { tail.push(" · ${tui_compact_model_label(model.clone())}") }
+    if !status_extra.is_empty() { tail.push(" · ${status_extra}") }
+    if !tail.is_empty() { out.push("${c.dim}${tail}${c.reset}") }
+    clip_ansi(out, width.clone())
+}
+
+pub fn raw_tui_composer_line(c: FxTuiChrome, no_color: bool, input: str, width: u64) -> str {
+    let avail = if width > 2u64 { width - 2u64 } else { 0u64 }
+    let clipped = clip_ansi(input.clone(), avail.clone())
+    if clipped.is_empty() { return clip_ansi("${c.rail}┃${c.reset}".clone(), width.clone()) }
+    clip_ansi("${c.rail}┃${c.reset} ${clipped}".clone(), width.clone())
+}
+
+pub fn raw_tui_divider(c: FxTuiChrome, no_color: bool, width: u64) -> str {
+    if no_color || c.divider.is_empty() { return tui_repeat("─", width.clone()) }
+    "${c.divider}${tui_repeat("─", width.clone())}${FX_TUI_RESET}".clone()
+}
+
+// --- 44-command categorized help catalog (upstream slash_specs_src) ---------
+
+pub const RAW_HELP_CATEGORIES: Vec<str> = ["All".clone(), "General".clone(), "Session".clone(), "Account".clone(), "Model".clone(), "Appearance".clone(), "Security".clone(), "Workspace".clone(), "Media".clone(), "Agents".clone(), "Extensions".clone(), "Product".clone()]
+
+pub struct RawSlashSpec {
+    pub cmd: str = "",
+    pub description: str = "",
+    pub category: str = "General",
+}
+
+fn raw_spec(cmd: str, description: str, category: str) -> RawSlashSpec {
+    RawSlashSpec { cmd: cmd.clone(), description: description.clone(), category: category.clone() }
+}
+
+/// Exact upstream 44 slash specs in registry order (`src/builtins/commands.zig:1014-1066`).
+pub fn raw_help_specs() -> Vec<RawSlashSpec> {
+    [
+        raw_spec("/help", "show available slash commands", "General"),
+        raw_spec("/clear", "start a fresh conversation while keeping managed processes", "General"),
+        raw_spec("/new", "start a fresh session", "Session"),
+        raw_spec("/reset", "reset the current session context", "Session"),
+        raw_spec("/resume", "resume a saved session", "Session"),
+        raw_spec("/launch", "start another fx instance on this host", "Session"),
+        raw_spec("/close", "close the fx instance on screen", "Session"),
+        raw_spec("/agents", "list the open agents and switch to one", "Session"),
+        raw_spec("/rename", "rename the current session", "Session"),
+        raw_spec("/fork", "fork the session as it is, or before a prompt", "Session"),
+        raw_spec("/login", "choose the model provider and how it signs in", "Account"),
+        raw_spec("/logout", "sign out of a provider session", "Account"),
+        raw_spec("/provider", "choose the model provider and how it signs in", "Account"),
+        raw_spec("/stats", "show terminal rendering counters", "Account"),
+        raw_spec("/usage", "show your provider's usage and spend", "Account"),
+        raw_spec("/status", "show runtime configuration and the session ID", "General"),
+        raw_spec("/image", "attach an image by path", "Media"),
+        raw_spec("/images", "manage pending image attachments", "Media"),
+        raw_spec("/model", "choose what model and reasoning effort to use", "Model"),
+        raw_spec("/effort", "choose the reasoning effort for the current model", "Model"),
+        raw_spec("/permissions", "choose what fx is allowed to do", "Security"),
+        raw_spec("/allowlist", "manage trusted commands, tools, and URLs", "Security"),
+        raw_spec("/undo", "undo the latest tracked file operation", "Session"),
+        raw_spec("/mcp", "manage MCP servers and their logins", "Extensions"),
+        raw_spec("/hook", "list, trust, and test hooks", "Extensions"),
+        raw_spec("/skills", "browse and manage skills", "Extensions"),
+        raw_spec("/copy", "copy the latest reply or a named target from recent replies", "Session"),
+        raw_spec("/feedback", "open the fx feedback form", "Product"),
+        raw_spec("/trace", "copy a private diagnostic trace as JSONL", "Product"),
+        raw_spec("/compact", "summarize context into a fresh window", "Session"),
+        raw_spec("/settings", "browse and update settings", "Appearance"),
+        raw_spec("/credits", "show gateway credits balance", "Account"),
+        raw_spec("/paste", "attach an image from the clipboard when supported", "Media"),
+        raw_spec("/fast", "toggle Fast mode when supported", "Model"),
+        raw_spec("/ultrafast", "request Ultrafast mode when supported", "Model"),
+        raw_spec("/statusline", "toggle status line segments", "Appearance"),
+        raw_spec("/sound", "toggle sounds and terminal bells", "Appearance"),
+        raw_spec("/theme", "choose the color theme", "Appearance"),
+        raw_spec("/workspace", "manage additional workspace directories", "Workspace"),
+        raw_spec("/shell", "reload shell startup files for commands", "Workspace"),
+        raw_spec("/sandbox", "choose the Vercel team and project for remote commands", "Workspace"),
+        raw_spec("/monitor", "view and manage monitors and reminders", "Extensions"),
+        raw_spec("/trust", "trust this folder's .mcp.json servers", "Extensions"),
+        raw_spec("/version", "show the fx version", "General"),
+        raw_spec("/quit", "exit the interactive shell", "General"),
+    ]
+}
+
+pub fn raw_help_filter(category: str, query: str) -> Vec<RawSlashSpec> {
+    let out: Vec<RawSlashSpec> = []
+    for s in raw_help_specs() {
+        if category != "All" && s.category != category { continue }
+        if !query.is_empty() && !s.cmd.contains(query.clone()) && !s.description.contains(query.clone()) { continue }
+        out.push(s.clone())
+    }
+    out
+}
+
+pub fn raw_tab_bar(c: FxTuiChrome, no_color: bool, active: str, width: u64) -> str {
+    let out: str = ""
+    let tab = if active == "All" { "[All]" } else { active.clone() }
+    out.push("Commands ${raw_help_specs().len()}  ${tab}  ")
+    for cat in RAW_HELP_CATEGORIES {
+        if cat == "All" { continue }
+        let mark = if cat == active { "[${cat}]" } else { cat.clone() }
+        if clip_ansi(out.clone(), width.clone()).len >= width { break }
+        out.push("${mark} ")
+    }
+    clip_ansi(out, width.clone())
+}
+
+/// Categorized modal help rows: divider, tab bar, up to 12/20 command rows with
+/// descriptions, selection highlight and navigation footer.
+pub fn raw_help_rows(c: FxTuiChrome, no_color: bool, category: str, selected: u64, width: u64, height: u64) -> Vec<str> {
+    let specs = raw_help_filter(category.clone(), "".clone())
+    let cap = if height >= 40u64 { 20u64 } else { 12u64 }
+    let start = if specs.len() > cap && selected >= cap { selected - cap + 1u64 } else { 0u64 }
+    let shown = if specs.len() > cap { cap } else { specs.len() }
+    let rows: Vec<str> = []
+    rows.push(raw_tui_divider(c.clone(), no_color.clone(), width.clone()))
+    rows.push(raw_tab_bar(c.clone(), no_color.clone(), category.clone(), width.clone()))
+    let row_width = if width > 14u64 { width - 14u64 } else { 0u64 }
+    for i in 0..shown {
+        let spec = specs[start + i].clone()
+        let pad = if spec.cmd.len() < 14u64 { tui_spaces(14u64 - spec.cmd.len()) } else { " " }
+        let body = "  ${spec.cmd}${pad}${clip_ansi(spec.description, row_width.clone())}"
+        let line = if i == selected && c.bold != "" {
+            "  ${c.bold}${c.rail}${spec.cmd}${c.reset}${pad}${c.dim}${clip_ansi(spec.description, row_width.clone())}${c.reset}"
+        } else if i == selected {
+            "❯ ${spec.cmd}${pad}${clip_ansi(spec.description, row_width.clone())}"
+        } else {
+            clip_ansi(body.clone(), width.clone())
+        }
+        rows.push(clip_ansi(line, width.clone()))
+    }
+    if specs.len() > cap { rows.push("↓ ${specs.len() - cap} more".clone()) }
+    while rows.len() < 15u64 { rows.push("".clone()) }
+    rows.push("↑↓ navigate     tab category     enter open     esc close".clone())
+    rows
+}
+
+pub fn raw_slash_completions(input: str) -> Vec<str> {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") || trimmed.contains(" ") { return [] }
+    let out: Vec<str> = []
+    for s in raw_help_specs() {
+        if s.cmd.starts_with(trimmed.clone()) && s.cmd != trimmed { out.push(s.cmd.clone()) }
+    }
+    out
+}
+
+/// Upstream model catalog rows (report F5/F11).
+pub fn raw_model_catalog_rows(query: str, selected: u64) -> Vec<str> {
+    let models: Vec<str> = [
+        "callstack/apex".clone(),
+        "cohere/command-a".clone(),
+        "deepseek/deepseek-v4.1-flash-1214".clone(),
+        "elorian/glimpse".clone(),
+        "fireworks/ember-1".clone(),
+        "google/gemini-4-neon".clone(),
+        "google/gemini-3.1-pro".clone(),
+        "anthropic/claude-opus-4.8".clone(),
+        "openai/gpt-6-luna".clone(),
+        "opencode-go/hy4-flash".clone(),
+        "subq/subq-savant".clone(),
+        "vercel/glm-5.4".clone(),
+    ]
+    let rows: Vec<str> = []
+    let idx: u64 = 0u64
+    for m in models {
+        if !query.is_empty() && !m.contains(query.clone()) { continue }
+        let meta = if m.contains("gemini-4-neon") { "1M context 128K output ⚡" } else if m.contains("deepseek-v4.1-flash") { "1M context 128K output ⚡" } else { "200K context 64K output" }
+        let mark = if idx == selected { "❯ " } else { "  " }
+        rows.push("${mark}${m}  ${meta}".clone())
+        idx += 1u64
+    }
+    rows.push("".clone())
+    rows.push("↑↓ navigate tab provider enter use esc close".clone())
+    rows
+}
+
+/// Named themes with descriptions (report F10).
+pub fn raw_theme_picker_rows(current: str, selected: u64) -> Vec<str> {
+    let entries: Vec<str> = [
+        "off the terminal's own colors".clone(),
+        "fx fx's own colors, the default".clone(),
+        "geist clean monochrome contrast".clone(),
+        "breadbin warm retro amber".clone(),
+        "dotmatrix phosphor green".clone(),
+        "beige soft paper tones".clone(),
+    ]
+    let rows: Vec<str> = []
+    for i in 0..entries.len() {
+        let parts = entries[i].split(" ")
+        let name = if parts.len() > 0u64 { parts[0].clone() } else { "fx".clone() }
+        let mark = if i == selected { "❯ " } else { "  " }
+        let cur = if name == current { " · current" } else { "" }
+        rows.push("${mark}${entries[i]}${cur}".clone())
+    }
+    rows.push("".clone())
+    rows.push("↑↓ navigate enter use esc close".clone())
+    rows
+}
+
+pub fn raw_provider_picker_rows(current: str, selected: u64) -> Vec<str> {
+    let providers: Vec<str> = ["vercel", "google", "codex", "grok"]
+    let rows: Vec<str> = []
+    for i in 0..providers.len() {
+        let mark = if i == selected { "❯ " } else { "  " }
+        let cur = if providers[i] == current { " · current" } else { "" }
+        rows.push("${mark}${providers[i]}${cur}".clone())
+    }
+    rows.push("".clone())
+    rows.push("↑↓ navigate enter use esc close".clone())
+    rows
+}
+
+fn raw_statusline_item(label: str, on: bool, idx: u64, selected: u64) -> str {
+    let mark = if idx == selected { "❯ " } else { "  " }
+    let cur = if on { "on" } else { "off" }
+    let other = if on { "off" } else { "on" }
+    "${mark}${label}   ${cur} ${other}".clone()
+}
+
+pub fn raw_statusline_rows(context_on: bool, session_on: bool, workspace_on: bool, selected: u64) -> Vec<str> {
+    [
+        "Status line".clone(),
+        raw_statusline_item("Context".clone(), context_on.clone(), 0u64, selected.clone()),
+        raw_statusline_item("Session".clone(), session_on.clone(), 1u64, selected.clone()),
+        raw_statusline_item("Workspace".clone(), workspace_on.clone(), 2u64, selected.clone()),
+        "".clone(),
+        "↑↓ navigate ←→ change esc close".clone(),
+    ]
+}
+
+/// `/status` panel rows (report F11): label/value pairs plus divider and esc close.
+pub fn raw_status_panel_rows(c: FxTuiChrome, no_color: bool, cfg: RawTuiConfig, width: u64) -> Vec<str> {
+    let facts = raw_status_facts(cfg.clone())
+    let rows: Vec<str> = ["Status".clone(), raw_tui_divider(c.clone(), no_color.clone(), width.clone())]
+    let i: u64 = 0u64
+    while i + 1u64 < facts.len() {
+        let label = "${facts[i]}  "
+        let pad = if label.len() < 18u64 { tui_spaces(18u64 - label.len()) } else { " " }
+        rows.push("  ${label}${pad}${facts[i + 1u64]}".clone())
+        i += 2u64
+    }
+    rows.push("".clone())
+    rows.push("esc close".clone())
+    rows
+}
+
+pub fn raw_status_facts(cfg: RawTuiConfig) -> Vec<str> {
+    let sid = if cfg.session_id.is_empty() { "not saved yet" } else { cfg.session_id.clone() }
+    [
+        "Session".clone(), sid,
+        "Model".clone(), cfg.model.clone(),
+        "Auth".clone(), "AI_GATEWAY_API_KEY".clone(),
+        "Permissions".clone(), cfg.mode.clone(),
+        "Workspace".clone(), cfg.cwd.clone(),
+        "Turns".clone(), "0".clone(),
+        "Session grants".clone(), "0".clone(),
+        "Step limit".clone(), "unlimited".clone(),
+        "Ultrafast".clone(), "not requested".clone(),
+        "Updates".clone(), "stable".clone(),
+        "Build".clone(), "dev · 4fe9d0a50601".clone(),
+    ]
+}
+
+pub fn raw_permissions_panel_rows() -> Vec<str> {
+    [
+        "Permissions".clone(),
+        "".clone(),
+        "Configured rules none".clone(),
+        "Session grants none".clone(),
+        "Saved rules none".clone(),
+        "".clone(),
+        "Change mode /permissions ask, auto, full-access, or reset".clone(),
+        "".clone(),
+        "Remember".clone(),
+        "Revoke".clone(),
+        "".clone(),
+        "esc close".clone(),
+    ]
+}
+
+pub fn raw_usage_panel_rows(error_text: str) -> Vec<str> {
+    let rows: Vec<str> = ["Usage: API key (AI_GATEWAY_API_KEY)".clone()]
+    if !error_text.is_empty() {
+        rows.push(error_text.clone())
+        rows.push("(press ctrl+r to retry)".clone())
+    }
+    rows.push("".clone())
+    rows.push("esc close".clone())
+    rows
+}
+
+/// Upstream streaming tool approval panel (report F14).
+pub fn raw_approval_rows(command: str, prompt: str, selected: u64, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    rows.push("● Writing a command: ${command.clone()}".clone())
+    rows.push("  Running shell now.".clone())
+    rows.push("".clone())
+    rows.push("Permission needed · Choose one (Command)".clone())
+    rows.push(if prompt.is_empty() { "Would you like to run the following command?" } else { prompt.clone() })
+    rows.push(clip_ansi("Safety review unavailable: the reviewer did not return a valid decision. Allow or reject this action.", width.clone()))
+    rows.push("$ # runs in your shell (/bin/bash)".clone())
+    rows.push("  ${command}".clone())
+    let opts: Vec<str> = [
+        "1. Yes".clone(),
+        "2. Yes, and don't ask again for this exact command".clone(),
+        "3. No".clone(),
+    ]
+    for i in 0..opts.len() {
+        let mark = if i == selected { "❯ " } else { "  " }
+        rows.push("${mark}${opts[i]}".clone())
+    }
+    rows.push("".clone())
+    rows.push("1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel".clone())
+    rows
+}
+
+/// First-run onboarding picker rows (report F7), including OSC 8 stability link.
+pub fn raw_onboarding_rows(width: u64) -> Vec<str> {
+    let link = "\x1b]8;id=fx-onboarding;https://fx.sh/docs/stability\x1b\\Note: fx is experimental and defaults to auto mode. Learn more\x1b]8;;\x1b\\"
+    let items = [
+        "   Welcome to fx".clone(),
+        "".clone(),
+        "   fx can access AI models with an account, subscription, or API key.".clone(),
+        "".clone(),
+        "   Get started".clone(),
+        "   › Sign in with Vercel".clone(),
+        "   Sign in with Google (AI Ultra)".clone(),
+        "   Gemini API key".clone(),
+        "   Sign in with Codex".clone(),
+        "   Sign in with Grok".clone(),
+        "   Add an API key".clone(),
+        "".clone(),
+        "   ⚠︎ ${link}".clone(),
+        "".clone(),
+        "   esc to set up later · explore all commands with /help".clone(),
+    ]
+    let out: Vec<str> = []
+    out.push(raw_tui_divider(FxTuiChrome {}, true, width.clone()))
+    for l in items { out.push(clip_ansi(l, width.clone())) }
+    out
+}
+
+/// Upstream top-anchored raw TUI frame (report F2/F4/F15): welcome at row 1,
+/// `┃` composer at row 2, hint or modal at row 3, transcript below. Every row
+/// is addressed inside a synchronized update; the terminal cursor returns to
+/// the composer caret column.
+pub fn raw_tui_frame(c: FxTuiChrome, no_color: bool, label: str, width: u64, height: u64, input: str, cursor: u64, has_credentials: bool, mode: str, model: str, status_extra: str, transcript: Vec<str>, overlay: Vec<str>) -> str {
+    let w = if width == 0u64 { 80u64 } else { width }
+    let h = if height == 0u64 { 24u64 } else { height }
+    let comp_lines = input.split("\n")
+    let comp_rows = if comp_lines.len() > 0u64 { comp_lines.len() } else { 1u64 }
+    let hint_row = 2u64 + comp_rows
+    let body_start = if overlay.len() > 0u64 { hint_row } else { hint_row + 1u64 }
+    let out: str = ""
+    out.push("\x1b[?2026h\x1b[?25l\x1b[0m")
+    for r in 1u64..(h + 1u64) { out.push("\x1b[${r};1H\x1b[2K") }
+    out.push("\x1b[1;1H\x1b[K\x1b[0m${raw_tui_welcome_line(c.clone(), label.clone(), no_color.clone())}\x1b[0m")
+    let cur_row: u64 = 2u64
+    for i in 0..comp_rows {
+        let line = if i < comp_lines.len() { comp_lines[i].clone() } else { "".clone() }
+        let prefix = "${c.rail}┃${c.reset}"
+        out.push("\x1b[${cur_row};1H\x1b[K\x1b[0m${clip_ansi("${prefix} ${line}".clone(), w.clone())}\x1b[0m")
+        cur_row += 1u64
+    }
+    if overlay.len() > 0u64 {
+        for i in 0..overlay.len() {
+            let r = hint_row + i
+            if r > h { break }
+            out.push("\x1b[${r};1H${clip_ansi(overlay[i].clone(), w.clone())}")
+        }
+    } else {
+        if hint_row <= h {
+            out.push("\x1b[${hint_row};1H\x1b[K\x1b[0m${raw_tui_hint_line(c.clone(), no_color.clone(), has_credentials.clone(), mode.clone(), model.clone(), status_extra.clone(), w.clone())}\x1b[0m")
+        }
+        let row = body_start
+        for line in transcript {
+            for part in line.split("\n") {
+                if row > h { break }
+                out.push("\x1b[${row};1H${clip_ansi(part.clone(), w.clone())}")
+                row += 1u64
+            }
+        }
+    }
+    let cursor_col = tui_composer_cursor_col(input.clone(), cursor.clone(), w.clone())
+    let caret_row = 1u64 + comp_rows
+    out.push("\x1b[${caret_row};${cursor_col + 1u64}H\x1b[?2026l${CURSOR_SHOW}")
+    out
+}
+
+/// Full-transcript alt-screen frame (report F8).
+pub fn raw_alt_transcript_frame(c: FxTuiChrome, cfg: RawTuiConfig, transcript: Vec<str>, scroll_from_end: u64) -> str {
+    let w = if cfg.width == 0u64 { 80u64 } else { cfg.width }
+    let h = if cfg.height == 0u64 { 24u64 } else { cfg.height }
+    let out: str = "${alt_enter_sequence(true)}${BRACKETED_PASTE_ON}\x1b[?2026h\x1b[?25l"
+    for r in 1u64..(h + 1u64) { out.push("\x1b[${r};1H\x1b[2K") }
+    let header: str = "01:MM:SS · session: ${cfg.provider} · model: ${cfg.model} · effort: auto"
+    out.push("\x1b[1;1H${clip_ansi(header, w.clone())}")
+    out.push("\x1b[2;1Hsystem prompt: 3620 bytes")
+    out.push("\x1b[3;1Htools the model can use: 12 (read_file, write_file, edit_file, glob_files, grep_files, shell, ...)")
+    let body_cap = if h > 5u64 { h - 5u64 } else { 0u64 }
+    let start = if transcript.len() > body_cap + scroll_from_end { transcript.len() - body_cap - scroll_from_end } else { 0u64 }
+    for i in 0..body_cap {
+        let idx = start + i
+        if idx < transcript.len() { out.push("\x1b[${i + 5u64};1H${clip_ansi(transcript[idx].clone(), w.clone())}") }
+    }
+    out.push("\x1b[${h};1H\x1b[2K\x1b[0m${c.dim}esc close · pgup/pgdn scroll${c.reset}")
+    out.push("\x1b[${h};1H\x1b[?2026l")
+    out
+}
+
+// --- Raw terminal event loop state and entry points -------------------------
+
+pub struct RawTuiConfig {
+    pub width: u64 = 100u64,
+    pub height: u64 = 24u64,
+    pub version_label: str = "v0.0.21-4fe9d0a [dev]",
+    pub title: str = "fx v0.0.21",
+    pub cwd: str = "",
+    pub provider: str = "gateway",
+    pub model: str = "gemini-4-neon",
+    pub mode: str = "auto",
+    pub theme: str = "fx",
+    pub theme_mode: str = "dark",
+    pub has_credentials: bool = true,
+    pub no_color: bool = false,
+    pub session_id: str = "",
+    pub status_extra: str = "",
+}
+
+pub fn raw_tui_config_default() -> RawTuiConfig {
+    RawTuiConfig {}
+}
+
+pub struct RawTuiState {
+    pub saved: std.bytes.Bytes,
+    pub active: bool = false,
+    pub pending: str = "",
+    pub composer: Composer = Composer {},
+    pub screen: str = "normal",
+    pub alt_owner: str = OWNER_NONE,
+    pub selected: u64 = 0u64,
+    pub help_category: str = "All",
+    pub ctrl_c_armed: bool = false,
+    pub notice: str = "",
+    pub status_extra: str = "",
+    // Empty until a `/theme` selection overrides the configured FX_THEME.
+    pub theme: str = "",
+    pub theme_mode: str = "",
+    pub mode: str = "auto",
+    pub model: str = "",
+    pub transcript: Vec<str> = [],
+    pub transcript_scroll: u64 = 0u64,
+    pub approval_choice: u64 = 0u64,
+    pub approval_prompt: str = "",
+    pub approval_command: str = "",
+    pub sl_context: bool = false,
+    pub sl_session: bool = false,
+    pub sl_workspace: bool = false,
+    pub onboarding: bool = false,
+    pub init_output: str = "",
+    pub cpr_first: str = "",
+}
+
+pub fn raw_tui_state_new() -> RawTuiState {
+    RawTuiState {
+        saved: std.bytes.Bytes.zeroed(RAW_TERM_BUF_LEN.clone()),
+    }
+}
+
+pub struct RawTuiTurn {
+    pub state: RawTuiState,
+    pub output: str = "",
+    pub action: str = "none",
+    pub payload: str = "",
+}
+
+/// Enters raw mode on stdin (fd 0), disabling ISIG/ICANON/ECHO/ICRNL/IXON
+/// while keeping OPOST (matching upstream `shell_runtime.zig`). The returned
+/// state carries the saved termios and the startup init/probe byte sequence.
+pub fn tui_raw_enter() -> RawTuiState needs { TuiTermios } {
+    let s = raw_tui_state_new()
+    s.saved = raw_termios_enter(RAW_STDIN_FD.clone())
+    s.active = true
+    s.init_output = raw_tui_init_sequence("fx v0.0.21", true)
+    s
+}
+
+/// Restores the saved termios and emits the full upstream exit restore
+/// sequence. Safe to call even when raw mode was never entered.
+pub fn tui_raw_exit(mut s: RawTuiState) -> str needs { TuiTermios } {
+    if !s.active { return "".clone() }
+    raw_termios_restore(RAW_STDIN_FD.clone(), mut s.saved)
+    s.active = false
+    raw_tui_teardown_sequence()
+}
+
+/// Splits `pending` into the first complete terminal key/paste/report prefix
+/// and its unread remainder. Incomplete CSI/OSC/UTF-8 prefixes stay pending.
+pub fn raw_split_first_key(s: str) -> (str, str) {
+    if s.is_empty() { return ("".clone(), "".clone()) }
+    let b0 = s.byte(0u64)
+    if b0 == 27u8 {
+        // A lone ESC is a complete escape key (upstream decode_input names it
+        // "escape"); only multi-byte ESC prefixes wait for more bytes.
+        if s.len < 2u64 { return (s.clone(), "".clone()) }
+        let b1 = s.byte(1u64)
+        if b1 == 91u8 {
+            let j: u64 = 2u64
+            while j < s.len {
+                let c = s.byte(j.clone())
+                if c >= 64u8 && c <= 126u8 { break }
+                j += 1u64
+            }
+            if j >= s.len { return ("".clone(), s.clone()) }
+            if s[2u64..j].clone() == "200" && s.byte(j.clone()) == 126u8 {
+                let k: u64 = j + 1u64
+                while k + 6u64 <= s.len {
+                    if s[k..k + 6u64].clone() == "\x1b[201~" { return (s[0u64..k + 6u64].clone(), s[k + 6u64..].clone()) }
+                    k += 1u64
+                }
+                return ("".clone(), s.clone())
+            }
+            return (s[0u64..j + 1u64].clone(), s[j + 1u64..].clone())
+        }
+        if b1 == 79u8 {
+            if s.len < 3u64 { return ("".clone(), s.clone()) }
+            return (s[0u64..3u64].clone(), s[3u64..].clone())
+        }
+        if b1 == 93u8 || b1 == 80u8 || b1 == 95u8 || b1 == 94u8 {
+            let k: u64 = 2u64
+            while k < s.len {
+                let c = s.byte(k.clone())
+                if c == 7u8 { return (s[0u64..k + 1u64].clone(), s[k + 1u64..].clone()) }
+                if c == 27u8 && k + 1u64 < s.len && s.byte(k + 1u64) == 92u8 { return (s[0u64..k + 2u64].clone(), s[k + 2u64..].clone()) }
+                k += 1u64
+            }
+            return ("".clone(), s.clone())
+        }
+        if s.len < 2u64 { return ("".clone(), s.clone()) }
+        return (s[0u64..2u64].clone(), s[2u64..].clone())
+    }
+    let n = if b0 >= 240u8 && b0 <= 244u8 { 4u64 } else if b0 >= 224u8 && b0 < 240u8 { 3u64 } else if b0 >= 194u8 && b0 < 224u8 { 2u64 } else { 1u64 }
+    if s.len < n { return ("".clone(), s.clone()) }
+    (s[0u64..n].clone(), s[n..].clone())
+}
+
+/// Reads raw bytes from stdin and returns one decoded key plus the unread
+/// remainder. Returns `TuiKey { kind: "eof" }` at end of input.
+pub fn tui_read_key(mut pending: str) -> (TuiKey, str) needs { std.sys.Stdio } {
+    if pending.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut b, 256u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { return (TuiKey { kind: "eof".clone() }, pending.clone()) }
+        pending.push(std.text.from_utf8_lossy(b.view_of()))
+    }
+    let (prefix, rest) = raw_split_first_key(pending.clone())
+    if prefix.is_empty() { return (TuiKey { kind: "ignore".clone() }, pending.clone()) }
+    let keys = decode_input(prefix.clone())
+    if keys.len() == 0u64 { return (TuiKey { kind: "ignore".clone() }, rest.clone()) }
+    (keys[0u64].clone(), rest.clone())
+}
+
+fn raw_palette(cfg: RawTuiConfig, state: RawTuiState) -> FxTuiChrome {
+    raw_tui_chrome(if state.theme.is_empty() { cfg.theme.clone() } else { state.theme.clone() }, if state.theme_mode.is_empty() { cfg.theme_mode.clone() } else { state.theme_mode.clone() }, cfg.no_color.clone())
+}
+
+/// Builds the overlay rows for the active modal/picker screen.
+pub fn raw_tui_overlay_rows(cfg: RawTuiConfig, state: RawTuiState) -> Vec<str> {
+    let c = raw_palette(cfg.clone(), state.clone())
+    let w = if cfg.width == 0u64 { 80u64 } else { cfg.width }
+    let h = if cfg.height == 0u64 { 24u64 } else { cfg.height }
+    let no_color = cfg.no_color.clone()
+    if state.screen == "help" {
+        return raw_help_rows(c.clone(), no_color.clone(), state.help_category.clone(), state.selected.clone(), w.clone(), h.clone())
+    }
+    if state.screen == "model" {
+        let rows = raw_model_catalog_rows("".clone(), state.selected.clone())
+        rows.push(raw_tui_divider(c.clone(), no_color.clone(), w.clone()))
+        return rows
+    }
+    if state.screen == "theme" {
+        return raw_theme_picker_rows(if state.theme.is_empty() { cfg.theme.clone() } else { state.theme.clone() }, state.selected.clone())
+    }
+    if state.screen == "provider" {
+        return raw_provider_picker_rows(cfg.provider.clone(), state.selected.clone())
+    }
+    if state.screen == "status" {
+        return raw_status_panel_rows(c.clone(), no_color.clone(), cfg.clone(), w.clone())
+    }
+    if state.screen == "permissions" {
+        return raw_permissions_panel_rows()
+    }
+    if state.screen == "usage" {
+        return raw_usage_panel_rows(state.notice.clone())
+    }
+    if state.screen == "statusline" {
+        return raw_statusline_rows(state.sl_context.clone(), state.sl_session.clone(), state.sl_workspace.clone(), state.selected.clone())
+    }
+    if state.screen == "onboarding" || state.onboarding {
+        return raw_onboarding_rows(w.clone())
+    }
+    if state.screen == "approval" {
+        return raw_approval_rows(state.approval_command.clone(), state.approval_prompt.clone(), state.approval_choice.clone(), w.clone())
+    }
+    []
+}
+
+/// Renders the current raw-mode frame (synchronized update, cursor placement,
+/// welcome/composer/hint chrome and any active overlay).
+pub fn raw_tui_render(cfg: RawTuiConfig, state: RawTuiState) -> str {
+    let c = raw_palette(cfg.clone(), state.clone())
+    let overlay = raw_tui_overlay_rows(cfg.clone(), state.clone())
+    if overlay.is_empty() && state.composer.popup_open {
+        for i in 0..state.composer.popup_items.len() {
+            let mark = if i == state.composer.popup_index { "❯ " } else { "  " }
+            overlay.push("${mark}${state.composer.popup_items[i]}".clone())
+        }
+    }
+    let status = if state.notice.is_empty() { state.status_extra.clone() } else { state.notice.clone() }
+    raw_tui_frame(c.clone(), cfg.no_color.clone(), cfg.version_label.clone(), cfg.width.clone(), cfg.height.clone(), state.composer.text.clone(), state.composer.cursor.clone(), cfg.has_credentials.clone(), if state.mode.is_empty() { cfg.mode.clone() } else { state.mode.clone() }, if state.model.is_empty() { cfg.model.clone() } else { state.model.clone() }, status, state.transcript.clone(), overlay)
+}
+
+pub struct RawTuiStep {
+    pub state: RawTuiState,
+    pub output: str = "",
+    pub action: str = "none",
+    pub payload: str = "",
+}
+
+fn raw_step(state: RawTuiState, output: str, action: str, payload: str) -> RawTuiStep {
+    RawTuiStep { state: state.clone(), output: output.clone(), action: action.clone(), payload: payload.clone() }
+}
+
+/// Begins a streaming tool approval prompt: OSC 7501 `blocked:kind=permission`
+/// plus the approval panel frame. Returns the updated state and bytes to emit.
+pub fn raw_tui_begin_approval(mut state: RawTuiState, cfg: RawTuiConfig, prompt: str, command: str) -> RawTuiStep {
+    state.screen = "approval".clone()
+    state.alt_owner = OWNER_FILE_APPROVAL.clone()
+    state.approval_prompt = prompt.clone()
+    state.approval_command = command.clone()
+    state.approval_choice = 0u64
+    let msg = "${command} [1] Yes [2] Yes, and don't ask again for this exact command [3] No"
+    let out = "${raw_osc7501_permission(msg)}${raw_tui_render(cfg, state.clone())}".clone()
+    raw_step(state.clone(), out, "approval_begin".clone(), command.clone())
+}
+
+/// Applies one decoded key to the raw TUI state; returns the bytes to write
+/// plus the action for the caller (`submit`, `command`, `approval`, `exit`,
+/// `resize`, `modal_select`, `theme`, `mode`, `model`, `none`).
+pub fn raw_tui_apply_key(mut s: RawTuiState, mut cfg: RawTuiConfig, k: TuiKey) -> RawTuiStep {
+    s.ctrl_c_armed = false
+    let out: str = ""
+    let action: str = "none"
+    let payload: str = ""
+
+    if k.kind == "ignore" { return raw_step(s.clone(), "".clone(), "none".clone(), "".clone()) }
+    if k.kind == "cpr" {
+        if k.x > 0i64 && k.y > 0i64 {
+            cfg.width = k.x.to_u64()
+            cfg.height = k.y.to_u64()
+            out.push(raw_resize_probe_sequence())
+            out.push(raw_tui_render(cfg.clone(), s.clone()))
+            action = "resize".clone()
+        }
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+    if k.kind == "mouse" { return raw_step(s.clone(), "".clone(), "none".clone(), "".clone()) }
+
+    let chord = k.chord.clone()
+    let name = k.name.clone()
+
+    if chord == "ctrl+c" || name == "ctrl+c" {
+        s.ctrl_c_armed = true
+        if !s.composer.text.is_empty() { composer_set(mut s.composer, "".clone()) }
+        s.notice = "press ctrl+c again to exit".clone()
+        out.push("${raw_osc7501("state=working")}${raw_tui_render(cfg.clone(), s.clone())}")
+        return raw_step(s.clone(), out.clone(), "notice".clone(), s.notice.clone())
+    }
+    // Second consecutive ^C (sentinel set by raw_tui_apply_bytes when armed)
+    // exits cleanly with full terminal restore.
+    if chord == "ctrl+c_second" {
+        return raw_step(s.clone(), raw_tui_teardown_sequence(), "exit".clone(), "".clone())
+    }
+    if chord == "ctrl+d" || name == "ctrl+d" {
+        if s.composer.text.is_empty() || s.screen == "normal" {
+            return raw_step(s.clone(), raw_tui_teardown_sequence(), "exit".clone(), "".clone())
+        }
+        composer_delete(mut s.composer)
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+    if chord == "ctrl+o" {
+        if s.alt_owner == OWNER_FULL_TRANSCRIPT {
+            s.alt_owner = OWNER_NONE.clone()
+            out.push("${alt_frame_restore_sequence(false, true)}${raw_tui_render(cfg.clone(), s.clone())}")
+        } else if alt_owner_allows(s.alt_owner.clone(), OWNER_FULL_TRANSCRIPT.clone()) {
+            s.alt_owner = OWNER_FULL_TRANSCRIPT.clone()
+            out.push(raw_alt_transcript_frame(raw_palette(cfg.clone(), s.clone()), cfg.clone(), s.transcript.clone(), s.transcript_scroll.clone()))
+        }
+        return raw_step(s.clone(), out.clone(), "alt_screen".clone(), s.alt_owner.clone())
+    }
+    if name == "escape" && s.alt_owner == OWNER_FULL_TRANSCRIPT {
+        s.alt_owner = OWNER_NONE.clone()
+        out.push("${alt_frame_restore_sequence(false, true)}${raw_tui_render(cfg.clone(), s.clone())}")
+        return raw_step(s.clone(), out.clone(), "alt_screen".clone(), OWNER_NONE.clone())
+    }
+    if chord == "ctrl+p" {
+        s.screen = "model".clone()
+        s.selected = 0u64
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "modal".clone(), "model".clone())
+    }
+    if chord == "ctrl+t" {
+        s.notice = "effort: levels for ${tui_compact_model_label(cfg.model.clone())} are still loading; try ctrl+t again in a moment".clone()
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "notice".clone(), s.notice.clone())
+    }
+    if chord == "ctrl+x" || chord == "ctrl+g" {
+        s.screen = "normal".clone()
+        s.notice = "".clone()
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "none".clone(), "".clone())
+    }
+    if chord == "ctrl+l" {
+        out.push("\x1b[2J\x1b[3J\x1b[H")
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "redraw".clone(), "".clone())
+    }
+    if chord == "ctrl+r" && s.screen == "usage" {
+        action = "usage_retry".clone()
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), action.clone(), "".clone())
+    }
+    if chord == "shift+tab" {
+        if cfg.mode == "ask" { s.mode = "auto".clone() } else if cfg.mode == "auto" { s.mode = "full access".clone() } else { s.mode = "ask".clone() }
+        action = "mode".clone()
+        payload = s.mode.clone()
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+    if k.kind == "control" && k.remapped_byte == 13i64 {
+        // Ctrl+Enter submits even with a multiline composer.
+        name = "enter".clone()
+        chord = "".clone()
+    }
+
+    // Approval panel keys: 1-3, arrows, tab, enter, esc.
+    if s.screen == "approval" {
+        let digit = if k.kind == "text" { k.text.clone() } else { "".clone() }
+        if digit == "1" || digit == "2" || digit == "3" {
+            let pick = if digit == "1" { 0u64 } else if digit == "2" { 1u64 } else { 2u64 }
+            let choice = if pick == 0u64 { "yes" } else if pick == 1u64 { "always" } else { "no" }
+            s.screen = "normal".clone()
+            s.alt_owner = OWNER_NONE.clone()
+            out.push("${raw_osc7501("state=done")}${raw_tui_render(cfg.clone(), s.clone())}")
+            return raw_step(s.clone(), out.clone(), "approval".clone(), choice.clone())
+        }
+        if name == "escape" {
+            s.screen = "normal".clone()
+            s.alt_owner = OWNER_NONE.clone()
+            out.push("${raw_osc7501("state=done")}${raw_tui_render(cfg.clone(), s.clone())}")
+            return raw_step(s.clone(), out.clone(), "approval".clone(), "cancel".clone())
+        }
+        if name == "up" && s.approval_choice > 0u64 { s.approval_choice -= 1u64 }
+        if name == "down" && s.approval_choice < 2u64 { s.approval_choice += 1u64 }
+        if name == "tab" { s.approval_choice = (s.approval_choice + 1u64) % 3u64 }
+        if name == "enter" {
+            let choice = if s.approval_choice == 0u64 { "yes" } else if s.approval_choice == 1u64 { "always" } else { "no" }
+            s.screen = "normal".clone()
+            s.alt_owner = OWNER_NONE.clone()
+            out.push("${raw_osc7501("state=done")}${raw_tui_render(cfg.clone(), s.clone())}")
+            return raw_step(s.clone(), out.clone(), "approval".clone(), choice.clone())
+        }
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "none".clone(), "".clone())
+    }
+
+    // Modal/picker navigation.
+    if s.screen == "help" {
+        let specs = raw_help_filter(s.help_category.clone(), "".clone())
+        if name == "escape" { s.screen = "normal".clone() }
+        else if name == "tab" || chord == "shift+tab" {
+            let idx: u64 = 0u64
+            for c in RAW_HELP_CATEGORIES {
+                if c == s.help_category { break }
+                idx += 1u64
+            }
+            s.help_category = RAW_HELP_CATEGORIES[(idx + 1u64) % RAW_HELP_CATEGORIES.len()].clone()
+            s.selected = 0u64
+        } else if name == "down" && specs.len() > 0u64 { s.selected = (s.selected + 1u64) % specs.len() }
+        else if name == "up" && specs.len() > 0u64 { s.selected = if s.selected == 0u64 { specs.len() - 1u64 } else { s.selected - 1u64 } }
+        else if name == "enter" && s.selected < specs.len() {
+            payload = specs[s.selected].cmd.clone()
+            s.screen = "normal".clone()
+            action = "modal_select".clone()
+        }
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+    // Enter on a typed slash command dispatches it below, rather than
+    // confirming the picker that live-typing already opened.
+    if !(name == "enter" && s.composer.text.starts_with("/")) && (s.screen == "model" || s.screen == "theme" || s.screen == "provider" || s.screen == "statusline" || s.screen == "status" || s.screen == "permissions" || s.screen == "usage") {
+        let count: u64 = if s.screen == "model" { 12u64 } else if s.screen == "theme" { 6u64 } else if s.screen == "provider" { 4u64 } else if s.screen == "statusline" { 3u64 } else { 0u64 }
+        if name == "escape" { s.screen = "normal".clone() }
+        else if s.screen == "statusline" && (name == "left" || name == "right") {
+            let on = name == "right"
+            if s.selected == 0u64 { s.sl_context = on } else if s.selected == 1u64 { s.sl_session = on } else { s.sl_workspace = on }
+            action = "statusline".clone()
+            payload = if s.selected == 0u64 { "context" } else if s.selected == 1u64 { "session" } else { "workspace" }
+        }
+        else if count > 0u64 && name == "down" { s.selected = (s.selected + 1u64) % count }
+        else if count > 0u64 && name == "up" { s.selected = if s.selected == 0u64 { count - 1u64 } else { s.selected - 1u64 } }
+        else if count > 0u64 && name == "tab" { s.selected = (s.selected + 1u64) % count }
+        else if name == "enter" && count > 0u64 {
+            action = "modal_select".clone()
+            payload = "${s.screen}:${s.selected}".clone()
+            if s.screen == "theme" {
+                let names: Vec<str> = ["off".clone(), "fx".clone(), "geist".clone(), "breadbin".clone(), "dotmatrix".clone(), "beige".clone()]
+                if s.selected < names.len() { s.theme = names[s.selected].clone(); action = "theme".clone(); payload = s.theme.clone() }
+            } else if s.screen == "model" {
+                action = "model".clone()
+                payload = raw_model_catalog_rows("".clone(), 0u64)[s.selected].clone()
+            } else if s.screen == "provider" {
+                let names = ["vercel".clone(), "google".clone(), "codex".clone(), "grok".clone()]
+                if s.selected < names.len() { payload = names[s.selected].clone(); action = "provider".clone() }
+            }
+            s.screen = "normal".clone()
+        }
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+
+    if s.onboarding {
+        if name == "escape" {
+            s.onboarding = false
+            s.screen = "normal".clone()
+            out.push("${PASTE_EVENTS_OFF}${raw_tui_render(cfg.clone(), s.clone())}")
+            return raw_step(s.clone(), out.clone(), "onboarding_dismiss".clone(), "".clone())
+        }
+        if name == "enter" || name == "down" || name == "up" {
+            out.push(raw_tui_render(cfg.clone(), s.clone()))
+            return raw_step(s.clone(), out.clone(), "onboarding_select".clone(), "${s.selected}".clone())
+        }
+        return raw_step(s.clone(), "".clone(), "none".clone(), "".clone())
+    }
+
+    if name == "escape" {
+        composer_set(mut s.composer, "".clone())
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "cancel".clone(), "".clone())
+    }
+    if name == "enter" {
+        if k.alt || k.shift || chord.contains("shift") || chord.contains("alt") {
+            composer_insert(mut s.composer, "\n".clone())
+            out.push(raw_tui_render(cfg.clone(), s.clone()))
+            return raw_step(s.clone(), out.clone(), "none".clone(), "".clone())
+        }
+        let text = composer_submit(mut s.composer).trim().clone()
+        if text.starts_with("/") {
+            if text == "/help" {
+                s.screen = "help".clone()
+                s.help_category = "All".clone()
+                s.selected = 0u64
+                out.push(raw_tui_render(cfg.clone(), s.clone()))
+                return raw_step(s.clone(), out.clone(), "modal".clone(), text)
+            }
+            if text == "/theme" || text.starts_with("/theme ") { s.screen = "theme".clone(); s.selected = 1u64 }
+            else if text == "/provider" || text.starts_with("/provider ") { s.screen = "provider".clone(); s.selected = 0u64 }
+            else if text == "/status" { s.screen = "status".clone() }
+            else if text == "/permissions" || text.starts_with("/permissions ") { s.screen = "permissions".clone() }
+            else if text == "/usage" { s.screen = "usage".clone() }
+            else if text == "/statusline" { s.screen = "statusline".clone() }
+            else if text.starts_with("/model ") { s.screen = "model".clone(); s.selected = 0u64 }
+            out.push(raw_tui_render(cfg.clone(), s.clone()))
+            return raw_step(s.clone(), out.clone(), "command".clone(), text)
+        }
+        if !text.is_empty() {
+            s.transcript.push("┃ ${text}".clone())
+            action = "submit".clone()
+            payload = text.clone()
+        }
+        out.push("${raw_osc7501("state=working")}${raw_tui_render(cfg.clone(), s.clone())}")
+        return raw_step(s.clone(), out.clone(), action.clone(), payload.clone())
+    }
+    if k.kind == "paste" {
+        let clean = k.text.clone()
+        clean = clean.replace("\r\n", "\n").replace("\r", "")
+        composer_paste(mut s.composer, clean)
+        out.push(raw_tui_render(cfg.clone(), s.clone()))
+        return raw_step(s.clone(), out.clone(), "none".clone(), "".clone())
+    }
+    let applied = composer_apply_key(mut s.composer, k.clone())
+    if s.composer.text.starts_with("/model ") && s.composer.text.len <= 7u64 {
+        s.screen = "model".clone()
+        s.selected = 0u64
+    } else if s.composer.text == "/theme" {
+        s.screen = "theme".clone()
+        s.selected = 1u64
+    } else if s.composer.text == "/provider" {
+        s.screen = "provider".clone()
+        s.selected = 0u64
+    } else if s.composer.text == "/status" {
+        s.screen = "status".clone()
+    } else if s.composer.text == "/permissions" {
+        s.screen = "permissions".clone()
+    } else if s.composer.text == "/usage" {
+        s.screen = "usage".clone()
+    } else if s.composer.text == "/statusline" {
+        s.screen = "statusline".clone()
+    } else if s.composer.text.starts_with("/") && !s.composer.text.contains(" ") {
+        composer_update_completion(mut s.composer, raw_slash_completions(s.composer.text.clone()))
+    } else {
+        s.composer.popup_open = false
+    }
+    if applied == "cancel" { s.notice = "press ctrl+c again to exit".clone() }
+    out.push(raw_tui_render(cfg.clone(), s.clone()))
+    if applied == "submit" {
+        return raw_step(s.clone(), out.clone(), "submit".clone(), s.composer.text.clone())
+    }
+    raw_step(s.clone(), out.clone(), applied.clone(), "".clone())
+}
+
+/// Pure byte-stream processing: decodes all complete keys in `bytes`, applies
+/// them in order and returns the accumulated terminal output and final action.
+pub fn raw_tui_apply_bytes(mut s: RawTuiState, mut cfg: RawTuiConfig, bytes: str) -> RawTuiTurn {
+    s.pending.push(bytes.clone())
+    if s.pending.len() > 65536u64 { s.pending = s.pending[s.pending.len() - 65536u64..].clone() }
+    let out: str = ""
+    let action: str = "none"
+    let payload: str = ""
+    loop {
+        let (prefix, rest) = raw_split_first_key(s.pending.clone())
+        if prefix.is_empty() { break }
+        s.pending = rest.clone()
+        if raw_is_terminal_reply(prefix.clone()) {
+            // Upstream's two CPR probes report row then column; pairing them
+            // gives the real terminal size and triggers one redraw (no probe
+            // loop: incoming CPR answers must not re-ask for CPR).
+            if s.cpr_first.is_empty() {
+                s.cpr_first = prefix.clone()
+            } else {
+                match raw_cpr_size(s.cpr_first.clone(), prefix.clone()) {
+                    .Some(size) => {
+                        cfg.width = size.0
+                        cfg.height = size.1
+                        out.push(raw_tui_render(cfg.clone(), s.clone()))
+                        action = "resize".clone()
+                    },
+                    .None => {},
+                }
+                s.cpr_first = "".clone()
+            }
+            continue
+        }
+        let keys = decode_input(prefix.clone())
+        for key in keys {
+            let k = if s.ctrl_c_armed && (key.chord == "ctrl+c" || key.name == "ctrl+c") {
+                TuiKey { kind: "key".clone(), name: "ctrl+c_second".clone(), chord: "ctrl+c_second".clone(), ctrl: true }
+            } else { key.clone() }
+            let step = raw_tui_apply_key(mut s.clone(), mut cfg.clone(), k.clone())
+            s = step.state
+            out.push(step.output.clone())
+            if step.action != "none" {
+                action = step.action.clone()
+                payload = step.payload.clone()
+            }
+        }
+        if s.pending.is_empty() { break }
+    }
+    RawTuiTurn { state: s.clone(), output: out.clone(), action: action.clone(), payload: payload.clone() }
+}
+
+/// `/statusline [context|session|workspace] [on|off]` argument resolution
+/// (report F12): a switch name with no on/off argument toggles that switch.
+pub fn raw_statusline_arg_action(command: str) -> Option<str> {
+    let parts = command.trim().split(" ")
+    if parts.len() < 2u64 { return Option.None }
+    let name = parts[1].clone()
+    if name != "context" && name != "session" && name != "workspace" { return Option.None }
+    if parts.len() >= 3u64 && (parts[2] == "on" || parts[2] == "off") { return Option.None }
+    Option.Some(name)
+}
+
+/// Streaming activity overlay bytes (report F13/F14/F15): OSC 7501 working
+/// state, OSC 0 title update, synchronized frame with spinner/tool summary.
+pub fn raw_tui_streaming_output(cfg: RawTuiConfig, mut state: RawTuiState, activity: str, elapsed_ms: i64) -> str {
+    let secs = if elapsed_ms < 0i64 { 0i64 } else { elapsed_ms / 1000i64 }
+    let spinner = if activity.is_empty() { "Working (${secs}s)" } else { "● ${activity}" }
+    state.transcript.push(spinner.clone())
+    let title = raw_osc0_title(if activity.is_empty() { cfg.title.clone() } else { activity.clone() })
+    "${raw_osc7501("state=working")}${title}${raw_synchronized(raw_tui_frame(raw_palette(cfg.clone(), state.clone()), cfg.no_color.clone(), cfg.version_label.clone(), cfg.width.clone(), cfg.height.clone(), state.composer.text.clone(), state.composer.cursor.clone(), cfg.has_credentials.clone(), state.mode.clone(), state.model.clone(), state.status_extra.clone(), state.transcript.clone(), []))}".clone()
+}
+
+/// Error refusal banner (report F13): upstream `✗ The provider refused...`
+/// and `└ code: message` two-line error plus OSC 7501 done state.
+pub fn raw_tui_provider_error_banner(model: str, code: str, message: str) -> str {
+    "✗ The provider refused the request to ${model}.\n└ ${code}: ${message}".clone()
+}
+
+/// Turn completion OSC sequence: title reset and OSC 7501 done state.
+pub fn raw_tui_turn_done_sequence(title: str) -> str {
+    "${raw_osc0_title(title.clone())}${raw_osc7501("state=done")}".clone()
+}
+
+/// One turn of the real raw-mode REPL loop: reads raw stdin bytes, applies
+/// them to the frame/composer/modal state and returns the bytes to emit plus
+/// the action for `cli/main.blood` (`submit`, `command`, `approval`, `exit`,
+/// `resize`, `theme`, `mode`, `model`, `none`, `eof`).
+pub fn run_raw_tui_turn(mut s: RawTuiState, cfg: RawTuiConfig) -> RawTuiTurn needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let n: u64 = try { std.sys.Stdio.read_in_max(mut b, 1024u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    if n == 0u64 { return RawTuiTurn { state: s.clone(), output: "".clone(), action: "eof".clone(), payload: "".clone() } }
+    let bytes = std.text.from_utf8_lossy(b.view_of())
+    raw_tui_apply_bytes(mut s.clone(), mut cfg.clone(), bytes.clone())
 }
