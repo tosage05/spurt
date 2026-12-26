@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include "../../bin/libfx_blood.h"
 
@@ -33,6 +34,15 @@
 #define FX_ATTACH_MAX_BYTES (32u << 20)
 #define FX_LINE_MAX (1u << 20)
 #define FX_INITIAL_BUF 65536
+#define FX_HOST_TOOLS_CAP (64u << 10)
+#define FX_HOST_INSTRUCTIONS_CAP (64u << 10)
+#define FX_HOST_CALL_CAP (1u << 20)
+#define FX_HOST_CALL_TIMEOUT_MS 30000
+#define FX_MAX_PENDING_HOST_CALLS 32
+#define FX_MAX_HOST_TOOL_STEPS 8
+/* Core→host ids live far above host→core ids so correlated responses can
+ * never be confused with inbound requests in a low-level test client. */
+#define FX_HOST_CALL_ID_BASE 1099511627776LL
 
 /* ------------------------------------------------------------------------- */
 /* Small JSON helpers (no external dependency in the addon)                   */
@@ -138,6 +148,182 @@ static size_t json_append_escaped(char *out, size_t cap, size_t pos, const char 
     return pos;
 }
 
+/* Bounded JSON member scan: returns the raw value slice for `key` in the first
+ * JSON object found in [json, json + len), or NULL. String escapes and nested
+ * braces/brackets are respected so raw sub-objects can be forwarded verbatim. */
+static const char *json_scan_string_end(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        if (*p == '\\') { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return NULL;
+}
+
+static const char *json_scan_value_end(const char *p, const char *end) {
+    if (p >= end) return NULL;
+    if (*p == '"') return json_scan_string_end(p, end);
+    if (*p == '{' || *p == '[') {
+        char open = *p;
+        char close = (open == '{') ? '}' : ']';
+        int depth = 0;
+        int in_str = 0, esc = 0;
+        for (; p < end; p++) {
+            char c = *p;
+            if (in_str) {
+                if (esc) { esc = 0; continue; }
+                if (c == '\\') { esc = 1; continue; }
+                if (c == '"') in_str = 0;
+                continue;
+            }
+            if (c == '"') { in_str = 1; continue; }
+            if (c == open) depth++;
+            else if (c == close) {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+        }
+        return NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static const char *json_member_value(const char *json, size_t len, const char *key, size_t *out_len) {
+    if (!json || !key) return NULL;
+    const char *end = json + len;
+    const char *p = json_skip_ws(json);
+    if (p >= end || *p != '{') return NULL;
+    p++;
+    size_t klen = strlen(key);
+    for (;;) {
+        p = json_skip_ws(p);
+        if (p >= end) return NULL;
+        if (*p == '}') return NULL;
+        const char *q = json_scan_string_end(p, end);
+        if (!q) return NULL;
+        size_t actual = (size_t)(q - p - 2);
+        const char *colon = json_skip_ws(q);
+        if (colon >= end || *colon != ':') return NULL;
+        const char *vstart = json_skip_ws(colon + 1);
+        const char *vend = json_scan_value_end(vstart, end);
+        if (!vend) return NULL;
+        if (actual == klen && strncmp(p + 1, key, klen) == 0) {
+            if (out_len) *out_len = (size_t)(vend - vstart);
+            return vstart;
+        }
+        p = json_skip_ws(vend);
+        if (p >= end || *p != ',') return NULL;
+        p++;
+    }
+}
+
+static const char *json_top_value(const char *json, const char *key, size_t *out_len) {
+    if (!json) return NULL;
+    return json_member_value(json, strlen(json), key, out_len);
+}
+
+static int json_get_string_bounded(const char *json, size_t len, const char *key, char *out, size_t cap) {
+    size_t vlen = 0;
+    const char *p = json_member_value(json, len, key, &vlen);
+    if (!p || *p != '"' || vlen < 2 || cap == 0) return 0;
+    size_t n = 0;
+    const char *end = p + vlen - 1;
+    p++;
+    while (p < end && n + 1 < cap) {
+        if (*p == '\\' && p + 1 < end) {
+            p++;
+            char e = *p;
+            if (e == 'n') out[n++] = '\n';
+            else if (e == 'r') out[n++] = '\r';
+            else if (e == 't') out[n++] = '\t';
+            else if (e == 'u') {
+                unsigned code = 0;
+                for (int i = 0; i < 4 && p + 1 + i < end; i++) {
+                    char h = p[1 + i];
+                    unsigned v = (h >= '0' && h <= '9') ? (unsigned)(h - '0')
+                               : (h >= 'a' && h <= 'f') ? (unsigned)(h - 'a' + 10)
+                               : (h >= 'A' && h <= 'F') ? (unsigned)(h - 'A' + 10) : 0;
+                    code = (code << 4) | v;
+                }
+                p += 4;
+                if (code < 0x80) out[n++] = (char)code;
+                else if (code < 0x800) {
+                    out[n++] = (char)(0xC0 | (code >> 6));
+                    out[n++] = (char)(0x80 | (code & 0x3F));
+                } else {
+                    out[n++] = (char)(0xE0 | (code >> 12));
+                    out[n++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                    out[n++] = (char)(0x80 | (code & 0x3F));
+                }
+            } else out[n++] = e;
+            p++;
+            continue;
+        }
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static int json_top_int(const char *json, const char *key, long long *out) {
+    size_t vlen = 0;
+    const char *p = json_top_value(json, key, &vlen);
+    if (!p || vlen == 0) return 0;
+    char tmp[64];
+    if (vlen >= sizeof(tmp)) return 0;
+    memcpy(tmp, p, vlen);
+    tmp[vlen] = '\0';
+    char *end = NULL;
+    long long v = strtoll(tmp, &end, 10);
+    if (end == tmp || *end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+static int json_top_string(const char *json, const char *key, char *out, size_t cap) {
+    return json_get_string_bounded(json, strlen(json), key, out, cap);
+}
+
+/* Reads a quoted attribute value from an XML-like opening tag. */
+static int xml_attr_string(const char *tag, const char *attr, char *out, size_t cap) {
+    if (!tag || !attr || !out || cap == 0) return 0;
+    size_t alen = strlen(attr);
+    const char *p = tag;
+    while ((p = strstr(p, attr)) != NULL) {
+        if (p > tag && p[-1] != ' ' && p[-1] != '\t') { p++; continue; }
+        const char *q = json_skip_ws(p + alen);
+        if (*q != '=') { p++; continue; }
+        q = json_skip_ws(q + 1);
+        if (*q != '"' && *q != '\'') return 0;
+        char quote = *q++;
+        size_t n = 0;
+        while (*q && *q != quote && n + 1 < cap) out[n++] = *q++;
+        out[n] = '\0';
+        return *q == quote;
+    }
+    return 0;
+}
+
+/* True when `name` appears as a tool descriptor name in a libfx.tools array. */
+static int json_tools_contains(const char *tools_json, size_t tools_len, const char *name) {
+    if (!tools_json || !name || !name[0]) return 0;
+    const char *p = tools_json;
+    const char *end = tools_json + tools_len;
+    while (p < end) {
+        if (*p != '"') { p++; continue; }
+        const char *q = json_scan_string_end(p, end);
+        if (!q) break;
+        if ((size_t)(q - p - 2) == strlen(name) && strncmp(p + 1, name, strlen(name)) == 0) return 1;
+        p = q;
+        while (p < end && (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Bounded queues and fetch bridge                                            */
 /* ------------------------------------------------------------------------- */
@@ -185,6 +371,13 @@ typedef struct {
     int outbound;
 } FxAttachment;
 
+typedef struct {
+    long long id;
+    int done;
+    int is_error;
+    char *result_json;
+} FxPendingHostCall;
+
 typedef struct FxHandle FxHandle;
 typedef struct FxRuntime FxRuntime;
 struct FxRuntime {
@@ -219,6 +412,21 @@ struct FxRuntime {
     /* Blood core state for fx_core_prompt routing (one active prompt). */
     char core_session_id[128];
     int core_cancel;
+    /* Core→host JSON-RPC callback correlation (libfx/tool_call, journal_flush,
+     * hooks, steering). Owned by host_mu/host_cv; never holds a napi_env. */
+    pthread_mutex_t host_mu;
+    pthread_cond_t host_cv;
+    FxPendingHostCall pending[FX_MAX_PENDING_HOST_CALLS];
+    int pending_count;
+    int host_cancel;
+    int callback_active;
+    int host_mu_init;
+    long long next_outbound_id;
+    char *host_tools_json;
+    size_t host_tools_len;
+    char *host_instructions;
+    char steer_text[8192];
+    int steer_pending;
 };
 
 struct FxHandle {
@@ -485,26 +693,259 @@ static void rt_send(FxRuntime *rt, const char *line) {
 }
 
 static void rt_send_json_result(FxRuntime *rt, long long id, const char *result_json) {
-    char buf[8192];
-    int n = snprintf(buf, sizeof(buf), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}\n", id, result_json);
-    if (n > 0) rt_send(rt, buf);
+    if (!result_json) result_json = "null";
+    size_t cap = strlen(result_json) + 128;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    int n = snprintf(buf, cap, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}\n", id, result_json);
+    if (n > 0 && (size_t)n < cap) rt_send(rt, buf);
+    free(buf);
 }
 
 static void rt_send_json_error(FxRuntime *rt, long long id, int code, const char *message) {
-    char buf[512];
-    int n = snprintf(buf, sizeof(buf), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":%d,\"message\":\"%s\"}}\n", id, code, message);
-    if (n > 0) rt_send(rt, buf);
+    if (!message) message = "error";
+    size_t cap = strlen(message) + 256;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    int n = snprintf(buf, cap, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":%d,\"message\":\"%s\"}}\n", id, code, message);
+    if (n > 0 && (size_t)n < cap) rt_send(rt, buf);
+    free(buf);
 }
 
 static void rt_send_update(FxRuntime *rt, const char *session_id, const char *text) {
-    char buf[8192];
-    char esc[4096];
-    size_t pos = json_append_escaped(esc, sizeof(esc), 0, text);
-    esc[pos] = '\0';
-    snprintf(buf, sizeof(buf),
-             "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"%s\"}}}}\n",
-             session_id, esc);
-    rt_send(rt, buf);
+    size_t cap = strlen(text) * 6 + strlen(session_id) + 512;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    int n = snprintf(buf, cap,
+             "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"",
+             session_id);
+    if (n > 0) {
+        size_t pos = json_append_escaped(buf, cap, (size_t)n, text);
+        pos += (size_t)snprintf(buf + pos, cap - pos, "\"}}}}\n");
+        rt_send(rt, buf);
+    }
+    free(buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Core→host callbacks and request/response correlation (N-API v4 bridge)      */
+/* ------------------------------------------------------------------------- */
+
+static void host_state_init(FxRuntime *rt) {
+    memset(&rt->pending, 0, sizeof(rt->pending));
+    rt->pending_count = 0;
+    rt->host_cancel = 0;
+    rt->callback_active = 0;
+    rt->next_outbound_id = FX_HOST_CALL_ID_BASE;
+    rt->host_tools_json = NULL;
+    rt->host_tools_len = 0;
+    rt->host_instructions = NULL;
+    rt->steer_pending = 0;
+    rt->steer_text[0] = '\0';
+    pthread_mutex_init(&rt->host_mu, NULL);
+    pthread_cond_init(&rt->host_cv, NULL);
+    rt->host_mu_init = 1;
+}
+
+static void host_state_free(FxRuntime *rt) {
+    pthread_mutex_lock(&rt->host_mu);
+    for (int i = 0; i < rt->pending_count; i++) free(rt->pending[i].result_json);
+    rt->pending_count = 0;
+    pthread_cond_broadcast(&rt->host_cv);
+    pthread_mutex_unlock(&rt->host_mu);
+    pthread_cond_destroy(&rt->host_cv);
+    pthread_mutex_destroy(&rt->host_mu);
+    rt->host_mu_init = 0;
+    free(rt->host_tools_json);
+    free(rt->host_instructions);
+    rt->host_tools_json = NULL;
+    rt->host_instructions = NULL;
+}
+
+/* Records host-registered tools and instructions from initialize's
+ * clientCapabilities.libfx, matching sdk/engine.js:1935-1942. */
+static void host_state_accept_initialize(FxRuntime *rt, const char *line) {
+    size_t params_len = 0;
+    const char *params = json_top_value(line, "params", &params_len);
+    if (!params) return;
+    size_t caps_len = 0;
+    const char *caps = json_member_value(params, params_len, "clientCapabilities", &caps_len);
+    if (!caps) return;
+    size_t libfx_len = 0;
+    const char *libfx = json_member_value(caps, caps_len, "libfx", &libfx_len);
+    if (!libfx) return;
+    size_t tools_len = 0;
+    const char *tools = json_member_value(libfx, libfx_len, "tools", &tools_len);
+    pthread_mutex_lock(&rt->host_mu);
+    if (tools && tools_len > 0 && tools[0] == '[' && tools_len <= FX_HOST_TOOLS_CAP) {
+        char *copy = (char *)malloc(tools_len + 1);
+        if (copy) {
+            memcpy(copy, tools, tools_len);
+            copy[tools_len] = '\0';
+            free(rt->host_tools_json);
+            rt->host_tools_json = copy;
+            rt->host_tools_len = tools_len;
+        }
+    }
+    char inst[FX_HOST_INSTRUCTIONS_CAP];
+    if (json_get_string_bounded(libfx, libfx_len, "instructions", inst, sizeof(inst))) {
+        char *copy = (char *)malloc(strlen(inst) + 1);
+        if (copy) {
+            memcpy(copy, inst, strlen(inst) + 1);
+            free(rt->host_instructions);
+            rt->host_instructions = copy;
+        }
+    }
+    pthread_mutex_unlock(&rt->host_mu);
+}
+
+/* When initialize declared host tools, restrict libfx/tool_call to those
+ * descriptors; when none were declared, leave dispatch to the host's own
+ * executor (sdk/engine.js:1912 answers unknown tools itself). */
+static int fx_host_tool_registered(FxRuntime *rt, const char *name) {
+    pthread_mutex_lock(&rt->host_mu);
+    int known = !rt->host_tools_json ||
+                json_tools_contains(rt->host_tools_json, rt->host_tools_len, name);
+    pthread_mutex_unlock(&rt->host_mu);
+    return known;
+}
+
+static void host_state_cancel_all(FxRuntime *rt) {
+    pthread_mutex_lock(&rt->host_mu);
+    rt->host_cancel = 1;
+    for (int i = 0; i < rt->pending_count; i++) {
+        if (!rt->pending[i].done) {
+            free(rt->pending[i].result_json);
+            rt->pending[i].result_json = strdup("{\"error\":{\"code\":-32000,\"message\":\"cancelled\"}}");
+            rt->pending[i].done = 1;
+            rt->pending[i].is_error = 1;
+        }
+    }
+    pthread_cond_broadcast(&rt->host_cv);
+    pthread_mutex_unlock(&rt->host_mu);
+}
+
+/* Resolves a JSON-RPC response from the host for one of our outbound requests.
+ * Returns 1 when the id matched a pending call, 0 otherwise. */
+static int host_state_resolve(FxRuntime *rt, long long id, const char *line) {
+    pthread_mutex_lock(&rt->host_mu);
+    int matched = 0;
+    for (int i = 0; i < rt->pending_count; i++) {
+        FxPendingHostCall *p = &rt->pending[i];
+        if (p->id != id || p->done) continue;
+        size_t rlen = 0;
+        const char *res = json_top_value(line, "result", &rlen);
+        const char *err = json_top_value(line, "error", &rlen);
+        const char *src = err ? err : res;
+        if (src && rlen < FX_HOST_CALL_CAP) {
+            p->result_json = (char *)malloc(rlen + 1);
+            if (p->result_json) {
+                memcpy(p->result_json, src, rlen);
+                p->result_json[rlen] = '\0';
+            }
+        }
+        if (!p->result_json) p->result_json = strdup(err ? "{\"code\":-32000,\"message\":\"host callback failed\"}" : "null");
+        p->is_error = err ? 1 : 0;
+        p->done = 1;
+        matched = 1;
+        break;
+    }
+    if (matched) pthread_cond_broadcast(&rt->host_cv);
+    pthread_mutex_unlock(&rt->host_mu);
+    return matched;
+}
+
+/* Emits one core→host JSON-RPC request and waits for its correlated response.
+ * `result_buf` receives the raw `result` (or `error`) JSON value. */
+static int fx_host_call(FxRuntime *rt, const char *method, const char *params_json,
+                        char *result_buf, size_t result_cap, int *is_error) {
+    if (result_buf && result_cap) result_buf[0] = '\0';
+    size_t line_cap = strlen(method) + strlen(params_json) + 128;
+    char *line = (char *)malloc(line_cap);
+    if (!line) return 0;
+    pthread_mutex_lock(&rt->host_mu);
+    if (rt->host_cancel || rt->pending_count >= FX_MAX_PENDING_HOST_CALLS) {
+        pthread_mutex_unlock(&rt->host_mu);
+        free(line);
+        return 0;
+    }
+    long long id = rt->next_outbound_id++;
+    FxPendingHostCall *slot = &rt->pending[rt->pending_count++];
+    memset(slot, 0, sizeof(*slot));
+    slot->id = id;
+    pthread_mutex_unlock(&rt->host_mu);
+    int n = snprintf(line, line_cap, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}\n",
+                     id, method, params_json);
+    if (n > 0 && (size_t)n < line_cap) rt_send(rt, line);
+    free(line);
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += FX_HOST_CALL_TIMEOUT_MS / 1000;
+    deadline.tv_nsec += (long)(FX_HOST_CALL_TIMEOUT_MS % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+
+    pthread_mutex_lock(&rt->host_mu);
+    int idx = -1;
+    for (int i = 0; i < rt->pending_count; i++) {
+        if (rt->pending[i].id == id) { idx = i; break; }
+    }
+    int ok = 0;
+    if (idx >= 0) {
+        while (!rt->pending[idx].done && !rt->host_cancel) {
+            if (pthread_cond_timedwait(&rt->host_cv, &rt->host_mu, &deadline) == ETIMEDOUT) break;
+        }
+        if (rt->pending[idx].done) {
+            ok = 1;
+            if (is_error) *is_error = rt->pending[idx].is_error;
+            if (result_buf && result_cap && rt->pending[idx].result_json) {
+                memcpy(result_buf, rt->pending[idx].result_json,
+                       strlen(rt->pending[idx].result_json) + 1 < result_cap
+                           ? strlen(rt->pending[idx].result_json) + 1 : result_cap - 1);
+                result_buf[result_cap - 1] = '\0';
+            }
+        }
+        free(rt->pending[idx].result_json);
+        rt->pending[idx] = rt->pending[--rt->pending_count];
+        pthread_cond_broadcast(&rt->host_cv);
+    }
+    pthread_mutex_unlock(&rt->host_mu);
+    return ok;
+}
+
+static void fx_host_notify(FxRuntime *rt, const char *method, const char *params_json) {
+    size_t cap = strlen(method) + strlen(params_json) + 64;
+    char *line = (char *)malloc(cap);
+    if (!line) return;
+    int n = snprintf(line, cap, "{\"jsonrpc\":\"2.0\",\"method\":\"%s\",\"params\":%s}\n", method, params_json);
+    if (n > 0 && (size_t)n < cap) rt_send(rt, line);
+    free(line);
+}
+
+/* Upstream libfx/tool_call request params: {name, input, sessionId,
+ * toolCallId, executionId}. Emitted by the core and answered by sdk/engine.js
+ * or a low-level N-API v4 host. */
+static int fx_host_tool_call(FxRuntime *rt, const char *name, const char *input_json,
+                             const char *session_id, const char *tool_call_id,
+                             char *result_buf, size_t result_cap, int *is_error) {
+    char name_esc[256], sid_esc[256], call_esc[256], in_copy[4096];
+    size_t np = json_append_escaped(name_esc, sizeof(name_esc), 0, name ? name : "");
+    name_esc[np] = '\0';
+    size_t sp = json_append_escaped(sid_esc, sizeof(sid_esc), 0, session_id ? session_id : "");
+    sid_esc[sp] = '\0';
+    size_t cp = json_append_escaped(call_esc, sizeof(call_esc), 0, tool_call_id ? tool_call_id : "");
+    call_esc[cp] = '\0';
+    size_t in_len = strlen(input_json ? input_json : "{}");
+    if (in_len >= sizeof(in_copy)) in_len = 0;
+    if (in_len) memcpy(in_copy, input_json, in_len);
+    in_copy[in_len] = '\0';
+    if (!in_len) memcpy(in_copy, "{}", 3);
+    char params[8192];
+    int plen = snprintf(params, sizeof(params),
+                        "{\"name\":\"%s\",\"input\":%s,\"sessionId\":\"%s\",\"toolCallId\":\"%s\",\"executionId\":\"%s\"}",
+                        name_esc, in_copy, sid_esc, call_esc, call_esc);
+    if (plen < 0 || (size_t)plen >= sizeof(params)) return 0;
+    return fx_host_call(rt, "libfx/tool_call", params, result_buf, result_cap, is_error);
 }
 
 typedef struct {
@@ -530,18 +971,33 @@ static int core_prompt_available(const FxRuntime *rt) {
     return 0;
 }
 
-static char *build_core_prompt_request(const FxRuntime *rt, const char *prompt, size_t *out_len) {
+static char *build_core_prompt_request(const FxRuntime *rt, const char *prompt,
+                                       const char *tool_context, size_t *out_len) {
     size_t ws = rt->workspace ? strlen(rt->workspace) : 0;
     size_t prov = rt->provider ? strlen(rt->provider) : 0;
     size_t model = rt->model ? strlen(rt->model) : 0;
     size_t effort = rt->effort ? strlen(rt->effort) : 0;
-    size_t cap = 2048 + strlen(prompt) * 6 + (ws + prov + model + effort + sizeof(rt->core_session_id)) * 6 + 512;
+    char *instructions = NULL;
+    pthread_mutex_lock((pthread_mutex_t *)&rt->host_mu);
+    if (rt->host_instructions && rt->host_instructions[0]) instructions = strdup(rt->host_instructions);
+    pthread_mutex_unlock((pthread_mutex_t *)&rt->host_mu);
+    size_t ins = instructions ? strlen(instructions) : 0;
+    size_t tc = tool_context ? strlen(tool_context) : 0;
+    size_t cap = 2048 + strlen(prompt) * 6 + (ws + prov + model + effort + ins + tc + sizeof(rt->core_session_id)) * 6 + 512;
     char *req = (char *)malloc(cap);
-    if (!req) return NULL;
+    if (!req) { free(instructions); return NULL; }
     size_t pos = 0;
     pos += (size_t)snprintf(req + pos, cap - pos, "{\"prompt\":\"");
     pos = json_append_escaped(req, cap, pos, prompt);
     pos += (size_t)snprintf(req + pos, cap - pos, "\"");
+    if (ins + tc > 0) {
+        pos += (size_t)snprintf(req + pos, cap - pos, ",\"instructions\":\"");
+        if (instructions) pos = json_append_escaped(req, cap, pos, instructions);
+        if (tc && ins) pos = json_append_escaped(req, cap, pos, "\n\n");
+        if (tc) pos = json_append_escaped(req, cap, pos, tool_context);
+        pos += (size_t)snprintf(req + pos, cap - pos, "\"");
+    }
+    free(instructions);
     if (ws > 0) {
         pos += (size_t)snprintf(req + pos, cap - pos, ",\"workspace\":\"");
         pos = json_append_escaped(req, cap, pos, rt->workspace);
@@ -589,14 +1045,14 @@ static void send_text_chunks(FxRuntime *rt, const char *session_id, const char *
 }
 
 static int core_prompt_turn(FxRuntime *rt, const char *session_id, const char *prompt,
-                            char *result_json, size_t result_cap) {
+                            const char *tool_context, char *result_json, size_t result_cap) {
     if (!core_prompt_available(rt)) return 0;
     if (rt->home && rt->home[0] && !getenv("FX_HOME")) {
         /* Process-wide; one-time when the host passed a custom home. */
         setenv("FX_HOME", rt->home, 0);
     }
     size_t req_len = 0;
-    char *req = build_core_prompt_request(rt, prompt, &req_len);
+    char *req = build_core_prompt_request(rt, prompt, tool_context, &req_len);
     if (!req) return 0;
     size_t cap = 1u << 20;
     uint8_t *out = (uint8_t *)malloc(cap + 1);
@@ -665,14 +1121,105 @@ static int core_prompt_turn(FxRuntime *rt, const char *session_id, const char *p
     return 1;
 }
 
+/* Runs host-registered tools requested by explicit `<fx_host_tool name="...">`
+ * markup in a prompt, using the same core→host `libfx/tool_call` request and
+ * correlated response that sdk/engine.js:1912 handles. Each tool's result is
+ * reported through session/update and returned as context for the Blood core. */
+static int fx_prompt_host_tool_steps(FxRuntime *rt, const char *session_id,
+                                     const char *prompt, char *context_out, size_t context_cap) {
+    if (!prompt || !prompt[0]) return 0;
+    const char *p = prompt;
+    int steps = 0;
+    char call_id[64];
+    while (steps < FX_MAX_HOST_TOOL_STEPS) {
+        const char *open = strstr(p, "<fx_host_tool");
+        if (!open) break;
+        const char *gt = strchr(open, '>');
+        if (!gt || gt - open > 1024) { p = open + 13; continue; }
+        char tag[1024];
+        size_t tlen = (size_t)(gt - open + 1);
+        if (tlen >= sizeof(tag)) { p = gt + 1; continue; }
+        memcpy(tag, open, tlen);
+        tag[tlen] = '\0';
+        char name[256] = {0};
+        if (!xml_attr_string(tag, "name", name, sizeof(name)) || !name[0]) {
+            p = gt + 1;
+            continue;
+        }
+        const char *body = gt + 1;
+        const char *close = strstr(body, "</fx_host_tool>");
+        if (!close || close - body > 16384) break;
+        char input[16384];
+        size_t ilen = (size_t)(close - body);
+        memcpy(input, body, ilen);
+        input[ilen] = '\0';
+        p = close + 15;
+        snprintf(call_id, sizeof(call_id), "host_tool_%d", steps + 1);
+        char notify[2048];
+        char name_esc[512], sid_esc[256], cid_esc[128];
+        size_t np = json_append_escaped(name_esc, sizeof(name_esc), 0, name); name_esc[np] = '\0';
+        size_t sp = json_append_escaped(sid_esc, sizeof(sid_esc), 0, session_id); sid_esc[sp] = '\0';
+        size_t cp = json_append_escaped(cid_esc, sizeof(cid_esc), 0, call_id); cid_esc[cp] = '\0';
+        snprintf(notify, sizeof(notify),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"%s\",\"title\":\"%s\",\"kind\":\"other\",\"status\":\"in_progress\"}}}\n",
+                 sid_esc, cid_esc, name_esc);
+        rt_send(rt, notify);
+        snprintf(notify, sizeof(notify),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"libfx/hook\",\"params\":{\"version\":1,\"type\":\"tool.start\",\"sessionId\":\"%s\",\"data\":{\"toolCallId\":\"%s\",\"name\":\"%s\"}}}\n",
+                 sid_esc, cid_esc, name_esc);
+        rt_send(rt, notify);
+
+        char *result = (char *)malloc(FX_HOST_CALL_CAP);
+        if (!result) break;
+        result[0] = '\0';
+        int is_error = 0;
+        int ok = fx_host_tool_call(rt, name, input, session_id, call_id, result, FX_HOST_CALL_CAP, &is_error);
+        if (!ok) {
+            snprintf(result, FX_HOST_CALL_CAP, "{\"content\":\"host tool callback failed or timed out\",\"isError\":true}");
+            is_error = 1;
+        }
+        char content[4096] = {0};
+        (void)json_get_string(result, "content", content, sizeof(content));
+        char text[8192];
+        size_t tp = json_append_escaped(text, sizeof(text), 0, content[0] ? content : result);
+        text[tp] = '\0';
+        snprintf(notify, sizeof(notify),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"%s\",\"status\":\"%s\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"%s\"}}]}}}\n",
+                 sid_esc, cid_esc, is_error ? "failed" : "completed", text);
+        rt_send(rt, notify);
+        send_text_chunks(rt, session_id, content[0] ? content : result);
+        snprintf(notify, sizeof(notify),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"libfx/hook\",\"params\":{\"version\":1,\"type\":\"tool.end\",\"sessionId\":\"%s\",\"data\":{\"toolCallId\":\"%s\",\"name\":\"%s\",\"isError\":%s}}}\n",
+                 sid_esc, cid_esc, name_esc, is_error ? "true" : "false");
+        rt_send(rt, notify);
+        size_t used = strlen(context_out);
+        if (used + 256 + strlen(result) < context_cap) {
+            used += (size_t)snprintf(context_out + used, context_cap - used,
+                                     "\n<host_tool_result name=\"%s\" toolCallId=\"%s\">%s</host_tool_result>",
+                                     name, call_id, result);
+        }
+        free(result);
+        steps++;
+    }
+    return steps;
+}
+
 static void *fx_prompt_thread(void *arg) {
     FxPromptArgs *a = (FxPromptArgs *)arg;
     FxRuntime *rt = a->rt;
     blood_thread_enter();
 
+    char tool_context[8192] = {0};
+    int host_steps = fx_prompt_host_tool_steps(rt, a->session_id, a->prompt,
+                                              tool_context, sizeof(tool_context));
+    if (host_steps > 0 && !core_prompt_available(rt)) {
+        rt_send_json_result(rt, a->id, "{\"stopReason\":\"end_turn\"}");
+        goto done;
+    }
+
     {
         char core_result[512];
-        if (core_prompt_turn(rt, a->session_id, a->prompt, core_result, sizeof(core_result))) {
+        if (core_prompt_turn(rt, a->session_id, a->prompt, tool_context, core_result, sizeof(core_result))) {
             rt_send_json_result(rt, a->id, core_result);
             goto done;
         }
@@ -788,6 +1335,131 @@ done:
     return NULL;
 }
 
+/* Publishes one outbound checkpoint attachment for the given session. */
+static uint32_t fx_checkpoint_publish(FxRuntime *rt, const char *session_id) {
+    char cp[1024];
+    int cplen = snprintf(cp, sizeof(cp), "{\"sessionId\":\"%s\",\"checkpoint\":true}",
+                         session_id[0] ? session_id : "sess_napi_1");
+    if (cplen < 0) return 0;
+    uint8_t *copy = (uint8_t *)malloc((size_t)cplen + 1);
+    if (!copy) return 0;
+    memcpy(copy, cp, (size_t)cplen);
+    copy[cplen] = '\0';
+    pthread_mutex_lock(&rt->attach_mu);
+    uint32_t out_id = ++rt->next_attach_id;
+    if (rt->attach_count < FX_ATTACH_MAX_COUNT) {
+        FxAttachment *a = &rt->attachments[rt->attach_count++];
+        a->id = out_id;
+        a->data = copy;
+        a->len = (size_t)cplen;
+        a->outbound = 1;
+        copy = NULL;
+    }
+    pthread_mutex_unlock(&rt->attach_mu);
+    free(copy);
+    return out_id;
+}
+
+typedef struct {
+    FxRuntime *rt;
+    long long id;
+    char method[128];
+    char session_id[128];
+    char *params_json;
+} FxCallbackArgs;
+
+/* Handles inbound requests that require a correlated core→host callback on a
+ * separate thread so fx_reader_thread stays free to receive the response. */
+static void *fx_callback_thread(void *arg) {
+    FxCallbackArgs *a = (FxCallbackArgs *)arg;
+    FxRuntime *rt = a->rt;
+    blood_thread_enter();
+    char *result = (char *)malloc(FX_HOST_CALL_CAP);
+    if (!result) {
+        rt_send_json_error(rt, a->id, -32000, "Host callback out of memory");
+        goto done_cb;
+    }
+    result[0] = '\0';
+    if (strcmp(a->method, "libfx/tool_call") == 0) {
+        size_t plen = strlen(a->params_json);
+        char name[256] = {0};
+        char call_id[256] = {0};
+        char input[4096];
+        size_t vlen = 0;
+        const char *raw_input = json_member_value(a->params_json, plen, "input", &vlen);
+        if (!raw_input || vlen >= sizeof(input)) {
+            memcpy(input, "{}", 3);
+        } else {
+            memcpy(input, raw_input, vlen);
+            input[vlen] = '\0';
+        }
+        (void)json_get_string_bounded(a->params_json, plen, "name", name, sizeof(name));
+        if (!call_id[0]) (void)json_get_string_bounded(a->params_json, plen, "toolCallId", call_id, sizeof(call_id));
+        if (!call_id[0]) (void)json_get_string_bounded(a->params_json, plen, "executionId", call_id, sizeof(call_id));
+        if (!call_id[0]) snprintf(call_id, sizeof(call_id), "%lld", a->id);
+        int is_error = 0;
+        int ok = 0;
+        if (!fx_host_tool_registered(rt, name)) {
+            snprintf(result, FX_HOST_CALL_CAP, "{\"content\":\"unknown host tool: %s\",\"isError\":true}", name);
+            is_error = 0;
+            ok = 1;
+        } else {
+            ok = fx_host_tool_call(rt, name, input, a->session_id, call_id,
+                                   result, FX_HOST_CALL_CAP, &is_error);
+        }
+        if (!ok) {
+            rt_send_json_error(rt, a->id, -32000, "Host tool callback failed or timed out");
+        } else if (is_error) {
+            /* Forward the host's JSON-RPC error object verbatim. */
+            size_t lcap = strlen(result) + 128;
+            char *line = (char *)malloc(lcap);
+            if (line) {
+                int n = snprintf(line, lcap, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":%s}\n", a->id, result);
+                if (n > 0 && (size_t)n < lcap) rt_send(rt, line);
+                free(line);
+            }
+        } else {
+            rt_send_json_result(rt, a->id, result[0] ? result : "null");
+        }
+        char name_esc[512], sid_esc[256], cid_esc[256];
+        size_t np = json_append_escaped(name_esc, sizeof(name_esc), 0, name); name_esc[np] = '\0';
+        size_t sp = json_append_escaped(sid_esc, sizeof(sid_esc), 0, a->session_id); sid_esc[sp] = '\0';
+        size_t cp = json_append_escaped(cid_esc, sizeof(cid_esc), 0, call_id); cid_esc[cp] = '\0';
+        char hook[2048];
+        snprintf(hook, sizeof(hook),
+                 "{\"version\":1,\"type\":\"tool.end\",\"sessionId\":\"%s\",\"data\":{\"toolCallId\":\"%s\",\"name\":\"%s\",\"isError\":%s}}\n",
+                 sid_esc, cid_esc, name_esc, is_error ? "true" : "false");
+        hook[strcspn(hook, "\n")] = '\0';
+        fx_host_notify(rt, "libfx/hook", hook);
+    } else if (strcmp(a->method, "libfx/journal_flush") == 0 ||
+               strcmp(a->method, "libfx/snapshot") == 0) {
+        int is_error = 0;
+        int ok = fx_host_call(rt, a->method, a->params_json, result, FX_HOST_CALL_CAP, &is_error);
+        if (ok && !is_error && strcmp(a->method, "libfx/snapshot") == 0) {
+            uint32_t att = fx_checkpoint_publish(rt, a->session_id);
+            char res[128];
+            snprintf(res, sizeof(res), "{\"snapshotAttachment\":%u,\"atSeq\":0}", att);
+            rt_send_json_result(rt, a->id, res);
+        } else if (!ok || is_error) {
+            rt_send_json_error(rt, a->id, -32000, "Host callback failed or timed out");
+        } else {
+            rt_send_json_result(rt, a->id, result[0] ? result : "{}");
+        }
+    } else {
+        rt_send_json_result(rt, a->id, "{}");
+    }
+done_cb:
+    free(result);
+    pthread_mutex_lock(&rt->host_mu);
+    rt->callback_active--;
+    pthread_cond_broadcast(&rt->host_cv);
+    pthread_mutex_unlock(&rt->host_mu);
+    blood_thread_leave();
+    free(a->params_json);
+    free(a);
+    return NULL;
+}
+
 static void *fx_reader_thread(void *arg) {
     FxRuntime *rt = (FxRuntime *)arg;
     int entered = blood_thread_enter();
@@ -806,14 +1478,24 @@ static void *fx_reader_thread(void *arg) {
         char method[128] = {0};
         char session_id[128] = {0};
         char prompt[4096] = {0};
-        has_id = json_get_int(line, "id", &id);
-        json_get_string(line, "method", method, sizeof(method));
-        json_get_string(line, "sessionId", session_id, sizeof(session_id));
-        json_get_string(line, "prompt", prompt, sizeof(prompt));
-        if (!prompt[0]) (void)json_get_string(line, "text", prompt, sizeof(prompt));
-        if (!method[0] && has_id) continue; /* host response to libfx/tool_call */
+        has_id = json_top_int(line, "id", &id);
+        (void)json_top_string(line, "method", method, sizeof(method));
+        size_t params_len = 0;
+        const char *params = json_top_value(line, "params", &params_len);
+        if (params && params_len) {
+            (void)json_get_string_bounded(params, params_len, "sessionId", session_id, sizeof(session_id));
+            (void)json_get_string_bounded(params, params_len, "prompt", prompt, sizeof(prompt));
+        }
+        if (!session_id[0]) (void)json_top_string(line, "sessionId", session_id, sizeof(session_id));
+        if (!prompt[0] && params && params_len) (void)json_get_string_bounded(params, params_len, "text", prompt, sizeof(prompt));
+        if (!method[0] && has_id) {
+            /* Correlated host response to a core→host callback. */
+            (void)host_state_resolve(rt, id, line);
+            continue;
+        }
 
         if (strcmp(method, "initialize") == 0) {
+            host_state_accept_initialize(rt, line);
             rt_send_json_result(rt, id,
                 "{\"protocolVersion\":1,\"capabilities\":{},\"agentInfo\":{\"name\":\"fx-blood-napi\",\"version\":\"0.0.21\"}}");
         } else if (strcmp(method, "session/new") == 0 || strcmp(method, "libfx/new") == 0) {
@@ -827,6 +1509,7 @@ static void *fx_reader_thread(void *arg) {
             pthread_mutex_lock(&rt->fetch.mu);
             rt->core_cancel = 1;
             pthread_mutex_unlock(&rt->fetch.mu);
+            host_state_cancel_all(rt);
             fetch_abort(rt, 1);
             rt_send_json_result(rt, id, "null");
         } else if (strcmp(method, "session/prompt") == 0) {
@@ -868,27 +1551,82 @@ static void *fx_reader_thread(void *arg) {
         } else if (strcmp(method, "libfx/journal_images") == 0) {
             rt_send_json_result(rt, id, "{\"images\":[]}");
         } else if (strcmp(method, "session/checkpoint") == 0) {
-            char cp[512];
-            int cplen = snprintf(cp, sizeof(cp), "{\"sessionId\":\"%s\",\"checkpoint\":true}",
-                                 session_id[0] ? session_id : "sess_napi_1");
-            uint8_t *cp_copy = (uint8_t *)malloc((size_t)(cplen > 0 ? cplen : 0) + 1);
-            if (cp_copy) {
-                if (cplen > 0) memcpy(cp_copy, cp, (size_t)cplen);
-                cp_copy[cplen > 0 ? cplen : 0] = '\0';
-                pthread_mutex_lock(&rt->attach_mu);
-                uint32_t out_id = ++rt->next_attach_id;
-                if (rt->attach_count < FX_ATTACH_MAX_COUNT) {
-                    FxAttachment *a = &rt->attachments[rt->attach_count++];
-                    a->id = out_id;
-                    a->data = cp_copy;
-                    a->len = cplen > 0 ? (size_t)cplen : 0;
-                    a->outbound = 1;
-                    cp_copy = NULL;
-                }
-                pthread_mutex_unlock(&rt->attach_mu);
-                free(cp_copy);
-            }
+            (void)fx_checkpoint_publish(rt, session_id);
             rt_send_json_result(rt, id, "{\"success\":true}");
+        } else if (strcmp(method, "libfx/steer") == 0 || strcmp(method, "libfx/withdraw") == 0 ||
+                   strcmp(method, "libfx/follow_up") == 0) {
+            if (strcmp(method, "libfx/steer") == 0) {
+                char text[8192] = {0};
+                size_t plen = 0;
+                const char *params = json_top_value(line, "params", &plen);
+                if (params) (void)json_get_string_bounded(params, plen, "text", text, sizeof(text));
+                pthread_mutex_lock(&rt->host_mu);
+                if (text[0]) {
+                    snprintf(rt->steer_text, sizeof(rt->steer_text), "%s", text);
+                    rt->steer_pending = 1;
+                }
+                pthread_mutex_unlock(&rt->host_mu);
+                rt_send_json_result(rt, id, "null");
+            } else if (strcmp(method, "libfx/withdraw") == 0) {
+                int withdrawn = 0;
+                pthread_mutex_lock(&rt->host_mu);
+                withdrawn = rt->steer_pending;
+                rt->steer_pending = 0;
+                rt->steer_text[0] = '\0';
+                pthread_mutex_unlock(&rt->host_mu);
+                rt_send_json_result(rt, id, withdrawn ? "{\"result\":\"withdrawn\"}" : "{\"result\":\"already_placed\"}");
+            } else {
+                rt_send_json_result(rt, id, "null");
+            }
+        } else if (strcmp(method, "libfx/tool_call") == 0 ||
+                   strcmp(method, "libfx/journal_flush") == 0 ||
+                   strcmp(method, "libfx/snapshot") == 0) {
+            size_t plen = 0;
+            const char *params = json_top_value(line, "params", &plen);
+            char *params_copy = (char *)malloc((plen ? plen : 2) + 1);
+            pthread_mutex_lock(&rt->host_mu);
+            int can_start = has_id && params_copy && rt->callback_active < 8 && !rt->host_cancel;
+            if (can_start) rt->callback_active++;
+            pthread_mutex_unlock(&rt->host_mu);
+            if (!can_start) {
+                free(params_copy);
+                if (has_id) rt_send_json_error(rt, id, -32600, "Host callback unavailable");
+            } else {
+                if (params && plen) memcpy(params_copy, params, plen);
+                params_copy[params ? plen : 0] = '\0';
+                FxCallbackArgs *a = (FxCallbackArgs *)calloc(1, sizeof(FxCallbackArgs));
+                if (!a) {
+                    pthread_mutex_lock(&rt->host_mu);
+                    rt->callback_active--;
+                    pthread_mutex_unlock(&rt->host_mu);
+                    free(params_copy);
+                    rt_send_json_error(rt, id, -32600, "Host callback unavailable");
+                } else {
+                    a->rt = rt;
+                    a->id = id;
+                    snprintf(a->method, sizeof(a->method), "%s", method);
+                    snprintf(a->session_id, sizeof(a->session_id), "%s", session_id[0] ? session_id : "sess_napi_1");
+                    a->params_json = params_copy;
+                    pthread_t tid;
+                    if (pthread_create(&tid, NULL, fx_callback_thread, a) != 0) {
+                        pthread_mutex_lock(&rt->host_mu);
+                        rt->callback_active--;
+                        pthread_mutex_unlock(&rt->host_mu);
+                        free(params_copy);
+                        free(a);
+                        rt_send_json_error(rt, id, -32600, "Host callback unavailable");
+                    } else {
+                        pthread_detach(tid);
+                    }
+                }
+            }
+        } else if (strcmp(method, "libfx/journal_append") == 0 ||
+                   strcmp(method, "libfx/hook") == 0) {
+            /* Notifications in the upstream core→host direction: accept them
+             * without an error so a symmetric peer can share the transport. */
+        } else if (strcmp(method, "libfx/restore") == 0 ||
+                   strcmp(method, "session/load") == 0) {
+            rt_send_json_result(rt, id, "{\"sessionId\":\"\"}");
         } else if (method[0] && has_id) {
             /* Upstream Method not found: -32601, never an empty result. */
             rt_send_json_error(rt, id, -32601, "Method not found");
@@ -928,6 +1666,10 @@ static void rt_destroy(FxRuntime *rt, int in_env_cleanup) {
     started = rt->prompt_active;
     pthread_mutex_unlock(&rt->fetch.mu);
     if (started) pthread_join(rt->prompt_thread, NULL);
+    host_state_cancel_all(rt);
+    pthread_mutex_lock(&rt->host_mu);
+    while (rt->callback_active > 0) pthread_cond_wait(&rt->host_cv, &rt->host_mu);
+    pthread_mutex_unlock(&rt->host_mu);
 
     pthread_mutex_lock(&g_lock);
     if (rt->slot >= 0 && rt->slot < FX_MAX_RUNTIMES && g_slots[rt->slot] == rt) {
@@ -948,6 +1690,7 @@ static void rt_destroy(FxRuntime *rt, int in_env_cleanup) {
     queue_free(&rt->input);
     queue_free(&rt->output);
     fetch_bridge_free(&rt->fetch);
+    host_state_free(rt);
     pthread_mutex_lock(&rt->attach_mu);
     for (size_t i = 0; i < rt->attach_count; i++) free(rt->attachments[i].data);
     pthread_mutex_unlock(&rt->attach_mu);
@@ -1347,6 +2090,7 @@ static napi_value napi_create_core(napi_env env, napi_callback_info info) {
     if (flags >= 0) fcntl(rt->ready[1], F_SETFL, flags | O_NONBLOCK);
 
     fetch_bridge_init(&rt->fetch);
+    host_state_init(rt);
     if (pthread_mutex_init(&rt->attach_mu, NULL) != 0) goto oom;
     if (queue_init(&rt->input, FX_INPUT_CAP) != 0) goto oom;
     if (queue_init(&rt->output, FX_OUTPUT_CAP) != 0) goto oom;
@@ -1401,6 +2145,7 @@ oom:
     if (rt) {
         if (rt->ready[0] >= 0) close(rt->ready[0]);
         if (rt->ready[1] >= 0) close(rt->ready[1]);
+        if (rt->host_mu_init) host_state_free(rt);
         free(rt->gateway_url); free(rt->api_key); free(rt->provider);
         free(rt->model); free(rt->effort); free(rt->home); free(rt->workspace);
         free(rt);
