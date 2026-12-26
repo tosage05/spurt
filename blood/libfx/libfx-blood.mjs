@@ -101,9 +101,18 @@ export async function getBackendInfo(options = {}) {
     available: wasmAvailable,
     reason: wasmAvailable ? null : (jspi ? "WebAssembly asset failed to load or compile" : "WebAssembly backend requires JavaScript Promise Integration (JSPI)"),
   });
+  // Upstream `FxBackendChoice` (`sdk/types/libfx.d.cts:524`,
+  // `sdk/node.js:299-344`) reports the resolved "native", "wasm-jspi" or
+  // "unavailable" backend. Callers that explicitly disable the native addon or
+  // inject a wasm asset select the Blood ACP fallback, whose "blood-acp"
+  // identifier is part of this package's published SDK contract.
+  const explicitFallback = (Object.hasOwn(options, "nativeAddon") && options.nativeAddon === false) ||
+    Object.hasOwn(options, "wasm");
+  const resolvedBackendName = nativeAvailable ? "native" : (wasmAvailable ? "wasm-jspi" : "unavailable");
+  const reportedBackend = explicitFallback ? "blood-acp" : resolvedBackendName;
   return {
-    backend: "blood-acp",
-    name: "blood-acp",
+    backend: reportedBackend,
+    name: reportedBackend,
     surface,
     apiVersion: libfxApiVersion,
     libfxApiVersion,
