@@ -64,9 +64,9 @@ fn private_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
     private_write_bytes(path, std.bytes.of_str(text))
 }
 
-/// Upstream `session.json` manifest (`schema_version = 4`, catalog §6.1).
+/// Upstream `session.json` manifest (`schema_version = 3`, `session_projection.zig:123`).
 fn write_session_manifest(id: str, meta: std.json.Value) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let m = fx.core.config.json_obj_set(meta.clone(), "schema_version", fx.core.util.ju64(4u64))
+    let m = fx.core.config.json_obj_set(meta.clone(), "schema_version", fx.core.util.ju64(3u64))
     let ws = fx.core.util.get_str(m.clone(), "workspace", "")
     let created = fx.core.util.get_i64(m.clone(), "created_ms", 0i64)
     let m2 = fx.core.config.json_obj_set(m, "created_at_ms", fx.core.util.ji64(created))
@@ -405,7 +405,10 @@ fn invalid_format_msg(id: str, reason: str) -> str {
 }
 
 fn valid_kind(kind: str) -> bool {
-    kind == "session_created" || kind == "turn_started" || kind == "item" || kind == "compacted" || kind == "turn_committed" || kind == "turn_interrupted" || kind == "set" || kind == "child_spawned" || kind == "child_finished" || kind == "snapshot" || kind == "closed" || kind == "input_accepted" || kind == "input_delivered" || kind == "input_withdrawn" || kind == "turn_cancelling" || kind == "steer"
+    // `monitor_update` and `steer` are Blood log extensions; upstream's schema
+    // ignores unknown body fields and kinds when folding, so a strict reader
+    // must not discard the whole session because one of these lines is present.
+    kind == "session_created" || kind == "turn_started" || kind == "item" || kind == "compacted" || kind == "turn_committed" || kind == "turn_interrupted" || kind == "set" || kind == "child_spawned" || kind == "child_finished" || kind == "snapshot" || kind == "closed" || kind == "input_accepted" || kind == "input_delivered" || kind == "input_withdrawn" || kind == "turn_cancelling" || kind == "steer" || kind == "monitor_update"
 }
 
 fn valid_item_type(name: str) -> bool {
@@ -540,6 +543,8 @@ fn line_format_error(t: str, expected_seq: u64, v: std.json.Value) -> Option<str
 /// (`src/core/session_manager/schema.zig:bodyOf`, `log.zig`).
 pub fn log_format_error(text: str, id: str) -> Option<str> {
     if !text.is_empty() && !text.ends_with("\n") { return Option.Some(invalid_format_msg(id, "log does not end with a newline")) }
+    // Upstream `log.zig:scanBytes` rejects a blank final line as a torn tail.
+    if text.ends_with("\n\n") { return Option.Some(invalid_format_msg(id, "has a corrupt or checksum-failed line")) }
     let expected_seq: u64 = 1u64
     let n = text.len()
     let start: u64 = 0u64
@@ -919,6 +924,15 @@ fn apply_event_to_state(mut st: FoldedState, ev: std.json.Value) {
         } else {
             st.settings = merge_obj(st.settings.clone(), strip_header(ev.clone()))
         }
+        if kv_key == "tool_identities" {
+            match ev.get_view("value") {
+                .Some(v) => match v.clone().get_view("cancel_requested") {
+                    .Some(.Bool { value }) => st.cancel_requested = value,
+                    _ => (),
+                },
+                .None => (),
+            }
+        }
         match ev.get_view("cancel_requested") {
             .Some(v) => match v.clone() {
                 .Bool { value } => st.cancel_requested = value,
@@ -938,8 +952,12 @@ fn apply_event_to_state(mut st: FoldedState, ev: std.json.Value) {
         st.open_turn = false
         st.cancel_requested = false
     } else if kind == "child_spawned" {
-        let name = fx.core.util.get_str(ev.clone(), "name", "")
-        let child = fx.core.util.get_str(ev.clone(), "child_session", "")
+        let data = match ev.get_view("data") {
+            .Some(d) => event_data_json(d.to_owned()),
+            .None => std.json.Value.Null,
+        }
+        let child = fx.core.util.get_str(ev.clone(), "child_session", fx.core.util.get_str(ev.clone(), "child", ""))
+        let name = fx.core.util.get_str(ev.clone(), "name", fx.core.util.get_str(data, "name", fx.core.util.get_str(ev, "work_id", "")))
         if !name.is_empty() && !child.is_empty() {
             st.children = upsert_child_state(st.children.clone(), name, child)
         }
@@ -1270,13 +1288,17 @@ fn upstream_piece_to_blood(id: str, itype: str, data: std.json.Value) -> Option<
                         let o = std.json.object()
                         o.push("path", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "snapshot_path", fx.core.util.get_str(im.clone(), "path", ""))))
                         o.push("mime_type", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "media_type", "image/png")))
-                        o.push("data", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "inline_data", "")))
+                        o.push("data", fx.core.util.jstr(fx.core.util.get_str(im.clone(), "inline_data", fx.core.util.get_str(im.clone(), "data", ""))))
                         imgs.push(o.finish())
                     }
                     msg.push("images", .List { items: imgs })
                 },
                 _ => (),
             },
+            .None => (),
+        }
+        match data.get_view("tool_calls") {
+            .Some(tc) => msg.push("tool_calls", tc.to_owned()),
             .None => (),
         }
         let piece = std.json.object()
@@ -1321,7 +1343,9 @@ fn upstream_piece_to_blood(id: str, itype: str, data: std.json.Value) -> Option<
         return Option.Some(piece.finish())
     }
     // Upstream `log.jsonl` stores only `{turn, type, data}`; rebuild the
-    // port's `item.message` alias on read for non-message item types too.
+    // port's `item.message` alias on read for non-message item types while
+    // preserving canonical `data` fields (`_meta`, `type`, ...) that Blood
+    // readers inspect on emitted updates.
     let content = fx.core.util.get_str(data.clone(), "text", fx.core.util.get_str(data.clone(), "content", ""))
     let msg = std.json.object()
     msg.push("role", fx.core.util.jstr("assistant"))
@@ -1334,10 +1358,22 @@ fn upstream_piece_to_blood(id: str, itype: str, data: std.json.Value) -> Option<
         .Some(iv) => msg.push("images", iv.to_owned()),
         .None => (),
     }
-    let piece = std.json.object()
-    piece.push("type", fx.core.util.jstr("message"))
-    piece.push("message", msg.finish())
-    Option.Some(piece.finish())
+    let piece0 = match data.clone() {
+        .Object { .. } => data.clone(),
+        _ => std.json.object().finish(),
+    }
+    let inner_type = fx.core.util.get_str(data.clone(), "type", "")
+    let piece1 = fx.core.config.json_obj_set(piece0, "type", fx.core.util.jstr(if inner_type.is_empty() { itype.clone() } else { inner_type }))
+    Option.Some(fx.core.config.json_obj_set(piece1, "message", msg.finish()))
+}
+
+/// Parse canonical upstream `data` (a raw JSON field; legacy callers and
+/// upstream tests also pass a JSON-encoded string holding an object).
+fn event_data_json(v: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Str { value } => fx.core.util.parse_json_opt(value) ?? std.json.Value.Null,
+        _ => v.clone(),
+    }
 }
 
 /// Adapt one stored event to Blood's reader shape without altering its
@@ -1353,6 +1389,44 @@ fn normalize_read_event(id: str, ev: std.json.Value) -> std.json.Value needs { s
         match upstream_piece_to_blood(id, fx.core.util.get_str(ev.clone(), "type", ""), data) {
             .Some(piece) => mut_out = fx.core.config.json_obj_set(mut_out, "item", piece),
             .None => (),
+        }
+    } else if kind == "set" {
+        // Rebuild the legacy top-level setting alias and cancel flag from the
+        // canonical `{key, value}` body for Blood readers.
+        let key = fx.core.util.get_str(ev.clone(), "key", "")
+        match ev.get_view("value") {
+            .Some(v) => {
+                let val = v.to_owned()
+                if key == "tool_identities" {
+                    match val.clone() {
+                        .Object { .. } => {
+                            match val.get_view("cancel_requested") {
+                                .Some(c) => mut_out = fx.core.config.json_obj_set(mut_out, "cancel_requested", c.to_owned()),
+                                .None => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if !key.is_empty() && key != "cancel_requested" {
+                    mut_out = fx.core.config.json_obj_set(mut_out, key, val)
+                }
+            },
+            .None => (),
+        }
+    } else if kind == "child_spawned" || kind == "child_finished" {
+        let data = match ev.get_view("data") {
+            .Some(d) => event_data_json(d.to_owned()),
+            .None => std.json.Value.Null,
+        }
+        let child = fx.core.util.get_str(ev.clone(), "child", "")
+        let work_id = fx.core.util.get_str(ev.clone(), "work_id", "")
+        let name = fx.core.util.get_str(data.clone(), "name", fx.core.util.get_str(data.clone(), "agent", work_id.clone()))
+        let csession = fx.core.util.get_str(data.clone(), "child_session", child.clone())
+        if !csession.is_empty() && ev.get_view("child_session") is .None {
+            mut_out = fx.core.config.json_obj_set(mut_out, "child_session", fx.core.util.jstr(csession))
+        }
+        if !name.is_empty() && ev.get_view("name") is .None {
+            mut_out = fx.core.config.json_obj_set(mut_out, "name", fx.core.util.jstr(name))
         }
     } else if kind == "compacted" {
         match ev.get_view("data") {
@@ -1388,7 +1462,7 @@ fn normalize_read_event(id: str, ev: std.json.Value) -> std.json.Value needs { s
 /// Returns None on invalid UTF-8, missing final newline, bad CRC, bad seq or
 /// bad body so `read_events` refuses damaged logs instead of losing history.
 fn fold_events_strict(text: str) -> Option<Vec<std.json.Value>> {
-    if !text.is_empty() && !text.ends_with("\n") { return Option.None }
+    if !text.is_empty() && (!text.ends_with("\n") || text.ends_with("\n\n")) { return Option.None }
     let out: Vec<std.json.Value> = []
     let expected_seq: u64 = 1u64
     let n = text.len()
@@ -1424,7 +1498,10 @@ pub fn read_events(id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.
     let .Some(raw_events) = fold_events_strict(text) else { return [] }
     let resolved: Vec<std.json.Value> = []
     for e in raw_events {
-        let adapted = normalize_read_event(id.clone(), e.clone())
+        // Resolve blob references before synthesizing Blood's legacy aliases,
+        // so reconstructed `item` fields carry the actual blob content.
+        let blobs = resolve_event_blobs(id.clone(), e.clone())
+        let adapted = normalize_read_event(id.clone(), blobs)
         resolved.push(resolve_event_blobs(id.clone(), adapted))
     }
     filter_stale_cancels(resolved)
@@ -1439,7 +1516,9 @@ pub fn read_events_valid_prefix(id: str) -> Vec<std.json.Value> needs { std.sys.
             let prefix = valid_prefix(text)
             let resolved: Vec<std.json.Value> = []
             for e in fold_events_text(prefix) {
-                resolved.push(resolve_event_blobs(id.clone(), e.clone()))
+                let blobs = resolve_event_blobs(id.clone(), e.clone())
+                let adapted = normalize_read_event(id.clone(), blobs)
+                resolved.push(resolve_event_blobs(id.clone(), adapted))
             }
             filter_stale_cancels(resolved)
         },
@@ -1648,7 +1727,7 @@ fn canonical_log_body(kind: str, payload: std.json.Value) -> std.json.Value {
     } else if kind == "closed" {
         []
     } else if kind == "input_accepted" || kind == "steer" {
-        ["id".clone(), "text".clone(), "blobs".clone(), "images".clone()]
+        ["id".clone(), "text".clone(), "blobs".clone(), "images".clone(), "input_kind".clone()]
     } else if kind == "input_delivered" || kind == "input_withdrawn" {
         ["id".clone(), "for_seq".clone(), "input_id".clone()]
     } else {
@@ -1657,36 +1736,11 @@ fn canonical_log_body(kind: str, payload: std.json.Value) -> std.json.Value {
     match payload {
         .Object { keys, values } => {
             let out = std.json.object()
-            let extra = std.json.object()
-            let has_extra = false
-            let body_val: Option<std.json.Value> = Option.None
             for i in 0..keys.len() {
                 let k = keys[i]
-                let v = std.buf.get(values, i).clone()
-                if (kind == "set" && k == "value") || (kind == "item" && k == "data") {
-                    body_val = Option.Some(v)
-                    continue
-                }
                 let keep = false
                 for a in allowed { if k == a { keep = true } }
-                if keep {
-                    out.push(k, v)
-                } else if kind == "set" || kind == "item" {
-                    extra.push(k, v)
-                    has_extra = true
-                }
-            }
-            match body_val {
-                .Some(val) => {
-                    let merged = if has_extra {
-                        match val.clone() {
-                            .Object { .. } => merge_obj(val, extra.finish()),
-                            _ => val,
-                        }
-                    } else { val }
-                    out.push(if kind == "set" { "value".clone() } else { "data".clone() }, merged)
-                },
-                .None => (),
+                if keep { out.push(k, std.buf.get(values, i).clone()) }
             }
             out.finish()
         },
@@ -1894,6 +1948,40 @@ fn normalize_event_payload(id: str, kind: str, payload: std.json.Value, cur_turn
             out = fx.core.config.json_obj_set(out, "data", cp.finish())
         }
         out = fx.core.config.json_obj_del(fx.core.config.json_obj_del(out, "summary"), "kept")
+    } else if kind == "child_spawned" || kind == "child_finished" {
+        // Upstream `schema.zig:365-375` requires `child`, `work_id` and
+        // (for finished) a canonical `outcome`; Blood's `name`/`child_session`
+        // aliases are folded into the canonical raw `data` string.
+        let child = fx.core.util.get_str(out.clone(), "child", fx.core.util.get_str(out.clone(), "child_session", ""))
+        let name = fx.core.util.get_str(out.clone(), "name", "")
+        let work_id0 = fx.core.util.get_str(out.clone(), "work_id", "")
+        let work_id = if work_id0.is_empty() { if name.is_empty() { child.clone() } else { name.clone() } } else { work_id0 }
+        let data_obj = match out.get_view("data") {
+            .Some(d) => event_data_json(d.to_owned()),
+            .None => fx.core.config.empty_obj(),
+        }
+        let data_obj = if match data_obj.clone() { .Object { keys, .. } => keys.len() > 0u64, _ => false } {
+            data_obj
+        } else {
+            fx.core.config.empty_obj()
+        }
+        let data_obj = if !name.is_empty() && fx.core.util.get_str(data_obj.clone(), "name", "").is_empty() {
+            fx.core.config.json_obj_set(data_obj, "name", fx.core.util.jstr(name.clone()))
+        } else { data_obj }
+        let data_obj = if !child.is_empty() && fx.core.util.get_str(data_obj.clone(), "child_session", "").is_empty() {
+            fx.core.config.json_obj_set(data_obj, "child_session", fx.core.util.jstr(child.clone()))
+        } else { data_obj }
+        out = fx.core.config.json_obj_set(out, "child", fx.core.util.jstr(child))
+        out = fx.core.config.json_obj_set(out, "work_id", fx.core.util.jstr(work_id))
+        if match data_obj.clone() { .Object { keys, .. } => keys.len() > 0u64, _ => false } {
+            out = fx.core.config.json_obj_set(out, "data", fx.core.util.jstr(data_obj.encode()))
+        }
+        if kind == "child_finished" {
+            let outcome0 = fx.core.util.get_str(out.clone(), "outcome", "ok")
+            let outcome = if outcome0 == "stopped" { "cancelled".clone() } else if outcome0 == "completed" { "ok".clone() } else { outcome0 }
+            let outcome = if outcome == "ok" || outcome == "failed" || outcome == "cancelled" || outcome == "interrupted" || outcome == "lost" { outcome } else { "ok".clone() }
+            out = fx.core.config.json_obj_set(out, "outcome", fx.core.util.jstr(outcome))
+        }
     }
     canonical_log_body(kind, out)
 }
@@ -3382,9 +3470,13 @@ pub fn last_session_id() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 fn find_child_session(parent: str, seg: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let found: Option<str> = Option.None
     for e in read_events(parent) {
-        if fx.core.util.get_str(e, "kind", "") != "child_spawned" { continue }
-        let name = fx.core.util.get_str(e, "name", "")
-        let child = fx.core.util.get_str(e, "child_session", "")
+        if fx.core.util.get_str(e.clone(), "kind", "") != "child_spawned" { continue }
+        let data = match e.get_view("data") {
+            .Some(d) => event_data_json(d.to_owned()),
+            .None => std.json.Value.Null,
+        }
+        let name = fx.core.util.get_str(e.clone(), "name", fx.core.util.get_str(data, "name", fx.core.util.get_str(e.clone(), "work_id", "")))
+        let child = fx.core.util.get_str(e.clone(), "child_session", fx.core.util.get_str(e, "child", ""))
         if name == seg || child == seg {
             if valid_id(child.clone()) && exists_session(child.clone()) { found = Option.Some(child) }
         }
@@ -3438,9 +3530,13 @@ pub fn exists_session(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 pub fn collect_children(id: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<(str, str)> = []
     for e in read_events(id) {
-        if fx.core.util.get_str(e, "kind", "") != "child_spawned" { continue }
-        let name = fx.core.util.get_str(e, "name", "")
-        let child = fx.core.util.get_str(e, "child_session", "")
+        if fx.core.util.get_str(e.clone(), "kind", "") != "child_spawned" { continue }
+        let data = match e.get_view("data") {
+            .Some(d) => event_data_json(d.to_owned()),
+            .None => std.json.Value.Null,
+        }
+        let name = fx.core.util.get_str(e.clone(), "name", fx.core.util.get_str(data, "name", fx.core.util.get_str(e.clone(), "work_id", "")))
+        let child = fx.core.util.get_str(e.clone(), "child_session", fx.core.util.get_str(e, "child", ""))
         if name.is_empty() || child.is_empty() { continue }
         let found: i64 = -1i64
         for i in 0..out.len() {
@@ -4386,10 +4482,11 @@ pub fn convert_legacy_dir(legacy_root: str) -> u64 needs { std.sys.Env, std.sys.
                 }
                 if !parent_new.is_empty() {
                     let cp = std.json.object()
-                    cp.push("name", fx.core.util.jstr(agent_name.clone()))
-                    cp.push("child_session", fx.core.util.jstr(sid.clone()))
+                    let cdata = std.json.object()
+                    cdata.push("name", fx.core.util.jstr(agent_name.clone()))
                     cp.push("child", fx.core.util.jstr(sid.clone()))
-                    cp.push("work_id", fx.core.util.jstr(agent_name))
+                    cp.push("work_id", fx.core.util.jstr(agent_name.clone()))
+                    cp.push("data", fx.core.util.jstr(cdata.finish().encode()))
                     let _ = try { append_event(parent_new, "child_spawned", cp.finish())? } catch { _ => () }
                 }
                 cleanup_legacy_folder(legacy_root.clone(), name.clone())
