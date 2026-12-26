@@ -137,6 +137,135 @@ pub fn unknown_setting_keys(v: std.json.Value) -> Vec<str> {
     out
 }
 
+/// Bounded Levenshtein distance for a "did you mean" key suggestion
+/// (`settings_messages.closest` offers a known key within two edits).
+fn edit_distance(a: str, b: str, limit: u64) -> u64 {
+    if a == b { return 0u64 }
+    let la = a.len()
+    let lb = b.len()
+    if la > 64u64 || lb > 64u64 { return limit + 1u64 }
+    let diff = if la > lb { la - lb } else { lb - la }
+    if diff > limit { return limit + 1u64 }
+    let prev: Vec<u64> = []
+    let cur: Vec<u64> = []
+    for j in 0..(lb + 1u64) { prev.push(j) }
+    for i in 1..(la + 1u64) {
+        cur.clear()
+        cur.push(i)
+        let row_min = i
+        for j in 1..(lb + 1u64) {
+            let cost = if a.byte(i - 1u64) == b.byte(j - 1u64) { 0u64 } else { 1u64 }
+            let v1 = prev[j] + 1u64
+            let v2 = cur[j - 1u64] + 1u64
+            let v3 = prev[j - 1u64] + cost
+            let best = v1
+            if v2 < best { best = v2 }
+            if v3 < best { best = v3 }
+            cur.push(best)
+            if best < row_min { row_min = best }
+        }
+        if row_min > limit { return limit + 1u64 }
+        for j in 0..(lb + 1u64) { prev[j] = cur[j] }
+    }
+    prev[lb]
+}
+
+fn closest_setting_key(name: str) -> Option<str> {
+    let best: str = ""
+    let best_d: u64 = 3u64
+    for k in KEYS {
+        if k.kind == "refused" || k.description.starts_with("Retired") || k.description.starts_with("Renamed") { continue }
+        let d = edit_distance(name, k.name, 2u64)
+        if d < best_d { best_d = d; best = k.name.clone() }
+    }
+    if best.is_empty() { Option.None } else { Option.Some(best.clone()) }
+}
+
+/// Upstream `profile_paths.displayText`: `$FX_HOME/settings.json` when the
+/// profile moved via `FX_HOME`, otherwise `~/.fx/settings.json`.
+pub fn settings_display_path() -> str needs { std.sys.Env } {
+    let custom = (std.sys.Env.var("FX_HOME") ?? "").trim()
+    if custom.is_empty() { "~/.fx/settings.json".clone() } else { "$$FX_HOME/settings.json".clone() }
+}
+
+fn unknown_setting_entry(key: str, file: str, workspace: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("key", fx.core.util.jstr(key))
+    o.push("file", fx.core.util.jstr(file))
+    match workspace {
+        .Some(w) => o.push("workspace", fx.core.util.jstr(w)),
+        .None => o.push("workspace", .Null),
+    }
+    match closest_setting_key(key.clone()) {
+        .Some(s) => o.push("suggestion", fx.core.util.jstr(s)),
+        .None => o.push("suggestion", .Null),
+    }
+    o.finish()
+}
+
+/// Upstream `settings_keys.findUnknown` + `output_contracts.ConfigSnapshot`
+/// `unknown` array. Wired into `all_settings_json()` so `fx config --json` and
+/// diagnostics report unknown top-level/group/workspace keys in settings files.
+pub fn unknown_settings_json() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let out = fx.core.util.jarr()
+    let root = load_settings_file()
+    let file = settings_display_path()
+    for k in unknown_setting_keys(root.clone()) {
+        out.push(unknown_setting_entry(k, file.clone(), Option.None))
+    }
+    match root.get_view("workspaces") {
+        .Some(wsv) => match wsv {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let ws_path = keys[i]
+                    match values[i] {
+                        .Object { .. } => {
+                            for k in unknown_setting_keys(values[i].clone()) {
+                                out.push(unknown_setting_entry(k, file.clone(), Option.Some(ws_path.clone())))
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let ws = workspace_root_from(root.clone())
+    let proj = load_project(ws)
+    for k in unknown_setting_keys(proj) {
+        out.push(unknown_setting_entry(k, ".fx.json".clone(), Option.None))
+    }
+    .List { items: out }
+}
+
+/// Human-readable diagnostics for unknown keys in settings files
+/// (`fx doctor config` / `status` stderr warnings).
+pub fn unknown_settings_diagnostics() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let v = unknown_settings_json()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let e = std.buf.get(items, i).clone()
+                let key = fx.core.util.get_str(e.clone(), "key", "")
+                let file = fx.core.util.get_str(e.clone(), "file", "")
+                let ws = match e.get_view("workspace") { .Some(w) => w.as_str() ?? "", .None => "" }
+                let s: str = "fx: ${file}: unknown setting ${key}"
+                if !ws.is_empty() { s.push(" for workspace ${ws}") }
+                match e.get_view("suggestion") {
+                    .Some(sug) => match sug.as_str() { .Some(name) => s.push(" (did you mean ${name}?)"), .None => () },
+                    .None => (),
+                }
+                out.push(s)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
 pub fn load_settings_file() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
     let p = settings_path()
     match fx.core.util.read_text_opt(p) {
@@ -682,6 +811,7 @@ pub fn all_settings_json() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
         },
         _ => (),
     }
+    merged = json_obj_set(merged, "unknown", unknown_settings_json())
     merged
 }
 

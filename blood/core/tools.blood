@@ -688,12 +688,16 @@ fn normalize_abs_path(path: str) -> str {
 fn symlink_escape_error(rt: ToolRuntime, p: str, full: str) -> Option<str> needs { std.sys.Fs } {
     if fx.core.util.is_abs_path(p) || p.starts_with("~") { return Option.None }
     let ws = trim_trailing_slash(rt.workspace.clone())
-    let lexical = trim_trailing_slash(fx.core.util.join_path(rt.workspace.clone(), p.clone()))
+    // Upstream `pathing.resolveInput` folds `.`/`..` before deciding external
+    // intent: a workspace-relative `../etc/hostname` is external, not a
+    // symlink escape, and falls through to the ordinary missing-path error.
+    let lexical = normalize_abs_path(fx.core.util.join_path(rt.workspace.clone(), p.clone()))
     if !ws_path_inside(ws.clone(), lexical.clone()) { return Option.None }
-    if !ws_path_inside(ws.clone(), trim_trailing_slash(full.clone())) { return Option.None }
+    let normalized_full = normalize_abs_path(full.clone())
+    if !ws_path_inside(ws.clone(), normalized_full.clone()) { return Option.None }
     let root: str = try { std.sys.Fs.resolve(rt.workspace.clone())? } catch { _ => ws.clone() }
-    let canon_root = trim_trailing_slash(root)
-    let mut_cur = trim_trailing_slash(full.clone())
+    let canon_root = trim_trailing_slash(normalize_abs_path(root))
+    let mut_cur = normalized_full.clone()
     loop {
         let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(mut_cur.clone())?) } catch { _ => Option.None }
         match st_opt {
@@ -723,6 +727,20 @@ fn symlink_escape_error(rt: ToolRuntime, p: str, full: str) -> Option<str> needs
         mut_cur = parent
     }
     Option.None
+}
+
+/// Upstream `pathing.resolveWorkspacePath(..., .existing)` canonicalizes an
+/// existing target through symlinks before file tools display it: a read/write
+/// through an in-workspace directory symlink reports the canonical workspace
+/// relative path (`real/ok.txt`, not `dirlink/ok.txt`).
+fn canonical_display_rel(rt: ToolRuntime, full: str, fallback: str) -> str needs { std.sys.Fs } {
+    let canon_full: str = try { std.sys.Fs.resolve(full.clone())? } catch { _ => normalize_abs_path(full.clone()) }
+    let canon_ws: str = try { std.sys.Fs.resolve(rt.workspace.clone())? } catch { _ => normalize_abs_path(rt.workspace.clone()) }
+    let root = trim_trailing_slash(canon_ws)
+    if canon_full.starts_with("${root}/") {
+        return canon_full[root.len() + 1u64..].clone()
+    }
+    fallback.clone()
 }
 
 pub fn strip_ansi(s: str) -> str {
@@ -2168,9 +2186,7 @@ pub fn tool_read_file(rt: ToolRuntime, args: std.json.Value) -> ToolResult needs
         .Some(msg) => return err_result(msg),
         .None => (),
     }
-    let rel = if full.starts_with(rt.workspace) && full.len > rt.workspace.len() && full.byte(rt.workspace.len()) == 47u8 {
-        full[rt.workspace.len() + 1u64..].clone()
-    } else { p.clone() }
+    let rel = canonical_display_rel(rt.clone(), full.clone(), p.clone())
     // Upstream read_file.zig:178-226: images are detected by magic bytes, not
     // extension; snapshot capped at 10 MiB, non-utf8 or NUL content omitted.
     let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full.clone())?) } catch { _ => Option.None }
@@ -2299,9 +2315,10 @@ pub fn tool_write_file(rt: ToolRuntime, args: std.json.Value) -> ToolResult need
     }
     let parent = fx.core.util.parent_path(full)
     let _ = try { fx.core.util.make_dir_all(parent)? } catch { _ => () }
+    let shown = canonical_display_rel(rt.clone(), full.clone(), p.clone())
     let w: bool = try { fx.core.util.write_text(full, content)?; true } catch { _ => false }
     if !w { return err_result("cannot write ${p}") }
-    ok_result("wrote ${p} (${content.len()} bytes)", .Null)
+    ok_result("wrote ${shown} (${content.len()} bytes)", .Null)
 }
 
 pub fn tool_edit_file(rt: ToolRuntime, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Env } {
@@ -2367,9 +2384,10 @@ pub fn tool_edit_file(rt: ToolRuntime, args: std.json.Value) -> ToolResult needs
     }
     let pos: u64 = match find_from_opt(text, old_s, 0u64) { .Some(i) => i, .None => 0u64 }
     let updated = "${text[0..pos]}${new_s}${text[pos + old_s.len()..]}"
+    let shown = canonical_display_rel(rt.clone(), full.clone(), p.clone())
     let w: bool = try { fx.core.util.write_text(full, updated)?; true } catch { _ => false }
     if !w { return err_result("cannot write ${p}") }
-    ok_result("Edited ${p} (replaced ${old_s.len()} bytes with ${new_s.len()} bytes).", .Null)
+    ok_result("Edited ${shown} (replaced ${old_s.len()} bytes with ${new_s.len()} bytes).", .Null)
 }
 
 pub fn ok_result(content: str, md: std.json.Value) -> ToolResult {
@@ -4968,6 +4986,12 @@ pub fn authorize_tool(mut rt: ToolRuntime, name: str, args: std.json.Value) -> T
             return ToolResult {}
         }
         return ToolResult { is_error: true, content: "Permission denied by user for ${name}.", permission_request: "denied".clone() }
+    }
+    // Upstream `tool_admission.zig:2001-2005`: deterministic auto bypass for
+    // reversible, non-sensitive file mutations inside the workspace. Safe
+    // `write_file`/`edit_file` calls never reach a remote reviewer.
+    if fx.core.permissions.auto_bypass_file_review(name.clone(), target.clone(), rt.workspace.clone()) {
+        return ToolResult {}
     }
     // auto review
     let verdict = fx.core.providers.review_action_ex(name, target, args, rt.call_id.clone())

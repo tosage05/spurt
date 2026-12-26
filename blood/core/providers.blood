@@ -30,6 +30,13 @@ pub struct ChatOptions {
     pub output_limit_field: str = "max_tokens",
     pub request_fields: Option<std.json.Value> = Option.None,
     pub effort_fields: Option<std.json.Value> = Option.None,
+    /// AI Gateway `x-ai-trace-kind` (`src/gateway/client.zig:3117`): "main"
+    /// for the main agent, "subagent" for a child turn.
+    pub trace_kind: str = "main",
+    /// Session/trace identifiers carried as `x-session-id`,
+    /// `x-session-affinity` and `x-ai-trace-id` when gateway-compatible.
+    pub session_id: str = "",
+    pub parent_session_id: str = "",
     pub sink: fx.core.events.EventSink = fx.core.events.EventSink {},
 }
 
@@ -43,6 +50,7 @@ pub struct ChatResult {
     pub output_tokens: u64 = 0u64,
     pub cache_read_tokens: u64 = 0u64,
     pub cache_write_tokens: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64,
     pub error: str = "",
 }
 
@@ -368,6 +376,195 @@ pub fn configured_def(provider: str) -> Option<std.json.Value> needs { std.sys.E
         },
         .None => Option.None,
     }
+}
+
+fn json_object_keys_allowed(v: std.json.Value, allowed: Vec<str>) -> bool {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let ok = false
+                for a in allowed { if keys[i] == a { ok = true; break } }
+                if !ok { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn configured_env_name_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    let b: [u8] = s
+    let first = b[0u64]
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    for c in b {
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { return false }
+    }
+    true
+}
+
+/// Validation of `settings.json` `providers.<id>` against upstream
+/// `src/core/config/configured_provider.zig:442-570` (`parse_definition`,
+/// `parse_auth`, `parse_headers`, `parse_timeouts`, `parse_model`). Returns the
+/// upstream error name, or "" when the definition is valid.
+pub fn configured_schema_error(provider: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(def) = configured_def(provider) else { return "" }
+    if !json_object_keys_allowed(def.clone(), [
+        "protocol".clone(), "base_url".clone(), "auth".clone(), "tool_choice_mode".clone(),
+        "reviewer_model".clone(), "title_model".clone(), "vision_model".clone(), "headers".clone(),
+        "timeouts".clone(), "fetch_models".clone(), "model_defaults".clone(), "model_metadata".clone(),
+    ]) { return "UnknownField" }
+    let proto = match def.get_view("protocol") {
+        .Some(.Str { .. }) => fx.core.util.get_str(def.clone(), "protocol", ""),
+        .Some(_) => return "InvalidProtocol",
+        .None => return "MissingField",
+    }
+    if proto != "openai-chat-completions" && proto != "openai-responses" && proto != "anthropic-messages" { return "InvalidProtocol" }
+    let base = match def.get_view("base_url") {
+        .Some(.Str { .. }) => fx.core.util.get_str(def.clone(), "base_url", ""),
+        .Some(_) => return "InvalidBaseUrl",
+        .None => return "MissingField",
+    }
+    if base.is_empty() { return "InvalidBaseUrl" }
+    let auth_v = match def.get_view("auth") { .Some(v) => v.to_owned(), .None => return "MissingField" }
+    match auth_v {
+        .Object { keys, values } => {
+            let file_form = match auth_v.get_view("file") { .Some(_) => true, .None => false }
+            if file_form {
+                if !json_object_keys_allowed(auth_v.clone(), ["type".clone(), "file".clone()]) { return "UnknownField" }
+                if fx.core.util.get_str(auth_v.clone(), "type", "") != "bearer" { return "InvalidAuth" }
+                match auth_v.get_view("file") { .Some(.Str { .. }) => (), _ => return "InvalidAuth" }
+            } else {
+                if !json_object_keys_allowed(auth_v.clone(), ["type".clone(), "env".clone(), "command".clone()]) { return "UnknownField" }
+                let typ = match auth_v.get_view("type") { .Some(.Str { .. }) => fx.core.util.get_str(auth_v.clone(), "type", ""), _ => return "InvalidAuth" }
+                let has_env = match auth_v.get_view("env") { .Some(_) => true, .None => false }
+                let has_cmd = match auth_v.get_view("command") { .Some(_) => true, .None => false }
+                if typ == "none" {
+                    if has_env || has_cmd { return "InvalidAuth" }
+                } else if typ == "bearer" {
+                    if has_cmd { return "InvalidAuth" }
+                    let env_v = match auth_v.get_view("env") { .Some(v) => v.to_owned(), .None => return "MissingField" }
+                    let env_s = match env_v { .Str { .. } => fx.core.util.get_str(env_v, "", ""), _ => return "InvalidEnvironmentName" }
+                    if !configured_env_name_ok(env_s) { return "InvalidEnvironmentName" }
+                } else if typ == "command" {
+                    if has_env { return "InvalidAuth" }
+                    match auth_v.get_view("command") {
+                        .Some(.List { items }) => if items.len() == 0u64 { return "InvalidAuth" },
+                        _ => return "InvalidAuth",
+                    }
+                } else { return "InvalidAuth" }
+            }
+        },
+        _ => return "InvalidAuth",
+    }
+    match def.get_view("tool_choice_mode") {
+        .Some(.Str { .. }) => {
+            let m = fx.core.util.get_str(def.clone(), "tool_choice_mode", "")
+            if m != "omit" && m != "send" { return "InvalidToolChoiceMode" }
+        },
+        .Some(_) => return "InvalidToolChoiceMode",
+        .None => (),
+    }
+    match def.get_view("fetch_models") {
+        .Some(v) => match v { .Bool { .. } => (), _ => return "InvalidConnectionOption" },
+        .None => (),
+    }
+    for key in ["reviewer_model".clone(), "title_model".clone(), "vision_model".clone()] {
+        match def.get_view(key.clone()) {
+            .Some(v) => match v { .Str { .. } => (), _ => return "InvalidModelId" },
+            .None => (),
+        }
+    }
+    match def.get_view("headers") {
+        .Some(h) => match h.clone() {
+            .Object { keys: hk, values: hv } => {
+                for i in 0..hk.len() {
+                    match hv[i] {
+                        .Object { .. } => {
+                            if !json_object_keys_allowed(hv[i].clone(), ["env".clone()]) { return "UnknownField" }
+                            match hv[i].get_view("env") {
+                                .Some(.Str { .. }) => (),
+                                _ => return "InvalidHeader",
+                            }
+                        },
+                        _ => return "InvalidHeader",
+                    }
+                }
+            },
+            _ => return "InvalidObject",
+        },
+        .None => (),
+    }
+    match def.get_view("timeouts") {
+        .Some(t) => if !json_object_keys_allowed(t.to_owned(), ["connect_ms".clone(), "first_response_ms".clone(), "stall_ms".clone()]) { return "UnknownField" },
+        .None => (),
+    }
+    let model_err = ""
+    match def.get_view("model_defaults") {
+        .Some(md) => {
+            if !json_object_keys_allowed(md.to_owned(), [
+                "context_window".clone(), "max_output_tokens".clone(), "supports_tool_use".clone(),
+                "supports_vision".clone(), "output_limit_field".clone(), "request".clone(), "reasoning_efforts".clone(),
+            ]) { model_err = "UnknownField" }
+            if model_err.is_empty() && !configured_model_schema_ok(md.to_owned(), proto.clone()) { model_err = "InvalidModelMetadata" }
+        },
+        .None => (),
+    }
+    if model_err.is_empty() {
+        match def.get_view("model_metadata") {
+            .Some(.Object { keys: mk, values: mv }) => {
+                for i in 0..mk.len() {
+                    if !json_object_keys_allowed(mv[i].clone(), [
+                        "id".clone(), "context_window".clone(), "max_output_tokens".clone(), "supports_tool_use".clone(),
+                        "supports_vision".clone(), "output_limit_field".clone(), "request".clone(), "reasoning_efforts".clone(),
+                    ]) { model_err = "UnknownField"; break }
+                    if !configured_model_schema_ok(mv[i].clone(), proto.clone()) { model_err = "InvalidModelMetadata"; break }
+                }
+            },
+            .Some(_) => model_err = "InvalidObject",
+            .None => (),
+        }
+    }
+    model_err
+}
+
+fn configured_model_schema_ok(meta: std.json.Value, proto: str) -> bool {
+    match meta.get_view("output_limit_field") {
+        .Some(v) => match v { .Str { .. } => {
+            let f = fx.core.util.get_str(v.to_owned(), "", "")
+            if f != "max_tokens" && f != "max_completion_tokens" { return false }
+            if proto != "openai-chat-completions" { return false }
+        }, _ => return false },
+        .None => (),
+    }
+    for key in ["context_window".clone(), "max_output_tokens".clone()] {
+        match meta.get_view(key.clone()) {
+            .Some(.Number { .. }) => (),
+            .Some(_) => return false,
+            .None => (),
+        }
+    }
+    for key in ["supports_tool_use".clone(), "supports_vision".clone()] {
+        match meta.get_view(key.clone()) {
+            .Some(.Bool { .. }) => (),
+            .Some(_) => return false,
+            .None => (),
+        }
+    }
+    match meta.get_view("request") {
+        .Some(v) => if !configured_fragment_valid(proto.clone(), v.to_owned()) { return false },
+        .None => (),
+    }
+    match meta.get_view("reasoning_efforts") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                if !configured_fragment_valid(proto.clone(), values[i].clone()) { return false }
+            }
+        },
+        .Some(_) => return false,
+        .None => (),
+    }
+    true
 }
 
 // ---------------- configured provider auth helper (command_helper.zig) ----------------
@@ -1537,14 +1734,39 @@ pub fn gateway_spec(model: str, messages: Vec<std.json.Value>, tools: std.json.V
     let headers: Vec<Pair> = []
     push_header(mut headers, "content-type", "application/json")
     push_header(mut headers, "authorization", "Bearer ${auth.token}")
+    // `src/gateway/client.zig:3058-3097` gatewayExtraHeaders: these identify fx
+    // and enable extended gateway time on every AI Gateway request.
+    push_header(mut headers, "http-referer", "https://github.com/vercel-labs/fx")
+    push_header(mut headers, "x-title", "fx")
+    push_header(mut headers, "x-vercel-gateway-extended-time", "true")
     push_header(mut headers, "ai-gateway-protocol-version", "0.0.1")
     push_header(mut headers, "ai-language-model-specification-version", "4")
     push_header(mut headers, "ai-language-model-id", model)
     push_header(mut headers, "ai-language-model-streaming", "true")
-    push_header(mut headers, "http-referer", "https://github.com/vercel-labs/fx")
     push_header(mut headers, "user-agent", "fx/${fx.core.types.VERSION}")
     if !auth.extra.is_empty() { push_header(mut headers, "x-vercel-ai-gateway-team", auth.extra) }
+    if !opts.session_id.is_empty() {
+        push_header(mut headers, "x-session-id", opts.session_id)
+        push_header(mut headers, "x-session-affinity", opts.session_id)
+        if gateway_trace_id_ok(opts.session_id.clone()) { push_header(mut headers, "x-ai-trace-id", opts.session_id) }
+    }
+    let trace = if opts.trace_kind.is_empty() { "main".clone() } else { opts.trace_kind.clone() }
+    push_header(mut headers, "x-ai-trace-kind", trace)
+    if trace == "subagent" && gateway_trace_id_ok(opts.parent_session_id.clone()) {
+        push_header(mut headers, "x-ai-parent-trace-id", opts.parent_session_id)
+    }
     HttpSpec { url: url, headers: headers, body: req.finish().encode() }
+}
+
+/// `src/gateway/client.zig:3049`: 1..=128 bytes of `[A-Za-z0-9._:-]`.
+fn gateway_trace_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for c in id.chars() {
+        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) { continue }
+        if c == 46u32 || c == 95u32 || c == 58u32 || c == 45u32 { continue }
+        return false
+    }
+    true
 }
 
 pub fn responses_spec(url: str, model: str, messages: Vec<std.json.Value>, tools: std.json.Value, opts: ChatOptions, auth: AuthInfo, headers_in: Vec<Pair>, extra_headers: Vec<Pair>) -> HttpSpec needs { std.sys.Env, std.sys.Fs } {
@@ -2690,6 +2912,29 @@ pub fn apply_usage_generic(u: std.json.Value, mut result: ChatResult) {
         },
         .None => (),
     }
+    // Upstream AI Gateway v4 `usage` (`src/gateway/client.zig:6076-6100`) nests
+    // detail counts inside `inputTokens` / `outputTokens` objects:
+    // `{"inputTokens":{"total":11,"cacheRead":4,"cacheWrite":2},
+    //   "outputTokens":{"total":3,"reasoning":1}}`.
+    let cr_nested = nested_usage_detail(u.clone(), "inputTokens".clone(), "cacheRead".clone())
+    if cr_nested > 0u64 { result.cache_read_tokens = cr_nested }
+    let cw_nested = nested_usage_detail(u.clone(), "inputTokens".clone(), "cacheWrite".clone())
+    if cw_nested > 0u64 { result.cache_write_tokens = cw_nested }
+    let reason_nested = nested_usage_detail(u.clone(), "outputTokens".clone(), "reasoning".clone())
+    if reason_nested > 0u64 { result.reasoning_tokens = reason_nested }
+}
+
+fn nested_usage_detail(u: std.json.Value, section: str, key: str) -> u64 {
+    match u.get_view(section) {
+        .Some(v) => match v.clone() {
+            .Object { .. } => match v.get_view(key) {
+                .Some(d) => usage_token_count(d.to_owned()),
+                .None => 0u64,
+            },
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
 }
 
 pub fn apply_responses_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
@@ -3586,6 +3831,14 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
     let mdl = if model.is_empty() { fx.core.config.effective_model() } else { model.clone() }
     if mut_opts.provider.is_empty() { mut_opts.provider = prov.clone() }
     if mut_opts.model.is_empty() { mut_opts.model = mdl.clone() }
+    // Upstream `configured_provider.Registry.parse` validates every named
+    // connection before any HTTP request is made; refuse invalid definitions
+    // with the exact upstream error name instead of sending an unauthenticated
+    // request (`src/core/config/configured_provider.zig:442-570`).
+    let schema_err = configured_schema_error(prov.clone())
+    if !schema_err.is_empty() {
+        return ChatResult { ok: false, error: schema_err, finish_reason: "error".clone() }
+    }
     let auth0 = resolve_auth(prov)
     let auth = if auth0.ok && !auth0.token.is_empty() { refresh_auth_if_needed(prov.clone(), auth0) } else { auth0 }
     if !auth.ok {
@@ -7348,11 +7601,15 @@ pub fn web_search_request(query: str, allowed_domains: Vec<str>, blocked_domains
     let headers: Vec<Pair> = []
     push_header(mut headers, "content-type", "application/json")
     push_header(mut headers, "authorization", "Bearer ${auth.token}")
+    // `src/gateway/client.zig:3058-3097` gatewayExtraHeaders: these identify fx
+    // and enable extended gateway time on every AI Gateway request.
+    push_header(mut headers, "http-referer", "https://github.com/vercel-labs/fx")
+    push_header(mut headers, "x-title", "fx")
+    push_header(mut headers, "x-vercel-gateway-extended-time", "true")
     push_header(mut headers, "ai-gateway-protocol-version", "0.0.1")
     push_header(mut headers, "ai-language-model-specification-version", "4")
     push_header(mut headers, "ai-language-model-id", model)
     push_header(mut headers, "ai-language-model-streaming", "true")
-    push_header(mut headers, "http-referer", "https://github.com/vercel-labs/fx")
     push_header(mut headers, "user-agent", "fx/${fx.core.types.VERSION}")
     if !auth.extra.is_empty() { push_header(mut headers, "x-vercel-ai-gateway-team", auth.extra) }
     HttpSpec { url: url, headers: headers, body: req.finish().encode() }
