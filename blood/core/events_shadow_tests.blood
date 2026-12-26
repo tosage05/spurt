@@ -1,0 +1,248 @@
+/// Shadow-fleet deep tests for `fx.core.events`: deterministic effect-injected
+/// event emission, JSON envelope framing, strict log persistence rules
+/// (deltas are live-only), sink mode precedence, clock timestamps and fault
+/// tolerance on broken/full stdout.
+namespace fx.core.events_shadow_tests
+
+fn env_setup(root: str, ws: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PWD", ws.clone())
+    std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+    std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "".clone())
+    std.sys.Env.Test.set("NO_COLOR", "1".clone())
+    let _ = try { std.sys.Fs.make_dir_all("${root}/fxhome/sessions/v2")? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(ws.clone())? } catch { _ => () }
+}
+
+fn make_session(ws: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(ws.clone(), "shadow-model", "gateway", "ask")? }
+    match r {
+        .Ok(id) => id,
+        .Err(_) => "",
+    }
+}
+
+fn stdout_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+}
+
+fn stderr_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+test "events: stream_stdout emits raw UTF-8 text_delta without newline or session log write" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let before = fx.core.sessions.read_events(id.clone()).len()
+        assert before == 2u64
+        let sink = fx.core.events.EventSink { session_id: id.clone(), stream_stdout: true, stream_events: false, json_mode: true, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false }
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("héllo ∆ 🌊".clone()))
+        assert stdout_text() == "héllo ∆ 🌊"
+        assert stderr_text().is_empty()
+        assert fx.core.sessions.read_events(id.clone()).len() == before
+        // Empty delta is a no-op on stdout, still does not persist.
+        std.sys.Stdio.Capture.clear_stdout()
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("".clone()))
+        assert stdout_text().is_empty()
+        assert fx.core.sessions.read_events(id.clone()).len() == before
+        // Non-delta events still persist to the session log under stream_stdout.
+        fx.core.events.emit(sink.clone(), "tool_start", fx.core.events.fld_str("name", "shell".clone()))
+        assert stdout_text().is_empty()
+        assert fx.core.sessions.read_events(id.clone()).len() == before + 1u64
+    }
+}
+
+test "events: stream_events JSON envelope carries clock ts and session_id while skipping delta persistence" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(1712345678901i64))
+        let sink = fx.core.events.EventSink { session_id: id.clone(), stream_events: true, json_mode: false, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false, stream_stdout: false }
+        let fields = std.json.object()
+        fields.push("tool", fx.core.util.jstr("read_file".clone()))
+        fields.push("index", fx.core.util.ju64(7u64))
+        fx.core.events.emit(sink.clone(), "tool_start", fields.finish())
+        let out = stdout_text()
+        assert out.ends_with("\n")
+        let lines = fx.core.sessions.count_lines(out.clone())
+        assert lines.len() == 1u64
+        let ev = fx.core.util.parse_json_opt(lines[0].clone()) ?? std.json.Value.Null
+        assert field(ev.clone(), "type") == fx.core.util.jstr("tool_start")
+        assert field(ev.clone(), "ts") == fx.core.util.ji64(1712345678901i64)
+        assert field(ev.clone(), "session_id") == fx.core.util.jstr(id.clone())
+        assert field(ev.clone(), "tool") == fx.core.util.jstr("read_file")
+        assert field(ev.clone(), "index") == fx.core.util.ju64(7u64)
+        // Completed non-delta events are appended to the durable log as {"item": ev}.
+        let evs = fx.core.sessions.read_events(id.clone())
+        assert evs.len() == 3u64
+        assert field(evs[2u64].clone(), "kind") == fx.core.util.jstr("item")
+        assert evs[2u64].encode().contains("read_file")
+        // Clock.Test advances only when driven, so a second emit shares the same ts.
+        std.sys.Clock.Test.advance(std.time.millis(5i64))
+        std.sys.Stdio.Capture.clear_stdout()
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("partial".clone()))
+        let dlines = fx.core.sessions.count_lines(stdout_text())
+        assert dlines.len() == 1u64
+        let dev = fx.core.util.parse_json_opt(dlines[0u64].clone()) ?? std.json.Value.Null
+        assert field(dev.clone(), "type") == fx.core.util.jstr("text_delta")
+        assert field(dev.clone(), "delta") == fx.core.util.jstr("partial")
+        assert field(dev.clone(), "ts") == fx.core.util.ji64(1712345678906i64)
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+}
+
+test "events: json_mode emits one JSON line without terminal_stream progress" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), json_mode: true, terminal_stream: true, stream_events: false, progress: true, quiet: false, no_color: true, acp_mode: false, stream_stdout: false }
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("json only".clone()))
+        assert stdout_text().is_empty()
+        assert stderr_text().is_empty()
+        fx.core.events.emit(sink.clone(), "tool_end", {
+            let o = std.json.object()
+            o.push("name", fx.core.util.jstr("shell".clone()))
+            o.push("is_error", fx.core.util.jbool(true))
+            o.finish()
+        })
+        assert stdout_text().is_empty()
+        assert stderr_text().is_empty()
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+}
+
+test "events: terminal_stream prints raw deltas and sanitized progress to stderr" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), json_mode: false, terminal_stream: true, stream_events: false, progress: true, quiet: false, no_color: true, acp_mode: false, stream_stdout: false }
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("live".clone()))
+        assert stdout_text() == "live"
+        let ts = std.json.object()
+        ts.push("name", fx.core.util.jstr("read\x1b[31m_file".clone()))
+        fx.core.events.emit(sink.clone(), "tool_start", ts.finish())
+        assert stderr_text() == "[tool] read?[31m_file\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let te = std.json.object()
+        te.push("name", fx.core.util.jstr("shell".clone()))
+        te.push("is_error", fx.core.util.jbool(true))
+        fx.core.events.emit(sink.clone(), "tool_end", te.finish())
+        assert stderr_text() == "[tool failed] shell\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let te2 = std.json.object()
+        te2.push("name", fx.core.util.jstr("shell".clone()))
+        te2.push("is_error", fx.core.util.jbool(false))
+        fx.core.events.emit(sink.clone(), "tool_end", te2.finish())
+        assert stderr_text() == "[tool done] shell\n"
+        // Progress gating: quiet and progress=false suppress stderr.
+        std.sys.Stdio.Capture.clear_stderr()
+        let quiet = sink.clone()
+        quiet.quiet = true
+        fx.core.events.progress(quiet.clone(), "hidden")
+        assert stderr_text().is_empty()
+        let noprog = sink.clone()
+        noprog.progress = false
+        fx.core.events.progress(noprog, "hidden")
+        assert stderr_text().is_empty()
+        fx.core.events.progress(sink.clone(), "shown")
+        assert stderr_text() == "shown\n"
+    }
+}
+
+test "events: acp_mode emits JSON-RPC session/update with stable messageId and no raw stdout" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), acp_mode: true, stream_events: true, json_mode: false, terminal_stream: false, progress: false, quiet: true, no_color: true, stream_stdout: false }
+        let d1 = fx.core.events.fld_delta("alpha".clone())
+        d1 = fx.core.sessions.merge_obj(d1, {
+            let o = std.json.object()
+            o.push("message_id", fx.core.util.jstr("msg_fixed_id".clone()))
+            o.finish()
+        })
+        fx.core.events.emit(sink.clone(), "text_delta", d1)
+        let lines = fx.core.sessions.count_lines(stdout_text())
+        // ACP mode owns stdout: exactly one JSON-RPC notification, no duplicate stream-events line.
+        assert lines.len() == 1u64
+        let rpc = fx.core.util.parse_json_opt(lines[0u64].clone()) ?? std.json.Value.Null
+        assert field(rpc.clone(), "method") == fx.core.util.jstr("session/update")
+        let params = field(rpc.clone(), "params")
+        let upd = field(params.clone(), "update")
+        assert field(upd.clone(), "sessionUpdate") == fx.core.util.jstr("agent_message_chunk")
+        assert field(upd.clone(), "messageId") == fx.core.util.jstr("msg_fixed_id")
+        assert field(field(upd.clone(), "content"), "text") == fx.core.util.jstr("alpha")
+        // Emitted non-delta events are still logged and streamed normally.
+        fx.core.events.emit(sink.clone(), "turn_start", {
+            let o = std.json.object()
+            o.push("model", fx.core.util.jstr("shadow-model".clone()))
+            o.finish()
+        })
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+}
+
+test "events: broken pipe and full stdout are swallowed while session log persists" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.BrokenPipe } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), stream_stdout: true, stream_events: true, json_mode: true, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false }
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta("lost".clone()))
+        fx.core.events.emit(sink.clone(), "turn_start", { let o = std.json.object(); o.push("model", fx.core.util.jstr("m".clone())); o.finish() })
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Full } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), stream_events: true, json_mode: false, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false, stream_stdout: false }
+        fx.core.events.emit(sink, "tool_end", fx.core.events.fld_str("name", "shell".clone()))
+        assert fx.core.sessions.read_events(id).len() == 3u64
+    }
+}
+
+test "events: empty session_id skips log persistence but still streams event lines" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let sink = fx.core.events.EventSink { session_id: "".clone(), stream_events: true, json_mode: false, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false, stream_stdout: false }
+        let text = "seed-${seed}-é∆"
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta(text.clone()))
+        let lines = fx.core.sessions.count_lines(stdout_text())
+        assert lines.len() == 1u64
+        let ev = fx.core.util.parse_json_opt(lines[0u64].clone()) ?? std.json.Value.Null
+        assert field(ev.clone(), "type") == fx.core.util.jstr("text_delta")
+        assert field(ev.clone(), "delta") == fx.core.util.jstr(text.clone())
+        assert field(ev.clone(), "session_id") == std.json.Value.Null
+        assert fx.core.sessions.list_ids().len() == 0u64
+    }
+}
+
+test "events: seeded deltas round-trip as valid JSON lines and never corrupt the session log" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let sink = fx.core.events.EventSink { session_id: id.clone(), stream_events: true, json_mode: false, progress: false, quiet: true, no_color: true, acp_mode: false, terminal_stream: false, stream_stdout: false }
+        let text = "payload-${seed}-é∆\t\"quoted\"\\"
+        fx.core.events.emit(sink.clone(), "text_delta", fx.core.events.fld_delta(text.clone()))
+        let lines = fx.core.sessions.count_lines(stdout_text())
+        assert lines.len() == 1u64
+        let ev = fx.core.util.parse_json_opt(lines[0u64].clone()) ?? std.json.Value.Null
+        assert field(ev.clone(), "delta") == fx.core.util.jstr(text.clone())
+        assert field(ev.clone(), "ts") == fx.core.util.ji64(0i64)
+        assert fx.core.sessions.read_events(id.clone()).len() == 2u64
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+    }
+}
