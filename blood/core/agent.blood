@@ -1157,7 +1157,8 @@ pub fn placement_config(cfg: AgentConfig) -> std.json.Value needs { std.sys.Env,
 /// `ask_user_question`, `install_skill`, or `vision` directly: only the 11
 /// default tools plus any explicit `--tool-placement` override.
 pub fn advertised_tool_specs(rt: fx.core.tools.ToolRuntime) -> std.json.Value {
-    let specs = fx.core.tools.tool_specs_for_placement(fx.core.tools.tool_specs_json(), rt.tool_placement.clone(), rt.interactive)
+    let has_child_cap = rt.interactive || !rt.session_id.is_empty()
+    let specs = fx.core.tools.tool_specs_for_placement_cap(fx.core.tools.tool_specs_json(), rt.tool_placement.clone(), rt.interactive, has_child_cap)
     let out = fx.core.util.jarr()
     match specs {
         .List { items } => {
@@ -1773,7 +1774,7 @@ pub fn finish_turn(mut rt: fx.core.tools.ToolRuntime, outcome_in: TurnOutcome, s
     end.push("usage", usage_val.clone())
     if !outcome.error.is_empty() { end.push("error", fx.core.util.jstr(outcome.error)) }
     fx.core.events.emit(sink, "turn_end", end.finish())
-    let interactive_scope = sink.terminal_stream && !sink.acp_mode && !sink.json_mode
+    let interactive_scope = sink.terminal_stream && !sink.acp_mode && !sink.json_mode && !sink.stream_stdout
     let turn_outcome = if outcome.stop_reason == "cancelled" || outcome.stop_reason == "interrupted" { "interrupted".clone() }
         else if outcome.ok { "completed".clone() } else { "failed".clone() }
     // User TurnEnd hooks run for every scope; the built-in sound hook only
@@ -1951,7 +1952,12 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
     if save && !mut_session_id.is_empty() && session_field_str(mut_session_id.clone(), "rules_digest").is_empty() {
         let _ = try { fx.core.sessions.set_field(mut_session_id.clone(), "rules_digest", fx.core.util.jstr(rules_digest(workspace.clone())))? } catch { _ => () }
     }
-    let sink = fx.core.events.EventSink { session_id: mut_session_id.clone(), json_mode: cfg.json_mode, stream_events: cfg.stream_events, quiet: cfg.quiet, no_color: cfg.no_color, progress: !cfg.interactive, acp_mode: cfg.acp_mode }
+    // Upstream `cli_ask` raw output mode writes every assistant text delta to
+    // stdout as soon as it arrives (no streaming, JSON, quiet, ACP or TTY
+    // markdown rendering). `terminal_stream` enables provider delta emission;
+    // `stream_stdout` writes them unbuffered and suppresses the late final print.
+    let stream_stdout = !cfg.json_mode && !cfg.stream_events && !cfg.acp_mode && !cfg.quiet && !std.sys.Stdio.is_tty(1)
+    let sink = fx.core.events.EventSink { session_id: mut_session_id.clone(), json_mode: cfg.json_mode, stream_events: cfg.stream_events, quiet: cfg.quiet, no_color: cfg.no_color, progress: !cfg.interactive, acp_mode: cfg.acp_mode, terminal_stream: stream_stdout, stream_stdout: stream_stdout }
     // Follow-ups accepted before this turn run as plain user messages first.
     let _ = drain_follow_up_inputs(mut_session_id.clone(), mut mut_messages, save, sink.clone())
     if !cfg.resume_without_prompt {
@@ -2048,8 +2054,14 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
     res.session_id = mut_session_id.clone()
     res.exit_code = if outcome.ok { 0u8 } else { 1u8 }
     res.model = model.clone()
-    res.resolved_provider = provider.clone()
-    res.steps = outcome.steps
+    // Upstream `resolved_provider` is the gateway SSE finish routing slug
+    // (`parseSseResolvedProvider`: providerMetadata.gateway.routing.finalProvider),
+    // not the configured provider name. Absent routing metadata => JSON null.
+    res.resolved_provider = "".clone()
+    // Upstream `ctx.step_count` counts authoritative `tool_start` lifecycle
+    // events (one per executed tool call), not model requests.
+    let ask_steps: u64 = ask_step_count(res.tool_calls_json.clone())
+    res.steps = ask_steps
     res.notices = rule_symlink_notices(workspace.clone())
     // Stop hook: honor continue_turn/block with at most 3 continuations per
     // turn (upstream `hooks/limits.zig stop_continuations_per_turn`).
@@ -2075,6 +2087,7 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
         outcome.cache_read_tokens += cont.cache_read_tokens
         outcome.cache_write_tokens += cont.cache_write_tokens
         outcome.steps += cont.steps
+        ask_steps += ask_step_count(cont.tool_calls_json.clone())
         res.ok = outcome.ok
         res.stop_reason = outcome.stop_reason.clone()
         res.final_output = outcome.final_text.clone()
@@ -2082,7 +2095,7 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
         res.input_tokens = outcome.input_tokens
         res.output_tokens = outcome.output_tokens
         res.exit_code = if outcome.ok { 0u8 } else { 1u8 }
-        res.steps = outcome.steps
+        res.steps = ask_steps
     }
     if !outcome.ok {
         let _ = fx.core.hooks.run_agent_hooks("StopFailure", fx.core.hooks.default_input_payload("StopFailure", workspace), workspace)
@@ -2095,6 +2108,11 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
         p.push("output_tokens", fx.core.util.ju64(outcome.output_tokens))
         p.push("stop_reason", fx.core.util.jstr(outcome.stop_reason))
         let _ = try { fx.core.sessions.append_event(mut_session_id, "set", p.finish())? } catch { _ => () }
+    }
+    if stream_stdout {
+        // Assistant text was already streamed to stdout incrementally; prevent
+        // cli/main.blood from printing the final answer a second time.
+        res.final_output = "".clone()
     }
     res
 }
@@ -2163,6 +2181,15 @@ pub fn result_preview_json(tc: std.json.Value) -> Option<std.json.Value> {
             Option.Some(o.finish())
         },
         .None => Option.None,
+    }
+}
+
+/// Count authoritative tool starts in a `tool_calls` JSON array (upstream
+/// `cli_ask.zig:5058` `ctx.step_count += 1` on `.authoritative_started`).
+fn ask_step_count(tool_calls_json: std.json.Value) -> u64 {
+    match tool_calls_json {
+        .List { items } => items.len(),
+        _ => 0u64,
     }
 }
 
@@ -2816,7 +2843,13 @@ pub fn subagent_tool(mut rt: fx.core.tools.ToolRuntime, args: std.json.Value) ->
             s.push("\n")
             if !sa.last_report.is_empty() { s.push("  last report: ${sa.last_report[0..(if sa.last_report.len() > 300u64 { 300u64 } else { sa.last_report.len() })]}\n") }
         }
-        if mut_count == 0u64 { s.push("No subagents.") }
+        if mut_count == 0u64 {
+            let empty_obj = std.json.object()
+            empty_obj.push("ok", fx.core.util.jbool(true))
+            empty_obj.push("result", fx.core.util.jstr("No subagents yet."))
+            empty_obj.push("error_code", .Null)
+            return fx.core.tools.tools_ok(empty_obj.finish().encode(), .Null)
+        }
         return fx.core.tools.tools_ok(s, .Null)
     }
     if action == "approve" || action == "deny" {
