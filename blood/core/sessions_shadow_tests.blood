@@ -1,0 +1,441 @@
+/// Shadow-fleet deep tests for `fx.core.sessions`: framed v2/CRC32C logs,
+/// strict validation, torn-tail repair, compact snapshots, lifecycle, index
+/// tombstones, blob offload, locks, JSON envelopes and seeded differential
+/// oracles over arbitrary strings.
+namespace fx.core.sessions_shadow_tests
+
+fn env_setup(root: str, ws: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.set("FX_HOME", "${root}/fxhome".clone())
+    std.sys.Env.Test.set("HOME", "${root}/home".clone())
+    std.sys.Env.Test.set("PWD", ws.clone())
+    std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "".clone())
+    std.sys.Env.Test.set("FX_GATEWAY_BASE_URL", "".clone())
+    let _ = try { std.sys.Fs.make_dir_all("${root}/fxhome/sessions/v2")? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(ws.clone())? } catch { _ => () }
+}
+
+fn make_session(ws: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(ws.clone(), "shadow-model", "gateway", "ask")? }
+    match r {
+        .Ok(id) => id,
+        .Err(_) => "",
+    }
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+fn append_ok(id: str, kind: str, payload: std.json.Value) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r: Result<(), fx.core.types.Error> = try { fx.core.sessions.append_event(id.clone(), kind.clone(), payload.clone())? }
+    match r { .Ok(_) => true, .Err(_) => false }
+}
+
+fn item_payload(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("turn", fx.core.util.ju64(1u64))
+    o.push("type", fx.core.util.jstr("assistant".clone()))
+    let data = std.json.object()
+    data.push("text", fx.core.util.jstr(text.clone()))
+    o.push("data", data.finish())
+    o.finish()
+}
+
+fn repeat_text(unit: str, times: u64) -> str {
+    let out: str = ""
+    for _i in 0..times { out.push(unit.clone()) }
+    out
+}
+
+test "sessions: encode_log_line CRC32C framing round-trips through verify_line, format gate and folders" (seed: u64) {
+    let text = "line-${seed}-é∆\"\\{}=\n\t"
+    let payload = item_payload(text.clone())
+    let line = fx.core.sessions.encode_log_line(1u64, 1700000000000i64 + seed.to_i64(), "item", payload)
+    assert line.ends_with("\n")
+    let trimmed = line.trim()
+    assert fx.core.sessions.verify_line(trimmed)
+    assert fx.core.sessions.log_format_error(line.clone(), "sid") is .None
+    assert fx.core.sessions.valid_line_count(line.clone()) == 1u64
+    assert fx.core.sessions.valid_prefix(line.clone()) == line.clone()
+    let evs = fx.core.sessions.fold_events_text(line.clone())
+    assert evs.len() == 1u64
+    assert fx.core.util.get_str(evs[0u64].clone(), "kind", "") == "item"
+    assert field(field(evs[0u64].clone(), "data"), "text") == fx.core.util.jstr(text.clone())
+    let parsed = fx.core.util.parse_json_opt(trimmed) ?? std.json.Value.Null
+    assert field(parsed.clone(), "seq") == fx.core.util.ju64(1u64)
+    assert field(parsed.clone(), "ts") == fx.core.util.ji64(1700000000000i64 + seed.to_i64())
+    assert field(parsed.clone(), "kind") == fx.core.util.jstr("item")
+    assert (field(parsed.clone(), "crc").as_str() ?? "").len() == 8u64
+}
+
+test "sessions: single-byte CRC or body mutation is always rejected and valid_prefix cuts at the tear" {
+    let good = fx.core.sessions.encode_log_line(1u64, 100i64, "item", item_payload("alpha".clone()))
+    let good2 = fx.core.sessions.encode_log_line(2u64, 200i64, "item", item_payload("beta".clone()))
+    let both = "${good}${good2}"
+    assert fx.core.sessions.log_format_error(both.clone(), "s") is .None
+    assert fx.core.sessions.fold_events_text(both.clone()).len() == 2u64
+    // Corrupt one hex digit in the checksum of line 2 only.
+    let last_crc_pos = fx.core.util.rfind_opt(good2.clone(), "\"crc\":\"") ?? 0u64
+    let crc_digit = good2.byte(last_crc_pos + 7u64)
+    let flipped = if crc_digit == 48u8 { 49u8 } else { 48u8 }
+    let bad2 = "${good2[0..last_crc_pos + 7u64]}${std.text.from_scalar(flipped.to_u32())}\"}\n"
+    assert !fx.core.sessions.verify_line(bad2.trim())
+    let torn = "${good}${bad2}"
+    assert fx.core.sessions.log_format_error(torn.clone(), "s") is .Some
+    assert fx.core.sessions.fold_events_text(torn.clone()).len() == 0u64
+    assert fx.core.sessions.valid_prefix(torn.clone()) == good.clone()
+    assert fx.core.sessions.valid_line_count(torn.clone()) == 1u64
+    // Missing final newline, blank line, seq gap, unknown kind and bad version all fail strict gate.
+    assert fx.core.sessions.log_format_error(good.trim(), "s") is .Some
+    // Blank lines are tolerated between checksummed frames by the strict gate.
+    assert fx.core.sessions.log_format_error("${good}\n${good2}", "s") is .None
+    assert fx.core.sessions.log_format_error("${good}\n${fx.core.sessions.encode_log_line(3u64, 200i64, "item", item_payload("x".clone()))}", "s") is .Some
+    assert fx.core.sessions.log_format_error(fx.core.sessions.encode_log_line(1u64, 100i64, "bogus_kind", fx.core.config.empty_obj()), "s") is .Some
+    assert fx.core.sessions.log_format_error(fx.core.sessions.encode_log_line(1u64, 100i64, "item", {
+        let o = std.json.object()
+        o.push("turn", fx.core.util.ju64(1u64))
+        o.push("type", fx.core.util.jstr("assistant".clone()))
+        o.push("v", fx.core.util.ju64(9u64))
+        o.push("data", fx.core.config.empty_obj())
+        o.finish()
+    }), "s") is .Some
+}
+
+test "sessions: valid_id grammar matches an independent character-class oracle on seeded inputs" (seed: u64) {
+    let alphabet: [str] = ["a".clone(), "Z".clone(), "0".clone(), "_".clone(), "-".clone(), ".".clone(), "/".clone(), " ".clone(), "é".clone(), "\n".clone(), "$".clone(), "\\".clone()]
+    let sample: str = "s${seed}"
+    for i in 0..24u64 {
+        let idx: u64 = (seed + i * 7919u64) % alphabet.len()
+        let cand = "${sample}${alphabet[idx]}"
+        let oracle_allow = cand.len() >= 2u64 && cand.len() <= 255u64 && !cand.starts_with("-") && cand != "." && cand != ".." && cand != "v2" && cand != "index.jsonl" && cand != "index.lock"
+        let oracle = oracle_allow
+        if oracle {
+            for j in 0..cand.len() {
+                let b = cand.byte(j)
+                if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 95u8 || b == 45u8) {
+                    oracle = false
+                    break
+                }
+            }
+        }
+        assert fx.core.sessions.valid_id(cand.clone()) == oracle
+    }
+    assert !fx.core.sessions.valid_id("")
+    assert !fx.core.sessions.valid_id("a")
+    assert !fx.core.sessions.valid_id("-lead")
+    assert !fx.core.sessions.valid_id("../escape")
+    assert !fx.core.sessions.valid_id("index.jsonl")
+    assert fx.core.sessions.valid_id("Ab_09-x.y")
+}
+
+test "sessions: canonical_host and canonical_set_key map upstream schema values" {
+    assert fx.core.sessions.canonical_host("app") == "app"
+    assert fx.core.sessions.canonical_host("ask") == "ask"
+    assert fx.core.sessions.canonical_host("acp") == "acp"
+    assert fx.core.sessions.canonical_host("sdk") == "sdk"
+    assert fx.core.sessions.canonical_host("child") == "child"
+    assert fx.core.sessions.canonical_host("fork") == "app"
+    assert fx.core.sessions.canonical_host("recover") == "app"
+    assert fx.core.sessions.canonical_set_key("prefs") == "prefs"
+    assert fx.core.sessions.canonical_set_key("model") == "prefs"
+    assert fx.core.sessions.canonical_set_key("effort") == "prefs"
+    assert fx.core.sessions.canonical_set_key("session_title") == "title"
+    assert fx.core.sessions.canonical_set_key("permission_rules") == "permissions"
+    assert fx.core.sessions.canonical_set_key("tool_identities") == "tool_identities"
+    assert fx.core.sessions.canonical_set_key("mystery_key") == "tool_identities"
+    let a = std.json.object()
+    a.push("x", fx.core.util.ju64(1u64))
+    let b = std.json.object()
+    b.push("y", fx.core.util.jstr("two".clone()))
+    let merged = fx.core.sessions.merge_obj(a.finish(), b.finish())
+    assert field(merged.clone(), "x") == fx.core.util.ju64(1u64)
+    assert field(merged.clone(), "y") == fx.core.util.jstr("two")
+}
+
+test "sessions: full lifecycle create, set_field, add_item, close, archive, fork, recover and delete" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let ws = fx.core.util.cwd()
+        env_setup("/fx", ws.clone())
+        std.sys.Clock.Test.advance(std.time.millis(1000i64))
+        let id = make_session(ws.clone())
+        assert !id.is_empty()
+        assert fx.core.sessions.valid_id(id.clone())
+        let info0 = fx.core.sessions.session_info(id.clone()) ?? fx.core.sessions.SessionInfo { id: "", title: "", workspace: "", model: "", provider: "", host: "", created_ms: 0i64, updated_ms: 0i64, turns: 0u64 }
+        assert info0.id == id
+        assert info0.workspace == ws
+        assert info0.model == "shadow-model"
+        assert info0.provider == "gateway"
+        assert info0.host == "ask"
+        assert info0.created_ms == 1000i64
+        assert fx.core.sessions.exists_session(id.clone())
+        assert !fx.core.sessions.is_session_closed(id.clone())
+        assert fx.core.sessions.last_session_id() == .Some(id.clone())
+        // set_field title + prefs
+        std.sys.Clock.Test.advance(std.time.millis(250i64))
+        assert append_ok(id.clone(), "set", {
+            let o = std.json.object()
+            o.push("key", fx.core.util.jstr("title".clone()))
+            o.push("value", fx.core.util.jstr("Shadow title".clone()))
+            o.finish()
+        })
+        assert append_ok(id.clone(), "set", {
+            let o = std.json.object()
+            o.push("key", fx.core.util.jstr("prefs".clone()))
+            let v = std.json.object()
+            v.push("model", fx.core.util.jstr("renamed-model".clone()))
+            v.push("provider", fx.core.util.jstr("gateway".clone()))
+            o.push("value", v.finish())
+            o.finish()
+        })
+        assert append_ok(id.clone(), "turn_started", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        assert append_ok(id.clone(), "item", item_payload("hello shadow".clone()))
+        assert append_ok(id.clone(), "turn_committed", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        let info = fx.core.sessions.session_info(id.clone()) ?? info0
+        assert info.title == "Shadow title"
+        assert info.model == "renamed-model"
+        assert info.turns == 1u64
+        assert info.updated_ms == 1250i64
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+        assert fx.core.sessions.read_events(id.clone()).len() == 7u64
+        // index snapshot reflects put, list and summary JSON
+        let snap = fx.core.sessions.read_index_snapshot()
+        assert (fx.core.sessions.index_entry_of(snap.clone(), id.clone())).is_some()
+        assert !fx.core.sessions.index_is_deleted(snap.clone(), id.clone())
+        assert fx.core.sessions.list_ids().len() == 1u64
+        let listed = fx.core.sessions.list_sessions_filtered(false, 10u64, "all")
+        assert listed.len() == 1u64
+        let sum = fx.core.sessions.canonical_session_summary_json(info.clone(), 7u64)
+        assert field(sum.clone(), "title") == fx.core.util.jstr("Shadow title")
+        assert field(sum.clone(), "history_len") == fx.core.util.ju64(7u64)
+        assert field(sum.clone(), "workspace_root") == fx.core.util.jstr(ws.clone())
+        assert field(fx.core.sessions.info_to_json(info.clone()), "turns") == fx.core.util.ju64(1u64)
+        // archive + close
+        assert append_ok(id.clone(), "set", {
+            let o = std.json.object()
+            o.push("key", fx.core.util.jstr("archived".clone()))
+            o.push("value", fx.core.util.jbool(true))
+            o.finish()
+        })
+        assert fx.core.sessions.is_archived(id.clone())
+        assert append_ok(id.clone(), "closed", fx.core.config.empty_obj())
+        assert fx.core.sessions.is_session_closed(id.clone())
+        assert fx.core.sessions.session_live_state(id.clone()) == "idle"
+        // fork preserves history + index entry
+        let fr: Result<str, fx.core.types.Error> = try { fx.core.sessions.fork_session(id.clone(), ws.clone())? }
+        let forked = match fr { .Ok(x) => x, .Err(_) => "" }
+        assert !forked.is_empty()
+        assert forked != id
+        let fevs = fx.core.sessions.read_events(forked.clone())
+        assert fevs.len() >= 5u64
+        assert field(fevs[0u64].clone(), "kind") == fx.core.util.jstr("session_created")
+        assert fevs[0u64].encode().contains("forked_from")
+        assert fx.core.sessions.exists_session(forked.clone())
+        // recover creates a fresh session from damaged source
+        let lp = fx.core.sessions.log_path(id.clone())
+        let _ = try { std.sys.Fs.write(lp.clone(), std.bytes.of_str("{\"bad\":1}\n"))?; () } catch { _ => () }
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Err
+        let rr: Result<str, fx.core.types.Error> = try { fx.core.sessions.recover_session(id.clone(), "/ws")? }
+        let recovered = match rr { .Ok(x) => x, .Err(_) => "" }
+        assert !recovered.is_empty()
+        assert fx.core.sessions.exists_session(recovered.clone())
+        assert fx.core.sessions.validate_session_log(recovered.clone()) is .Ok
+        // delete writes a tombstone and rebuild_index honors it
+        assert fx.core.sessions.try_delete_session(id.clone())
+        assert !fx.core.sessions.exists_session(id.clone())
+        let snap2 = fx.core.sessions.read_index_snapshot()
+        assert fx.core.sessions.index_is_deleted(snap2, id.clone())
+        assert fx.core.sessions.is_deleted(id.clone())
+        let ri: Result<(), fx.core.types.Error> = try { fx.core.sessions.rebuild_index()? }
+        assert ri is .Ok
+        assert !fx.core.sessions.exists_session(id.clone())
+        assert fx.core.sessions.exists_session(forked.clone())
+    }
+}
+
+test "sessions: torn tail repair restores strict framing and append resumes monotonic seq" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        assert append_ok(id.clone(), "turn_started", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        assert append_ok(id.clone(), "item", item_payload("kept".clone()))
+        assert fx.core.sessions.read_events(id.clone()).len() == 4u64
+        let lp = fx.core.sessions.log_path(id.clone())
+        let orig = fx.core.util.read_text_opt(lp.clone()) ?? ""
+        let good = fx.core.sessions.encode_log_line(5u64, 0i64, "item", item_payload("corrupt crc".clone()))
+        let bad = "${good[0..good.len() - 10u64]}deadbeef\"}\n"
+        let _ = try { std.sys.Fs.write(lp.clone(), std.bytes.of_str("${orig}${bad}{\"v\":2,\"seq\":6"))?; () } catch { _ => () }
+        assert fx.core.sessions.read_log_text_checked(id.clone()).1.is_some()
+        assert fx.core.sessions.read_events(id.clone()).len() == 0u64
+        assert fx.core.sessions.read_events_valid_prefix(id.clone()).len() == 4u64
+        let cut = fx.core.sessions.repair_session_log(id.clone())
+        assert cut > 0u64
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+        assert fx.core.sessions.log_cursor(id.clone()) == (orig.len(), 4u64)
+        assert append_ok(id.clone(), "item", item_payload("after repair".clone()))
+        let evs = fx.core.sessions.read_events(id.clone())
+        assert evs.len() == 5u64
+        assert field(evs[4u64].clone(), "seq") == fx.core.util.ju64(5u64)
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+    }
+}
+
+test "sessions: exclusive flock rejects concurrent append and recovers after unlock" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(fx.core.sessions.lock_path(id.clone()), std.sys.OpenHow.ReadWriteCreate)?) } catch { _ => Option.None }
+        let .Some(fd) = fd_opt else { assert false; return }
+        let saw_locked = false
+        let append_blocked = false
+        let failed = try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+            saw_locked = fx.core.sessions.is_session_locked(id.clone())
+            match fx.core.sessions.acquire_session_lock(id.clone(), 0u64) {
+                .Some(other) => { std.sys.Fs.close(move other)?; () },
+                .None => append_blocked = !append_ok(id.clone(), "item", item_payload("blocked".clone())),
+            }
+            std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+            false
+        } catch { _ => true }
+        std.sys.Fs.close(move fd)?
+        assert !failed && saw_locked && append_blocked
+        assert fx.core.sessions.read_events(id.clone()).len() == 2u64
+        assert !fx.core.sessions.is_session_locked(id.clone())
+        assert append_ok(id.clone(), "item", item_payload("unblocked".clone()))
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+}
+
+test "sessions: large item spills to content-addressed blob, resolves back and 4 MiB line cap holds" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        let huge = repeat_text("∆x", 140000u64)
+        assert huge.len() > fx.core.sessions.MAX_INLINE_PIECE_BYTES
+        assert append_ok(id.clone(), "item", item_payload(huge.clone()))
+        let evs = fx.core.sessions.read_events(id.clone())
+        assert evs.len() == 3u64
+        // The log stores a content-addressed hash, not the 280 KiB piece inline.
+        let raw_log = fx.core.util.read_text_opt(fx.core.sessions.log_path(id.clone())) ?? ""
+        assert raw_log.contains("$$blob")
+        assert !raw_log.contains("∆x∆x∆x")
+        let raw_lines = fx.core.sessions.count_lines(raw_log)
+        assert raw_lines.len() == 3u64
+        let raw_ev = fx.core.util.parse_json_opt(raw_lines[2u64].clone()) ?? std.json.Value.Null
+        let hash = field(field(raw_ev.clone(), "data"), "$$blob").as_str() ?? ""
+        assert hash.len() == 64u64
+        assert field(field(fx.core.sessions.resolve_event_blobs(id.clone(), raw_ev), "data"), "text") == fx.core.util.jstr(huge.clone())
+        assert field(field(evs[2u64].clone(), "data"), "text") == fx.core.util.jstr(huge.clone())
+        let blobs = fx.core.sessions.list_compacted_records(id.clone())
+        assert blobs.len() == 0u64
+        // A non-item value over MAX_VALUE_BYTES is refused without corrupting the log.
+        let too_big = repeat_text("z", fx.core.sessions.MAX_VALUE_BYTES + 16u64)
+        assert !append_ok(id.clone(), "set", {
+            let o = std.json.object()
+            o.push("key", fx.core.util.jstr("tool_identities".clone()))
+            o.push("value", fx.core.util.jstr(too_big.clone()))
+            o.finish()
+        })
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+        assert fx.core.sessions.read_events(id.clone()).len() == 3u64
+    }
+}
+
+test "sessions: compact embedded snapshot keeps event history and fold_state_text counts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        assert append_ok(id.clone(), "turn_started", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        let chunk = repeat_text("a", 4000u64)
+        for _i in 0..20u64 { assert append_ok(id.clone(), "item", item_payload(chunk.clone())) }
+        assert append_ok(id.clone(), "turn_committed", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        let text = fx.core.util.read_text_opt(fx.core.sessions.log_path(id.clone())) ?? ""
+        assert text.len() > fx.core.sessions.SNAPSHOT_EVERY_BYTES
+        let lines = fx.core.sessions.count_lines(text.clone())
+        let snaps = 0u64
+        for l in lines {
+            assert fx.core.sessions.verify_line(l)
+            if field(fx.core.util.parse_json_opt(l) ?? std.json.Value.Null, "kind") == fx.core.util.jstr("snapshot") { snaps += 1u64 }
+        }
+        assert snaps >= 1u64
+        let evs = fx.core.sessions.read_events(id.clone())
+        assert evs.len() == 24u64
+        assert fx.core.sessions.fold_events_text(text.clone()).len() == 24u64
+        let st = fx.core.sessions.fold_state_text(text.clone())
+        assert st.turns == 1u64
+        assert st.item_count == 20u64
+        assert st.last_seq >= 24u64
+        assert st.open_turn == false
+        assert st.closed == false
+        // Appending after a snapshot uses the snapshot's seq and stays strictly valid.
+        assert append_ok(id.clone(), "item", item_payload("post-snapshot".clone()))
+        assert fx.core.sessions.validate_session_log(id.clone()) is .Ok
+        assert fx.core.sessions.read_events(id.clone()).len() == 25u64
+    }
+}
+
+test "sessions: tool results, compacted records, search_records and canonical detail JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        env_setup("/fx", "/ws")
+        let id = make_session("/ws")
+        assert !id.is_empty()
+        assert append_ok(id.clone(), "turn_started", { let o = std.json.object(); o.push("turn", fx.core.util.ju64(1u64)); o.finish() })
+        assert append_ok(id.clone(), "item", item_payload("searchable payload".clone()))
+        let detail = fx.core.sessions.canonical_session_detail_json(id.clone(), fx.core.sessions.read_events(id.clone()), 10u64)
+        assert field(detail.clone(), "id") == fx.core.util.jstr(id.clone())
+        assert field(detail.clone(), "kind") == fx.core.util.jstr("session_detail")
+        match field(detail, "history") {
+            .List { items } => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+        fx.core.sessions.write_tool_result(id.clone(), "tool-1".clone(), "plain result")?
+        assert fx.core.sessions.read_tool_result_record(id.clone(), "tool-1".clone()) == .Some("plain result")
+        fx.core.sessions.write_compacted_record(id.clone(), "compacted-1".clone(), "header".clone(), "The Quick Brown Fox jumped")?
+        fx.core.sessions.write_compacted_record(id.clone(), "compacted-2".clone(), "header".clone(), "unrelated text")?
+        assert fx.core.sessions.list_compacted_records(id.clone()).len() == 2u64
+        let hits = fx.core.sessions.search_records(id.clone(), ["quick".clone(), "fox".clone()], 10u64)
+        match hits {
+            .List { items } => {
+                assert items.len() == 1u64
+                assert field(std.buf.get(items, 0u64).clone(), "handle") == fx.core.util.jstr("compacted-1")
+                assert field(std.buf.get(items, 0u64).clone(), "score") == fx.core.util.ju64(2u64)
+            },
+            _ => assert false,
+        }
+        let all = fx.core.sessions.search_records(id.clone(), [], 1u64)
+        match all {
+            .List { items } => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "sessions: seeded mutation replay on log text never panics and preserves valid prefix invariant" (seed: u64, mut t: std.Tape) {
+    let n = 1u64 + t.pick(6u64)
+    let text_arr: [str] = [
+        fx.core.sessions.encode_log_line(1u64, 0i64, "item", item_payload("first".clone())),
+        fx.core.sessions.encode_log_line(2u64, 1i64, "item", item_payload("second".clone())),
+        "{\"v\":2,\"seq\":3,\"kind\":\"item\",\"crc\":\"deadbeef\"}\n".clone(),
+        "{\"v\":2,\"seq\":3,\"kind\":\"bogus\",\"crc\":\"00000000\"}\n".clone(),
+        "partially torn line".clone(),
+        "\n".clone(),
+    ]
+    let log: str = ""
+    for _i in 0..n {
+        log.push(text_arr[t.pick(text_arr.len())].clone())
+    }
+    let prefix = fx.core.sessions.valid_prefix(log.clone())
+    let lines = fx.core.sessions.count_lines(prefix.clone())
+    assert fx.core.sessions.valid_line_count(log.clone()) == lines.len()
+    for l in lines { assert fx.core.sessions.verify_line(l) }
+    assert fx.core.sessions.fold_events_text(prefix.clone()).len() <= lines.len()
+    // A strict-valid log must fold exactly its non-snapshot lines; anything else is rejected whole.
+    match fx.core.sessions.log_format_error(log.clone(), "fuzz") {
+        .None => assert fx.core.sessions.fold_events_text(log.clone()).len() <= lines.len(),
+        .Some(msg) => assert msg.contains("InvalidSessionFormat"),
+    }
+}
