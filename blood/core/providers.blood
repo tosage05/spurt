@@ -108,6 +108,14 @@ pub fn json_token(v: std.json.Value) -> str {
 pub fn resolve_auth(provider: str) -> AuthInfo needs { std.sys.Env, std.sys.Fs } {
     let info = AuthInfo {}
     let prov = if provider.is_empty() { fx.core.config.effective_provider() } else { provider }
+    // Upstream startup rejects an invalid `providers.<id>` definition before
+    // `ask` preflight resolves credentials. When the profile has one, let the
+    // preflight continue into `complete_chat_inner`, which returns the exact
+    // upstream schema error name with zero HTTP requests (instead of masking
+    // it as `MissingCredentials` for the default gateway provider).
+    if prov == "gateway" && !configured_registry_first_error().is_empty() {
+        return AuthInfo { ok: true, token: "", source: "configured_profile_invalid".clone(), account_id: "", extra: "" }
+    }
     if prov == "gateway" || prov == "vercel" || prov == "ai-gateway" {
         // Upstream precedence: gateway_endpoint first, then VERCEL_OIDC_TOKEN, AI_GATEWAY_API_KEY, fx_login, stored key.
         let ge = fx.core.config.get_raw("gateway_endpoint")
@@ -179,6 +187,21 @@ pub fn resolve_auth(provider: str) -> AuthInfo needs { std.sys.Env, std.sys.Fs }
             info.token = sk
             info.source = "stored_key".clone()
             return info
+        }
+        // `fx ask` preflight calls resolve_auth("gateway") when neither
+        // `--provider` nor `FX_PROVIDER` is set, whereas upstream defaults to
+        // the `provider` selected in settings.json. When that default names a
+        // valid configured provider, let preflight pass so `complete_chat_inner`
+        // resolves the configured provider's own auth (e.g. bearer env). Keep
+        // token empty so gateway-specific callers still require gateway creds.
+        if prov == "gateway" && fx.core.util.env_or("FX_PROVIDER", "").is_empty() {
+            let eff = fx.core.config.effective_provider()
+            if eff != "gateway" && eff != "vercel" && eff != "ai-gateway" {
+                match configured_def(eff.clone()) {
+                    .Some(_) => return AuthInfo { ok: true, token: "", source: "none".clone(), account_id: "", extra: "" },
+                    .None => (),
+                }
+            }
         }
         return info
     }
@@ -378,6 +401,15 @@ pub fn configured_def(provider: str) -> Option<std.json.Value> needs { std.sys.E
     }
 }
 
+/// Resolves the configured protocol for a provider with a single settings read.
+/// Call once per stream and pass the result through the per-event dispatch path.
+pub fn configured_protocol(provider: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match configured_def(provider) {
+        .Some(d) => fx.core.util.get_str(d, "protocol", "openai-chat-completions"),
+        .None => "openai-chat-completions".clone(),
+    }
+}
+
 fn json_object_keys_allowed(v: std.json.Value, allowed: Vec<str>) -> bool {
     match v {
         .Object { keys, values } => {
@@ -444,7 +476,9 @@ pub fn configured_schema_error(provider: str) -> str needs { std.sys.Env, std.sy
                 } else if typ == "bearer" {
                     if has_cmd { return "InvalidAuth" }
                     let env_v = match auth_v.get_view("env") { .Some(v) => v.to_owned(), .None => return "MissingField" }
-                    let env_s = match env_v { .Str { .. } => fx.core.util.get_str(env_v, "", ""), _ => return "InvalidEnvironmentName" }
+                    // `env` is a bare `.Str` (upstream `configured_provider.zig:parse_auth`),
+                    // not an object; `get_str` would look up key "" and always yield "".
+                    let env_s = match env_v { .Str { .. } => env_v.as_str() ?? "", _ => return "InvalidEnvironmentName" }
                     if !configured_env_name_ok(env_s) { return "InvalidEnvironmentName" }
                 } else if typ == "command" {
                     if has_env { return "InvalidAuth" }
@@ -526,6 +560,19 @@ pub fn configured_schema_error(provider: str) -> str needs { std.sys.Env, std.sy
         }
     }
     model_err
+}
+
+/// Upstream `startup_state.init` / `config_runtime.loadConfiguredProviders`:
+/// every `providers.<id>` definition in the profile is validated before any
+/// request, so one invalid custom connection refuses the launch with its exact
+/// schema error name (`UnknownField`, `InvalidAuth`, ...) even when another
+/// provider is active.
+pub fn configured_registry_first_error() -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in configured_provider_names() {
+        let err = configured_schema_error(name.clone())
+        if !err.is_empty() { return err }
+    }
+    ""
 }
 
 fn configured_model_schema_ok(meta: std.json.Value, proto: str) -> bool {
@@ -2739,6 +2786,10 @@ pub fn emit_provider_event(sink: fx.core.events.EventSink, kind: str, delta: str
 pub fn apply_gateway_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if data == "[DONE]" { return }
     let .Some(j) = fx.core.util.parse_json_opt(data) else { return }
+    apply_gateway_event_json(j, mut result, mut pending, sink)
+}
+
+pub fn apply_gateway_event_json(j: std.json.Value, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let kind = fx.core.util.get_str(j, "type", "")
     if kind == "text-delta" {
         let d = fx.core.util.get_str(j, "delta", "")
@@ -2940,6 +2991,10 @@ fn nested_usage_detail(u: std.json.Value, section: str, key: str) -> u64 {
 pub fn apply_responses_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if data == "[DONE]" { return }
     let .Some(j) = fx.core.util.parse_json_opt(data) else { return }
+    apply_responses_event_json(j, mut result, mut pending, sink)
+}
+
+pub fn apply_responses_event_json(j: std.json.Value, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let kind = fx.core.util.get_str(j, "type", "")
     if kind == "response.output_text.delta" {
         let d = fx.core.util.get_str(j, "delta", "")
@@ -3079,6 +3134,10 @@ pub fn apply_responses_event(data: str, mut result: ChatResult, mut pending: Vec
 pub fn apply_chat_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if data == "[DONE]" { return }
     let .Some(j) = fx.core.util.parse_json_opt(data) else { return }
+    apply_chat_event_json(j, mut result, mut pending, sink)
+}
+
+pub fn apply_chat_event_json(j: std.json.Value, mut result: ChatResult, mut pending: Vec<PendingTool>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if j.get_view("error") is .Some(ev) {
         result.error = fx.core.util.get_str(ev.to_owned(), "message", "provider error")
         result.ok = false
@@ -3154,6 +3213,10 @@ pub fn apply_chat_event(data: str, mut result: ChatResult, mut pending: Vec<Pend
 
 pub fn apply_anthropic_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, mut block_map: Vec<(u64, u64)>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let .Some(j) = fx.core.util.parse_json_opt(data) else { return }
+    apply_anthropic_event_json(j, mut result, mut pending, mut block_map, sink)
+}
+
+pub fn apply_anthropic_event_json(j: std.json.Value, mut result: ChatResult, mut pending: Vec<PendingTool>, mut block_map: Vec<(u64, u64)>, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let kind = fx.core.util.get_str(j, "type", "")
     if kind == "message_start" {
         match j.get_view("message") {
@@ -3256,6 +3319,10 @@ pub fn apply_anthropic_event(data: str, mut result: ChatResult, mut pending: Vec
 pub fn apply_gemini_event(data: str, mut result: ChatResult, mut pending: Vec<PendingTool>, mut last_stop: str, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if data == "[DONE]" { return }
     let .Some(j) = fx.core.util.parse_json_opt(data) else { return }
+    apply_gemini_event_json(j, mut result, mut pending, mut last_stop, sink)
+}
+
+pub fn apply_gemini_event_json(j: std.json.Value, mut result: ChatResult, mut pending: Vec<PendingTool>, mut last_stop: str, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let kind = fx.core.util.get_str(j, "event_type", "")
     if kind == "error" {
         let msg = match j.get_view("error") {
@@ -3447,7 +3514,7 @@ pub fn apply_nonstream_json(provider: str, body: str, mut result: ChatResult, si
     }
     if provider == "codex" || provider == "grok" {
         let mut_pen: Vec<PendingTool> = []
-        apply_responses_event(body, mut result, mut mut_pen, sink)
+        apply_responses_event_json(j, mut result, mut mut_pen, sink)
         return
     }
     if provider == "anthropic" {
@@ -3521,31 +3588,28 @@ pub fn wrap_header(move req: http.ClientRequest, name: str, value: str) -> http.
     }
 }
 
-fn dispatch_provider_event(data: str, prov: str, mut result: ChatResult, mut pending: Vec<PendingTool>, mut block_map: Vec<(u64, u64)>, mut last_stop: str, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+/// Dispatches an already-parsed SSE event using the stream's cached protocol,
+/// avoiding a `settings.json` read and extra JSON parses per chunk.
+fn dispatch_provider_event_json(j: std.json.Value, prov: str, protocol: str, mut result: ChatResult, mut pending: Vec<PendingTool>, mut block_map: Vec<(u64, u64)>, mut last_stop: str, sink: fx.core.events.EventSink) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if prov == "gateway" || prov == "vercel" || prov == "ai-gateway" {
-        apply_gateway_event(data, mut result, mut pending, sink)
+        apply_gateway_event_json(j, mut result, mut pending, sink)
     } else if prov == "google" {
-        apply_gemini_event(data, mut result, mut pending, mut last_stop, sink)
+        apply_gemini_event_json(j, mut result, mut pending, mut last_stop, sink)
     } else if prov == "codex" || prov == "grok" {
-        apply_responses_event(data, mut result, mut pending, sink)
+        apply_responses_event_json(j, mut result, mut pending, sink)
+    } else if protocol == "openai-responses" {
+        apply_responses_event_json(j, mut result, mut pending, sink)
+    } else if protocol == "anthropic-messages" {
+        apply_anthropic_event_json(j, mut result, mut pending, mut block_map, sink)
     } else {
-        let def = configured_def(prov)
-        let protocol = match def { .Some(d) => fx.core.util.get_str(d, "protocol", "openai-chat-completions"), .None => "openai-chat-completions".clone() }
-        if protocol == "openai-responses" {
-            apply_responses_event(data, mut result, mut pending, sink)
-        } else if protocol == "anthropic-messages" {
-            apply_anthropic_event(data, mut result, mut pending, mut block_map, sink)
-        } else {
-            apply_chat_event(data, mut result, mut pending, sink)
-        }
+        apply_chat_event_json(j, mut result, mut pending, sink)
     }
 }
 
 /// Whether an SSE data event carries a terminal finish marker, matching the
 /// upstream protocol reducers (`chat_completions_protocol.zig`, `client.zig`,
 /// `anthropic_messages_protocol.zig`, `responses_protocol.zig`).
-fn sse_event_has_finish(data: str) -> bool {
-    let .Some(j) = fx.core.util.parse_json_opt(data) else { return false }
+fn sse_event_has_finish_json(j: std.json.Value) -> bool {
     let kind = fx.core.util.get_str(j.clone(), "type", "")
     if kind == "finish" || kind == "message_stop" || kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" { return true }
     if !fx.core.util.get_str(j.clone(), "finishReason", "").is_empty() { return true }
@@ -3573,6 +3637,8 @@ pub fn process_provider_stream(mut mut_s: http.HttpStream, prov: str, mut result
         let msg = if detail.trim().is_empty() { "provider HTTP ${status}" } else { "provider HTTP ${status}: ${detail}" }
         fail fx.core.types.err(msg)
     }
+    // Resolve `settings.json` once per stream; never on every SSE chunk.
+    let protocol = configured_protocol(prov.clone())
     if ctype.contains("text/event-stream") {
         let mut_reader = FxSseReader { max_event_bytes: sse_event_cap(prov.clone()) }
         let require_done = sse_requires_done(prov.clone())
@@ -3585,11 +3651,11 @@ pub fn process_provider_stream(mut mut_s: http.HttpStream, prov: str, mut result
             match ev_opt {
                 .Some(data) => {
                     if data == "[DONE]" { saw_done = true; break }
-                    if fx.core.util.parse_json_opt(data.clone()) is .None {
+                    let .Some(j) = fx.core.util.parse_json_opt(data) else {
                         fail fx.core.types.err("MalformedChatCompletionsChunk: unreadable SSE event JSON")
                     }
-                    if sse_event_has_finish(data.clone()) { saw_finish = true }
-                    dispatch_provider_event(data, prov.clone(), mut result, mut pending, mut block_map, mut last_stop, sink)
+                    if sse_event_has_finish_json(j.clone()) { saw_finish = true }
+                    dispatch_provider_event_json(j, prov.clone(), protocol, mut result, mut pending, mut block_map, mut last_stop, sink)
                     if !result.ok { break }
                 },
                 .None => break,
@@ -3608,16 +3674,13 @@ pub fn process_provider_stream(mut mut_s: http.HttpStream, prov: str, mut result
                 if lt.starts_with("data:") {
                     let data = lt[5..].trim().clone()
                     if data.is_empty() || data == "[DONE]" { continue }
-                    dispatch_provider_event(data, prov.clone(), mut result, mut pending, mut block_map, mut last_stop, sink)
+                    let .Some(j) = fx.core.util.parse_json_opt(data) else { continue }
+                    dispatch_provider_event_json(j, prov.clone(), protocol, mut result, mut pending, mut block_map, mut last_stop, sink)
                     if !result.ok { break }
                 }
             }
         } else {
-            let prov_for_parse = if prov == "google" { "google".clone() } else if prov == "codex" || prov == "grok" { prov.clone() } else {
-                let def = configured_def(prov)
-                let protocol = match def { .Some(d) => fx.core.util.get_str(d, "protocol", "openai-chat-completions"), .None => "openai-chat-completions".clone() }
-                if protocol == "anthropic-messages" { "anthropic".clone() } else if protocol == "openai-responses" { "codex".clone() } else { "chat".clone() }
-            }
+            let prov_for_parse = if prov == "google" { "google".clone() } else if prov == "codex" || prov == "grok" { prov.clone() } else if protocol == "anthropic-messages" { "anthropic".clone() } else if protocol == "openai-responses" { "codex".clone() } else { "chat".clone() }
             apply_nonstream_json(prov_for_parse, body, mut result, sink)
         }
     }
@@ -3835,9 +3898,10 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
     // connection before any HTTP request is made; refuse invalid definitions
     // with the exact upstream error name instead of sending an unauthenticated
     // request (`src/core/config/configured_provider.zig:442-570`).
-    let schema_err = configured_schema_error(prov.clone())
-    if !schema_err.is_empty() {
-        return ChatResult { ok: false, error: schema_err, finish_reason: "error".clone() }
+    let mut_schema_err = configured_schema_error(prov.clone())
+    if mut_schema_err.is_empty() { mut_schema_err = configured_registry_first_error() }
+    if !mut_schema_err.is_empty() {
+        return ChatResult { ok: false, error: mut_schema_err, finish_reason: "error".clone() }
     }
     let auth0 = resolve_auth(prov)
     let auth = if auth0.ok && !auth0.token.is_empty() { refresh_auth_if_needed(prov.clone(), auth0) } else { auth0 }
