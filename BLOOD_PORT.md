@@ -2,7 +2,7 @@
 
 **Owner:** `[Felix]` (permanent resident)
 **Upstream:** `vercel-labs/fx` v0.0.21, checkout `.` at commit `529adbd788e0a87554fc0e424016a66093abddb2` (Apache-2.0, Zig)
-**Blood toolchain:** `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` at `blood`
+**Blood toolchain:** `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` at `~/.blood/bin/blood`
 **Port location:** `blood/` (workspace members `core`, `cli`, `libfx`)
 **Artifacts:** `blood/bin/fx` (rebuilt on Blood 0.0.22, 7,431,800 B / 7.09 MiB), `blood/bin/libfx_blood.so` (C ABI cdylib, 4,950,784 B / 4.72 MiB, built with `--lto off`), `blood/bin/libfx_blood.h` (2,282 B), `blood/libfx/libfx-blood.mjs` (JS API over the Blood ACP core)
 **Last updated:** 2026-12-24 12:14 Europe/Bucharest
@@ -550,7 +550,7 @@ Status legend: **Done** = implemented and exercised end to end; **Mostly** = imp
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
+cd ./blood
 
 # Static checks (all members)
 blood check
