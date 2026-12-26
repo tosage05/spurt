@@ -11,7 +11,7 @@ Complete Blood 0.0.19 port of [FX by Vercel Labs](https://github.com/vercel-labs
 ## Build
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-cd blood
+cd ./blood
 blood check
 blood test core
 blood build fx.cli.main -o bin/fx
