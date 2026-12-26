@@ -45,6 +45,391 @@ pub struct AcpSlot {
     /// (upstream `Runtime.cancelForUser`): they are reported `cancelled` +
     /// `dropped` even if a steer-interrupted attempt placed them meanwhile.
     pub cancel_steer_ids: Vec<std.json.Value>,
+    /// In-memory settings/history state for the active session. Upstream keeps
+    /// its loaded session state in memory across prompts; without this the
+    /// port re-parsed the whole `log.jsonl` on every turn and config change.
+    pub cache: AcpSessionCache,
+    /// Process-level snapshot of `$FX_HOME/settings.json` derived values, so
+    /// config-options / prompt turns never re-read or re-parse settings.
+    pub cfg: AcpConfigCache,
+}
+
+/// One in-memory `"set"` event value (last writer wins).
+pub struct AcpSetting {
+    pub key: str,
+    pub value: std.json.Value,
+}
+
+/// Cached session settings and session metadata for the active ACP session.
+pub struct AcpSessionCache {
+    pub sid: str,
+    pub settings: Vec<AcpSetting>,
+    pub workspace: str,
+    pub loaded: bool,
+}
+
+pub fn new_acp_session_cache() -> AcpSessionCache {
+    AcpSessionCache {
+        sid: "".clone(),
+        settings: Vec.new<AcpSetting>(),
+        workspace: "".clone(),
+        loaded: false,
+    }
+}
+
+/// Snapshot of config values used by ACP responses, computed once per server
+/// with canonical `fx.core.config` functions (never re-read per turn).
+pub struct AcpConfigCache {
+    pub ready: bool,
+    pub provider: str,
+    pub model: str,
+    pub permission_mode: str,
+    pub starting_permission_mode: str,
+    pub effort: str,
+    pub fast_mode: bool,
+    pub ultrafast_mode: bool,
+    pub session_titles: bool,
+    pub max_tool_result_bytes: u64,
+    pub configured: Vec<str>,
+    pub models_provider: str,
+    pub models: Vec<fx.core.providers.ModelInfo>,
+    /// Upstream `capability_resolver` catalog landed: a client that advertises
+    /// `_meta.fx.configOptionUpdates` gets the model catalog asynchronously
+    /// after its setup reply, so until it lands no effort/fast selectors exist.
+    pub catalog_landed: bool,
+}
+
+pub fn new_acp_config_cache_empty() -> AcpConfigCache {
+    AcpConfigCache {
+        ready: false,
+        provider: "".clone(),
+        model: "".clone(),
+        permission_mode: "".clone(),
+        starting_permission_mode: "auto".clone(),
+        effort: "".clone(),
+        fast_mode: false,
+        ultrafast_mode: false,
+        session_titles: true,
+        max_tool_result_bytes: 0u64,
+        configured: Vec.new<str>(),
+        models_provider: "".clone(),
+        models: Vec.new<fx.core.providers.ModelInfo>(),
+        catalog_landed: false,
+    }
+}
+
+pub fn new_acp_config_cache() -> AcpConfigCache needs { std.sys.Env, std.sys.Fs } {
+    let root = fx.core.config.load_settings_file()
+    let provider = fx.core.config.effective_provider()
+    AcpConfigCache {
+        ready: true,
+        provider: provider.clone(),
+        model: fx.core.config.effective_model(),
+        permission_mode: fx.core.config.effective_permission_mode(),
+        starting_permission_mode: acp_starting_permission_mode(fx.core.agent.AgentConfig {}),
+        effort: fx.core.config.get_str("effort"),
+        fast_mode: fx.core.config.get_bool("fast_mode"),
+        ultrafast_mode: fx.core.config.get_bool("ultrafast_mode"),
+        session_titles: fx.core.config.get_bool("session_titles"),
+        max_tool_result_bytes: fx.core.config.get_u64("max_tool_result_bytes"),
+        configured: acp_configured_provider_names_from(root),
+        models_provider: "".clone(),
+        models: Vec.new<fx.core.providers.ModelInfo>(),
+        catalog_landed: false,
+    }
+}
+
+/// In-memory read cache shared across ACP turns. Upstream keeps settings and
+/// session state loaded in the process; without this the port re-read
+/// `settings.json` (~300 small reads per turn via `fx.core.config.get_*`) and
+/// re-folded the whole growing `log.jsonl` on every `session/prompt`.
+pub struct AcpFsEntry {
+    pub bytes: Vec<u8>,
+    pub epoch: u64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub struct AcpFsTextEntry {
+    pub text: str,
+    pub epoch: u64,
+}
+
+pub struct AcpFsExistsEntry {
+    pub exists: bool,
+    pub epoch: u64,
+}
+
+pub struct AcpFsStatEntry {
+    pub stat: std.sys.Stat,
+    pub epoch: u64,
+}
+
+pub struct AcpFsState {
+    pub epoch: u64,
+    pub entries: Map<str, AcpFsEntry>,
+    pub texts: Map<str, AcpFsTextEntry>,
+    pub exists: Map<str, AcpFsExistsEntry>,
+    pub stats: Map<str, AcpFsStatEntry>,
+    pub fd_paths: Map<i32, str>,
+}
+
+pub fn new_acp_fs_state() -> AcpFsState {
+    AcpFsState {
+        epoch: 0u64,
+        entries: Map.new<str, AcpFsEntry>(),
+        texts: Map.new<str, AcpFsTextEntry>(),
+        exists: Map.new<str, AcpFsExistsEntry>(),
+        stats: Map.new<str, AcpFsStatEntry>(),
+        fd_paths: Map.new<i32, str>(),
+    }
+}
+
+/// Invalidates the cached read view; called on writes and turn boundaries so
+/// external changes to `settings.json` are picked up between turns.
+pub fn acp_fs_bump(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        st.epoch += 1u64
+    } })
+}
+
+fn acp_fs_store(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>, path: str, bytes: Vec<u8>, epoch: u64, inode: u64, dev: u64) {
+    std.sync.Shared.with_mutex(state, { mut st => {
+        let _ = st.entries.put(path.clone(), AcpFsEntry { bytes: bytes.clone(), epoch: epoch, inode: inode, dev: dev })
+    } })
+}
+
+fn acp_fd_raw(fd: view std.os.Fd) -> i32 {
+    std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+}
+
+fn acp_fs_track_fd(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>, fd: view std.os.Fd, path: str) {
+    let raw = acp_fd_raw(fd)
+    std.sync.Shared.with_mutex(state, { mut st => { let _ = st.fd_paths.put(raw, path.clone()) } })
+}
+
+fn acp_fs_untrack_fd(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>, fd: view std.os.Fd) {
+    let raw = acp_fd_raw(fd)
+    std.sync.Shared.with_mutex(state, { mut st => { let _ = st.fd_paths.remove(raw) } })
+}
+
+/// Reads `path` through the epoch cache. Append-only `log.jsonl` files fetch
+/// only the new tail with `Fs.open` + `Fs.read_at`, so repeated log folds in a
+/// turn never re-read the growing prefix.
+fn acp_fs_read_cached(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap: (u64, Option<(Vec<u8>, u64, u64, u64)>) = std.sync.Shared.with_mutex(state, { mut st => {
+        let e: Option<(Vec<u8>, u64, u64, u64)> = match st.entries.lookup(path.clone()) {
+            .Some(entry) => Option.Some((entry.bytes.clone(), entry.epoch, entry.inode, entry.dev)),
+            .None => Option.None,
+        }
+        (st.epoch, e)
+    } })
+    let epoch = snap.0
+    let cached: Option<(Vec<u8>, u64, u64, u64)> = snap.1.clone()
+    let hit: Option<Vec<u8>> = match cached.clone() {
+        .Some((bytes, ent_epoch, _, _)) => if ent_epoch == epoch { Option.Some(bytes) } else { Option.None },
+        .None => Option.None,
+    }
+    match hit {
+        .Some(bytes) => bytes,
+        .None => {
+            if path.ends_with("/log.jsonl") {
+                let base: Vec<u8> = match cached.clone() { .Some((bytes, _, _, _)) => bytes, .None => [] }
+                let (cached_ino, cached_dev) = match cached.clone() {
+                    .Some((_, _, i, d)) => (i, d),
+                    .None => (0u64, 0u64),
+                }
+                let opened: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?) } catch { e => Result.Err(e) }
+                match opened {
+                    .Ok(fd) => {
+                        let read_res: Result<(std.sys.Stat, u64, Vec<u8>), std.sys.IoError> = try {
+                            let st = std.sys.Fs.stat_fd(fd)?
+                            let sz = st.len
+                            let out = base.clone()
+                            if sz > base.len() {
+                                let delta = sz - base.len()
+                                let buf = std.bytes.Bytes.with_capacity(delta)
+                                let _ = std.sys.Fs.read_at(fd, base.len(), delta, mut buf)?
+                                for b in buf.view_of() { out.push(b) }
+                            }
+                            Result.Ok((st, sz, out))
+                        } catch { e => Result.Err(e) }
+                        let _ = std.sys.Fs.close_quiet(move fd)
+                        match read_res {
+                            .Ok((st, sz, out)) => {
+                                let same_file = cached_ino == st.inode && cached_dev == st.dev
+                                let full = if !same_file || sz < base.len() {
+                                    std.sys.Fs.read(path.clone())?
+                                } else { out }
+                                acp_fs_store(state, path, full.clone(), epoch, st.inode, st.dev)
+                                full
+                            },
+                            .Err(e) => fail e,
+                        }
+                    },
+                    .Err(e) => {
+                        if base.len() > 0u64 {
+                            acp_fs_store(state, path, base.clone(), epoch, cached_ino, cached_dev)
+                            base
+                        } else { fail e }
+                    },
+                }
+            } else {
+                let data = std.sys.Fs.read(path.clone())?
+                acp_fs_store(state, path, data.clone(), epoch, 0u64, 0u64)
+                data
+            }
+        },
+    }
+}
+
+/// Reads text through the epoch cache using the host `Fs.read_text` on a miss,
+/// preserving std's UTF-8 / BOM handling while eliminating repeated small
+/// `settings.json` reads within a turn.
+fn acp_fs_read_text_cached(state: std.sync.Shared<std.sync.Mutex<AcpFsState>>, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let snap: (u64, Option<(str, u64)>) = std.sync.Shared.with_mutex(state, { mut st => {
+        let e: Option<(str, u64)> = match st.texts.lookup(path.clone()) {
+            .Some(entry) => Option.Some((entry.text.clone(), entry.epoch)),
+            .None => Option.None,
+        }
+        (st.epoch, e)
+    } })
+    match snap.1 {
+        .Some((text, ent_epoch)) => if ent_epoch == snap.0 { return text },
+        _ => (),
+    }
+    let text = std.sys.Fs.read_text(path.clone())?
+    std.sync.Shared.with_mutex(state, { mut st => {
+        let _ = st.texts.put(path.clone(), AcpFsTextEntry { text: text.clone(), epoch: snap.0 })
+    } })
+    text
+}
+
+/// Forwarding `std.sys.Fs` layer that serves repeated reads from memory within
+/// one ACP turn/epoch and invalidates on non-log filesystem mutations.
+layer fx.core.acp.AcpFsCacheLayer(move cache: std.sync.Shared<std.sync.Mutex<AcpFsState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        acp_fs_read_cached(cache, path.clone())?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        acp_fs_read_text_cached(cache, path.clone())?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let snap: (u64, Option<(bool, u64)>) = std.sync.Shared.with_mutex(cache, { mut st => {
+            let e: Option<(bool, u64)> = match st.exists.lookup(path.clone()) {
+                .Some(entry) => Option.Some((entry.exists, entry.epoch)),
+                .None => Option.None,
+            }
+            (st.epoch, e)
+        } })
+        match snap.1 {
+            .Some((found, ent_epoch)) => if ent_epoch == snap.0 { return found },
+            _ => (),
+        }
+        let found = std.sys.Fs.exists(path.clone())?
+        std.sync.Shared.with_mutex(cache, { mut st => {
+            let _ = st.exists.put(path.clone(), AcpFsExistsEntry { exists: found, epoch: snap.0 })
+        } })
+        found
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if !path.ends_with("/log.jsonl") {
+            let snap: (u64, Option<(std.sys.Stat, u64)>) = std.sync.Shared.with_mutex(cache, { mut st => {
+                let e: Option<(std.sys.Stat, u64)> = match st.stats.lookup(path.clone()) {
+                    .Some(entry) => Option.Some((entry.stat.clone(), entry.epoch)),
+                    .None => Option.None,
+                }
+                (st.epoch, e)
+            } })
+            match snap.1 {
+                .Some((st, ent_epoch)) => if ent_epoch == snap.0 { return st },
+                _ => (),
+            }
+            let st = std.sys.Fs.stat(path.clone())?
+            std.sync.Shared.with_mutex(cache, { mut st_cache => {
+                let _ = st_cache.stats.put(path.clone(), AcpFsStatEntry { stat: st.clone(), epoch: snap.0 })
+            } })
+            return st
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path.clone(), how)?
+        // Track append-only descriptors so written log bytes can be mirrored
+        // into the in-memory log prefix without re-reading the file.
+        if how is .Append { acp_fs_track_fd(cache, fd, path.clone()) }
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        acp_fs_untrack_fd(cache, fd)
+        std.sys.Fs.close(move fd)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.remove(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.rename(from, to)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        acp_fs_bump(cache)
+        n
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        let raw = acp_fd_raw(fd)
+        let path_opt = std.sync.Shared.with_mutex(cache, { mut st => {
+            match st.fd_paths.lookup(raw) { .Some(p) => Option.Some(p.clone()), .None => Option.None }
+        } })
+        match path_opt {
+            .Some(path) => {
+                if path.ends_with("/log.jsonl") {
+                    std.sync.Shared.with_mutex(cache, { mut st => {
+                        match st.entries.lookup(path.clone()) {
+                            .Some(entry) => {
+                                let buf = std.bytes.Bytes.from_vec(entry.bytes.clone())
+                                for b in bytes { buf.push_byte(b) }
+                                let _ = st.entries.put(path.clone(), AcpFsEntry { bytes: buf.into_vec(), epoch: st.epoch, inode: entry.inode, dev: entry.dev })
+                            },
+                            .None => (),
+                        }
+                    } })
+                } else { acp_fs_bump(cache) }
+            },
+            .None => acp_fs_bump(cache),
+        }
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        acp_fs_bump(cache)
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
 }
 
 pub fn new_acp_slot() -> AcpSlot {
@@ -62,7 +447,155 @@ pub fn new_acp_slot() -> AcpSlot {
         steer_epoch: 0u64,
         steer_ack: 0u64,
         cancel_steer_ids: Vec.new<std.json.Value>(),
+        cache: new_acp_session_cache(),
+        cfg: new_acp_config_cache_empty(),
     }
+}
+
+fn acp_setting_get(settings: Vec<AcpSetting>, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option.None
+    for s in settings {
+        if s.key == key { found = Option.Some(s.value.clone()) }
+    }
+    found
+}
+
+fn acp_setting_put(settings: Vec<AcpSetting>, key: str, value: std.json.Value) -> Vec<AcpSetting> {
+    let out: Vec<AcpSetting> = []
+    let hit = false
+    for s in settings {
+        if s.key == key {
+            out.push(AcpSetting { key: key.clone(), value: value.clone() })
+            hit = true
+        } else {
+            out.push(s.clone())
+        }
+    }
+    if !hit { out.push(AcpSetting { key: key.clone(), value: value.clone() }) }
+    out
+}
+
+fn acp_settings_value(settings: Vec<AcpSetting>) -> std.json.Value {
+    let o = std.json.object()
+    for s in settings { o.push(s.key.clone(), s.value.clone()) }
+    o.finish()
+}
+
+/// Fold `"set"` events once into the flat in-memory settings map.
+fn acp_settings_from_log(id: str) -> Vec<AcpSetting> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<AcpSetting> = []
+    for e in fx.core.sessions.read_events(id) {
+        if fx.core.util.get_str(e.clone(), "kind", "") != "set" { continue }
+        match e {
+            .Object { keys, values } => {
+                let _ = values
+                for i in 0..keys.len() {
+                    let key = std.buf.get(keys, i)
+                    if key == "kind" || key == "seq" || key == "ts" || key == "id" || key == "key" || key == "value" || key == "blobs" || key == "hash" { continue }
+                    match std.buf.get(values, i) {
+                        .Str { value } => out = acp_setting_put(out, key.clone(), .Str { value: value.clone() }),
+                        .Bool { value } => out = acp_setting_put(out, key.clone(), .Bool { value: value }),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Returns the active session's cached settings, loading `log.jsonl` only once.
+pub fn slot_session_settings(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str) -> Vec<AcpSetting> needs { std.sys.Env, std.sys.Fs } {
+    if sid.is_empty() { return [] }
+    let cached: Option<Vec<AcpSetting>> = std.sync.Shared.with_mutex(slot, { mut sl => {
+        if sl.cache.loaded && sl.cache.sid == sid { Option.Some(sl.cache.settings.clone()) } else { Option.None }
+    } })
+    match cached {
+        .Some(v) => v,
+        .None => {
+            let fresh = acp_settings_from_log(sid.clone())
+            std.sync.Shared.with_mutex(slot, { mut sl => {
+                let ws = if sl.cache.sid == sid { sl.cache.workspace.clone() } else { "".clone() }
+                sl.cache = AcpSessionCache { sid: sid.clone(), settings: fresh.clone(), workspace: ws, loaded: true }
+            } })
+            fresh
+        },
+    }
+}
+
+/// Incremental update applied whenever `acp.blood` writes a `"set"` event.
+pub fn slot_cache_put(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str, key: str, value: std.json.Value) {
+    if sid.is_empty() { return }
+    std.sync.Shared.with_mutex(slot, { mut sl => {
+        if sl.cache.loaded && sl.cache.sid == sid {
+            sl.cache.settings = acp_setting_put(sl.cache.settings, key.clone(), value.clone())
+        } else {
+            let fresh = acp_setting_put([], key.clone(), value.clone())
+            sl.cache = AcpSessionCache { sid: sid.clone(), settings: fresh, workspace: "".clone(), loaded: true }
+        }
+    } })
+}
+
+pub fn slot_cache_workspace(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str, workspace: str) {
+    if sid.is_empty() || workspace.is_empty() { return }
+    std.sync.Shared.with_mutex(slot, { mut sl => {
+        if sl.cache.sid != sid { sl.cache = new_acp_session_cache() }
+        sl.cache.sid = sid.clone()
+        sl.cache.workspace = workspace.clone()
+    } })
+}
+
+pub fn slot_cache_clear(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str) {
+    std.sync.Shared.with_mutex(slot, { mut sl => {
+        if sl.cache.sid == sid { sl.cache = new_acp_session_cache() }
+    } })
+}
+
+/// Cached `session/workspace`, avoiding the full index read on every prompt.
+pub fn slot_session_workspace(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if sid.is_empty() { return "" }
+    let cached: str = std.sync.Shared.with_mutex(slot, { mut sl => {
+        if sl.cache.loaded && sl.cache.sid == sid { sl.cache.workspace.clone() } else { "".clone() }
+    } })
+    if !cached.is_empty() { return cached }
+    match fx.core.sessions.session_info(sid.clone()) {
+        .Some(info) => {
+            let _ = slot_cache_workspace(slot, sid, info.workspace.clone())
+            info.workspace
+        },
+        .None => "".clone(),
+    }
+}
+
+pub fn slot_session_setting(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str, key: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    snapshot_setting(acp_settings_value(slot_session_settings(slot, sid)), key)
+}
+
+pub fn slot_session_mcp_field(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    if sid.is_empty() { return Option.None }
+    acp_setting_get(slot_session_settings(slot, sid), "mcp_servers".clone())
+}
+
+/// Lazily primes the process config snapshot (never during `initialize`) and
+/// returns it without touching `settings.json` on later calls.
+pub fn slot_config_cache(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>) -> AcpConfigCache needs { std.sys.Env, std.sys.Fs } {
+    let c = std.sync.Shared.with_mutex(slot, { mut sl => sl.cfg.clone() })
+    if c.ready { return c }
+    let fresh = new_acp_config_cache()
+    std.sync.Shared.with_mutex(slot, { mut sl => { sl.cfg = fresh.clone() } })
+    fresh
+}
+
+pub fn slot_config_cache_models(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, provider: str) -> AcpConfigCache needs { std.sys.Env, std.sys.Fs } {
+    let c = slot_config_cache(slot)
+    if c.ready && c.models_provider == provider { return c }
+    let updated = c
+    updated.models_provider = provider.clone()
+    let models = acp_loaded_models(provider.clone())
+    updated.models = models
+    std.sync.Shared.with_mutex(slot, { mut sl => { sl.cfg = updated.clone() } })
+    updated
 }
 
 /// One `session/prompt` job copied from the slot into the prompt task.
@@ -910,27 +1443,97 @@ pub fn persist_tool_call_result(sid: str, tool_call_id: str, r: std.json.Value, 
     let _ = try { fx.core.sessions.append_event(sid, "set", p.finish())? } catch { _ => () }
 }
 
-pub fn read_line_unbuffered() -> Option<str> needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.with_capacity(1u64)
-    let line = std.bytes.Bytes.new()
+/// Buffered ACP stdin reader. Upstream reads JSON-RPC frames with a buffered
+/// line reader; reading one byte per `Stdio.read_in_max` syscall turned a
+/// 1 MiB `session/prompt` into ~1,000,000 syscalls. `buf` holds unread bytes,
+/// `at` is the cursor into `buf`, and `eof` latches end-of-input.
+pub const ACP_STDIN_CHUNK_BYTES: u64 = 65536u64
+
+pub struct AcpStdin {
+    pub buf: std.bytes.Bytes,
+    pub at: u64,
+    pub eof: bool,
+}
+
+pub fn new_acp_stdin() -> AcpStdin {
+    AcpStdin {
+        buf: std.bytes.Bytes.with_capacity(ACP_STDIN_CHUNK_BYTES),
+        at: 0u64,
+        eof: false,
+    }
+}
+
+/// Preserves the previous `read_line_unbuffered` CR stripping without a
+/// second scan of the common (no-CR) line.
+fn acp_strip_cr_bytes(xs: [u8]) -> str {
+    let has_cr = false
+    for b in xs {
+        if b == 13u8 { has_cr = true; break }
+    }
+    if !has_cr { return std.text.from_utf8_lossy(xs) }
+    let out = std.bytes.Bytes.with_capacity(xs.len())
+    for b in xs {
+        if b != 13u8 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads one `\n`-terminated frame (or the final unterminated line at EOF).
+/// `chunk_cap` bounds each `Stdio.read_in_max` syscall: 64 KiB for normal
+/// reader use, 1 byte while a prompt task may itself be waiting for a
+/// `session/request_permission` response on stdin (no read-ahead stealing).
+pub fn acp_stdin_next_line(mut r: AcpStdin, chunk_cap: u64) -> Option<str> needs { std.sys.Stdio } {
     while true {
-        let n: u64 = try { std.sys.Stdio.read_in_max(mut b, 1u64)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 {
-            if line.len() == 0u64 { return Option.None }
-            return Option.Some(std.text.from_utf8_lossy(line.view_of()))
+        let nl: u64 = r.buf.len() + 1u64
+        let i: u64 = r.at
+        while i < r.buf.len() {
+            if r.buf.byte(i) == 10u8 { nl = i; break }
+            i += 1u64
         }
-        let c = b.byte(0u64)
-        b.clear()
-        if c == 10u8 { return Option.Some(std.text.from_utf8_lossy(line.view_of())) }
-        if c == 13u8 { continue }
-        line.push_byte(c)
+        if nl <= r.buf.len() {
+            let line = acp_strip_cr_bytes(r.buf.view_range(r.at, nl))
+            r.at = nl + 1u64
+            return Option.Some(line)
+        }
+        // Compact consumed prefix only when refilling, so multiple frames
+        // inside one 64 KiB chunk are dispatched without copying each line.
+        if r.at > 0u64 {
+            if r.at >= r.buf.len() { r.buf.clear() } else { r.buf.consume(r.at) }
+            r.at = 0u64
+        }
+        if r.eof {
+            if r.buf.len() == 0u64 { return Option.None }
+            let line = acp_strip_cr_bytes(r.buf.view_of())
+            r.buf.clear()
+            return Option.Some(line)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(chunk_cap)
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut chunk, chunk_cap)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { r.eof = true } else { r.buf.push_bytes(chunk.view_of()) }
     }
     Option.None
 }
 
+/// Shared variant so the ACP reader loop and prompt tasks share one stdin
+/// buffer without losing bytes read ahead across lines.
+pub fn acp_stdin_read_shared(move reader: std.sync.Shared<std.sync.Mutex<AcpStdin>>, chunk_cap: u64) -> Option<str> needs { std.sys.Stdio } {
+    let out = std.sync.Shared.with_mutex(reader, { mut r => acp_stdin_next_line(mut r, chunk_cap) })
+    std.sync.Shared.release_mutex(move reader)
+    out
+}
+
+/// Unbuffered single-line read for standalone `request_permission` callers
+/// (no read-ahead past the response frame).
+pub fn read_line_unbuffered() -> Option<str> needs { std.sys.Stdio } {
+    let r = new_acp_stdin()
+    acp_stdin_next_line(mut r, 1u64)
+}
+
 pub fn jsonrpc_write(msg: std.json.Value) needs { std.sys.Stdio } {
-    let line = msg.encode()
-    let _ = try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => () }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(msg.encode())
+    bytes.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => () }
 }
 
 pub fn write_result(id: std.json.Value, result: std.json.Value) needs { std.sys.Stdio } {
@@ -1199,36 +1802,34 @@ pub fn request_permission(session_id: str, tool: str, target: str, args: std.jso
     false
 }
 
-pub fn session_setting(id: str, key: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let out: str = ""
-    for e in fx.core.sessions.read_events(id) {
-        if fx.core.util.get_str(e, "kind", "") == "set" {
-            match e.get_view(key) {
-                .Some(v) => match v {
-                    .Str { value } => out = value.clone(),
-                    _ => (),
-                },
-                .None => (),
-            }
-        }
+/// Reads the session log once and folds every `"set"` event into a single
+/// settings object (last writer wins, matching `session_setting` /
+/// `session_flag`). Replaces the 7-12 full log parses that `session/new`,
+/// `session_config_options`, `session_modes_json` and every prompt used to do.
+pub fn session_settings_snapshot(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    acp_settings_value(acp_settings_from_log(id))
+}
+
+pub fn snapshot_setting(settings: std.json.Value, key: str) -> str {
+    match settings.get_view(key) {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "".clone() },
+        .None => "".clone(),
     }
-    out
+}
+
+pub fn snapshot_flag(settings: std.json.Value, key: str) -> bool {
+    match settings.get_view(key) {
+        .Some(v) => match v { .Bool { value } => value, _ => false },
+        .None => false,
+    }
+}
+
+pub fn session_setting(id: str, key: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    snapshot_setting(session_settings_snapshot(id), key)
 }
 
 pub fn session_flag(id: str, key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let out: bool = false
-    for e in fx.core.sessions.read_events(id) {
-        if fx.core.util.get_str(e.clone(), "kind", "") == "set" {
-            match e.get_view(key) {
-                .Some(v) => match v {
-                    .Bool { value } => out = value,
-                    _ => (),
-                },
-                .None => (),
-            }
-        }
-    }
-    out
+    snapshot_flag(session_settings_snapshot(id), key)
 }
 
 pub fn session_messages_meta(id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
@@ -1284,14 +1885,14 @@ fn acp_select_option(id: str, name: str, category: str, current: str, options: s
     o.finish()
 }
 
-fn acp_provider_config_option(current: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+fn acp_provider_config_option_with(current: str, configured: Vec<str>) -> std.json.Value {
     let opts = fx.core.util.jarr()
     let mut_seen: Vec<str> = []
     for p in ["gateway".clone(), "google".clone(), "codex".clone(), "grok".clone()] {
         opts.push(acp_provider_choice(p.clone(), acp_provider_label(p.clone())))
         mut_seen.push(p.clone())
     }
-    for p in fx.core.providers.configured_provider_names() {
+    for p in configured {
         let known: bool = mut_seen.contains(p.clone())
         if !known {
             opts.push(acp_provider_choice(p.clone(), p.clone()))
@@ -1304,12 +1905,17 @@ fn acp_provider_config_option(current: str) -> std.json.Value needs { std.sys.En
     acp_select_option("provider".clone(), "Provider".clone(), "model_config".clone(), current, .List { items: opts }, "".clone())
 }
 
-fn acp_model_config_option(current: str, provider: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+/// Loads the model catalog once per config-options bundle (previously loaded
+/// twice: once for `model` choices and once for `acp_model_known`).
+fn acp_loaded_models(provider: str) -> Vec<fx.core.providers.ModelInfo> needs { std.sys.Env, std.sys.Fs } {
+    let models = fx.core.providers.load_model_cache(provider.clone())
+    let models = if models.len() == 0u64 { fx.core.providers.static_models(provider.clone()) } else { models }
+    if models.len() == 0u64 { fx.core.providers.static_models("".clone()) } else { models }
+}
+
+fn acp_model_config_option_with(current: str, provider: str, models: Vec<fx.core.providers.ModelInfo>) -> std.json.Value {
     let opts = fx.core.util.jarr()
     let mut_seen: Vec<str> = []
-    let models = fx.core.providers.load_model_cache(provider.clone())
-    if models.len() == 0u64 { models = fx.core.providers.static_models(provider.clone()) }
-    if models.len() == 0u64 { models = fx.core.providers.static_models("".clone()) }
     for m in models {
         let listed = if provider == "gateway" || provider.is_empty() { m.id.clone() } else { "${m.provider}/${m.id}".clone() }
         if !mut_seen.contains(listed.clone()) {
@@ -1323,14 +1929,36 @@ fn acp_model_config_option(current: str, provider: str) -> std.json.Value needs 
     acp_select_option("model".clone(), "Model".clone(), "model".clone(), current, .List { items: opts }, "".clone())
 }
 
+/// Upstream `src/core/config/config_runtime.zig:39` `default_permission_mode =
+/// .auto`, with `FX_PERMISSION_MODE` and an explicit ACP override taking
+/// precedence. ACP does not inherit `$FX_HOME/settings.json` here (upstream
+/// `loadStartingMode` reads `$HOME/.fx/settings.json`).
+fn acp_starting_permission_mode(cfg: fx.core.agent.AgentConfig) -> str needs { std.sys.Env } {
+    if !cfg.permission_mode.is_empty() { return fx.core.permissions.normalize_mode(cfg.permission_mode.clone()) }
+    match std.sys.Env.var("FX_PERMISSION_MODE") {
+        .Some(raw) => {
+            let v = raw.trim()
+            if fx.core.permissions.mode_valid(v) { fx.core.permissions.normalize_mode(v) } else { "auto".clone() }
+        },
+        .None => "auto".clone(),
+    }
+}
+
+/// Upstream `effortConfigState` / `fastConfigState` (`src/acp/sessions.zig:2783,
+/// 2796`): the effort and speed selectors are only listed when the active
+/// model advertises capabilities in the loaded catalog.
+fn acp_model_known_with(provider: str, model: str, models: Vec<fx.core.providers.ModelInfo>) -> bool {
+    if model.is_empty() { return false }
+    for m in models {
+        let listed = if provider == "gateway" || provider.is_empty() { m.id.clone() } else { "${m.provider}/${m.id}".clone() }
+        if listed == model { return true }
+    }
+    false
+}
+
 fn acp_mode_config_option(current: str) -> std.json.Value {
     let opts = fx.core.util.jarr()
-    let mode_rows = [
-        ("auto".clone(), "Auto".clone(), "Check actions with an automatic safety review instead of asking".clone(), "auto".clone()),
-        ("ask".clone(), "Ask".clone(), "Request permission before making any changes".clone(), "ask".clone()),
-        ("full-access".clone(), "Full access".clone(), "Run every action without fx permission checks".clone(), "yolo".clone()),
-    ]
-    for row in mode_rows {
+    for row in acp_mode_specs() {
         let o = std.json.object()
         o.push("value", fx.core.util.jstr(row.0.clone()))
         o.push("name", fx.core.util.jstr(row.1.clone()))
@@ -1364,59 +1992,131 @@ fn acp_speed_config_option(id: str, name: str, description: str, current: bool) 
     acp_select_option(id.clone(), name.clone(), "model_config".clone(), if current { "true".clone() } else { "false".clone() }, .List { items: opts }, description.clone())
 }
 
-/// Upstream `src/acp/sessions.zig:2644` `writeConfigOptions`. For a live
-/// session the option list is `[provider, model, mode, effort, fast]` (plus
-/// `ultrafast` when enabled), matching `session/new` and `set_config_option`
-/// on FX v0.0.21. Without an active session, returns the full catalog option
-/// set `[provider, model, fast, ultrafast, mode]` (catalog §8.3).
-pub fn session_config_options(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
-    let prov_s = session_setting(id.clone(), "provider")
-    let prov = if prov_s.is_empty() { fx.core.config.effective_provider() } else { prov_s }
-    let model_s = session_setting(id.clone(), "model")
-    let cur_model = if model_s.is_empty() { fx.core.config.effective_model_for(prov.clone()) } else { model_s }
-    let mode_s = session_setting(id.clone(), "permission_mode")
-    let cur_mode = if mode_s.is_empty() { fx.core.config.effective_permission_mode() } else { mode_s }
-    let effort_s = session_setting(id.clone(), "effort")
-    let cur_effort = if effort_s.is_empty() { fx.core.config.get_str("effort") } else { effort_s }
-    let fast_s = session_setting(id.clone(), "fast_mode")
-    let cur_fast = if fast_s.is_empty() { fx.core.config.get_bool("fast_mode") } else { fast_s == "true" }
-    let ultra_s = session_setting(id.clone(), "ultrafast_mode")
-    let cur_ultra = if ultra_s.is_empty() { fx.core.config.get_bool("ultrafast_mode") } else { ultra_s == "true" }
-    let arr = fx.core.util.jarr()
-    if !fx.core.sessions.exists_session(id.clone()) {
-        arr.push(acp_provider_config_option(prov.clone()))
-        arr.push(acp_model_config_option(cur_model.clone(), prov.clone()))
-        arr.push(acp_speed_config_option("fast".clone(), "Fast Mode".clone(), "Uses the model's fast lane".clone(), cur_fast))
-        arr.push(acp_speed_config_option("ultrafast".clone(), "Ultrafast Mode".clone(), "Uses the model's ultrafast Gateway lane".clone(), cur_ultra))
-        arr.push(acp_mode_config_option(cur_mode.clone()))
-        return .List { items: arr }
-    }
-    arr.push(acp_provider_config_option(prov.clone()))
-    arr.push(acp_model_config_option(cur_model.clone(), prov.clone()))
-    arr.push(acp_mode_config_option(cur_mode.clone()))
-    arr.push(acp_effort_config_option(cur_effort.clone()))
-    arr.push(acp_speed_config_option("fast".clone(), "Fast Mode".clone(), "Uses the model's fast lane".clone(), cur_fast))
-    if cur_ultra {
-        arr.push(acp_speed_config_option("ultrafast".clone(), "Ultrafast Mode".clone(), "Uses the model's ultrafast Gateway lane".clone(), true))
-    }
-    .List { items: arr }
+/// Upstream `src/builtins/modes.zig:14-18` `all` (the order ACP lists modes),
+/// shared by `modes.availableModes` and the `mode` config option choices.
+fn acp_mode_specs() -> [(str, str, str, str); 3] {
+    [
+        ("auto".clone(), "Auto".clone(), "Check actions with an automatic safety review instead of asking".clone(), "auto".clone()),
+        ("ask".clone(), "Ask".clone(), "Request permission before making any changes".clone(), "ask".clone()),
+        ("full-access".clone(), "Full access".clone(), "Run every action without fx permission checks".clone(), "yolo".clone()),
+    ]
 }
 
-pub fn session_modes_json(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
-    let mode = session_setting(id, "permission_mode")
-    let cur = if mode.is_empty() { fx.core.config.effective_permission_mode() } else { mode }
+fn acp_modes_json_with(cur: str) -> std.json.Value {
     let avail = fx.core.util.jarr()
-    for m in fx.core.permissions.MODES {
+    for spec in acp_mode_specs() {
         let o = std.json.object()
-        o.push("id", fx.core.util.jstr(m))
-        o.push("name", fx.core.util.jstr(if m == "ask" { "Ask" } else if m == "auto" { "Auto" } else { "Full access" }))
-        o.push("description", fx.core.util.jstr(if m == "ask" { "Prompt before sensitive tool calls" } else if m == "auto" { "Apply rules, then review unresolved sensitive calls" } else { "Disable permission checks" }))
+        o.push("id", fx.core.util.jstr(spec.0.clone()))
+        o.push("name", fx.core.util.jstr(spec.1.clone()))
+        o.push("description", fx.core.util.jstr(spec.2.clone()))
         avail.push(o.finish())
     }
     let o = std.json.object()
     o.push("currentModeId", fx.core.util.jstr(cur))
     o.push("availableModes", .List { items: avail })
     o.finish()
+}
+
+/// Builds `modes` and `configOptions` from one already-read settings snapshot.
+/// `session/new` passes the fields it just wrote, so the handshake performs no
+/// session-log reads, no duplicate `settings.json` loads, and one catalog load.
+/// Upstream `src/acp/sessions.zig:2644` `writeConfigOptions`: for a live
+/// session the option list is `[provider, model, mode, effort, fast]` (plus
+/// `ultrafast` when enabled); without a session it is `[provider, model, mode]`.
+/// Equivalent to `fx.core.providers.configured_provider_names()` but reads an
+/// already-loaded `settings.json`, avoiding a second file read per handshake.
+fn acp_configured_provider_names_from(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match root.get_view("providers") {
+        .Some(p) => match p {
+            .Object { keys, values } => {
+                let _ = values
+                for i in 0..keys.len() { out.push(std.buf.get(keys, i).clone()) }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn session_config_and_modes_from(settings: std.json.Value, exists: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Env, std.sys.Fs } {
+    let prov_s = snapshot_setting(settings.clone(), "provider")
+    let prov = if prov_s.is_empty() { fx.core.config.effective_provider() } else { prov_s }
+    let model_s = snapshot_setting(settings.clone(), "model")
+    let cur_model = if model_s.is_empty() { fx.core.config.effective_model_for(prov.clone()) } else { model_s }
+    let mode_s = snapshot_setting(settings.clone(), "permission_mode")
+    let cur_mode = if mode_s.is_empty() { acp_starting_permission_mode(fx.core.agent.AgentConfig {}) } else { mode_s }
+    let effort_s = snapshot_setting(settings.clone(), "effort")
+    let cur_effort = if effort_s.is_empty() { fx.core.config.get_str("effort") } else { effort_s }
+    let fast_s = snapshot_setting(settings.clone(), "fast_mode")
+    let cur_fast = if fast_s.is_empty() { fx.core.config.get_bool("fast_mode") } else { fast_s == "true" }
+    let ultra_s = snapshot_setting(settings.clone(), "ultrafast_mode")
+    let cur_ultra = if ultra_s.is_empty() { fx.core.config.get_bool("ultrafast_mode") } else { ultra_s == "true" }
+    let configured = acp_configured_provider_names_from(fx.core.config.load_settings_file())
+    let models = acp_loaded_models(prov.clone())
+    let arr = fx.core.util.jarr()
+    arr.push(acp_provider_config_option_with(prov.clone(), configured))
+    arr.push(acp_model_config_option_with(cur_model.clone(), prov.clone(), models.clone()))
+    arr.push(acp_mode_config_option(cur_mode.clone()))
+    if exists && acp_model_known_with(prov.clone(), cur_model.clone(), models) {
+        arr.push(acp_effort_config_option(cur_effort.clone()))
+        arr.push(acp_speed_config_option("fast".clone(), "Fast Mode".clone(), "Uses the model's fast lane".clone(), cur_fast))
+        if cur_ultra {
+            arr.push(acp_speed_config_option("ultrafast".clone(), "Ultrafast Mode".clone(), "Uses the model's ultrafast Gateway lane".clone(), true))
+        }
+    }
+    (acp_modes_json_with(cur_mode), .List { items: arr })
+}
+
+/// Builds `modes` and `configOptions` from cached process config and cached
+/// session settings: zero `settings.json` reads and zero `log.jsonl` reads.
+pub fn acp_config_and_modes_cached(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, settings: std.json.Value, exists: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Env, std.sys.Fs } {
+    let base = slot_config_cache(slot)
+    let prov_s = snapshot_setting(settings.clone(), "provider")
+    let prov = if prov_s.is_empty() { base.provider.clone() } else { prov_s }
+    let cache = slot_config_cache_models(slot, prov.clone())
+    let model_s = snapshot_setting(settings.clone(), "model")
+    let cur_model = if model_s.is_empty() {
+        if prov == cache.provider { cache.model.clone() } else { fx.core.config.effective_model_for(prov.clone()) }
+    } else { model_s }
+    let mode_s = snapshot_setting(settings.clone(), "permission_mode")
+    let cur_mode = if mode_s.is_empty() { cache.starting_permission_mode.clone() } else { mode_s }
+    let effort_s = snapshot_setting(settings.clone(), "effort")
+    let cur_effort = if effort_s.is_empty() { cache.effort.clone() } else { effort_s }
+    let fast_s = snapshot_setting(settings.clone(), "fast_mode")
+    let cur_fast = if fast_s.is_empty() { cache.fast_mode } else { fast_s == "true" }
+    let ultra_s = snapshot_setting(settings.clone(), "ultrafast_mode")
+    let cur_ultra = if ultra_s.is_empty() { cache.ultrafast_mode } else { ultra_s == "true" }
+    let models = cache.models.clone()
+    let arr = fx.core.util.jarr()
+    arr.push(acp_provider_config_option_with(prov.clone(), cache.configured.clone()))
+    arr.push(acp_model_config_option_with(cur_model.clone(), prov.clone(), models.clone()))
+    arr.push(acp_mode_config_option(cur_mode.clone()))
+    if exists && base.catalog_landed && acp_model_known_with(prov.clone(), cur_model.clone(), models) {
+        arr.push(acp_effort_config_option(cur_effort.clone()))
+        arr.push(acp_speed_config_option("fast".clone(), "Fast Mode".clone(), "Uses the model's fast lane".clone(), cur_fast))
+        if cur_ultra {
+            arr.push(acp_speed_config_option("ultrafast".clone(), "Ultrafast Mode".clone(), "Uses the model's ultrafast Gateway lane".clone(), true))
+        }
+    }
+    (acp_modes_json_with(cur_mode), .List { items: arr })
+}
+
+/// One log read and one catalog/config pass for both response fields.
+pub fn session_config_and_modes(id: str) -> (std.json.Value, std.json.Value) needs { std.sys.Env, std.sys.Fs } {
+    let settings = session_settings_snapshot(id.clone())
+    session_config_and_modes_from(settings, fx.core.sessions.exists_session(id))
+}
+
+pub fn session_config_options(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let pair = session_config_and_modes(id)
+    pair.1
+}
+
+pub fn session_modes_json(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let pair = session_config_and_modes(id)
+    pair.0
 }
 
 pub fn notify_mode_update(session_id: str, mode_id: str) needs { std.sys.Stdio } {
@@ -1430,6 +2130,40 @@ pub fn notify_config_option_update(session_id: str) needs { std.sys.Env, std.sys
     let update = std.json.object()
     update.push("sessionUpdate", fx.core.util.jstr("config_option_update"))
     update.push("configOptions", session_config_options(session_id.clone()))
+    send_session_update(session_id, update.finish())
+}
+
+pub fn notify_config_option_update_cached(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, session_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if session_id.is_empty() { return }
+    let update = std.json.object()
+    update.push("sessionUpdate", fx.core.util.jstr("config_option_update"))
+    let settings = acp_settings_value(slot_session_settings(slot, session_id.clone()))
+    update.push("configOptions", acp_config_and_modes_cached(slot, settings, true).1)
+    send_session_update(session_id, update.finish())
+}
+
+pub fn session_config_options_cached(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, session_id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let settings = acp_settings_value(slot_session_settings(slot, session_id.clone()))
+    acp_config_and_modes_cached(slot, settings, true).1
+}
+
+/// Upstream `src/acp/sessions.zig:673,1099,1328` `sendAvailableCommandsForState`:
+/// emitted right after every setup reply (`session/new`, `session/load`,
+/// `session/resume`) so clients list the native slash commands immediately.
+pub fn notify_available_commands(session_id: str) needs { std.sys.Stdio } {
+    if session_id.is_empty() { return }
+    let cmds = fx.core.util.jarr()
+    let compact = std.json.object()
+    compact.push("name", fx.core.util.jstr("compact".clone()))
+    compact.push("description", fx.core.util.jstr("Summarize context into a fresh window".clone()))
+    cmds.push(compact.finish())
+    let rename = std.json.object()
+    rename.push("name", fx.core.util.jstr("rename".clone()))
+    rename.push("description", fx.core.util.jstr("Rename the session, or name it again from recent messages".clone()))
+    cmds.push(rename.finish())
+    let update = std.json.object()
+    update.push("sessionUpdate", fx.core.util.jstr("available_commands_update".clone()))
+    update.push("availableCommands", .List { items: cmds })
     send_session_update(session_id, update.finish())
 }
 
@@ -1696,28 +2430,46 @@ pub fn parse_history_cursor(v: std.json.Value) -> Option<HistoryCursor> {
 
 /// Whether load/resume params ask for paged history (`_meta.fx.historyPages`).
 /// Upstream `acp_types.fxMetaBool(capabilities, "configOptionUpdates")`: a
-/// client opts into `config_option_update` notifications during initialize.
+/// client opts into `config_option_update` notifications during initialize via
+/// `clientCapabilities._meta.fx.configOptionUpdates` (accepting a top-level
+/// `_meta` on params for compatibility with direct unit-test callers).
 pub fn wants_config_option_updates(params: std.json.Value) -> bool {
-    match params.get_view("_meta") {
-        .Some(mv) => {
-            let meta = mv.to_owned()
-            match meta.get_view("fx") {
-                .Some(fv) => {
-                    let fx = fv.to_owned()
-                    match fx.get_view("configOptionUpdates") {
-                        .Some(bv) => bv.to_owned().as_bool() ?? false,
-                        .None => false,
-                    }
-                },
-                .None => false,
+    match params.get_view("clientCapabilities") {
+        .Some(cv) => {
+            match acp_meta_fx_bool(cv.to_owned(), "configOptionUpdates".clone()) {
+                .Some(b) => b,
+                .None => acp_meta_fx_bool(params, "configOptionUpdates".clone()) ?? false,
             }
         },
-        .None => false,
+        .None => acp_meta_fx_bool(params, "configOptionUpdates".clone()) ?? false,
     }
 }
 
+/// Upstream `AcpMethod.parse` / `dispatch` (`src/acp/server.zig:121-196,
+/// 2204-2282`): `fx acp` runs the full (non-minimal) kernel, so all `isLibfx()`
+/// extension methods answer `-32601 "Method not found"`, as do methods absent
+/// from `AcpMethod.parse` (e.g. `session/fork`, `libfx/session_options`,
+/// `mcp/message`).
+fn acp_full_kernel_method_not_found(method: str) -> bool {
+    for m in [
+        "libfx/checkpoint".clone(), "libfx/restore".clone(), "libfx/new".clone(),
+        "libfx/steer".clone(), "libfx/withdraw".clone(), "libfx/handoff".clone(),
+        "libfx/yield".clone(), "libfx/follow_up".clone(), "libfx/snapshot".clone(),
+        "libfx/journal_open".clone(), "libfx/journal_images".clone(),
+        "libfx/session_options".clone(), "session/fork".clone(), "mcp/message".clone(),
+    ] {
+        if m == method { return true }
+    }
+    false
+}
+
 /// Upstream `decideSessionTarget` / `writeSessionTargetError` (`server.zig:205,
-/// 3457`) for the single active ACP session.
+/// 3457`) for the single active ACP session. `.inactive` takes precedence over
+/// `.missing` and `.mismatch`: with no active session every target-bearing
+/// method (`session/set_config_option`, `_fx/session/usage`, `session/set_mode`)
+/// answers `-32602 "No active session"`, regardless of `sessionId`; only once a
+/// session is active do `"Missing sessionId"` (absent/empty/non-string) and
+/// `"Session is not active"` (different id) apply.
 pub fn active_session_target_error(active_sid: str, params: std.json.Value) -> str {
     if active_sid.is_empty() { return "No active session".clone() }
     match params.get_view("sessionId") {
@@ -1912,18 +2664,20 @@ pub fn iso8601_from_ms(ms: i64) -> str {
 /// `YYYY-MM-DDTHH:MM:SSZ` used by `session_info_update` and `session/list`.
 pub fn iso8601_seconds_from_ms(ms: i64) -> str {
     let full = iso8601_from_ms(ms)
-    if full.len() > 5u64 { full[0..full.len() - 5u64].clone() } else { "1970-01-01T00:00:00Z".clone() }
+    if full.len() > 5u64 {
+        let secs = full[0..full.len() - 5u64].clone()
+        secs.push("Z")
+        secs
+    } else {
+        "1970-01-01T00:00:00Z".clone()
+    }
 }
 
-pub fn session_list_entry(info: fx.core.sessions.SessionInfo) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+pub fn session_list_entry(info: fx.core.sessions.SessionInfo) -> std.json.Value {
     let o = std.json.object()
     o.push("sessionId", fx.core.util.jstr(info.id.clone()))
     o.push("cwd", fx.core.util.jstr(info.workspace.clone()))
-    o.push("title", fx.core.util.jstr(if info.title.is_empty() { "Untitled" } else { info.title.clone() }))
     o.push("updatedAt", fx.core.util.jstr(iso8601_seconds_from_ms(info.updated_ms)))
-    o.push("updatedAtMs", fx.core.util.ji64(info.updated_ms))
-    let archived = fx.core.sessions.is_archived(info.id.clone())
-    o.push("archived", fx.core.util.jbool(archived))
     o.finish()
 }
 
@@ -2291,11 +3045,33 @@ pub fn attach_session_mcp_servers(sid: str, workspace: str, params: std.json.Val
 /// `attach_session_mcp_servers` with the runtime's `allowsAcpMcp` switch;
 /// a request refused by the gate leaves the session untouched.
 pub fn attach_session_mcp_servers_with(sid: str, workspace: str, params: std.json.Value, allow_acp_mcp: bool) -> AcpSessionMcp needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if session_mcp_field(sid.clone()) is .None {
+        return attach_session_mcp_servers_fresh_with(sid, workspace, params, allow_acp_mcp)
+    }
+    attach_session_mcp_servers_existing_with(sid, workspace, params, allow_acp_mcp)
+}
+
+/// `session/new` knows the session was just created, so it can skip the
+/// `session_mcp_field` full-log read.
+pub fn attach_session_mcp_servers_fresh_with(sid: str, workspace: str, params: std.json.Value, allow_acp_mcp: bool) -> AcpSessionMcp needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let res = acp_session_mcp_servers_with(params.clone(), workspace, allow_acp_mcp)
+    if !res.ok { return res }
+    if res.servers.len() == 0u64 { return res }
+    persist_session_mcp_field(sid, params, res.always_loaded.clone())
+    res
+}
+
+fn attach_session_mcp_servers_existing_with(sid: str, workspace: str, params: std.json.Value, allow_acp_mcp: bool) -> AcpSessionMcp needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let res = acp_session_mcp_servers_with(params.clone(), workspace, allow_acp_mcp)
     if !res.ok { return res }
     // Leave the session log untouched when there is nothing to attach and no
     // earlier attachment to clear (the common no-MCP-server session).
-    if res.servers.len() == 0u64 && session_mcp_field(sid.clone()) is .None { return res }
+    if res.servers.len() == 0u64 { return res }
+    persist_session_mcp_field(sid, params, res.always_loaded.clone())
+    res
+}
+
+fn persist_session_mcp_field(sid: str, params: std.json.Value, always_loaded: Vec<fx.core.mcp.Pair>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let raw_arr = match params.get_view("mcpServers") {
         .Some(ms) => ms.to_owned(),
         .None => fx.core.util.jarr_val([]),
@@ -2304,12 +3080,11 @@ pub fn attach_session_mcp_servers_with(sid: str, workspace: str, params: std.jso
     field.push("mcpServers", raw_arr)
     field.push("profileMcpServers", fx.core.util.jbool(profile_mcp_requested(params.clone())))
     let al = std.json.object()
-    for p in res.always_loaded.clone() {
+    for p in always_loaded {
         al.push(p.key.clone(), fx.core.util.jbool(p.value == "true"))
     }
     field.push("alwaysLoaded", al.finish())
     let _ = try { fx.core.sessions.set_field(sid, "mcp_servers", field.finish())? } catch { _ => () }
-    res
 }
 
 fn session_mcp_field(sid: str) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
@@ -2393,6 +3168,48 @@ pub fn session_mcp_instructions(sid: str, workspace: str) -> str needs { std.sys
     text
 }
 
+/// Rebuilds `session_mcp_configs` from the cached `"mcp_servers"` setting,
+/// avoiding a full `log.jsonl` read on every prompt turn.
+pub fn session_mcp_configs_cached(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str, workspace: str) -> Vec<fx.core.mcp.ServerConfig> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<fx.core.mcp.ServerConfig> = []
+    let .Some(fv) = slot_session_mcp_field(slot, sid) else { return out }
+    let params = std.json.object()
+    match fv.get_view("mcpServers") {
+        .Some(ms) => params.push("mcpServers", ms.to_owned()),
+        .None => params.push("mcpServers", fx.core.util.jarr_val([])),
+    }
+    let parsed = fx.core.mcp.parse_acp_mcp_servers_ex(params.finish())
+    if !parsed.ok { return out }
+    for c in parsed.servers.clone() { out.push(c.clone()) }
+    let want_profile = match fv.get_view("profileMcpServers") {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+    if want_profile {
+        let configs = fx.core.mcp.load_configs_for(workspace, fx.core.util.fx_home(), Option.None)
+        for c in configs {
+            let dup = false
+            for existing in out.clone() { if existing.name == c.name { dup = true } }
+            if !dup { out.push(c.clone()) }
+        }
+    }
+    out
+}
+
+/// Prompt-turn MCP instructions built from cached session state.
+pub fn session_mcp_instructions_cached(slot: std.sync.Shared<std.sync.Mutex<AcpSlot>>, sid: str, workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let e = fx.core.mcp.Engine.new_in(workspace.clone())
+    for c in session_mcp_configs_cached(slot, sid, workspace) {
+        e.register_inline_server(c)
+    }
+    for c in e.inline_configs.clone() {
+        let _ = e.open_server_for_turn(c.name.clone(), Option.None)
+    }
+    let text = e.server_instructions()
+    let _closed = fx.core.mcp.close_all(move e)
+    text
+}
+
 /// Runs one `session/prompt` turn on the prompt task (upstream runs the prompt
 /// on a worker thread). Writes the prompt response and returns the ACP stop
 /// reason, or an empty string when it answered an error or a local command.
@@ -2451,9 +3268,8 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
         let prompt_blocks = match params.get_view("prompt") { .Some(p) => p.to_owned(), .None => std.json.Value.Null }
         let prompt = prompt_text_from_blocks(prompt_blocks)
         if prompt.trim().is_empty() { write_error(id, -32602i64, "Empty prompt"); return "".clone() }
-        let info_opt = fx.core.sessions.session_info(sid.clone())
-        let .Some(info) = info_opt else { write_error(id, -32000i64, "session not found"); return "".clone() }
-        let _ = try { fx.core.sessions.set_field(sid.clone(), "cancel_requested", fx.core.util.jbool(false))? } catch { _ => () }
+        let workspace = slot_session_workspace(slot, sid.clone())
+        if workspace.is_empty() { write_error(id, -32000i64, "session not found"); return "".clone() }
         // Upstream `promptCommand`: bare /compact and /rename [title] are
         // handled locally without running a model turn.
         match prompt_command_from_params(params.clone()) {
@@ -2467,7 +3283,7 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
                 for m in msgs.clone() { sum_msgs.push(m.clone()) }
                 sum_msgs.push(fx.core.agent.msg_user(compaction_summary_prompt(msgs.clone(), !sid.is_empty())))
                 let provider = if cfg.provider.is_empty() { fx.core.config.effective_provider() } else { cfg.provider.clone() }
-                let sess_model = session_setting(sid.clone(), "model")
+                let sess_model = slot_session_setting(slot, sid.clone(), "model")
                 let model = if !sess_model.is_empty() {
                     sess_model
                 } else if !cfg.model.is_empty() {
@@ -2548,7 +3364,7 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
                     }
                 }
                 let raw_title = if derived.is_empty() {
-                    session_setting(sid.clone(), "title")
+                    slot_session_setting(slot, sid.clone(), "title")
                 } else {
                     let max = if derived.len() > 60u64 { 60u64 } else { derived.len() }
                     derived[0..max].trim().clone()
@@ -2561,7 +3377,7 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
                         // messages keeps the title and ends the turn with a
                         // warning notice, instead of `-32602`.
                         if derived.is_empty() {
-                            let current_title = session_setting(sid.clone(), "title")
+                            let current_title = slot_session_setting(slot, sid.clone(), "title")
                             let note = "Kept \"${current_title}\": nothing to name yet: send a message first."
                             notify_notice(sid.clone(), "warning".clone(), note.clone())
                             write_result(id, prompt_command_result(sid.clone(), "end_turn".clone(), "".clone()))
@@ -2590,19 +3406,21 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
             },
             .None => (),
         }
-        let mode = session_setting(sid.clone(), "permission_mode")
-        let model = session_setting(sid.clone(), "model")
-        let effort = session_setting(sid.clone(), "effort")
-        let client_prompt = session_setting(sid.clone(), "client_prompt")
-        let session_mcp_instr = session_mcp_instructions(sid.clone(), info.workspace.clone())
+        let sess_settings = acp_settings_value(slot_session_settings(slot, sid.clone()))
+        let mode = snapshot_setting(sess_settings.clone(), "permission_mode")
+        let model = snapshot_setting(sess_settings.clone(), "model")
+        let effort = snapshot_setting(sess_settings.clone(), "effort")
+        let client_prompt = snapshot_setting(sess_settings.clone(), "client_prompt")
+        let session_mcp_instr = session_mcp_instructions_cached(slot, sid.clone(), workspace.clone())
+        let cfg_cache = slot_config_cache(slot)
         let cfg2 = fx.core.agent.AgentConfig {
             provider: cfg.provider.clone(),
             model: if model.is_empty() { cfg.model.clone() } else { model },
             effort: if effort.is_empty() { cfg.effort.clone() } else { effort },
             fast: cfg.fast,
             ultrafast: cfg.ultrafast,
-            permission_mode: if mode.is_empty() { fx.core.config.effective_permission_mode() } else { mode },
-            workspace: info.workspace.clone(),
+            permission_mode: if mode.is_empty() { cfg_cache.permission_mode.clone() } else { mode },
+            workspace: workspace.clone(),
             resume: sid.clone(),
             no_save: false,
             interactive: false,
@@ -2619,7 +3437,8 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
         // where the agent's own check reports end_turn) ends ACP as cancelled.
         // The shared slot flag wins because `sessions.read_events` hides
         // `cancel_requested` sets before the turn's `turn_committed` boundary.
-        let turn_cancelled = result.stop_reason == "cancelled" || slot_cancel_requested(slot) || fx.core.agent.session_cancel_requested(sid.clone())
+        let turn_cancelled = result.stop_reason == "cancelled" || slot_cancel_requested(slot)
+        if !turn_cancelled { turn_cancelled = fx.core.agent.session_cancel_requested(sid.clone()) }
         let stop = prompt_stop_reason(result.ok, result.stop_reason.clone(), turn_cancelled)
         if turn_cancelled && result.stop_reason != "cancelled" {
             let _ = try { fx.core.sessions.set_field(sid.clone(), "stop_reason", fx.core.util.jstr("cancelled"))? } catch { _ => () }
@@ -2629,8 +3448,8 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
         // name a session from its first prompt via a short model call, then
         // publish `session_info_update` with title and whole-second ISO-8601
         // `updatedAt`. Fall back to the prompt excerpt when unavailable.
-        let current_title = session_setting(sid.clone(), "title")
-        if current_title.is_empty() && fx.core.config.get_bool("session_titles") {
+        let current_title = snapshot_setting(sess_settings, "title")
+        if current_title.is_empty() && cfg_cache.session_titles {
             let generated = if !turn_cancelled { generated_first_title(prompt.clone(), cfg2.clone()) } else { "" }
             let cut = if !generated.is_empty() {
                 generated.clone()
@@ -2640,6 +3459,7 @@ fn serve_prompt_turn(cfg: fx.core.agent.AgentConfig, id: std.json.Value, sid: st
             }
             if !cut.is_empty() {
                 let _ = try { fx.core.sessions.set_field(sid.clone(), "title", fx.core.util.jstr(cut.clone()))? } catch { _ => () }
+                slot_cache_put(slot, sid.clone(), "title", fx.core.util.jstr(cut.clone()))
                 notify_session_info_update(sid.clone(), cut.clone())
             }
         }
@@ -2748,14 +3568,21 @@ pub fn serve(mut cfg: fx.core.agent.AgentConfig) -> u8 needs { std.sys.Env, std.
     serve_with(mut cfg, true)
 }
 
-/// `serve` with the runtime's `allowsAcpMcp` switch (upstream
-/// `Config.allowsAcpMcp`): `fx acp` runs the full kernel and allows inline
-/// ACP MCP servers; a libfx kernel passes `false` and answers `-32602 "MCP
-/// servers are unavailable in this runtime"` for requests that carry them.
+/// Installs the in-memory `std.sys.Fs` read cache for the whole ACP server,
+/// so every prompt turn, config lookup and log fold reuses loaded settings and
+/// appends only the new tail of `log.jsonl` instead of re-reading files.
 pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, http.Client, http.Tls, http.HostLookup } {
+    let fs_cache = std.sync.Shared.new_mutex<AcpFsState>(new_acp_fs_state())
+    let layer_cache = fs_cache.share()
+    provide { fx.core.acp.AcpFsCacheLayer(move layer_cache) } {
+        serve_loop(mut cfg, allow_acp_mcp, move fs_cache)
+    }
+}
+
+fn serve_loop(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool, move fs_cache: std.sync.Shared<std.sync.Mutex<AcpFsState>>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, http.Client, http.Tls, http.HostLookup } {
     let profiled = match fx.core.agent.apply_profile(cfg.clone()) {
         .Ok(c) => c,
-        .Err(err) => { fx.core.agent.print_err(err.message); return 2u8 },
+        .Err(err) => { fx.core.agent.print_err(err.message); std.sync.Shared.release_mutex(move fs_cache); return 2u8 },
     }
     cfg = profiled
     let initialized = false
@@ -2767,10 +3594,14 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
     // dispatching requests; here the reader forks the prompt turn as a task
     // and `session/cancel` cancels it through its task token.
     let slot = std.sync.Shared.new_mutex<AcpSlot>(new_acp_slot())
+    let stdin = std.sync.Shared.new_mutex<AcpStdin>(new_acp_stdin())
     scope {
     let active: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     while true {
-        let line_opt = read_line_unbuffered()
+        // 64 KiB chunked reads while idle; no read-ahead while a prompt task
+        // may be waiting for its own permission response on stdin.
+        let chunk_cap = if slot_phase(slot) == PHASE_IDLE { ACP_STDIN_CHUNK_BYTES } else { 1u64 }
+        let line_opt = acp_stdin_read_shared(std.sync.Shared.share(stdin), chunk_cap)
         let .Some(line) = line_opt else { break }
         reap_done_prompt(slot, mut active)
         let trimmed = line.trim()
@@ -2800,10 +3631,17 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             },
             .None => (),
         }
+        if acp_full_kernel_method_not_found(method.clone()) {
+            write_error(id, -32601i64, "Method not found")
+            continue
+        }
         if !has_id {
             if method == "session/cancel" {
                 let sid = fx.core.util.get_str(params.clone(), "sessionId", "")
-                if !sid.is_empty() { let _ = try { fx.core.sessions.set_field(sid, "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () } }
+                if !sid.is_empty() {
+                    let _ = try { fx.core.sessions.set_field(sid.clone(), "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () }
+                    slot_cache_put(slot, sid.clone(), "cancel_requested", fx.core.util.jbool(true))
+                }
                 // Signal the prompt's isolated inner scope instead of calling
                 // `Task.cancel` on a reader-scope task (which would cancel the
                 // shared scope token and break every later prompt).
@@ -2942,19 +3780,29 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 continue
             }
             let cwd = fx.core.util.get_str(params.clone(), "cwd", fx.core.util.cwd())
-            let provider = if cfg.provider.is_empty() { fx.core.config.effective_provider() } else { cfg.provider.clone() }
-            let model = if cfg.model.is_empty() { fx.core.config.effective_model() } else { cfg.model.clone() }
+            let cc = slot_config_cache(slot)
+            let provider = if cfg.provider.is_empty() { cc.provider.clone() } else { cfg.provider.clone() }
+            let model = if cfg.model.is_empty() { cc.model.clone() } else { cfg.model.clone() }
             let sid_res: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(cwd.clone(), model.clone(), provider.clone(), "acp")? }
             let sid: str = match sid_res { .Ok(s) => s, .Err(e) => { write_error(id, -32000i64, e.message); continue } }
             active_sid = sid.clone()
-            let start_mode = if cfg.permission_mode.is_empty() { fx.core.config.effective_permission_mode() } else { fx.core.permissions.normalize_mode(cfg.permission_mode.clone()) }
-            let _ = try { fx.core.sessions.set_field(sid.clone(), "permission_mode", fx.core.util.jstr(start_mode))? } catch { _ => () }
+            let start_mode = acp_starting_permission_mode(cfg.clone())
+            let settings = std.json.object()
+            settings.push("permission_mode", fx.core.util.jstr(start_mode.clone()))
+            settings.push("model", fx.core.util.jstr(model.clone()))
+            let _ = try { fx.core.sessions.set_field(sid.clone(), "permission_mode", fx.core.util.jstr(start_mode.clone()))? } catch { _ => () }
             let _ = try { fx.core.sessions.set_field(sid.clone(), "model", fx.core.util.jstr(model.clone()))? } catch { _ => () }
+            slot_cache_put(slot, sid.clone(), "permission_mode", fx.core.util.jstr(start_mode))
+            slot_cache_put(slot, sid.clone(), "model", fx.core.util.jstr(model.clone()))
+            slot_cache_workspace(slot, sid.clone(), cwd.clone())
             if !cfg.effort.is_empty() {
                 let e_norm = if cfg.effort == "null" { "".clone() } else { cfg.effort.clone() }
-                let _ = try { fx.core.sessions.set_field(sid.clone(), "effort", fx.core.util.jstr(e_norm))? } catch { _ => () }
+                settings.push("effort", fx.core.util.jstr(e_norm.clone()))
+                let _ = try { fx.core.sessions.set_field(sid.clone(), "effort", fx.core.util.jstr(e_norm.clone()))? } catch { _ => () }
+                slot_cache_put(slot, sid.clone(), "effort", fx.core.util.jstr(e_norm))
             }
-            let _ = attach_session_mcp_servers_with(sid.clone(), cwd.clone(), params.clone(), allow_acp_mcp)
+            let attached = attach_session_mcp_servers_fresh_with(sid.clone(), cwd.clone(), params.clone(), allow_acp_mcp)
+            if attached.servers.len() > 0u64 { slot_cache_clear(slot, sid.clone()) }
             // client system prompt blocks
             match params.get_view("systemPrompt") {
                 .Some(sp) => match sp.clone() {
@@ -2962,19 +3810,32 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                         let txt = prompt_text_from_blocks(sp.to_owned())
                         if !txt.is_empty() {
                             let p = std.json.object()
-                            p.push("client_prompt", fx.core.util.jstr(txt))
+                            p.push("client_prompt", fx.core.util.jstr(txt.clone()))
                             let _ = try { fx.core.sessions.append_event(sid.clone(), "set", p.finish())? } catch { _ => () }
+                            slot_cache_put(slot, sid.clone(), "client_prompt", fx.core.util.jstr(txt))
                         }
                     },
                     _ => (),
                 },
                 .None => (),
             }
+            // Upstream `takeCatalogForSetupReply`: without async
+            // `configOptionUpdates` the setup reply waits for the model
+            // catalog, so capability-gated selectors (effort/fast) are known.
+            // With async updates the catalog lands later, so the setup reply
+            // lists only `[provider, model, mode]`.
+            if !client_config_option_updates {
+                std.sync.Shared.with_mutex(slot, { mut sl => { sl.cfg.catalog_landed = true } })
+            }
+            // Settings were just written above: build modes + configOptions
+            // from the primed snapshot instead of re-reading the log 8 times.
+            let pair = acp_config_and_modes_cached(slot, settings.finish(), true)
             let res = std.json.object()
             res.push("sessionId", fx.core.util.jstr(sid.clone()))
-            res.push("modes", session_modes_json(sid.clone()))
-            res.push("configOptions", session_config_options(sid.clone()))
+            res.push("modes", pair.0)
+            res.push("configOptions", pair.1)
             write_result(id, res.finish())
+            notify_available_commands(sid.clone())
             continue
         }
         if method == "session/load" || method == "session/resume" {
@@ -2991,19 +3852,21 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             let sid = fx.core.util.get_str(params.clone(), "sessionId", "")
             if sid.is_empty() || !fx.core.sessions.exists_session(sid.clone()) { write_error(id, -32602i64, "Session not found"); continue }
             active_sid = sid.clone()
-            let load_ws = match fx.core.sessions.session_info(sid.clone()) {
-                .Some(si) => si.workspace,
-                .None => "".clone(),
-            }
-            let _ = attach_session_mcp_servers_with(sid.clone(), load_ws, params.clone(), allow_acp_mcp)
+            // Prime the in-memory session cache with one log fold; subsequent
+            // prompts and config updates only apply incremental changes.
+            let _ = slot_session_settings(slot, sid.clone())
+            let load_ws = slot_session_workspace(slot, sid.clone())
+            let attached = attach_session_mcp_servers_with(sid.clone(), load_ws, params.clone(), allow_acp_mcp)
+            if attached.servers.len() > 0u64 { slot_cache_clear(slot, sid.clone()) }
             match params.get_view("systemPrompt") {
                 .Some(sp) => match sp.clone() {
                     .List { items } => {
                         let txt = prompt_text_from_blocks(sp.to_owned())
                         if !txt.is_empty() {
                             let p = std.json.object()
-                            p.push("client_prompt", fx.core.util.jstr(txt))
+                            p.push("client_prompt", fx.core.util.jstr(txt.clone()))
                             let _ = try { fx.core.sessions.append_event(sid.clone(), "set", p.finish())? } catch { _ => () }
+                            slot_cache_put(slot, sid.clone(), "client_prompt", fx.core.util.jstr(txt))
                         }
                     },
                     _ => (),
@@ -3014,6 +3877,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             // arrive as session/update notifications before the result. With
             // `_meta.fx.historyPages: true`, only the newest page is sent, then
             // the historyNewestEnd marker, and the reply names the page above.
+            let pair = acp_config_and_modes_cached(slot, acp_settings_value(slot_session_settings(slot, sid.clone())), true)
             let res = std.json.object()
             if wants_history_pages(params.clone()) {
                 let lc = fx.core.sessions.log_cursor(sid.clone())
@@ -3021,16 +3885,17 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 let page = build_history_page(updates, Option.None, lc.0, lc.1, HISTORY_PAGE_UPDATES)
                 send_history_newest_page(sid.clone(), page)
                 res.push("sessionId", fx.core.util.jstr(sid.clone()))
-                res.push("modes", session_modes_json(sid.clone()))
-                res.push("configOptions", session_config_options(sid.clone()))
+                res.push("modes", pair.0)
+                res.push("configOptions", pair.1)
                 res.push("_meta", history_load_meta(page))
             } else {
                 let _replayed = replay_history(sid.clone())
                 res.push("sessionId", fx.core.util.jstr(sid.clone()))
-                res.push("modes", session_modes_json(sid.clone()))
-                res.push("configOptions", session_config_options(sid.clone()))
+                res.push("modes", pair.0)
+                res.push("configOptions", pair.1)
             }
             write_result(id, res.finish())
+            notify_available_commands(sid.clone())
             continue
         }
         if method == "session/list" {
@@ -3057,10 +3922,12 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             let fr: Result<str, fx.core.types.Error> = try { fx.core.sessions.fork_session(sid.clone(), cwd)? }
             match fr {
                 .Ok(new_id) => {
+                    slot_cache_clear(slot, new_id.clone())
+                    let pair = acp_config_and_modes_cached(slot, acp_settings_value(slot_session_settings(slot, new_id.clone())), true)
                     let res = std.json.object()
                     res.push("sessionId", fx.core.util.jstr(new_id.clone()))
-                    res.push("modes", session_modes_json(new_id.clone()))
-                    res.push("configOptions", session_config_options(new_id))
+                    res.push("modes", pair.0)
+                    res.push("configOptions", pair.1)
                     write_result(id, res.finish())
                 },
                 .Err(e) => write_error(id, -32000i64, e.message),
@@ -3078,6 +3945,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                     // Archiving an active session cancels its ongoing work as upstream requires.
                     if should_archive && fx.core.sessions.session_live_state(sid.clone()) == "working" {
                         let _ = try { fx.core.sessions.set_field(sid.clone(), "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () }
+                        slot_cache_put(slot, sid.clone(), "cancel_requested", fx.core.util.jbool(true))
                     }
                     write_result(id, fx.core.config.empty_obj())
                 },
@@ -3096,6 +3964,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 }
                 let cr: Result<(), fx.core.types.Error> = try { fx.core.sessions.close_session(sid.clone())? }
                 match cr { .Err(e) => { write_error(id, -32000i64, e.message); continue }, .Ok(_) => () }
+                slot_cache_clear(slot, sid.clone())
                 if sid == active_sid { active_sid = "" }
                 write_result(id, fx.core.config.empty_obj())
                 continue
@@ -3106,6 +3975,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 write_error(id, -32000i64, "session is busy")
                 continue
             }
+            slot_cache_clear(slot, sid.clone())
             if sid == active_sid { active_sid = "" }
             write_result(id, fx.core.config.empty_obj())
             continue
@@ -3118,6 +3988,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             if !fx.core.permissions.mode_valid(mode_id) { write_error(id, -32602i64, "Unknown mode"); continue }
             let norm = fx.core.permissions.normalize_mode(mode_id.clone())
             let _ = try { fx.core.sessions.set_field(sid.clone(), "permission_mode", fx.core.util.jstr(norm.clone()))? } catch { _ => () }
+            slot_cache_put(slot, sid.clone(), "permission_mode", fx.core.util.jstr(norm))
             write_result(id, std.json.Value.Null)
             continue
         }
@@ -3141,46 +4012,63 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 },
                 .None => { write_error(id, -32602i64, "Missing value"); continue },
             }
+            let changed_key = ""
+            let changed_val = std.json.Value.Null
             if cid == "model" {
                 if val.trim().is_empty() { write_error(id, -32602i64, "Invalid session model"); continue }
-                let _ = try { fx.core.sessions.set_field(sid.clone(), "model", fx.core.util.jstr(val.trim().clone()))? } catch { _ => () }
+                changed_key = "model".clone()
+                changed_val = fx.core.util.jstr(val.trim().clone())
+                let _ = try { fx.core.sessions.set_field(sid.clone(), changed_key.clone(), changed_val.clone())? } catch { _ => () }
             } else if cid == "mode" {
                 if !fx.core.permissions.mode_valid(val.clone()) { write_error(id, -32602i64, "Unknown mode"); continue }
                 let norm = fx.core.permissions.normalize_mode(val.clone())
-                let _ = try { fx.core.sessions.set_field(sid.clone(), "permission_mode", fx.core.util.jstr(norm.clone()))? } catch { _ => () }
+                changed_key = "permission_mode".clone()
+                changed_val = fx.core.util.jstr(norm)
+                let _ = try { fx.core.sessions.set_field(sid.clone(), changed_key.clone(), changed_val.clone())? } catch { _ => () }
             } else if cid == "effort" {
                 if !effort_valid(val.clone()) { write_error(id, -32602i64, "Invalid reasoning effort"); continue }
-                let v = if val == "default" { "".clone() } else { val.clone() }
-                let _ = try { fx.core.sessions.set_field(sid.clone(), "effort", fx.core.util.jstr(v))? } catch { _ => () }
+                changed_key = "effort".clone()
+                changed_val = fx.core.util.jstr(if val == "default" { "".clone() } else { val.clone() })
+                let _ = try { fx.core.sessions.set_field(sid.clone(), changed_key.clone(), changed_val.clone())? } catch { _ => () }
             } else if cid == "provider" {
                 let known = config_option_valid("provider".clone(), val.clone())
                 let mut_ok = known
                 if !mut_ok {
-                    for p in fx.core.providers.configured_provider_names() {
+                    for p in slot_config_cache(slot).configured.clone() {
                         if p == val { mut_ok = true }
                     }
                 }
                 if !mut_ok { write_error(id, -32602i64, "Invalid provider"); continue }
-                let _ = try { fx.core.sessions.set_field(sid.clone(), "provider", fx.core.util.jstr(val.clone()))? } catch { _ => () }
+                changed_key = "provider".clone()
+                changed_val = fx.core.util.jstr(val.clone())
+                let _ = try { fx.core.sessions.set_field(sid.clone(), changed_key.clone(), changed_val.clone())? } catch { _ => () }
             } else if cid == "fast" || cid == "ultrafast" {
                 if val != "true" && val != "false" {
                     write_error(id, -32602i64, if cid == "fast" { "Fast mode must be true or false" } else { "Ultrafast mode must be true or false" })
                     continue
                 }
-                let field = if cid == "fast" { "fast_mode" } else { "ultrafast_mode" }
-                let _ = try { fx.core.sessions.set_field(sid.clone(), field, fx.core.util.jbool(val == "true"))? } catch { _ => () }
+                changed_key = if cid == "fast" { "fast_mode".clone() } else { "ultrafast_mode".clone() }
+                changed_val = fx.core.util.jbool(val == "true")
+                let _ = try { fx.core.sessions.set_field(sid.clone(), changed_key.clone(), changed_val.clone())? } catch { _ => () }
             } else {
                 write_error(id, -32602i64, "Unknown config option")
                 continue
             }
-            if client_config_option_updates { notify_config_option_update(sid.clone()) }
+            slot_cache_put(slot, sid.clone(), changed_key, changed_val)
+            if client_config_option_updates { notify_config_option_update_cached(slot, sid.clone()) }
             let res = std.json.object()
-            res.push("configOptions", session_config_options(sid.clone()))
+            res.push("configOptions", session_config_options_cached(slot, sid.clone()))
             write_result(id, res.finish())
             continue
         }
         if method == "session/prompt" {
             reap_done_prompt(slot, mut active)
+            // Turn boundary: pick up any external settings.json / rules edits
+            // before this turn, then share one cached read view for the turn.
+            acp_fs_bump(fs_cache)
+            // A prompt waits for the model catalog (upstream `refreshModelCatalog`),
+            // so capability-gated selectors become available from here on.
+            std.sync.Shared.with_mutex(slot, { mut sl => { sl.cfg.catalog_landed = true } })
             // Mid-turn prompt: upstream `handleSteeringPrompt` joins it to the
             // running turn when `_meta.fx.steer` is set, and otherwise rejects
             // `-32600 Prompt already in progress`.
@@ -3229,7 +4117,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             let prompt_blocks = match params.get_view("prompt") { .Some(p) => p.to_owned(), .None => std.json.Value.Null }
             let prompt = prompt_text_from_blocks(prompt_blocks)
             if prompt.trim().is_empty() { write_error(id, -32602i64, "Empty prompt"); continue }
-            if fx.core.sessions.session_info(sid.clone()) is .None { write_error(id, -32000i64, "session not found"); continue }
+            if slot_session_workspace(slot, sid.clone()).is_empty() { write_error(id, -32000i64, "session not found"); continue }
             // Local fx prompt commands (/compact, /rename) run inline: they
             // answer at once and never stream or need cancellation.
             if prompt_command_from_params(params.clone()) is .Some(_) {
@@ -3269,7 +4157,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 // id (they answered `null` at once) and get no deferred answer.
                 // A user cancel overrides a steer interrupt, so steers still
                 // queued at cancel time answer `cancelled` + `dropped`.
-                let evs = fx.core.sessions.read_events(jsid.clone())
+                let evs = if reqs.len() > 0u64 { fx.core.sessions.read_events(jsid.clone()) } else { [] }
                 for rid in reqs {
                     if rid is .Null { continue }
                     if slot_cancel_drops_steer(r, rid.clone()) {
@@ -3329,6 +4217,7 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             match params.get_view("context") {
                 .Some(cv) => {
                     let _ = try { fx.core.sessions.set_field(sid.clone(), "context", cv.to_owned())? } catch { _ => () }
+                    slot_cache_put(slot, sid.clone(), "context", cv.to_owned())
                 },
                 .None => (),
             }
@@ -3352,8 +4241,9 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                 state.push("message_count", fx.core.util.ju64(msgs.len()))
                 state.push("event_count", fx.core.util.ju64(evs.len()))
                 state.push("last_event_kind", fx.core.util.jstr(last_kind))
-                state.push("provider", fx.core.util.jstr(fx.core.config.effective_provider()))
-                state.push("model", fx.core.util.jstr(fx.core.config.effective_model()))
+                let lcc = slot_config_cache(slot)
+                state.push("provider", fx.core.util.jstr(lcc.provider.clone()))
+                state.push("model", fx.core.util.jstr(lcc.model.clone()))
                 res.push("compact", fx.core.util.jbool(true))
                 res.push("covers_seq", fx.core.util.ju64(evs.len()))
                 res.push("state", state.finish())
@@ -3369,7 +4259,8 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             let mut_sid = sid_in.clone()
             if mut_sid.is_empty() {
                 let cwd = fx.core.util.get_str(params.clone(), "cwd", fx.core.util.cwd())
-                let created: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(cwd, fx.core.config.effective_model(), fx.core.config.effective_provider(), "sdk")? }
+                let lcc = slot_config_cache(slot)
+                let created: Result<str, fx.core.types.Error> = try { fx.core.sessions.create_session(cwd, lcc.model.clone(), lcc.provider.clone(), "sdk")? }
                 match created { .Ok(s) => mut_sid = s, .Err(e) => { write_error(id, -32000i64, e.message); continue } }
             }
             match params.get_view("messages") {
@@ -3580,14 +4471,16 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
                     .Some(info) => if !info.workspace.is_empty() { info.workspace.clone() } else { fx.core.util.cwd() },
                     .None => fx.core.util.cwd(),
                 }
-                let mode = session_setting(sid.clone(), "permission_mode")
+                let lcc = slot_config_cache(slot)
+                let ss = acp_settings_value(slot_session_settings(slot, sid.clone()))
+                let mode = snapshot_setting(ss.clone(), "permission_mode")
                 let rt = fx.core.tools.ToolRuntime {
                     workspace: workspace,
                     session_id: sid.clone(),
-                    permission_mode: if mode.is_empty() { fx.core.config.effective_permission_mode() } else { mode },
-                    max_result_bytes: fx.core.config.get_u64("max_tool_result_bytes"),
+                    permission_mode: if mode.is_empty() { lcc.permission_mode.clone() } else { mode },
+                    max_result_bytes: lcc.max_tool_result_bytes,
                     provider: cfg.provider.clone(),
-                    model: session_setting(sid.clone(), "model"),
+                    model: snapshot_setting(ss, "model"),
                     interactive: false,
                     permission_channel: "acp".clone(),
                     call_id: tool_call_id.clone(),
@@ -3644,8 +4537,9 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
             continue
         }
         if method == "_fx/session/usage" {
+            let target_err = active_session_target_error(active_sid.clone(), params.clone())
+            if !target_err.is_empty() { write_error(id, -32602i64, target_err); continue }
             let sid = fx.core.util.get_str(params.clone(), "sessionId", "")
-            if sid.is_empty() { write_error(id, -32602i64, "Missing sessionId"); continue }
             let info_opt = fx.core.sessions.session_info(sid.clone())
             let res = std.json.object()
             res.push("sessionId", fx.core.util.jstr(sid.clone()))
@@ -3691,7 +4585,10 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
         }
         if method == "session/cancel" {
             let sid = fx.core.util.get_str(params.clone(), "sessionId", "")
-            if !sid.is_empty() { let _ = try { fx.core.sessions.set_field(sid, "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () } }
+            if !sid.is_empty() {
+                let _ = try { fx.core.sessions.set_field(sid.clone(), "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () }
+                slot_cache_put(slot, sid.clone(), "cancel_requested", fx.core.util.jbool(true))
+            }
             if !sid.is_empty() && sid == slot_active_sid(slot) && slot_phase(slot) == PHASE_RUNNING {
                 slot_set_cancel(slot)
             }
@@ -3711,10 +4608,13 @@ pub fn serve_with(mut cfg: fx.core.agent.AgentConfig, allow_acp_mcp: bool) -> u8
     let eof_sid = slot_active_sid(slot)
     if slot_phase(slot) == PHASE_RUNNING && !eof_sid.is_empty() {
         let _ = try { fx.core.sessions.set_field(eof_sid.clone(), "cancel_requested", fx.core.util.jbool(true))? } catch { _ => () }
+        slot_cache_put(slot, eof_sid.clone(), "cancel_requested", fx.core.util.jbool(true))
         slot_set_cancel(slot)
     }
     std.Vec.drain_with(move active) { move ct => { let _ = std.tasks.Task.join(move ct) } }
     }
     std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_mutex(move stdin)
+    std.sync.Shared.release_mutex(move fs_cache)
     0u8
 }
