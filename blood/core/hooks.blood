@@ -1645,6 +1645,7 @@ fn run_hooks_scoped(event_in: str, payload: std.json.Value, cwd: str, discovery_
     // Upstream `hooks/event.zig`: a PreToolUse for a call another tool carries
     // (`toolbox`) wraps the input one level deeper, so one less depth is allowed.
     let updated_input_depth = if event == "PreToolUse" && fx.core.util.get_str(input.clone(), "tool_name", "") == "toolbox" { UPDATED_INPUT_MAX_DEPTH - 1u64 } else { UPDATED_INPUT_MAX_DEPTH }
+    let mut_first_matcher = ""
     for hook in hooks {
         if hook.event != event { continue }
         if !ignore_disabled && contains_str(disabled.clone(), hook.id.clone()) { continue }
@@ -1658,10 +1659,16 @@ fn run_hooks_scoped(event_in: str, payload: std.json.Value, cwd: str, discovery_
                 continue
             }
         }
+        if mut_first_matcher.is_empty() { mut_first_matcher = hook.matcher.clone() }
         let res = exec_hook(hook.clone(), input_json.clone(), cwd, input.clone())
         out.ran += 1u64
         apply_result(event, hook.clone(), res.clone(), updated_input_depth, mut out)
         log_run(event, hook, out.decision.clone(), res.code, res.timed_out, res.duration_ms)
+    }
+    // Upstream `hooks_host/runtime.zig`: one canonical run-log line per event
+    // where at least one user hook ran, in `<profile>/logs/hooks.jsonl`.
+    if out.ran > 0u64 {
+        append_canonical_run_log(event.clone(), input.clone(), out.clone(), mut_first_matcher)
     }
     // Upstream `merge.zig`: no updated input survives a denied outcome.
     if out.decision == "deny" {
@@ -2102,6 +2109,125 @@ pub fn hook_log(limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } 
     o.push("count", fx.core.util.ju64(arr.len()))
     o.push("entries", .List { items: arr })
     o.finish()
+}
+
+/// Upstream `hooks_host/runtime.zig:logPath` / `oldLogPath`:
+/// `<profile>/logs/hooks.jsonl` and its rotated companion.
+pub fn hook_log_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/logs/hooks.jsonl"
+}
+
+pub fn hook_old_log_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/logs/hooks.jsonl.1"
+}
+
+fn hook_opt_text(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key.clone()) {
+        .Some(.Str { value }) => if value.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(value.clone()) },
+        _ => fx.core.util.jnull(),
+    }
+}
+
+/// Upstream `output_contracts.HookLogEntry` (`hook_verbs.zig:660-673`):
+/// canonical `fx hook log --json` entry — `match` is `null` when absent, and
+/// there is no `changed` key (`changed` lives only in the raw run-log line).
+pub fn hook_log_entry_from(v: std.json.Value) -> std.json.Value {
+    let e = std.json.object()
+    e.push("time_ms", fx.core.util.ji64(fx.core.util.get_i64(v.clone(), "ts_ms", fx.core.util.get_i64(v.clone(), "time_ms", 0i64))))
+    e.push("event", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "event", "")))
+    let match_v = match v.clone().get_view("match") {
+        .Some(mv) => hook_opt_text(v.clone(), "match".clone()),
+        .None => hook_opt_text(v.clone(), "matcher".clone()),
+    }
+    e.push("match", match_v)
+    e.push("surface", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "surface", "ask")))
+    e.push("session_id", hook_opt_text(v.clone(), "session_id".clone()))
+    e.push("ran", fx.core.util.ju64(fx.core.util.get_u64(v.clone(), "ran", 1u64)))
+    e.push("decision", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "decision", "proceed")))
+    e.push("decided_by", hook_opt_text(v.clone(), "decided_by".clone()))
+    e.push("reason", hook_opt_text(v.clone(), "reason".clone()))
+    e.push("notices", fx.core.util.ju64(fx.core.util.get_u64(v.clone(), "notices", 0u64)))
+    e.finish()
+}
+
+fn hook_log_lines_from(path: str, mut lines: buf<str>) needs { std.sys.Fs, std.sys.Env } {
+    match fx.core.util.read_text_opt(path.clone()) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                if !line.is_empty() { lines.push(line.clone()) }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Upstream `output_contracts.HookLogSnapshot` for `fx hook log --json`
+/// (`hook_verbs.zig:607-645`): older rotated log first, last `limit` valid
+/// lines, unreadable lines counted in `skipped_lines`, `match: null` when no
+/// matcher, no `changed` key.
+pub fn hook_log_canonical(limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let max = if limit == 0u64 { 20u64 } else { limit }
+    let lines: buf<str> = std.buf.new<str>()
+    hook_log_lines_from(hook_old_log_path(), mut lines)
+    hook_log_lines_from(hook_log_path(), mut lines)
+    let start = if lines.len() > max { lines.len() - max } else { 0u64 }
+    let entries = fx.core.util.jarr()
+    let mut_skipped: u64 = 0u64
+    for i in start..lines.len() {
+        match fx.core.util.parse_json_opt(std.buf.get(lines, i).clone()) {
+            .Some(v) => match v.get_view("time_ms") {
+                .Some(.Number { .. }) => match v.get_view("event") {
+                    .Some(.Str { .. }) => entries.push(hook_log_entry_from(v.clone())),
+                    _ => mut_skipped += 1u64,
+                },
+                _ => mut_skipped += 1u64,
+            },
+            .None => mut_skipped += 1u64,
+        }
+    }
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("hook_log"))
+    o.push("file", fx.core.util.jstr(hook_log_path()))
+    o.push("entries", .List { items: entries })
+    o.push("skipped_lines", fx.core.util.ju64(mut_skipped))
+    o.finish()
+}
+
+/// Upstream `hooks_host/runtime.zig:runLogLine`: one canonical JSON line per
+/// event where at least one user hook ran (written to `logs/hooks.jsonl`).
+pub fn hook_run_log_line(time_ms: i64, event: str, match_value: str, surface: str, session_id: str, outcome: HookOutcome) -> str {
+    let o = std.json.object()
+    o.push("time_ms", fx.core.util.ji64(time_ms))
+    o.push("event", fx.core.util.jstr(event))
+    o.push("match", if match_value.is_empty() || match_value == "*" { fx.core.util.jnull() } else { fx.core.util.jstr(match_value) })
+    o.push("surface", fx.core.util.jstr(surface))
+    o.push("session_id", if session_id.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(session_id) })
+    let decision = if outcome.cancelled { "cancelled".clone() } else { outcome.decision.clone() }
+    o.push("ran", fx.core.util.ju64(outcome.ran))
+    o.push("decision", fx.core.util.jstr(decision))
+    o.push("decided_by", if outcome.cancelled || outcome.decided_by.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(outcome.decided_by.clone()) })
+    let reason = if outcome.cancelled || outcome.reason.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(outcome.reason.clone()) }
+    o.push("reason", reason)
+    let changed = fx.core.util.jarr()
+    let notices_count = outcome.notices.len()
+    for n in outcome.notices.clone() {
+        if n.kind == "changed" {
+            changed.push(fx.core.util.jstr(n.hook_id.clone()))
+        }
+    }
+    o.push("changed", .List { items: changed })
+    o.push("notices", fx.core.util.ju64(notices_count))
+    "${o.finish().encode()}\n"
+}
+
+fn append_canonical_run_log(event: str, input: std.json.Value, outcome: HookOutcome, first_matcher: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = "${fx.core.util.fx_home()}/logs"
+    let _ = try { fx.core.util.make_dir_all(dir.clone())? } catch { fx.core.types.Error { .. } => return }
+    let surface = fx.core.util.get_str(input.clone(), "fx_surface", "")
+    let surf = if surface.is_empty() || surface == "interactive" { "ask".clone() } else { surface }
+    let sid = fx.core.util.get_str(input, "session_id", "")
+    let line = hook_run_log_line(fx.core.util.now_ms(), event.clone(), first_matcher.clone(), surf, sid, outcome)
+    let _ = try { fx.core.util.append_text(hook_log_path(), line)? } catch { fx.core.types.Error { .. } => {} }
 }
 
 // ---------------- Herdr foreground-state reporter (src/builtins/hooks/herdr.zig) ----------------
