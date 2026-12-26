@@ -1,7 +1,7 @@
 # FX→Blood reuse audit — official Anomaly Blood code (2026-12-23)
 
 ## Primary sources verified
-- Installed compiler: `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)` at `blood`.
+- Installed compiler: `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)` at `~/.blood/bin/blood`.
 - GitHub API `anomalyco/blood/releases`: only `v0.0.19`, published 2026-12-22T20:38:16Z, tag commit `2d107f137191b2c89b36998034017627a48fbf34`; dev head at capture `ac042470a2743d396505703f751349a6ff0554bc` (2026-12-23T13:53:49Z), version constant still 0.0.19. Packages are pinned at the v0.0.19 release in `blood/package.lock`.
 - Local official source checkout `/tmp/opencode/blood` @ `f3deca8c604d8f4a3f60a7b20d682126fbcb5818`: `pkg/README.md` 134 lines, 87 top-level `pkg/` dirs (ansi arrow audio binfmt bitmap blas bls brotli bsqlite cache cbor color config core csv decimal diff ffv1 flac fuzzy gguf git gpu grammar graph grpc http image jni jsonrpc jwt kmeans kv kzg log lz4 materials math md merkle mermaid metrics motion msgpack noise objc otel parquet pdf pg pool proto pty quic ratelimit rational redis regex schedule secp256k1 semver shader sketch snappy sql svg syntax tar terminal time timeline tls toml tree_sitter trie tui uint verify vt walk watch xml xz yaml zip), 24 `apps/` CLI apps, examples, docs, benchmarks.
 - FX checkout `.` @ `529adbd788e0a87554fc0e424016a66093abddb2` (v0.0.21); port at `blood/` (core/cli/libfx, 62 tests: core 54 + cli 8).
