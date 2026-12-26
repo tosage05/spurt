@@ -349,3 +349,188 @@ test("journal helpers delegate and FxJournal persists with memory persistence", 
   assert.equal((await named.journalOpen()).sessionId, "sess_named");
   assert.equal((await agent.journalOpen("sess_named")).sessionId, "sess_named");
 });
+
+// Upstream `sdk/engine.js:1912` handles core→host `libfx/tool_call` requests
+// emitted by `src/napi_core_main.zig`. Exercise the real bin/libfx_blood.node
+// N-API v4 core bridge: host tool registration at initialize, correlated
+// core→host tool invocation, and host callback method dispatch.
+test("N-API v4 core bridge dispatches correlated libfx/tool_call and host callbacks", async (t) => {
+  const addon = createRequire(import.meta.url)(join(pkgDir, "../bin/libfx_blood.node"));
+  assert.equal(addon.libfxApiVersion, 4);
+  const dir = mkdtempSync(join(tmpdir(), "libfx-blood-napi-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const calls = [];
+  const outbound = [];
+  const notifications = [];
+  const tools = {
+    echo: {
+      description: "Echo text",
+      inputSchema: { type: "object", properties: { text: { type: "string" } } },
+      execute(input, ctx) {
+        calls.push({ name: "echo", input, ctx });
+        return { content: "pong:" + input.text, isError: false };
+      },
+    },
+    add: {
+      description: "Add numbers",
+      inputSchema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } } },
+      execute(input, ctx) {
+        calls.push({ name: "add", input, ctx });
+        return { content: String(input.a + input.b), isError: false };
+      },
+    },
+  };
+  const descriptors = Object.entries(tools).map(([name, tool]) => ({
+    name, description: tool.description, inputSchema: tool.inputSchema,
+  }));
+
+  const core = addon.createCore({
+    apiKey: "napi-host-tool-test-key",
+    home: dir,
+    workspaceRoot: pkgDir,
+  });
+  const fd = addon.takeCoreReadyFd(core);
+  const send = (obj) => addon.writeCore(core, Buffer.from(JSON.stringify(obj) + "\n"));
+  const waiters = new Map();
+  const responses = new Map();
+  let buffer = "";
+  const pump = setInterval(() => {
+    const chunk = addon.drainCore(core);
+    if (!chunk || !chunk.length) return;
+    buffer += chunk.toString("utf8");
+    let nl;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.method) {
+        if (msg.id !== undefined) {
+          outbound.push(msg);
+          let result;
+          if (msg.method === "libfx/tool_call") {
+            const tool = tools[msg.params?.name];
+            result = tool
+              ? tool.execute(msg.params.input ?? {}, {
+                  toolCallId: msg.params.toolCallId,
+                  executionId: msg.params.executionId,
+                  sessionId: msg.params.sessionId,
+                })
+              : { content: "unknown host tool: " + String(msg.params?.name), isError: true };
+          } else {
+            result = {};
+          }
+          send({ jsonrpc: "2.0", id: msg.id, result });
+        } else {
+          notifications.push(msg);
+        }
+      } else if (msg.id !== undefined) {
+        responses.set(msg.id, msg);
+        const resolve = waiters.get(msg.id);
+        if (resolve) { waiters.delete(msg.id); resolve(msg); }
+      }
+    }
+  }, 5);
+  const waitFor = (id) => new Promise((resolve, reject) => {
+    if (responses.has(id)) return resolve(responses.get(id));
+    const timer = setTimeout(() => {
+      waiters.delete(id);
+      reject(new Error(`timed out waiting for N-API response id=${id}`));
+    }, 5000);
+    waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+  });
+  t.after(() => {
+    clearInterval(pump);
+    try { addon.closeCore(core); } catch {}
+    addon.destroyCore(core);
+    try { closeSync(fd); } catch {}
+  });
+
+  send({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: {
+      protocolVersion: 1,
+      clientInfo: { name: "libfx-blood-sdk-test", version: "1.0" },
+      clientCapabilities: { libfx: { tools: descriptors, instructions: "call host tools" } },
+    },
+  });
+  const init = await waitFor(1);
+  assert.equal(init.result.protocolVersion, 1);
+  assert.equal(init.result.agentInfo.name, "fx-blood-napi");
+  assert.equal(init.error, undefined);
+
+  send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: dir, mcpServers: [] } });
+  const sess = await waitFor(2);
+  const sid = sess.result.sessionId;
+  assert.ok(sid);
+
+  // Core→host tool calls driven by a prompt, correlated by unique outbound ids.
+  send({
+    jsonrpc: "2.0", id: 3, method: "session/prompt",
+    params: {
+      sessionId: sid,
+      prompt: '<fx_host_tool name="echo">{"text":"ping"}</fx_host_tool>' +
+              '<fx_host_tool name="add">{"a":7,"b":8}</fx_host_tool>',
+    },
+  });
+  const promptResult = await waitFor(3);
+  assert.equal(promptResult.error, undefined);
+  assert.equal(promptResult.result.stopReason, "end_turn");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((c) => c.name), ["echo", "add"]);
+  assert.deepEqual(calls[0].input, { text: "ping" });
+  assert.deepEqual(calls[1].input, { a: 7, b: 8 });
+  assert.equal(calls[0].ctx.sessionId, sid);
+  assert.equal(calls[0].ctx.toolCallId, "host_tool_1");
+  assert.equal(calls[1].ctx.toolCallId, "host_tool_2");
+
+  const toolRequests = outbound.filter((m) => m.method === "libfx/tool_call");
+  assert.equal(toolRequests.length, 2);
+  assert.notEqual(toolRequests[0].id, toolRequests[1].id);
+  assert.ok(Number(toolRequests[0].id) > 3);
+  assert.deepEqual(toolRequests.map((m) => m.params.name), ["echo", "add"]);
+  const updates = notifications.filter((m) => m.method === "session/update").map((m) => m.params.update);
+  assert.ok(updates.some((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "host_tool_1"));
+  assert.ok(updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"));
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text === "pong:ping"));
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text === "15"));
+  const hooks = notifications.filter((m) => m.method === "libfx/hook").map((m) => m.params.type);
+  assert.ok(hooks.includes("tool.start") && hooks.includes("tool.end"));
+
+  // Host→core libfx/tool_call no longer returns -32601: the addon correlates
+  // the request with its own core→host callback and returns the host result.
+  send({
+    jsonrpc: "2.0", id: 4, method: "libfx/tool_call",
+    params: { sessionId: sid, name: "echo", toolCallId: "c-direct", input: { text: "direct" } },
+  });
+  const direct = await waitFor(4);
+  assert.equal(direct.error, undefined);
+  assert.deepEqual(direct.result, { content: "pong:direct", isError: false });
+  assert.equal(outbound.filter((m) => m.method === "libfx/tool_call").length, 3);
+
+  send({
+    jsonrpc: "2.0", id: 5, method: "libfx/tool_call",
+    params: { sessionId: sid, name: "missing_tool", toolCallId: "c-missing", input: {} },
+  });
+  const missing = await waitFor(5);
+  assert.equal(missing.error, undefined);
+  assert.equal(missing.result.isError, true);
+  assert.match(missing.result.content, /unknown host tool: missing_tool/);
+
+  // Other upstream libfx host-callback methods dispatch without -32601.
+  send({ jsonrpc: "2.0", id: 6, method: "libfx/steer", params: { sessionId: sid, text: "hello" } });
+  assert.equal((await waitFor(6)).result, null);
+  send({ jsonrpc: "2.0", id: 7, method: "libfx/withdraw", params: { sessionId: sid, id: "i1" } });
+  assert.deepEqual((await waitFor(7)).result, { result: "withdrawn" });
+  send({ jsonrpc: "2.0", id: 8, method: "libfx/journal_flush", params: { sessionId: sid } });
+  assert.deepEqual((await waitFor(8)).result, {});
+  assert.ok(outbound.some((m) => m.method === "libfx/journal_flush"));
+  send({ jsonrpc: "2.0", id: 9, method: "libfx/snapshot", params: { sessionId: sid } });
+  const snap = await waitFor(9);
+  assert.ok(Number.isInteger(snap.result.snapshotAttachment) && snap.result.snapshotAttachment > 0);
+  assert.ok(outbound.some((m) => m.method === "libfx/snapshot"));
+
+  addon.destroyCore(core);
+  assert.throws(() => addon.coreExited(core), (err) => err.code === "LIBFX_NATIVE_CLOSED");
+});
