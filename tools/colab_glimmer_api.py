@@ -11,7 +11,7 @@ subprocess.run("pkill -f '/content/llama.*llama-server' ; pkill -f /content/glim
 time.sleep(1)
 
 # 1. llama.cpp b13368 CUDA 13.5 prebuilt (matches Colab CUDA 13.x libcudart/libcublas.so.13)
-#    + vetted Unsloth UD-IQ4_XS (0.0372 BF16 KLD)
+#    + vetted Unsloth UD-IQ4_XS (0.0372 BF16 KLD) + official Meta DFlash-2 INT4/Q4_K drafter
 if not glob.glob("/content/llama/**/llama-server", recursive=True):
     subprocess.run(
         "curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz -o /tmp/llama.tgz "
@@ -27,9 +27,17 @@ MODEL = hf_hub_download(
     local_dir="/content")
 print("MODEL", MODEL, round(os.path.getsize(MODEL)/2**30, 2), "GiB", flush=True)
 
+DRAFTER = hf_hub_download(
+    repo_id="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+    filename="dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    local_dir="/content")
+print("DFRAFTER", DRAFTER, round(os.path.getsize(DRAFTER)/2**30, 3), "GiB", flush=True)
+
 srv = subprocess.Popen(
-    [LLAMA, "--model", MODEL, "-ngl", "99", "-c", "8192",
-     "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+    [LLAMA, "--model", MODEL, "-md", DRAFTER,
+     "--spec-type", "draft-dflash2", "--spec-draft-n-max", "15",
+     "-ngl", "99", "-ngld", "999", "-fa", "on",
+     "-c", "8192", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
      "--host", "127.0.0.1", "--port", "8000", "--alias", "glimmer_1_5"],
     stdout=open("/content/glimmer_server.log", "w"), stderr=subprocess.STDOUT)
 ready = False
@@ -45,8 +53,13 @@ for _ in range(180):
     except Exception:
         time.sleep(1)
 if not ready:
-    print("SERVER LOG TAIL:", open("/content/glimmer_server.log", errors="replace").read()[-2000:], flush=True)
+    print("SERVER LOG TAIL:", open("/content/glimmer_server.log", errors="replace").read()[-3000:], flush=True)
     raise SystemExit("llama-server failed to become ready")
+
+print("DFlash startup lines:", flush=True)
+for line in open("/content/glimmer_server.log", errors="replace"):
+    if any(k in line.lower() for k in ("dflash", "draft", "spec", "offloaded", "cuda0")):
+        print("  " + line.rstrip()[:220], flush=True)
 
 # 2. Bearer-auth reverse proxy + idle watchdog -> runtime.unassign()
 proxy_code = r'''
