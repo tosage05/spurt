@@ -404,6 +404,30 @@ fn invalid_format_msg(id: str, reason: str) -> str {
     "InvalidSessionFormat: session ${id} ${reason}; run `fx session recover ${id}` for recovery guidance".clone()
 }
 
+/// Upstream `cli_surface.zig:6152` `writeSessionDetailFailure` message and
+/// `InvalidSessionFormat` code for a corrupt v2 `log.jsonl`.
+pub fn corrupt_session_error_json(id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("session"))
+    o.push("error", fx.core.util.jstr("session ${id} is corrupt; run `fx session recover ${id}`"))
+    o.push("code", fx.core.util.jstr("InvalidSessionFormat"))
+    o.finish()
+}
+
+/// Terminate with upstream's corrupt-session diagnostic instead of returning a
+/// `session_detail` with empty history. Only the CLI calls `session_json`, and
+/// it holds `std.os.Libc` via `std.sys.Host`.
+fn abort_corrupt_session(id: str) needs { std.sys.Env, std.os.Libc } {
+    let has_json = false
+    for a in std.os.args() { if a == "--json" { has_json = true } }
+    if has_json {
+        let _ = try { std.os.print("${corrupt_session_error_json(id).encode()}\n")? } catch { std.os.Errno { .. } => () }
+    } else {
+        let _ = try { std.os.eprint("fx session: session ${id} is corrupt; run `fx session recover ${id}`\n")? } catch { std.os.Errno { .. } => () }
+    }
+    std.os.exit(1u8)
+}
+
 fn valid_kind(kind: str) -> bool {
     // `monitor_update` and `steer` are Blood log extensions; upstream's schema
     // ignores unknown body fields and kinds when folding, so a strict reader
@@ -3393,7 +3417,20 @@ pub fn list_sessions_filtered(all_workspaces: bool, limit: u64, archive_filter: 
         if archive_filter != "include" && archive_filter != "only" && archived { continue }
         match match session_info_with_snapshot(id.clone(), snap) {
             .Some(info) => Option.Some(info),
-            .None => session_info_from_log(id),
+            .None => match session_info_from_log(id.clone()) {
+                .Some(info) => Option.Some(info),
+                // Upstream catalog.refreshStale: when a log is damaged and its
+                // index entry is stale, the index entry stands so the session
+                // stays listed for `fx session recover` instead of vanishing.
+                .None => match index_entry_of(snap, id.clone()) {
+                    .Some(entry) => {
+                        let (_text, problem) = read_log_text_checked(id.clone())
+                        let standing: Option<SessionInfo> = if problem.is_some() { Option.Some(session_info_from_index_entry(id.clone(), entry)) } else { Option.None }
+                        standing
+                    },
+                    .None => { let absent: Option<SessionInfo> = Option.None; absent },
+                },
+            },
         } {
             .Some(info) => {
                 // Upstream stores absolute workspace paths; normalize both
@@ -3730,6 +3767,12 @@ fn fork_keep_raw_line(raw: str, kind: str) -> bool {
 /// copied raw after its `session_started` header, and the index is written
 /// directly from the header instead of folding the copied log.
 pub fn fork_session(src: str, workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { fx.core.types.Error } {
+    // Upstream refuses to fork a damaged log: it must go through `session recover`.
+    let (_src_text, src_problem) = read_log_text_checked(src.clone())
+    match src_problem {
+        .Some(_) => fail fx.core.types.err("InvalidSessionFormat: session ${src} is corrupt; run `fx session recover ${src}`"),
+        .None => (),
+    }
     let src_text = fx.core.util.read_text_opt(log_path(src.clone())) ?? "".clone()
     let (prefix, first_end, last_seq) = fork_prefix_raw(src_text)
     let src_seq = last_seq
@@ -3982,7 +4025,7 @@ pub fn rebuild_index() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { 
     }
 }
 
-pub fn session_json(ref: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+pub fn session_json(ref: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let found_id: Option<str> = find_session(ref)
     let id: str = match found_id { .Some(x) => x, .None => "" }
     let o = std.json.object()
@@ -3999,13 +4042,9 @@ pub fn session_json(ref: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs 
     }
     let (_text, problem) = read_log_text_checked(id.clone())
     match problem {
-        .Some(msg) => {
-            // Refuse a damaged log with upstream's error code + recover
-            // guidance instead of silently skipping corrupt lines.
-            o.push("code", fx.core.util.jstr("InvalidSessionFormat"))
-            o.push("error", fx.core.util.jstr(msg))
-            o.push("events", .List { items: fx.core.util.jarr() })
-        },
+        // Refuse a damaged log with upstream's `InvalidSessionFormat` and
+        // `fx session recover <id>` guidance instead of returning empty history.
+        .Some(_) => abort_corrupt_session(id),
         .None => o.push("events", .List { items: buf_of_events(read_events(id)) }),
     }
     o.finish()
