@@ -526,6 +526,36 @@ pub fn settings_file_problem_diagnostic() -> Option<str> needs { std.sys.Fs, std
     }
 }
 
+/// Upstream `doctor_probes.zig` config check detail: the same diagnostic as
+/// `settings_file_problem_diagnostic()` without the `fx: ` stderr prefix.
+pub fn settings_file_problem_detail() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match settings_file_problem_diagnostic() {
+        .Some(line) => {
+            if line.starts_with("fx: ") { Option.Some(line[4u64..].clone()) }
+            else { Option.Some(line) }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Upstream `doctor_probes.zig` fix for an unreadable settings file.
+pub fn settings_file_problem_fix() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if settings_file_problem_detail().is_some() {
+        Option.Some("fix or remove ${settings_display_path()}, then run fx doctor config again".clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Upstream `startup_state.init` (`startup_state.zig:861-869`): a malformed or
+/// invalid user profile refuses startup with `InvalidProfileConfiguration`
+/// before any model request is made.
+pub fn startup_profile_error() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let (_, problem) = read_settings_with_problem()
+    if problem.is_some() { Option.Some("InvalidProfileConfiguration".clone()) }
+    else { Option.None }
+}
+
 fn group_child_keys(top: str) -> Vec<str> {
     if top == "experimental" {
         return ["hooks".clone(), "intercom".clone(), "monitor".clone(), "respond_style_short".clone(), "sandbox_execution".clone(), "workspace_capture".clone(), "inline_tool_images".clone(), "child_cooperation".clone(), "remove_env_secrets".clone(), "provider_usage".clone(), "live_steering".clone()]
@@ -840,9 +870,18 @@ fn read_settings_with_problem() -> (std.json.Value, Option<str>) needs { std.sys
     }
 }
 
-pub fn load_settings_file() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+/// One read/parse of settings.json returning the effective profile and the
+/// malformed-settings problem (if any). Callers that must refuse a bad profile
+/// (upstream `startup_state.init`) can surface `problem` instead of silently
+/// falling through to `load_settings_file()`'s empty object.
+pub fn load_settings_file_with_problem() -> (std.json.Value, Option<str>) needs { std.sys.Fs, std.sys.Env } {
     let (raw, problem) = read_settings_with_problem()
-    if problem.is_some() { empty_obj() } else { raw }
+    if problem.is_some() { (empty_obj(), problem) } else { (raw, Option.None) }
+}
+
+pub fn load_settings_file() -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let (raw, _) = load_settings_file_with_problem()
+    raw
 }
 
 pub fn empty_obj() -> std.json.Value {
@@ -1171,10 +1210,33 @@ fn renamed_parent(name: str) -> Option<str> {
     Option.None
 }
 
-/// Looks `key` up in one settings layer, preferring the current name and
-/// falling back to the older renamed group.
+/// Upstream `config_runtime.parseProfileOnlyFields` (`config_runtime.zig:2571`):
+/// profile-only `model`, `codex_model` and `grok_model` seed `models.<provider>`
+/// before the `models` object is applied, so an explicit `models.<provider>`
+/// wins when both are present.
+fn legacy_provider_model(layer: std.json.Value, key: str) -> Option<std.json.Value> {
+    let legacy: str = if key == "models.gateway" { "model".clone() }
+        else if key == "models.codex" { "codex_model".clone() }
+        else if key == "models.grok" { "grok_model".clone() }
+        else { "" }
+    if legacy.is_empty() { return Option.None }
+    match layer.get_view(legacy) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if !s.is_empty() { Option.Some(v.to_owned()) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Looks `key` up in one settings layer, preferring the current name,
+/// then the legacy profile-only model aliases, then renamed groups.
 fn layer_get(layer: std.json.Value, key: str) -> Option<std.json.Value> {
     match json_path_get(layer, key) {
+        .Some(v) => return Option.Some(v),
+        .None => (),
+    }
+    match legacy_provider_model(layer, key) {
         .Some(v) => return Option.Some(v),
         .None => (),
     }
@@ -1768,8 +1830,19 @@ fn detect_billing_mode(provider: str) -> str needs { std.sys.Env, std.sys.Fs } {
     "none".clone()
 }
 
+/// Upstream `gateway_endpoint.isSet()` (`gateway_endpoint.zig:315`): an active
+/// profile `gateway_endpoint` names the Gateway credential "gateway endpoint"
+/// (even when unusable), unless the host manages auth itself.
+fn gateway_endpoint_in_use_from(root: std.json.Value) -> bool needs { std.sys.Env } {
+    if fx.core.util.env_or("FX_AUTH_MODE", "").trim() == "host-managed" { return false }
+    match root.get_view("gateway_endpoint") {
+        .Some(v) => match v { .Object { .. } => true, _ => false },
+        .None => false,
+    }
+}
+
 /// Upstream `credentials.sourceLabel` for the port's credential detection.
-fn status_auth_source(provider: str, cred_src: str) -> str needs { std.sys.Env, std.sys.Fs } {
+fn status_auth_source(provider: str, cred_src: str, ge_in_use: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = fx.core.util.fx_home()
     if provider == "codex" {
         if fx.core.util.exists("${home}/chatgpt-auth.json") { return "Codex subscription".clone() }
@@ -1785,6 +1858,9 @@ fn status_auth_source(provider: str, cred_src: str) -> str needs { std.sys.Env, 
         return "missing".clone()
     }
     if provider != "gateway" { return "configured provider".clone() }
+    if ge_in_use && (cred_src.is_empty() || cred_src == "ai_gateway_api_key") {
+        return "gateway endpoint".clone()
+    }
     if !fx.core.util.env_or("VERCEL_OIDC_TOKEN", "").is_empty() { return "VERCEL_OIDC_TOKEN".clone() }
     if !fx.core.util.env_or("AI_GATEWAY_API_KEY", "").is_empty() { return "AI_GATEWAY_API_KEY".clone() }
     if fx.core.util.exists("${home}/auth.json") || fx.core.util.exists("${home}/logins.json") { return "fx login".clone() }
@@ -1899,7 +1975,7 @@ fn status_json_from(root: std.json.Value) -> std.json.Value needs { std.sys.Fs, 
     }
     let effort_val: str = fx.core.util.ascii_lower_str(status_layer_str(root, wso, proj, "effort"))
     let cred_src = status_layer_str(root, wso, proj, "credential_source")
-    let auth = status_auth_source(prov.clone(), cred_src)
+    let auth = status_auth_source(prov.clone(), cred_src, gateway_endpoint_in_use_from(root))
     let o = std.json.object()
     o.push("kind", fx.core.util.jstr("status"))
     o.push("model", if model.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(model.clone()) })
