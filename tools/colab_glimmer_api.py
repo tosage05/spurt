@@ -7,7 +7,7 @@ open("/content/glimmer_token.txt", "w").write(TOKEN)
 open("/content/glimmer_last_req", "w").write("0")
 
 # 1. llama.cpp b13368 CUDA 12.8 prebuilt + vetted Unsloth UD-IQ4_XS (0.0372 BF16 KLD)
-if not os.path.exists("/content/llama/bin/llama-server"):
+if not os.path.exists("/content/llama/llama-server"):
     subprocess.run(
         "curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz -o /tmp/llama.tgz "
         "&& mkdir -p /content/llama && tar -xzf /tmp/llama.tgz -C /content/llama --strip-components=1",
@@ -19,7 +19,7 @@ MODEL = hf_hub_download(
 print("MODEL", MODEL, round(os.path.getsize(MODEL)/2**30, 2), "GiB", flush=True)
 
 srv = subprocess.Popen(
-    ["/content/llama/bin/llama-server", "--model", MODEL, "-ngl", "99", "-c", "2048",
+    ["/content/llama/llama-server", "--model", MODEL, "-ngl", "99", "-c", "2048",
      "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
      "--host", "127.0.0.1", "--port", "8000", "--no-mmproj", "--alias", "glimmer_1_5"],
     stdout=open("/content/glimmer_server.log", "w"), stderr=subprocess.STDOUT)
