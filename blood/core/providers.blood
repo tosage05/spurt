@@ -52,6 +52,11 @@ pub struct ChatResult {
     pub cache_write_tokens: u64 = 0u64,
     pub reasoning_tokens: u64 = 0u64,
     pub error: str = "",
+    /// Upstream `PromptRunResult.recovery`: set when a transient provider
+    /// failure was retried and recovered inside the request loop.
+    pub recovery: std.json.Value = .Null,
+    /// Structured system notices emitted on stderr during recovery.
+    pub notices: Vec<std.json.Value> = [],
 }
 
 pub struct AuthInfo {
@@ -120,6 +125,22 @@ pub fn resolve_auth(provider: str) -> AuthInfo needs { std.sys.Env, std.sys.Fs }
         // Upstream precedence: gateway_endpoint first, then VERCEL_OIDC_TOKEN, AI_GATEWAY_API_KEY, fx_login, stored key.
         let ge = fx.core.config.get_raw("gateway_endpoint")
         if ge is .Some(ge_v) {
+            // Upstream `gateway_endpoint.zig:122-142`: `auth: {type:"bearer",
+            // file:"<name>.key"}` replaces `key_file` as the credential source
+            // for the endpoint. A missing file must surface as
+            // `BearerFileMissing`, never as generic `MissingCredentials`.
+            let ge_auth = match ge_v.get_view("auth") { .Some(av) => av.to_owned(), .None => std.json.Value.Null }
+            if ge_auth.get_view("file") is .Some(_) {
+                let fname = fx.core.util.get_str(ge_auth, "file", "")
+                let key2 = read_key_file(fname)
+                if !key2.is_empty() {
+                    info.ok = true
+                    info.token = key2
+                    info.source = "gateway_bearer_file".clone()
+                    return info
+                }
+                return AuthInfo { ok: true, token: "", source: "bearer_file_missing".clone(), account_id: "", extra: "BearerFileMissing".clone() }
+            }
             if ge_v.get_view("key_file") is .Some(kf) {
                 let fname = kf.as_str() ?? ""
                 let key2 = read_key_file(fname)
@@ -3888,6 +3909,90 @@ fn send_provider_http(prov: str, spec: HttpSpec, sink: fx.core.events.EventSink)
     mut_result
 }
 
+/// Upstream `core/recovery/recovery.zig`: a short bounded backoff for
+/// transient 5xx / unreachable-endpoint failures, in milliseconds.
+const PROVIDER_RETRY_MAX: u64 = 3u64
+
+fn provider_retry_delay_ms(step: u64) -> i64 {
+    if step == 0u64 { return 1000i64 }
+    if step == 1u64 { return 2000i64 }
+    4000i64
+}
+
+fn provider_http_status(msg: str) -> u64 {
+    let prefix: str = "provider HTTP "
+    if !msg.starts_with(prefix.clone()) { return 0u64 }
+    let rest = msg[prefix.len()..].clone()
+    let colon = fx.core.util.find_opt(rest.clone(), ":")
+    let text = match colon { .Some(i) => rest[0..i].trim().clone(), .None => rest.trim().clone() }
+    fx.core.util.parse_u64_opt(text) ?? 0u64
+}
+
+fn transient_provider_status(status: u64) -> bool {
+    status == 500u64 || status == 502u64 || status == 503u64 || status == 504u64
+}
+
+fn url_origin(url: str) -> str {
+    let scheme = fx.core.util.find_opt(url.clone(), "://")
+    let .Some(p) = scheme else { return url.clone() }
+    let rest = url[p + 3u64..].clone()
+    let slash = fx.core.util.find_opt(rest.clone(), "/")
+    match slash { .Some(i) => url[0..p + 3u64 + i].clone(), .None => url.clone() }
+}
+
+fn recovery_notice_obj(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("topic", fx.core.util.jstr("system"))
+    o.push("tone", fx.core.util.jstr("neutral"))
+    o.push("text", fx.core.util.jstr(text))
+    o.finish()
+}
+
+fn recovery_status_obj(state: str, attempt: u64, cause: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("state", fx.core.util.jstr(state))
+    o.push("attempt", fx.core.util.ju64(attempt))
+    o.push("cause", fx.core.util.jstr(cause))
+    o.finish()
+}
+
+/// Upstream `chosenEffortRejection` (`cli_ask.zig:2107`): a reasoning effort
+/// requested for a model whose catalog does not advertise reasoning support
+/// fails with `UnavailableReasoningEffort` before the chat request. Only run
+/// for a loopback gateway whose catalog answered (so remote providers and
+/// catalogs that cannot be read are never falsely rejected).
+fn gateway_effort_unavailable(mdl: str, effort: str, auth: AuthInfo) -> bool needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let e = fx.core.util.ascii_lower_str(effort.trim().clone())
+    if e != "low" && e != "medium" && e != "high" && e != "xhigh" && e != "max" && e != "minimal" && e != "none" { return false }
+    let base = gateway_base()
+    if !is_local_url(base.clone()) { return false }
+    let url = "${base}/coding-agent/v1/models"
+    let headers: Vec<Pair> = [Pair { name: "authorization".clone(), value: "Bearer ${auth.token}".clone() }]
+    let res = http_get_text(url, headers)
+    match res {
+        .Err(_) => false,
+        .Ok(body) => {
+            let .Some(v) = fx.core.util.parse_json_opt(body) else { return false }
+            let data = match v.get_view("data") {
+                .Some(.List { items }) => items,
+                _ => return false,
+            }
+            for i in 0..data.len() {
+                let entry = std.buf.get(data, i).clone()
+                if fx.core.util.get_str(entry.clone(), "id", "") == mdl {
+                    let supports = fx.core.util.get_bool(entry.clone(), "supports_reasoning_effort", false)
+                    let levels = match entry.get_view("reasoning_efforts") {
+                        .Some(.List { items }) => items.len() > 0u64,
+                        _ => false,
+                    }
+                    return !supports && !levels
+                }
+            }
+            false
+        },
+    }
+}
+
 pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Value>, tools: std.json.Value, opts_in: ChatOptions) -> ChatResult needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { fx.core.types.Error } {
     let mut_opts = opts_in
     let prov = if provider.is_empty() { fx.core.config.effective_provider() } else { provider.clone() }
@@ -3903,7 +4008,10 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
     if !mut_schema_err.is_empty() {
         return ChatResult { ok: false, error: mut_schema_err, finish_reason: "error".clone() }
     }
-    let auth0 = resolve_auth(prov)
+    let auth0 = resolve_auth(prov.clone())
+    if auth0.source == "bearer_file_missing" {
+        return ChatResult { ok: false, error: "BearerFileMissing".clone(), finish_reason: "error".clone() }
+    }
     let auth = if auth0.ok && !auth0.token.is_empty() { refresh_auth_if_needed(prov.clone(), auth0) } else { auth0 }
     if !auth.ok {
         let e = if prov == "google" { "fx needs access to Google Gemini. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY." } else if prov == "codex" { "fx needs ChatGPT sign-in. Run fx login codex." } else if prov == "grok" { "fx needs Grok sign-in. Run fx login grok." } else if prov == "gateway" { "fx needs access to Vercel AI Gateway. Run fx login, fx login vercel --api-key, or set AI_GATEWAY_API_KEY." } else { "provider credentials missing; run fx login or configure auth." }
@@ -3914,9 +4022,14 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
     if !effort_err.is_empty() {
         return ChatResult { ok: false, error: effort_err, finish_reason: "error".clone() }
     }
+    if prov == "gateway" && gateway_effort_unavailable(mdl.clone(), mut_opts.effort.clone(), auth.clone()) {
+        return ChatResult { ok: false, error: "UnavailableReasoningEffort".clone(), finish_reason: "error".clone() }
+    }
     let command_mode = match configured_command_def(prov.clone()) { .Some(_) => true, .None => false }
     let sink = mut_opts.sink
     let mut_attempt: u64 = 0u64
+    let mut_server_tries: u64 = 0u64
+    let mut_notices: Vec<std.json.Value> = []
     let mut_auth_cache = command_auth_cache_new()
     let mut_last_gen: u32 = 0u32
     while true {
@@ -3942,14 +4055,53 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
         let spec = merge_command_auth_headers(move spec0, mut_cmd_headers)
         let attempt_res: Result<ChatResult, fx.core.types.Error> = try { send_provider_http(prov.clone(), spec, sink)? }
         match attempt_res {
-            .Ok(r) => return r,
+            .Ok(r_in) => {
+                let r = if mut_server_tries > 0u64 {
+                    let r2 = r_in
+                    r2.recovery = recovery_status_obj("recovered".clone(), mut_server_tries + 1u64, "server".clone())
+                    r2.notices = mut_notices
+                    r2
+                } else { r_in }
+                return r
+            },
             .Err(e) => {
+                let status = provider_http_status(e.message.clone())
+                let server_err = transient_provider_status(status)
+                let connect_err = e.message.contains("provider request failed to connect")
+                if (server_err || connect_err) && mut_server_tries < PROVIDER_RETRY_MAX {
+                    let delay = provider_retry_delay_ms(mut_server_tries)
+                    let wait_s = (delay + 500i64) / 1000i64
+                    let try_no = mut_server_tries + 2u64
+                    let reason = if server_err {
+                        "Gateway error".clone()
+                    } else {
+                        "Gateway endpoint at ${url_origin(spec.url.clone())} is not answering".clone()
+                    }
+                    let wait_text = "${reason} · in ${wait_s}s (try ${try_no})"
+                    let retry_text = "${reason} · retrying (try ${try_no})"
+                    std.sys.Stdio.eprintln("[notice] ${wait_text}")
+                    fx.core.util.sleep_ms(delay)
+                    std.sys.Stdio.eprintln("[notice] ${retry_text}")
+                    mut_notices.push(recovery_notice_obj(wait_text))
+                    mut_notices.push(recovery_notice_obj(retry_text))
+                    mut_server_tries += 1u64
+                    continue
+                }
                 if command_mode && mut_attempt == 0u64 && e.message.contains("provider HTTP 401") {
                     command_auth_cache_refused(mut mut_auth_cache, prov.clone(), mut_last_gen)
                     mut_attempt = 1u64
-                } else {
-                    fail e
+                    continue
                 }
+                if mut_server_tries > 0u64 {
+                    return ChatResult {
+                        ok: false,
+                        error: e.message.clone(),
+                        finish_reason: "error".clone(),
+                        recovery: recovery_status_obj("failed".clone(), mut_server_tries + 1u64, "server".clone()),
+                        notices: mut_notices,
+                    }
+                }
+                fail e
             },
         }
     }
