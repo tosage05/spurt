@@ -19,7 +19,8 @@ MODEL = hf_hub_download(
 print("MODEL", MODEL, round(os.path.getsize(MODEL)/2**30, 2), "GiB", flush=True)
 
 srv = subprocess.Popen(
-    ["/content/llama/bin/llama-server", "--model", MODEL, "-ngl", "99", "-c", "8192",
+    ["/content/llama/bin/llama-server", "--model", MODEL, "-ngl", "99", "-c", "2048",
+     "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
      "--host", "127.0.0.1", "--port", "8000", "--no-mmproj", "--alias", "glimmer_1_5"],
     stdout=open("/content/glimmer_server.log", "w"), stderr=subprocess.STDOUT)
 for _ in range(180):
