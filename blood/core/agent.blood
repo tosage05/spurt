@@ -60,6 +60,10 @@ pub struct TurnOutcome {
     pub steps: u64 = 0u64,
     pub session_id: str = "",
     pub total_text: str = "",
+    /// Provider retry recovery state (upstream `PromptRunResult.recovery`).
+    pub recovery: std.json.Value = .Null,
+    /// Structured system notices collected during provider recovery.
+    pub notice_objs: Vec<std.json.Value> = [],
 }
 
 pub struct RunResult {
@@ -83,6 +87,8 @@ pub struct RunResult {
     pub resolved_provider: str = "",
     pub steps: u64 = 0u64,
     pub notices: Vec<str> = [],
+    pub recovery: std.json.Value = .Null,
+    pub notice_objs: Vec<std.json.Value> = [],
 }
 
 
@@ -340,6 +346,64 @@ fn time_json(ms: i64) -> std.json.Value {
 fn stream_start_target(arg_preview: str) -> str {
     let (shown, _) = mask_secret_free_text(arg_preview, 512u64)
     shown
+}
+
+/// Upstream `fx ask --stream-events` prints only the canonical lifecycle lines
+/// (`turn_start`, `tool_start`, `tool_end`, `result`). Internal lifecycle events
+/// still reach the session log and ACP, but never the `--stream-events` stdout.
+fn emit_agent_event(sink: fx.core.events.EventSink, typ: str, fields: std.json.Value) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !sink.stream_events {
+        emit_agent_event(sink, typ, fields)
+        return
+    }
+    let quiet = fx.core.events.EventSink { stream_events: false, ..sink.clone() }
+    fx.core.events.emit(quiet, typ, fields)
+}
+
+fn write_stream_event_line(o: std.json.Value) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${o.encode()}\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+fn stream_event_field(ev: std.json.Value, key: str) -> std.json.Value {
+    match ev.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+}
+
+/// Upstream `formatStreamStartTarget` / `formatShortSafeTarget`: the display
+/// target of a tool call is the path or command it acts on, not the JSON blob.
+fn stream_tool_target(name: str, args: std.json.Value) -> str {
+    let key = if name == "shell" { "command" } else if name == "write_file" || name == "edit_file" || name == "read_file" { "path" } else if name == "glob_files" || name == "grep_files" { "pattern" } else { "" }
+    let val = if key.is_empty() { "" } else { fx.core.util.get_str(args.clone(), key, "") }
+    let raw = if val.is_empty() { args.encode() } else { val.clone() }
+    let (shown, _) = mask_secret_free_text(raw, 512u64)
+    shown
+}
+
+fn write_canonical_tool_start(start_ev: std.json.Value, parsed_args: std.json.Value) needs { std.sys.Stdio } {
+    let name = fx.core.util.get_str(start_ev.clone(), "name", "")
+    let o = std.json.object()
+    o.push("type", fx.core.util.jstr("tool_start"))
+    o.push("call_id", stream_event_field(start_ev.clone(), "call_id"))
+    o.push("name", fx.core.util.jstr(name.clone()))
+    o.push("target", fx.core.util.jstr(stream_tool_target(name, parsed_args.clone())))
+    o.push("arguments", parsed_args)
+    o.push("started_at", stream_event_field(start_ev, "started_at"))
+    write_stream_event_line(o.finish())
+}
+
+fn write_canonical_tool_end(end_ev: std.json.Value) needs { std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("type", fx.core.util.jstr("tool_end"))
+    o.push("call_id", stream_event_field(end_ev.clone(), "call_id"))
+    o.push("name", stream_event_field(end_ev.clone(), "name"))
+    o.push("status", stream_event_field(end_ev.clone(), "status"))
+    let status = fx.core.util.get_str(end_ev.clone(), "status", "")
+    if status == "failed" {
+        let content = fx.core.util.get_str(end_ev.clone(), "content", "")
+        if !content.is_empty() { o.push("error", fx.core.util.jstr(content)) }
+    }
+    o.push("ended_at", stream_event_field(end_ev.clone(), "ended_at"))
+    o.push("duration_ms", stream_event_field(end_ev, "duration_ms"))
+    write_stream_event_line(o.finish())
 }
 
 /// Upstream `src/core/process/child_env.zig:1049` always stamps `AI_AGENT=fx`
@@ -1299,7 +1363,7 @@ pub fn run_agent_turn(
                         evf.push("tokens_before", fx.core.util.ju64(cr.tokens_before))
                         evf.push("tokens_after", fx.core.util.ju64(cr.tokens_after))
                         evf.push("records", fx.core.util.jstr_list(cr.record_handles))
-                        fx.core.events.emit(sink, "compact", evf.finish())
+                        emit_agent_event(sink, "compact", evf.finish())
                         mut_headway = compaction_headway_compacted(mut_headway.clone(), request_tokens)
                     } else {
                         mut_headway = compaction_headway_compacted(mut_headway.clone(), request_tokens)
@@ -1325,14 +1389,18 @@ pub fn run_agent_turn(
         let _ = drain_steer_inputs(session_id.clone(), mut messages, save, sink.clone())
         let step_ev = std.json.object()
         step_ev.push("step", fx.core.util.ju64(step))
-        fx.core.events.emit(sink, "step_start", step_ev.finish())
+        emit_agent_event(sink, "step_start", step_ev.finish())
         let req_messages: Vec<std.json.Value> = []
         let sys_msg = std.json.object()
         sys_msg.push("role", fx.core.util.jstr("system"))
         sys_msg.push("content", fx.core.util.jstr(system_text))
         req_messages.push(sys_msg.finish())
         for m in messages { req_messages.push(m.clone()) }
-        let res = fx.core.providers.complete_chat(mut_provider, mut_model, req_messages, tools_json.clone(), mut_opts)
+        // `--stream-events` prints only canonical lifecycle lines; provider
+        // text/reasoning deltas must never leak into that stdout stream.
+        let provider_opts = mut_opts.clone()
+        if sink.stream_events { provider_opts.sink.stream_events = false }
+        let res = fx.core.providers.complete_chat(mut_provider, mut_model, req_messages, tools_json.clone(), provider_opts.clone())
         // Upstream `client.zig` / `acp/prompt.zig`: one canonical tool call per
         // `toolCallId`. Even if a provider repeats a call id, it is executed
         // and reported exactly once (no duplicate side effects).
@@ -1361,17 +1429,19 @@ pub fn run_agent_turn(
             return finish_turn(mut rt, outcome, sink, save, session_id)
         }
         if !res.ok {
-            let transient = fx.core.util.contains_ci(res.error, "connect") || fx.core.util.contains_ci(res.error, "read failed") || fx.core.util.contains_ci(res.error, "timeout")
+            let transient = res.recovery is .Null && (fx.core.util.contains_ci(res.error, "connect") || fx.core.util.contains_ci(res.error, "read failed") || fx.core.util.contains_ci(res.error, "timeout"))
             if transient {
                 let rec = std.json.object()
                 rec.push("reason", fx.core.util.jstr(res.error))
-                fx.core.events.emit(sink, "recovery", rec.finish())
+                emit_agent_event(sink, "recovery", rec.finish())
                 fx.core.util.sleep_ms(500i64)
-                res = fx.core.providers.complete_chat(mut_provider, mut_model, req_messages, tools_json.clone(), mut_opts)
+                res = fx.core.providers.complete_chat(mut_provider, mut_model, req_messages, tools_json.clone(), provider_opts.clone())
                 if !res.ok {
                     outcome.ok = false
                     outcome.stop_reason = "error".clone()
                     outcome.error = res.error.clone()
+                    outcome.recovery = res.recovery.clone()
+                    outcome.notice_objs = res.notices.clone()
                     outcome.input_tokens = res.input_tokens
                     outcome.output_tokens = res.output_tokens
                     outcome.steps = step
@@ -1384,11 +1454,17 @@ pub fn run_agent_turn(
             outcome.ok = false
             outcome.stop_reason = "error".clone()
             outcome.error = res.error.clone()
+            outcome.recovery = res.recovery.clone()
+            outcome.notice_objs = res.notices.clone()
             outcome.input_tokens = res.input_tokens
             outcome.output_tokens = res.output_tokens
             outcome.steps = step
             outcome.partial = !outcome.total_text.is_empty() && outcome.final_text.is_empty()
             return finish_turn(mut rt, outcome, sink, save, session_id)
+        }
+        if !res.recovery.is_null() {
+            outcome.recovery = res.recovery.clone()
+            outcome.notice_objs = res.notices.clone()
         }
         outcome.input_tokens += res.input_tokens
         outcome.output_tokens += res.output_tokens
@@ -1404,7 +1480,7 @@ pub fn run_agent_turn(
         if !res.reasoning.is_empty() {
             let rv = std.json.object()
             rv.push("delta", fx.core.util.jstr(res.reasoning))
-            fx.core.events.emit(sink, "reasoning_delta", rv.finish())
+            emit_agent_event(sink, "reasoning_delta", rv.finish())
         }
         let tc_json = tool_calls_to_json(res.tool_calls)
         for i in 0..res.tool_calls.len() {
@@ -1498,7 +1574,9 @@ pub fn run_agent_turn(
                 dup_ev.push("handle", fx.core.util.jstr(""))
                 dup_ev.push("ended_at", std.json.Value.Null)
                 dup_ev.push("duration_ms", fx.core.util.ju64(0u64))
-                fx.core.events.emit(sink, "tool_end", dup_ev.finish())
+                let dup_json = dup_ev.finish()
+                emit_agent_event(sink.clone(), "tool_end", dup_json.clone())
+                if sink.stream_events { write_canonical_tool_end(dup_json) }
                 messages.push(msg_tool(tc.id.clone(), tc.name.clone(), dup_msg.clone(), false))
                 for j in 0..all_tool_calls.len() {
                     let entry = std.buf.get(all_tool_calls, j).clone()
@@ -1532,7 +1610,9 @@ pub fn run_agent_turn(
             }
             if mut_publish_start {
                 if !tc.id.is_empty() { published_call_ids.push(tc.id.clone()) }
-                fx.core.events.emit(sink, "tool_start", start_ev.finish())
+                let start_json = start_ev.finish()
+                emit_agent_event(sink.clone(), "tool_start", start_json.clone())
+                if sink.stream_events { write_canonical_tool_start(start_json, parsed_args.clone()) }
             }
             let hkpre = fx.core.hooks.run_agent_hooks("PreToolUse", tool_hook_payload("PreToolUse", tc.name, parsed_args.clone(), rt.workspace), rt.workspace)
             let mut_exec_args = parsed_args.clone()
@@ -1605,7 +1685,9 @@ pub fn run_agent_turn(
                 perm_end.push("permission_request", fx.core.util.jstr(tr.permission_request.clone()))
                 perm_end.push("ended_at", time_json(tool_ended_ms))
                 perm_end.push("duration_ms", fx.core.util.ju64(tool_duration_ms(tool_started_ms, tool_ended_ms)))
-                fx.core.events.emit(sink, "tool_end", perm_end.finish())
+                let perm_json = perm_end.finish()
+                emit_agent_event(sink.clone(), "tool_end", perm_json.clone())
+                if sink.stream_events { write_canonical_tool_end(perm_json) }
                 for j in 0..all_tool_calls.len() {
                     let entry = std.buf.get(all_tool_calls, j).clone()
                     if fx.core.util.get_str(entry, "id", "") == tc.id {
@@ -1660,7 +1742,9 @@ pub fn run_agent_turn(
             if !tr.permission_request.is_empty() { end_ev.push("permission_request", fx.core.util.jstr(tr.permission_request.clone())) }
             end_ev.push("ended_at", time_json(tool_ended_ms))
             end_ev.push("duration_ms", fx.core.util.ju64(tool_duration_ms(tool_started_ms, tool_ended_ms)))
-            fx.core.events.emit(sink, "tool_end", end_ev.finish())
+            let end_json = end_ev.finish()
+            emit_agent_event(sink.clone(), "tool_end", end_json.clone())
+            if sink.stream_events { write_canonical_tool_end(end_json) }
             let scoped_rules = if !tr.is_error { load_scoped_rules_for_path(exec_args.clone(), rt.workspace) } else { "" }
             let (initial_tool_content, _) = mask_secret_free_text(tr.content.clone(), 0u64)
             let tool_content = initial_tool_content.clone()
@@ -1773,7 +1857,7 @@ pub fn finish_turn(mut rt: fx.core.tools.ToolRuntime, outcome_in: TurnOutcome, s
     let usage_val = usage.finish()
     end.push("usage", usage_val.clone())
     if !outcome.error.is_empty() { end.push("error", fx.core.util.jstr(outcome.error)) }
-    fx.core.events.emit(sink, "turn_end", end.finish())
+    emit_agent_event(sink, "turn_end", end.finish())
     let interactive_scope = sink.terminal_stream && !sink.acp_mode && !sink.json_mode && !sink.stream_stdout
     let turn_outcome = if outcome.stop_reason == "cancelled" || outcome.stop_reason == "interrupted" { "interrupted".clone() }
         else if outcome.ok { "completed".clone() } else { "failed".clone() }
@@ -2033,7 +2117,7 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
     start_ev.push("prompt_chars", fx.core.util.ju64(prompt.len()))
     // `--stream-events` prints the upstream turn_start envelope from cli/main.blood;
     // avoid emitting a second, differently shaped turn_start line here.
-    if !sink.stream_events { fx.core.events.emit(sink, "turn_start", start_ev.finish()) }
+    if !sink.stream_events { emit_agent_event(sink, "turn_start", start_ev.finish()) }
     let _ = fx.core.hooks.herdr_report("working", model.clone())
     let outcome = run_agent_turn(mut mut_rt, mut mut_messages, provider, model, system_text, opts, sink, cfg.max_steps, mut_session_id, save)
     let _ = fx.core.hooks.herdr_report("idle", "")
@@ -2049,6 +2133,8 @@ pub fn run_ask(prompt: str, cfg_in: AgentConfig) -> RunResult needs { std.sys.En
     if outcome.cache_read_tokens > 0u64 { res.cache_read_tokens = Option.Some(outcome.cache_read_tokens) }
     if outcome.cache_write_tokens > 0u64 { res.cache_write_tokens = Option.Some(outcome.cache_write_tokens) }
     res.reasoning_tokens = outcome.reasoning_tokens
+    res.recovery = outcome.recovery.clone()
+    res.notice_objs = outcome.notice_objs.clone()
     res.tool_calls_json = outcome.tool_calls_json.clone()
     res.subagents_json = Option.Some(outcome.subagents_json.clone())
     res.session_id = mut_session_id.clone()
@@ -2206,11 +2292,13 @@ pub fn run_result_json(r: RunResult) -> std.json.Value {
         .Some(_) => "ModelError".clone(),
         .None => r.error.clone(),
     }
+    let effort_rejected = error_code == "UnavailableReasoningEffort"
+    let preflight_like = effort_rejected || error_code == "BearerFileMissing"
     let o = std.json.object()
     o.push("output", fx.core.util.jstr(output_text))
     o.push("final_output", fx.core.util.jstr(r.final_output))
-    o.push("exit_code", fx.core.util.ju64(if r.exit_code == 0u8 && !r.ok { 1u64 } else { r.exit_code.to_u64() }))
-    o.push("model", fx.core.util.jstr(r.model))
+    o.push("exit_code", fx.core.util.ju64(if effort_rejected { 2u64 } else if r.exit_code == 0u8 && !r.ok { 1u64 } else { r.exit_code.to_u64() }))
+    o.push("model", fx.core.util.jstr(if preflight_like { "" } else { r.model.clone() }))
     if !r.served_model.is_empty() { o.push("served_model", fx.core.util.jstr(r.served_model)) }
     if r.resolved_provider.is_empty() {
         o.push("resolved_provider", std.json.Value.Null)
@@ -2270,8 +2358,10 @@ pub fn run_result_json(r: RunResult) -> std.json.Value {
         .None => (),
     }
     if !error_code.is_empty() { o.push("error", fx.core.util.jstr(error_code)) }
+    if !r.recovery.is_null() { o.push("recovery", r.recovery.clone()) }
     if r.partial { o.push("partial", fx.core.util.jbool(true)) }
     let notice_arr = fx.core.util.jarr()
+    for n in r.notice_objs { notice_arr.push(n.clone()) }
     for n in r.notices { notice_arr.push(fx.core.util.jstr(n)) }
     o.push("notices", .List { items: notice_arr })
     o.finish()
@@ -2610,7 +2700,7 @@ pub fn inject_runtime_messages(mut rt: fx.core.tools.ToolRuntime, mut messages: 
         ev.push("session_id", fx.core.util.jstr(m.session_id))
         ev.push("kind", fx.core.util.jstr(m.kind))
         ev.push("ok", fx.core.util.jbool(m.ok))
-        fx.core.events.emit(sink, "subagent_report", ev.finish())
+        emit_agent_event(sink, "subagent_report", ev.finish())
     }
     msgs.len()
 }
@@ -2706,7 +2796,7 @@ fn emit_user_chunk(session_id: str, seq: i64, text: str, input_id: str, request_
         meta.push("fx", fxmeta.finish())
         uev.push("_meta", meta.finish())
     }
-    fx.core.events.emit(sink.clone(), "user_message_chunk", uev.finish())
+    emit_agent_event(sink.clone(), "user_message_chunk", uev.finish())
     if sink.acp_mode && !session_id.is_empty() {
         let upd = std.json.object()
         upd.push("sessionUpdate", fx.core.util.jstr("user_message_chunk"))
@@ -2791,7 +2881,7 @@ pub fn pump_and_drain_monitors(rt: fx.core.tools.ToolRuntime, mut messages: Vec<
         mev.push("label", fx.core.util.jstr(mu.label))
         mev.push("status", fx.core.util.jstr(mu.status))
         mev.push("completed", fx.core.util.jbool(mu.completed))
-        fx.core.events.emit(sink.clone(), "monitor_update", mev.finish())
+        emit_agent_event(sink.clone(), "monitor_update", mev.finish())
     }
     updates.len()
 }
