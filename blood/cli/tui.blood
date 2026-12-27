@@ -2598,6 +2598,11 @@ pub extern service TuiTermios {
     fn tcgetattr(fd: i32, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "tcgetattr"
     fn tcsetattr(fd: i32, action: i32, @ptr buf: [u8]) -> i32 fails { std.os.Errno } = "tcsetattr"
     fn cfmakeraw(@ptr mut buf: [u8]) = "cfmakeraw"
+    // `ensureInteractive` (`src/ui/shell_runtime.zig:204-211`) probes `TERM`
+    // and its `error.DumbTerminal` exit (`src/core/app/app_entry_runtime.zig:227-230`).
+    fn getenv(name: std.ffi.CStr) -> std.ffi.CStr = "getenv"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn exit(code: i32) = "exit"
 }
 
 pub const RAW_TERM_BUF_LEN: u64 = 128u64
@@ -2722,8 +2727,10 @@ pub fn raw_osc7577(token: str) -> str { "\x1b]7577;${token}\x1b\\".clone() }
 
 pub fn raw_synchronized(body: str) -> str { "\x1b[?2026h${body}\x1b[?2026l".clone() }
 
+/// Upstream SIGWINCH first frame: the private CPR probe alone (38 bytes).
+/// The full-screen repaint follows when the CPR replies arrive.
 pub fn raw_resize_probe_sequence() -> str {
-    "${RAW_RESIZE_CPR}\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J\x1b[3J\x1b[H".clone()
+    RAW_RESIZE_CPR.clone()
 }
 
 /// Minimal RFC 4648 base64 for OSC 7501 `msg=` payloads (upstream caps at 2048).
@@ -2759,10 +2766,15 @@ pub fn raw_osc7501_permission(message: str) -> str {
     "\x1b]7501;state=blocked:kind=permission:app=fx:msg=${raw_base64(msg)}\x1b\\".clone()
 }
 
-/// Parses a CPR reply `\x1b[<row>;<col>R` into `(row, col)`.
+/// Parses a CPR reply `\x1b[<row>;<col>R` (or private `\x1b[?<row>;<col>R`)
+/// into `(row, col)`.
 pub fn raw_parse_cpr(s: str) -> Option<(u64, u64)> {
     if !s.starts_with("\x1b[") || !s.ends_with("R") { return Option.None }
-    let body = s[2u64..s.len - 1u64].clone()
+    let body = if s.starts_with("\x1b[?") {
+        s[3u64..s.len - 1u64].clone()
+    } else {
+        s[2u64..s.len - 1u64].clone()
+    }
     let parts = body.split(";")
     if parts.len() < 2u64 { return Option.None }
     let row = fx.core.util.parse_u64_opt(parts[0].clone()) ?? 0u64
@@ -2782,9 +2794,20 @@ pub fn raw_cpr_size(reply1: str, reply2: str) -> Option<(u64, u64)> {
     }
 }
 
-/// True for terminal replies (CPR, OSC, DA1, DECRQM) that must not reach the composer.
+/// True for terminal replies (CPR, OSC 11, DA1/DA2/DA3, DECRQM/DECRPM) that
+/// must not reach the composer or trigger a duplicate repaint.
 pub fn raw_is_terminal_reply(s: str) -> bool {
-    s.starts_with("\x1b[") && s.ends_with("R") && raw_parse_cpr(s.clone()) is .Some(_)
+    if s.starts_with("\x1b]") {
+        return s.ends_with("\x1b\\".clone()) || s.ends_with("\x07".clone())
+    }
+    if s.starts_with("\x1b[") {
+        if s.ends_with("R") && raw_parse_cpr(s.clone()) is .Some(_) { return true }
+        // Device attributes reply to `\x1b[c` / `\x1b[0c` / `\x1b[>0c`.
+        if s.ends_with("c") { return true }
+        // Mode report reply to DECRQM `\x1b[?5522$p`.
+        if s.ends_with("$$y") || s.ends_with("$$p") { return true }
+    }
+    false
 }
 
 // --- FX_THEME palettes and upstream chrome (report F2, F10) -----------------
@@ -3734,9 +3757,9 @@ pub fn raw_tui_frame_diff(prev: RawTuiFrameState, rows: Vec<str>, cursor_row: u6
         let i: u64 = 0u64
         while i < paint_rows {
             body.push("\r\x1b[0m\x1b[K${rows[i]}")
-            // Upstream `writeRowRelative` ends each painted row with a
-            // pending-wrap `\r` before the row separator `\r\n`.
-            if i + 1u64 < paint_rows { body.push("\r\r\n") }
+            // Upstream `writeRowRelative` starts with `\r` and the row
+            // separator is a single `\r\n`, never an extra `\r\r\r\n`.
+            if i + 1u64 < paint_rows { body.push("\r\n") }
             i += 1u64
         }
         body.push("${raw_vrel(paint_rows - 1u64, target_rel)}\x1b[${cursor_col}G")
@@ -3835,6 +3858,10 @@ pub struct RawTuiState {
     pub onboarding: bool = false,
     pub init_output: str = "",
     pub cpr_first: str = "",
+    /// Dimensions of the last painted band; keeps `raw_tui_render` idempotent
+    /// when a caller passes a stale `RawTuiConfig` after a resize reflow.
+    pub last_width: u64 = 0u64,
+    pub last_height: u64 = 0u64,
     /// Painted relative-band state for upstream-exact differential frames.
     pub frame: RawTuiFrameState = RawTuiFrameState {},
     /// Coalesces multiple decoded keys in one stdin read into one wire frame.
@@ -3861,8 +3888,24 @@ pub fn tui_raw_enter() -> RawTuiState needs { TuiTermios } {
     tui_raw_enter_with_title("fx v0.0.21".clone())
 }
 
+/// Upstream `shell_runtime.zig:209-210` `ensureInteractive` /
+/// `app_entry_runtime.zig:227-230` `initFailure(error.DumbTerminal)`.
+/// The session draws with cursor movement, which `TERM=dumb` lacks, so exit
+/// with status 1 and upstream's exact hint before entering raw mode or emitting
+/// any terminal capability sequences.
+pub fn tui_require_cursor_terminal() needs { TuiTermios } {
+    let term = TuiTermios.getenv(std.ffi.cstr_static("TERM"))
+    if term.as_ptr() == 0u64 { return }
+    let value = try { term.to_str()? } catch { _ => return }
+    if value != "dumb" { return }
+    let msg = "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n"
+    let _ = TuiTermios.write(2i32, msg)
+    TuiTermios.exit(1i32)
+}
+
 /// Enters raw mode with the exact upstream terminal title (`fx v0.0.21 | <cwd>`).
 pub fn tui_raw_enter_with_title(title: str) -> RawTuiState needs { TuiTermios } {
+    tui_require_cursor_terminal()
     let s = raw_tui_state_new()
     s.saved = raw_termios_enter(RAW_STDIN_FD.clone())
     s.active = true
@@ -3995,15 +4038,22 @@ pub fn raw_tui_render_step(cfg: RawTuiConfig, state: RawTuiState) -> RawTuiStep 
     let rows = raw_tui_frame_rows(cfg.clone(), state.clone())
     let enable_tail = !state.frame.painted
     let (out, next_frame) = raw_tui_frame_diff(state.frame.clone(), rows.lines.clone(), rows.cursor_row.clone(), rows.cursor_col.clone(), enable_tail)
-    let next_state = RawTuiState { frame: next_frame, ..state.clone() }
+    let next_state = RawTuiState { frame: next_frame, last_width: cfg.width, last_height: cfg.height, ..state.clone() }
     raw_step(next_state.clone(), out, "none".clone(), "".clone())
 }
 
 /// Renders the current raw-mode frame relative to `state.frame` (upstream
 /// synchronized relative-band wire protocol, cursor placement, welcome /
-/// composer / hint chrome and any active overlay).
+/// composer / hint chrome and any active overlay). Reconciles a stale `cfg`
+/// with the dimensions of the painted band so resize reflow never flickers.
 pub fn raw_tui_render(cfg: RawTuiConfig, state: RawTuiState) -> str {
-    raw_tui_render_step(cfg, state.clone()).output
+    let eff = if state.last_width > 0u64 && state.last_height > 0u64 &&
+        (state.last_width != cfg.width || state.last_height != cfg.height) {
+        RawTuiConfig { width: state.last_width, height: state.last_height, ..cfg.clone() }
+    } else {
+        cfg.clone()
+    }
+    raw_tui_render_step(eff, state.clone()).output
 }
 
 pub struct RawTuiStep {
@@ -4434,6 +4484,8 @@ pub fn raw_tui_apply_bytes(mut s: RawTuiState, mut cfg: RawTuiConfig, bytes: str
             band_lines: rows.lines.clone(),
             painted: true,
         }
+        s.last_width = cfg.width
+        s.last_height = cfg.height
     }
     if action != "exit" && s.alt_owner != OWNER_FULL_TRANSCRIPT && (input_keys || resized) {
         if resized {
@@ -4476,7 +4528,7 @@ pub fn raw_tui_streaming_output(cfg: RawTuiConfig, mut state: RawTuiState, activ
 pub fn raw_tui_sigwinch_reflow(cfg: RawTuiConfig, mut state: RawTuiState) -> RawTuiStep {
     state.frame = RawTuiFrameState {}
     let rendered = raw_tui_render_step(cfg.clone(), state.clone())
-    let out = "${raw_resize_probe_sequence()}${rendered.output.clone()}".clone()
+    let out = "${raw_resize_probe_sequence()}\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J\x1b[3J\x1b[H${rendered.output.clone()}".clone()
     raw_step(rendered.state.clone(), out, "resize".clone(), "".clone())
 }
 
@@ -4504,7 +4556,7 @@ pub fn raw_tui_apply_provider_error(cfg: RawTuiConfig, mut state: RawTuiState, m
         body.push("\x1b[${row};1H\x1b[K${clip_ansi(line.clone(), w.clone())}")
         row += 1u64
     }
-    body.push("\x1b[${caret_row};${caret_col}G")
+    body.push("\x1b[${caret_row};${caret_col}H")
     let out = "${rendered.output.clone()}${raw_synchronized(body)}${raw_osc7501("state=done")}".clone()
     raw_step(rendered.state.clone(), out, "provider_error".clone(), message.clone())
 }
