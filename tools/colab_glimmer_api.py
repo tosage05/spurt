@@ -1,4 +1,4 @@
-import os, secrets, subprocess, threading, time, urllib.request, json, re
+import glob, os, secrets, subprocess, threading, time, urllib.request, json
 from huggingface_hub import hf_hub_download
 
 IDLE_MIN = 25  # auto-sleep only after 25 idle minutes AFTER the first real API request
@@ -6,12 +6,21 @@ TOKEN = secrets.token_urlsafe(32)
 open("/content/glimmer_token.txt", "w").write(TOKEN)
 open("/content/glimmer_last_req", "w").write("0")
 
-# 1. llama.cpp b13368 CUDA 12.8 prebuilt + vetted Unsloth UD-IQ4_XS (0.0372 BF16 KLD)
-if not os.path.exists("/content/llama/llama-server"):
+# Clean any stale processes from a previous cell run
+subprocess.run("pkill -f '/content/llama.*llama-server' ; pkill -f /content/glimmer_proxy.py ; pkill -f '/usr/local/bin/cloudflared tunnel'", shell=True)
+time.sleep(1)
+
+# 1. llama.cpp b13368 CUDA 13.5 prebuilt (matches Colab CUDA 13.x libcudart/libcublas.so.13)
+#    + vetted Unsloth UD-IQ4_XS (0.0372 BF16 KLD)
+if not glob.glob("/content/llama/**/llama-server", recursive=True):
     subprocess.run(
-        "curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz -o /tmp/llama.tgz "
+        "curl -fsSL https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz -o /tmp/llama.tgz "
         "&& mkdir -p /content/llama && tar -xzf /tmp/llama.tgz -C /content/llama --strip-components=1",
         shell=True, check=True)
+LLAMA = sorted(glob.glob("/content/llama/**/llama-server", recursive=True))[-1]
+os.chmod(LLAMA, 0o755)
+print("LLAMA_SERVER", LLAMA, flush=True)
+
 MODEL = hf_hub_download(
     repo_id="unsloth/Muse-Glimmer-1.5-30B-GGUF",
     filename="Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
@@ -19,17 +28,25 @@ MODEL = hf_hub_download(
 print("MODEL", MODEL, round(os.path.getsize(MODEL)/2**30, 2), "GiB", flush=True)
 
 srv = subprocess.Popen(
-    ["/content/llama/llama-server", "--model", MODEL, "-ngl", "99", "-c", "2048",
+    [LLAMA, "--model", MODEL, "-ngl", "99", "-c", "8192",
      "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
-     "--host", "127.0.0.1", "--port", "8000", "--no-mmproj", "--alias", "glimmer_1_5"],
+     "--host", "127.0.0.1", "--port", "8000", "--alias", "glimmer_1_5"],
     stdout=open("/content/glimmer_server.log", "w"), stderr=subprocess.STDOUT)
+ready = False
 for _ in range(180):
+    if srv.poll() is not None:
+        print("LLAMA_SERVER EXITED", srv.returncode, flush=True)
+        break
     try:
         models = json.load(urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2))
         print("MODEL READY:", models, flush=True)
+        ready = True
         break
     except Exception:
         time.sleep(1)
+if not ready:
+    print("SERVER LOG TAIL:", open("/content/glimmer_server.log", errors="replace").read()[-2000:], flush=True)
+    raise SystemExit("llama-server failed to become ready")
 
 # 2. Bearer-auth reverse proxy + idle watchdog -> runtime.unassign()
 proxy_code = r'''
@@ -53,10 +70,19 @@ class H(BaseHTTPRequestHandler):
         req = urllib.request.Request("http://127.0.0.1:8000" + self.path, data=body, method=self.command, headers=hdrs)
         try:
             with urllib.request.urlopen(req, timeout=600) as r:
-                data = r.read(); self.send_response(r.status)
+                self.send_response(r.status)
                 for k, v in r.headers.items():
                     if k.lower() not in ("transfer-encoding", "connection", "content-length"): self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                if "text/event-stream" in r.headers.get("Content-Type", ""):
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    while True:
+                        chunk = r.read(256)
+                        if not chunk: break
+                        self.wfile.write(chunk); self.wfile.flush()
+                else:
+                    data = r.read()
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
         except urllib.error.HTTPError as e:
             data = e.read(); self.send_response(e.code); self.end_headers(); self.wfile.write(data)
     do_GET = do_POST = do_PUT = do_DELETE = handle_req
@@ -92,10 +118,13 @@ tun = subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate
                        stdout=open("/content/glimmer_tunnel.log", "w"), stderr=subprocess.STDOUT)
 url = None
 for _ in range(90):
-    for line in open("/content/glimmer_tunnel.log"):
-        if "trycloudflare.com" in line and "https://" in line:
-            url = "https://" + line.split("https://")[1].split()[0].strip()
-            break
+    try:
+        for line in open("/content/glimmer_tunnel.log", errors="replace"):
+            if "trycloudflare.com" in line and "https://" in line:
+                url = "https://" + line.split("https://")[1].split()[0].strip()
+                break
+    except FileNotFoundError:
+        pass
     if url: break
     time.sleep(1)
 print("GLIMMER_API_URL =", url, flush=True)
