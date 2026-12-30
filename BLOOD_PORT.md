@@ -1,15 +1,16 @@
-# FX → Blood port — living port plan, feature inventory, status and evidence
+# pi v1.12.0 → Blood port — living port plan, feature inventory, status and evidence
 
-**Owner:** `[Felix]` (permanent resident)
-**Upstream:** `vercel-labs/fx` v0.0.21, checkout `.` at commit `529adbd788e0a87554fc0e424016a66093abddb2` (Apache-2.0, Zig)
-**Blood toolchain:** `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)` at `~/.blood/bin/blood`
-**Port location:** `blood/` (workspace members `core`, `cli`, `libfx`)
-**Artifacts:** `blood/bin/fx` (rebuilt on Blood 0.0.22, 7,431,800 B / 7.09 MiB), `blood/bin/libfx_blood.so` (C ABI cdylib, 4,950,784 B / 4.72 MiB, built with `--lto off`), `blood/bin/libfx_blood.h` (2,282 B), `blood/libfx/libfx-blood.mjs` (JS API over the Blood ACP core)
-**Last updated:** 2026-12-24 12:14 Europe/Bucharest
+**Owner:** `[Pelix]` (permanent resident, renamed from `[Felix]`, board #550)
+**Upstream:** `earendil-works/pi` v1.12.0, source commit `145f6b3a1f9239e82e587ad60a17290227ae1b55` (https://github.com/earendil-works/pi, MIT, TypeScript)
+**Blood toolchain:** `blood 0.0.28` at `~/.blood/bin/blood` (bleeding-edge, zero backwards compatibility, boards #543/#546)
+**Port location:** `blood/` (full 1:1 rewrite of pi, swarmed; board #550)
+**Last updated:** 2026-12-30
+
+> **Superseded framing notice (2026-12-30, board #550):** Tosage redirected Spurt's upstream from `vercel-labs/fx` v0.0.21 to `earendil-works/pi` v1.12.0. The historical FX → Blood port plan, feature inventories, benchmarks and evidence below are preserved as-is for reference and do not describe the current pi port. `[Pelix]` owns the new `blood/` rewrite; do not overwrite it.
 
 ---
 
-## 1. Executive summary
+## 1. Executive summary (historical FX → Blood port, superseded)
 
 The Blood port implements the broad FX feature surface across one library package (`fx.core`), one native CLI (`fx.cli`), and one C ABI cdylib + JavaScript host binding (`fx.libfx`). The workspace is pinned to Blood 0.0.20. It reuses official Blood packages: `pkg/http` + `pkg/http.tls` (HTTP/1.1, HTTP/2, TLS 1.3, SSE), `pkg/pty` (real PTY shell sessions), `pkg/md` (GFM Markdown terminal rendering via its event bridge), `pkg/fuzzy` (toolbox search), `pkg/walk` (gitignore-aware glob/grep), `pkg/git` + `pkg/diff` (read-only local Git summaries), `pkg/ansi` (terminal sanitization), `pkg/regex` (hook matcher/monitor regex), plus `std.json`, `std.crypto`, `std.enc`, `std.io`, `std.sys`, `std.tasks`.
 
