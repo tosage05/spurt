@@ -1,0 +1,178 @@
+/// G4 SQLite/IndexedDB backend surface and Radius/gist upload tests derived from
+/// packages/durable/test/sqlite-*.test.ts, indexeddb-storage.test.ts, and coding-agent share/upload paths.
+namespace pi_sessions.g4_storage_share_tests
+
+priv fn pj(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn js(v: std.json.Value, key: str) -> std.json.Value { pi_base.types.obj_get(v, key) ?? .Null }
+priv fn jstr(v: std.json.Value, key: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, key) ?? .Null) }
+priv fn jbool(v: std.json.Value, key: str) -> bool { pi_base.types.value_as_bool(pi_base.types.obj_get(v, key) ?? .Null, false) }
+
+test "G4 SQLite schema prefix identifiers and migrations DDL" {
+    assert pi_sessions.durable_storage.validate_sqlite_prefix_json("\"pi_\"").contains("\"ok\":true")
+    let bad_empty = pj(pi_sessions.durable_storage.validate_sqlite_prefix_json("\"\""))
+    assert !jbool(bad_empty.clone(), "ok")
+    assert jstr(bad_empty, "message").contains("Invalid SQLite schema prefix")
+    let bad_dash = pj(pi_sessions.durable_storage.validate_sqlite_prefix_json("\"bad-prefix\""))
+    assert jstr(bad_dash, "message").contains("Invalid SQLite schema prefix")
+    let reserved = pj(pi_sessions.durable_storage.validate_sqlite_prefix_json("\"sqlite_pi_\""))
+    assert jstr(reserved, "message").contains("is reserved")
+    // Default schema names are unprefixed
+    let def = pj(pi_sessions.durable_storage.sqlite_schema_json("null"))
+    assert jbool(def, "ok")
+    let dt = js(def.clone(), "tables")
+    assert jstr(dt.clone(), "durableSchema") == "durable_schema"
+    assert jstr(dt.clone(), "conversations") == "conversations"
+    assert jstr(dt.clone(), "documentRevisions") == "document_revisions"
+    let di = js(def, "indexes")
+    assert jstr(di.clone(), "tasksByStatus") == "tasks_by_status"
+    assert jstr(di.clone(), "documentRevisionsByKind") == "document_revisions_by_kind"
+    // Prefixed pi_ schema
+    let pref = pj(pi_sessions.durable_storage.sqlite_schema_json("\"pi_\""))
+    assert jstr(js(pref.clone(), "tables"), "durableSchema") == "pi_durable_schema"
+    assert jstr(js(pref.clone(), "tables"), "recordIds") == "pi_record_ids"
+    assert jstr(js(pref, "indexes"), "conversationsByOwnerTask") == "pi_conversations_by_owner_task"
+    // Migrations: versions 1,2,3, current version 3
+    let migs = pj(pi_sessions.durable_storage.sqlite_migrations_json("null"))
+    assert pi_base.types.arr_len(migs.clone()) == 3u64
+    assert pi_base.types.value_as_u64(js(pi_base.types.arr_get(migs.clone(), 0) ?? .Null, "version"), 0) == 1u64
+    assert pi_base.types.value_as_u64(js(pi_base.types.arr_get(migs.clone(), 1) ?? .Null, "version"), 0) == 2u64
+    let m3 = pi_base.types.arr_get(migs.clone(), 2) ?? .Null
+    assert pi_base.types.value_as_u64(js(m3.clone(), "version"), 0) == 3u64
+    let m1s = js(pi_base.types.arr_get(migs.clone(), 0) ?? .Null, "statements")
+    let m1_all = pi_base.types.encode(m1s)
+    assert m1_all.contains("CREATE TABLE durable_metadata")
+    assert m1_all.contains("INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '2', 1)")
+    assert m1_all.contains("CREATE TABLE document_revisions")
+    assert m1_all.contains("CHECK (status IN ('pending', 'running', 'waiting', 'completing', 'terminal'))")
+    let m2s = pi_base.types.encode(js(pi_base.types.arr_get(migs.clone(), 1) ?? .Null, "statements"))
+    assert m2s.contains("CREATE TABLE tasks_v2")
+    assert m2s.contains("'pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal'")
+    assert m2s.contains("ALTER TABLE tasks_v2 RENAME TO tasks")
+    let m3s = pi_base.types.encode(js(m3, "statements"))
+    assert m3s.contains("durable_schema_v3_check")
+    assert m3s.contains("a lone surrogate or NUL")
+    assert m3s.contains("UPDATE tasks SET kind = json_extract(kind, '$')")
+    // Prefix threads all identifiers including rebuilt tasks table and v3 check
+    let pmigs = pj(pi_sessions.durable_storage.sqlite_migrations_json("\"app_\""))
+    let pm2 = pi_base.types.encode(js(pi_base.types.arr_get(pmigs.clone(), 1) ?? .Null, "statements"))
+    assert pm2.contains("CREATE TABLE app_tasks_v2")
+    assert pm2.contains("ALTER TABLE app_tasks_v2 RENAME TO app_tasks")
+    let pm3 = pi_base.types.encode(js(pi_base.types.arr_get(pmigs, 2) ?? .Null, "statements"))
+    assert pm3.contains("CREATE TABLE app_durable_schema_v3_check")
+    assert pm3.contains("UPDATE app_tasks SET kind")
+    assert pi_sessions.durable_storage.sqlite_current_version_json() == "3"
+    assert pi_sessions.durable_storage.sqlite_version_supported_json(3u64)
+    assert !pi_sessions.durable_storage.sqlite_version_supported_json(4u64)
+}
+
+test "G4 SQLite IndexedDB shared commit batch checks and refusal prefix" {
+    let owned = r#"{"1":"conversation"}"#
+    // Per batch prefix: first stored, duplicate id refused in second, third never attempted/stored
+    let batches = r#"[
+      [{"type":"entry","value":{"id":2,"conversationId":1,"kind":"first"}}],
+      [{"type":"entry","value":{"id":2,"conversationId":1,"kind":"dup"}}],
+      [{"type":"entry","value":{"id":3,"conversationId":1,"kind":"after"}}]
+    ]"#
+    let res = pj(pi_sessions.durable_storage.storage_commit_check_json(owned, batches))
+    assert pi_base.types.value_as_u64(js(res.clone(), "stored"), 0) == 1u64
+    assert jstr(js(res.clone(), "refused"), "error") == "Error: ID 2 already belongs to entry"
+    let ids = js(res, "ownedIds")
+    assert jstr(ids.clone(), "2") == "entry"
+    assert js(ids, "3").is_null()
+    // Document copy rejection refuses whole batch: task in same batch unwritten
+    let batches2 = r#"[
+      [{"type":"entry","value":{"id":4,"conversationId":1,"kind":"ok"}}],
+      [{"type":"task","value":{"id":5,"conversationId":1,"kind":"pending","version":1}},
+       {"type":"document.copy","record":{"id":6,"kind":"mismatch"},"source":{"id":7,"at":"current"}}]
+    ]"#
+    let res2 = pj(pi_sessions.durable_storage.storage_commit_check_json("{}", batches2))
+    assert pi_base.types.value_as_u64(js(res2.clone(), "stored"), 0) == 1u64
+    assert jstr(js(res2.clone(), "refused"), "error").contains("Document copy 6 was rejected")
+    let ids2 = js(res2, "ownedIds")
+    assert !js(ids2.clone(), "4").is_null()
+    assert js(ids2.clone(), "5").is_null()
+    assert js(ids2, "6").is_null()
+    // Valid copy batch accepted
+    let batches3 = r#"[[{"type":"task","value":{"id":8,"conversationId":1,"kind":"t","version":1}},{"type":"document.copy","record":{"id":9,"kind":"source"},"source":{"id":10,"at":"current"}}]]"#
+    let res3 = pj(pi_sessions.durable_storage.storage_commit_check_json("{}", batches3))
+    assert pi_base.types.value_as_u64(js(res3, "stored"), 0) == 1u64
+    assert !pi_base.types.obj_has(res3, "refused")
+}
+
+test "G4 Radius artifact upload request result and live stub orchestration" {
+    assert pi_sessions.share.radius_artifact_url("radius.pi.dev///") == "https://radius.pi.dev/v1/artifacts?visibility=organization&title=Pi+session"
+    assert pi_sessions.share.radius_artifact_url("https://custom.test/") == "https://custom.test/v1/artifacts?visibility=organization&title=Pi+session"
+    let h = pj(pi_sessions.share.radius_upload_headers_json("tok", 17u64))
+    assert jstr(h.clone(), "Authorization") == "Bearer tok"
+    assert jstr(h.clone(), "Content-Type") == "application/x-ndjson"
+    assert jstr(h, "Content-Length") == "17"
+    let ok = pj(pi_sessions.share.radius_upload_result_json(200u16, r#"{"artifact":{"canonical_url":"https://radius.pi.dev/a/1"}}"#))
+    assert jbool(ok.clone(), "ok")
+    assert jstr(ok, "url") == "https://radius.pi.dev/a/1"
+    let fail1 = pj(pi_sessions.share.radius_upload_result_json(400u16, r#"{"error":"denied"}"#))
+    assert !jbool(fail1.clone(), "ok")
+    assert jstr(fail1, "message") == "Failed to upload Radius artifact: denied"
+    let fail2 = pj(pi_sessions.share.radius_upload_result_json(500u16, "not json"))
+    assert jstr(fail2, "message") == "Failed to upload Radius artifact: 500"
+    let fail3 = pj(pi_sessions.share.radius_upload_result_json(200u16, r#"{"artifact":{}}"#))
+    assert jstr(fail3, "message") == "Failed to upload Radius artifact: 200"
+    // destination decisions
+    let d1 = pj(pi_sessions.share.share_decision_json("radius", true, true))
+    assert jstr(d1, "action") == "radius"
+    let d2 = pj(pi_sessions.share.share_decision_json("radius", false, false))
+    assert jstr(d2, "action") == "error"
+    assert jstr(d2, "message") == "Radius authentication is not configured. Run '/login radius' first."
+    let d3 = pj(pi_sessions.share.share_decision_json("gist", true, true))
+    assert jstr(d3, "action") == "gist"
+    let d4 = pj(pi_sessions.share.share_decision_json("auto", false, false))
+    assert jstr(d4, "action") == "gist"
+    assert !pi_sessions.share.share_should_fallback_gist("radius")
+    assert pi_sessions.share.share_should_fallback_gist("auto")
+    // gist parsing/errors/status and hyperlink
+    let gok = pj(pi_sessions.share.parse_gist_output_json("https://gist.github.com/user/abc123\n"))
+    assert jbool(gok.clone(), "ok")
+    assert jstr(gok.clone(), "id") == "abc123"
+    assert jstr(gok, "gistUrl") == "https://gist.github.com/user/abc123"
+    let gbad = pj(pi_sessions.share.parse_gist_output_json(" \n"))
+    assert !jbool(gbad.clone(), "ok")
+    assert jstr(gbad, "message") == "Failed to parse gist ID from gh output"
+    assert pi_sessions.share.gist_create_error_json(" boom\n") == "\"Failed to create gist: boom\""
+    assert pi_sessions.share.gist_create_error_json(" \n") == "\"Failed to create gist: Unknown error\""
+    assert pi_sessions.share.gist_create_args_json("/tmp/a b.html") == "[\"gist\",\"create\",\"--public=false\",\"/tmp/a b.html\"]"
+    assert pi_sessions.share.hyperlink("x", "https://e.test") == "\x1b]8;;https://e.test\x1b\\x\x1b]8;;\x1b\\"
+    provide { std.sys.Env.Test } {
+        let status = pi_sessions.share.gist_share_status_json("https://gist.github.com/u/id1", "id1")
+        assert status.contains("Share URL: ") && status.contains("Gist: ")
+    }
+    // bug report multipart + response
+    let mp = pj(pi_sessions.share.bug_report_multipart_json("BOUND", r#"[{"name":"a.txt","mimeType":"text/plain","dataHex":"6869"}]"#))
+    assert jstr(mp.clone(), "contentType") == "multipart/form-data; boundary=BOUND"
+    let body_hex = jstr(mp, "bodyHex")
+    assert body_hex.contains("2d2d424f554e44") // "--BOUND"
+    assert body_hex.contains("6869") // "hi"
+    let up_ok = pj(pi_sessions.share.bug_report_upload_result_json(200u16, r#"{"ok":true,"bug_report":{"id":"br1"}}"#))
+    assert jbool(up_ok.clone(), "ok") && jstr(up_ok, "id") == "br1"
+    let up_bad = pj(pi_sessions.share.bug_report_upload_result_json(400u16, r#"{"ok":false,"description":"too big"}"#))
+    assert jstr(up_bad, "message") == "Bug report upload failed: too big"
+    // Live http stub upload
+    provide { std.sys.Random.Live, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let jh: http.ClientHeaders = http.ClientHeaders.new()
+        jh.set("Content-Type", "application/json") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/artifacts" }, 200u16, jh, std.bytes.of_str("{\"artifact\":{\"canonical_url\":\"https://radius.pi.dev/a/live\"}}")))
+        let live = pj(pi_sessions.share.radius_upload_artifact_json("https://radius.test", "tok123", "{\"a\":1}\n", 5000u64))
+        assert jbool(live.clone(), "ok")
+        assert jstr(live, "url") == "https://radius.pi.dev/a/live"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let r0 = reqs[0].clone()
+        assert (r0.headers.get("Authorization") ?? "") == "Bearer tok123"
+        assert (r0.headers.get("Content-Type") ?? "") == "application/x-ndjson"
+        assert (r0.headers.get("Content-Length") ?? "") == "8"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/v1/artifacts", 401u16, "{\"error\":\"bad token\"}")
+        let denied = pj(pi_sessions.share.radius_upload_artifact_json("https://radius.test", "bad", "{}", 5000u64))
+        assert !jbool(denied.clone(), "ok")
+        assert jstr(denied, "message") == "Failed to upload Radius artifact: bad token"
+    }
+}

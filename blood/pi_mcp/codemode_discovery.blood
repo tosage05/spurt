@@ -1,0 +1,1401 @@
+/// Exact port of packages/codemode/src/discovery.ts: discovery globals api(), searchTools(),
+/// describeTool(), describeNamespace(), the codemode prompt section, namedNamespaces and offeredToolsLine.
+namespace pi_mcp.codemode_discovery
+
+pub const DISCOVERY_GLOBALS: [str; 4] = ["api", "searchTools", "describeTool", "describeNamespace"]
+pub const DEFAULT_SEARCH_LIMIT: u64 = 8
+pub const PENDING_NOTE: str = "connecting: its tools are not listed yet; a call to one by name waits for it"
+pub const CODEMODE_DESCRIPTION: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.\nBefore first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call; \"…\" marks text cut short.\nAlso: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`."
+const NAMESPACE_LINES_CHARS: u64 = 4096
+const NAMESPACE_BUDGET: u64 = 6000
+const INSTRUCTIONS_CHARS: u64 = 400
+const NOTE_CHARS: u64 = 120
+const HIT_DESCRIPTION_CHARS: u64 = 600
+const API_SEARCH_LIMIT: u64 = 6
+const FULL_SEARCH_HITS: u64 = 2
+const MAX_REF_EXPANSIONS: u64 = 32
+const MAX_NAME_MATCHES: u64 = 5
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    pi_base.types.obj_get(v, key)
+}
+
+fn vstr(v: std.json.Value, key: str) -> Option<str> {
+    match vget(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn vbool(v: std.json.Value, key: str) -> Option<bool> {
+    match vget(v, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+fn is_list(v: std.json.Value) -> bool { v is .List { .. } }
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn is_ws_cp(cp: u64) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+}
+
+fn trim_text(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !is_ws_cp(d.c.to_u64()) { break }
+        start += d.len
+    }
+    let end = s.len()
+    while end > start {
+        let pos = end - 1
+        while pos > start && (s.byte(pos) & 0xC0) == 0x80 { pos -= 1 }
+        let d = std.text.decode_char(s, pos)
+        if !is_ws_cp(d.c.to_u64()) { break }
+        end = pos
+    }
+    s[start..end].clone()
+}
+
+fn collapse_ws(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let mut_i = 0
+    let pending_space = false
+    while mut_i < s.len() {
+        let d = std.text.decode_char(s, mut_i)
+        if is_ws_cp(d.c.to_u64()) {
+            if out.len() > 0 { pending_space = true }
+        } else {
+            if pending_space { out.push(" "); pending_space = false }
+            out.push(s[mut_i..mut_i + d.len].clone())
+        }
+        mut_i += d.len
+    }
+    out
+}
+
+fn cut_ws_end(s: str) -> str {
+    trim_text_end(s)
+}
+
+fn trim_text_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let pos = end - 1
+        while pos > 0 && (s.byte(pos) & 0xC0) == 0x80 { pos -= 1 }
+        let d = std.text.decode_char(s, pos)
+        if !is_ws_cp(d.c.to_u64()) { break }
+        end = pos
+    }
+    s[0..end].clone()
+}
+
+fn slice_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let mut_i: u64 = 0
+    while mut_i < s.len() && count < max_chars {
+        let d = std.text.decode_char(s, mut_i)
+        mut_i += d.len
+        count += 1
+    }
+    s[0..mut_i].clone()
+}
+
+fn text_chars(s: str) -> u64 {
+    let count: u64 = 0
+    let mut_i: u64 = 0
+    while mut_i < s.len() {
+        let d = std.text.decode_char(s, mut_i)
+        mut_i += d.len
+        count += 1
+    }
+    count
+}
+
+fn vec_has(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() { if v[i] == s { return true } }
+    false
+}
+
+fn vec_push_unique(mut v: Vec<str>, s: str) {
+    if !vec_has(v.clone(), s.clone()) { v.push(s.clone()) }
+}
+
+fn json_escape_comment(text: str) -> str { text.replace("*/", "*\\/") }
+
+fn json_string_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => jstr(value),
+        .Null => "null".clone(),
+        .Bool { .. } => "null".clone(),
+        _ => compact(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// names.ts helpers
+// ---------------------------------------------------------------------------
+
+fn loose_name(name: str) -> str {
+    let trimmed = trim_text(name.clone())
+    let replaced = std.text.with_capacity(trimmed.len() + 4)
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '.' || b == '/' { replaced.push("__") } else { replaced.push(trimmed[i..i + 1].clone()) }
+    }
+    let ident = pi_mcp.codemode_extra.to_codemode_identifier(replaced.clone())
+    let lower = std.text.ascii_lower_str(ident)
+    if lower.starts_with("mcp__") { lower[5..].clone() } else { lower }
+}
+
+fn catalog_tools(catalog: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if vget(catalog.clone(), "tools") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+fn catalog_namespaces(catalog: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if vget(catalog.clone(), "namespaces") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+fn namespace_name(ns: std.json.Value) -> str { vstr(ns, "name") ?? "" }
+fn namespace_aliases(ns: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if vget(ns.clone(), "aliases") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+fn tool_name(tool: std.json.Value) -> str { vstr(tool, "name") ?? "" }
+fn tool_ns(tool: std.json.Value) -> str { vstr(tool, "namespace") ?? "" }
+fn tool_description(tool: std.json.Value) -> str { vstr(tool, "description") ?? "" }
+
+fn tools_of_namespace(tools: Vec<std.json.Value>, ns: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..tools.len() {
+        if tool_ns(tools[i].clone()) == ns { out.push(tools[i].clone()) }
+    }
+    out
+}
+
+fn find_namespaces(catalog: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let wanted = loose_name(name.clone())
+    let out: Vec<std.json.Value> = Vec.new()
+    let nss = catalog_namespaces(catalog)
+    for i in 0..nss.len() {
+        let ns = nss[i].clone()
+        let mut_matched = loose_name(namespace_name(ns.clone())) == wanted
+        if !mut_matched {
+            for a in namespace_aliases(ns.clone()) {
+                if loose_name(a) == wanted { mut_matched = true; break }
+            }
+        }
+        if mut_matched { out.push(ns) }
+    }
+    out
+}
+
+fn find_tools(tools: Vec<std.json.Value>, name: str) -> Vec<std.json.Value> {
+    let wanted = loose_name(name.clone())
+    let named: Vec<std.json.Value> = Vec.new()
+    for i in 0..tools.len() {
+        if loose_name(tool_name(tools[i].clone())) == wanted { named.push(tools[i].clone()) }
+    }
+    if named.len() > 0 { return named }
+    let prefixed: Vec<std.json.Value> = Vec.new()
+    for i in 0..tools.len() {
+        let ns = tool_ns(tools[i].clone())
+        if ns.len() > 0 && wanted == "${loose_name(ns)}__${loose_name(tool_name(tools[i].clone()))}" {
+            prefixed.push(tools[i].clone())
+        }
+    }
+    if prefixed.len() > 0 { return prefixed }
+    let suffix: Vec<std.json.Value> = Vec.new()
+    for i in 0..tools.len() {
+        if loose_name(tool_name(tools[i].clone())).ends_with("__${wanted}") {
+            suffix.push(tools[i].clone())
+            if suffix.len() >= MAX_NAME_MATCHES { break }
+        }
+    }
+    suffix
+}
+
+// ---------------------------------------------------------------------------
+// ranking.ts toolSearchText + searchCatalog
+// ---------------------------------------------------------------------------
+
+fn schema_text(parts_in: Vec<str>, schema: std.json.Value, root: std.json.Value, seen_in: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let parts = parts_in.clone()
+    let seen = seen_in.clone()
+    if !is_obj(schema.clone()) { return (parts, seen) }
+    if vstr(schema.clone(), "$$ref") is .Some(ref_s) {
+        let target_json = pi_mcp.codemode_extra.resolve_schema_ref_json(ref_s.clone(), compact(root.clone()))
+        if target_json != "null" {
+            if parse_opt(target_json) is .Some(target) {
+                let key = compact(target.clone())
+                if !vec_has(seen.clone(), key.clone()) {
+                    seen.push(key)
+                    let res = schema_text(parts.clone(), target, root.clone(), seen.clone())
+                    parts = res.0
+                    seen = res.1
+                }
+            }
+        }
+    }
+    if vstr(schema.clone(), "description") is .Some(d) { parts.push(d.clone()) }
+    if vget(schema.clone(), "properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            parts.push(keys[i].clone())
+            let res = schema_text(parts.clone(), values[i].clone(), root.clone(), seen.clone())
+            parts = res.0
+            seen = res.1
+        }
+    }
+    if vget(schema.clone(), "items") is .Some(it) {
+        let res = schema_text(parts.clone(), it, root.clone(), seen.clone())
+        parts = res.0
+        seen = res.1
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if vget(schema.clone(), key.clone()) is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let res = schema_text(parts.clone(), items[i].clone(), root.clone(), seen.clone())
+                parts = res.0
+                seen = res.1
+            }
+        }
+    }
+    (parts, seen)
+}
+
+fn tool_search_text(tool: std.json.Value) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push(tool_description(tool.clone()))
+    if vget(tool.clone(), "inputSchema") is .Some(input) {
+        let seen: Vec<str> = Vec.new()
+        let key = compact(input.clone())
+        seen.push(key)
+        let res = schema_text(parts.clone(), input, input.clone(), seen)
+        parts = res.0
+    }
+    let kept: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        if trim_text(parts[i].clone()).len() > 0 { kept.push(parts[i].clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+fn search_catalog(catalog: std.json.Value, query: str, limit: u64, within: Option<Vec<std.json.Value>>) -> Vec<std.json.Value> {
+    let tools = catalog_tools(catalog.clone())
+    let nss = catalog_namespaces(catalog)
+    let pool: Vec<std.json.Value> = Vec.new()
+    for i in 0..tools.len() {
+        let t = tools[i].clone()
+        if within is .Some(w) {
+            let tns = tool_ns(t.clone())
+            let mut_ok = false
+            let wv = w.clone()
+            for j in 0..wv.len() { if namespace_name(wv[j].clone()) == tns { mut_ok = true; break } }
+            if mut_ok { pool.push(t) }
+        } else {
+            pool.push(t)
+        }
+    }
+    let docs_parts: Vec<str> = Vec.new()
+    for i in 0..pool.len() {
+        let t = pool[i].clone()
+        let tns = tool_ns(t.clone())
+        let mut_ns_text: Option<str> = .None
+        if within is .None && tns.len() > 0 {
+            for j in 0..nss.len() {
+                if namespace_name(nss[j].clone()) == tns {
+                    let ns = nss[j].clone()
+                    let ns_desc = vstr(ns.clone(), "description") ?? ""
+                    let ns_instr = vstr(ns.clone(), "instructions") ?? ""
+                    mut_ns_text = .Some("${tns} ${ns_desc} ${ns_instr}")
+                    break
+                }
+            }
+        }
+        let text = tool_search_text(t.clone())
+        let mut_doc = std.json.object()
+        mut_doc.push("name", .Str { value: tool_name(t) })
+        mut_doc.push("text", .Str { value: text })
+        if mut_ns_text is .Some(nsv) { mut_doc.push("namespaceText", .Str { value: nsv }) }
+        docs_parts.push(compact(mut_doc.finish()))
+    }
+    let ranked_json = pi_mcp.codemode_extra.rank_documents_json(query, "[${std.text.join(docs_parts, ",")}]", limit)
+    let ranked = parse_opt(ranked_json) ?? .Null
+    let out: Vec<std.json.Value> = Vec.new()
+    if ranked is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                for j in 0..pool.len() {
+                    if tool_name(pool[j].clone()) == value {
+                        out.push(pool[j].clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// TypeWriter: schema rendering for api() answers
+// ---------------------------------------------------------------------------
+
+struct TypeWriter {
+    names: Vec<str>,
+    schemas: Vec<str>,
+    notes: Vec<str>,
+    texts: Vec<str>,
+}
+
+fn tw_new() -> TypeWriter {
+    TypeWriter { names: Vec.new(), schemas: Vec.new(), notes: Vec.new(), texts: Vec.new() }
+}
+
+fn tw_fork(w: TypeWriter) -> TypeWriter {
+    let names: Vec<str> = Vec.new()
+    let schemas: Vec<str> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    let texts: Vec<str> = Vec.new()
+    for i in 0..w.names.len() {
+        names.push(w.names[i].clone()); schemas.push(w.schemas[i].clone()); notes.push(w.notes[i].clone()); texts.push(w.texts[i].clone())
+    }
+    TypeWriter { names: names, schemas: schemas, notes: notes, texts: texts }
+}
+
+fn tw_adopt(mut a: TypeWriter, b: TypeWriter) {
+    a.names = b.names.clone()
+    a.schemas = b.schemas.clone()
+    a.notes = b.notes.clone()
+    a.texts = b.texts.clone()
+}
+
+fn tw_find(w: TypeWriter, title: str) -> i64 {
+    for i in 0..w.names.len() { if w.names[i] == title { return i.to_i64() } }
+    -1
+}
+
+fn is_identifier(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let d = std.text.decode_char(name, i)
+        let cp = d.c.to_u64()
+        let first = i == 0
+        let ok = if first { (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95 || cp == 36 }
+            else { (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 95 || cp == 36 }
+        if !ok { return false }
+        i += d.len
+    }
+    true
+}
+
+fn is_compound_type(t: str) -> bool {
+    let depth: i64 = 0
+    let mut_i: u64 = 0
+    while mut_i < t.len() {
+        let b = t.byte(mut_i)
+        if b == '"' {
+            mut_i += 1
+            while mut_i < t.len() && t.byte(mut_i) != '"' {
+                if t.byte(mut_i) == '\\' { mut_i += 1 }
+                mut_i += 1
+            }
+        } else if b == '{' || b == '(' || b == '[' || b == '<' {
+            depth += 1
+        } else if b == '}' || b == ')' || b == ']' || b == '>' {
+            depth -= 1
+        } else if depth == 0 && (b == '|' || b == '&') {
+            return true
+        }
+        mut_i += 1
+    }
+    false
+}
+
+fn type_union(parts: Vec<str>) -> str {
+    let u: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if !vec_has(u.clone(), p.clone()) { u.push(p.clone()) }
+    }
+    if vec_has(u.clone(), "unknown") { return "unknown".clone() }
+    if u.len() == 0 { return "never".clone() }
+    std.text.join(u, " | ")
+}
+
+fn property_note(prop: std.json.Value, notes_mode: str) -> str {
+    if notes_mode == "none" || !is_obj(prop.clone()) { return "".clone() }
+    let desc = match vstr(prop.clone(), "description") { .Some(d) => d, .None => return "".clone() }
+    let text = collapse_ws(trim_text(desc))
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    if text.len() == 0 { return "".clone() }
+    if notes_mode == "short" && text_chars(text.clone()) > NOTE_CHARS {
+        let kept = cut_ws_end(slice_chars(text.clone(), NOTE_CHARS - 1))
+        text = "${kept}…"
+    }
+    " /* ${json_escape_comment(text)} */"
+}
+
+fn render_type(mut tw: TypeWriter, root: std.json.Value, schema: std.json.Value, depth: u64, notes_mode: str, depth_limit: i64, resolving: Vec<str>, expansions: u64) -> (str, Vec<str>, u64) {
+    let mut_exp = expansions
+    if schema is .Bool { value: b } { return (if b { "unknown".clone() } else { "never".clone() }, resolving.clone(), mut_exp) }
+    if !is_obj(schema.clone()) { return ("unknown".clone(), resolving.clone(), mut_exp) }
+    // $ref
+    if vstr(schema.clone(), "$$ref") is .Some(ref_s) {
+        if vec_has(resolving.clone(), ref_s.clone()) || mut_exp >= MAX_REF_EXPANSIONS { return ("unknown".clone(), resolving.clone(), mut_exp) }
+        let target_json = pi_mcp.codemode_extra.resolve_schema_ref_json(ref_s.clone(), compact(root.clone()))
+        if target_json == "null" { return ("unknown".clone(), resolving.clone(), mut_exp) }
+        let target = parse_opt(target_json) ?? .Null
+        let next_res = resolving.clone()
+        next_res.push(ref_s.clone())
+        return render_type(mut tw, root, target, depth, notes_mode, depth_limit, next_res, mut_exp + 1)
+    }
+    if vget(schema.clone(), "const") is .Some(cv) {
+        return (json_string_of(cv), resolving.clone(), mut_exp)
+    }
+    if vget(schema.clone(), "enum") is .Some(.List { items }) {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..items.len() { parts.push(json_string_of(items[i].clone())) }
+        return (type_union(parts), resolving.clone(), mut_exp)
+    }
+    let variants: Option<std.json.Value> = match vget(schema.clone(), "anyOf") {
+        .Some(v) => .Some(v),
+        .None => vget(schema.clone(), "oneOf"),
+    }
+    if variants is .Some(.List { items }) {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..items.len() {
+            let r = render_type(mut tw, root.clone(), items[i].clone(), depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+            let piece = r.0
+            if r.2 > mut_exp { mut_exp = r.2 }
+            parts.push(piece)
+        }
+        return (type_union(parts), resolving.clone(), mut_exp)
+    }
+    if vget(schema.clone(), "allOf") is .Some(.List { items }) {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..items.len() {
+            let r = render_type(mut tw, root.clone(), items[i].clone(), depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+            if r.2 > mut_exp { mut_exp = r.2 }
+            if r.0 != "unknown" {
+                if is_compound_type(r.0.clone()) { parts.push("(${r.0})") } else { parts.push(r.0) }
+            }
+        }
+        if parts.len() == 0 { return ("unknown".clone(), resolving.clone(), mut_exp) }
+        return (std.text.join(parts, " & "), resolving.clone(), mut_exp)
+    }
+    let type_s = vstr(schema.clone(), "type") ?? ""
+    if vget(schema.clone(), "type") is .Some(.List { items }) {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..items.len() {
+            let entry = items[i].clone()
+            let sub = pi_base.types.obj_set(schema.clone(), "type", entry)
+            let r = render_type(mut tw, root.clone(), sub, depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+            if r.2 > mut_exp { mut_exp = r.2 }
+            parts.push(r.0)
+        }
+        return (type_union(parts), resolving.clone(), mut_exp)
+    }
+    if type_s == "string" { return ("string".clone(), resolving.clone(), mut_exp) }
+    if type_s == "number" || type_s == "integer" { return ("number".clone(), resolving.clone(), mut_exp) }
+    if type_s == "boolean" { return ("boolean".clone(), resolving.clone(), mut_exp) }
+    if type_s == "null" { return ("null".clone(), resolving.clone(), mut_exp) }
+    if type_s == "array" {
+        let item = match vget(schema.clone(), "items") {
+            .Some(.List { .. }) => "unknown".clone(),
+            .Some(v) => {
+                let r = render_type(mut tw, root.clone(), v, depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+                if r.2 > mut_exp { mut_exp = r.2 }
+                r.0
+            },
+            .None => "unknown".clone(),
+        }
+        if is_compound_type(item.clone()) { return ("(${item})[]", resolving.clone(), mut_exp) }
+        return ("${item}[]", resolving.clone(), mut_exp)
+    }
+    if type_s == "object" {
+        return render_object_type(mut tw, root, schema, depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+    }
+    if type_s.len() == 0 {
+        if vget(schema.clone(), "properties") is .Some(_) || vget(schema.clone(), "additionalProperties") is .Some(_) {
+            return render_object_type(mut tw, root, schema, depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+        }
+        if vget(schema.clone(), "items") is .Some(_) {
+            let as_arr = pi_base.types.obj_set(schema.clone(), "type", .Str { value: "array" })
+            return render_type(mut tw, root, as_arr, depth, notes_mode, depth_limit, resolving.clone(), mut_exp)
+        }
+    }
+    ("unknown".clone(), resolving.clone(), mut_exp)
+}
+
+fn render_object_type(mut tw: TypeWriter, root: std.json.Value, schema: std.json.Value, depth: u64, notes_mode: str, depth_limit: i64, resolving: Vec<str>, expansions: u64) -> (str, Vec<str>, u64) {
+    let mut_exp = expansions
+    let props_keys: Vec<str> = Vec.new()
+    let props_vals: Vec<std.json.Value> = Vec.new()
+    let has_props_key = vget(schema.clone(), "properties") is .Some(_)
+    if vget(schema.clone(), "properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { props_keys.push(keys[i].clone()); props_vals.push(values[i].clone()) }
+    }
+    if props_keys.len() == 0 {
+        let additional = vget(schema.clone(), "additionalProperties")
+        if additional is .Some(.Object { .. }) {
+            let add_s = additional ?? .Null
+            let r = render_type(mut tw, root.clone(), add_s, depth + 1, notes_mode, depth_limit, resolving.clone(), mut_exp)
+            if r.2 > mut_exp { mut_exp = r.2 }
+            return ("Record<string, ${r.0}>", resolving.clone(), mut_exp)
+        }
+        let add_true = match additional { .Some(.Bool { value: b }) => b, _ => false }
+        if has_props_key && !add_true { return ("{}".clone(), resolving.clone(), mut_exp) }
+        return ("object".clone(), resolving.clone(), mut_exp)
+    }
+    if depth_limit >= 0 && depth.to_i64() >= depth_limit { return ("{…}".clone(), resolving.clone(), mut_exp) }
+    let title = "".clone()
+    let title_idx: i64 = -1
+    if depth > 0 && depth_limit < 0 && vstr(schema.clone(), "title") is .Some(t) && is_identifier(t.clone()) {
+        title = t.clone()
+        title_idx = tw_find(tw.clone(), title.clone())
+        if title_idx >= 0 {
+            let idx = title_idx.to_u64()
+            if tw.schemas[idx] == compact(schema.clone()) && tw.notes[idx] == notes_mode.clone() {
+                return (title.clone(), resolving.clone(), mut_exp)
+            }
+            // Different schema or notes under an existing title: render inline, do not overwrite.
+            title = "".clone()
+        }
+    }
+    let required: Vec<str> = Vec.new()
+    if vget(schema.clone(), "required") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { required.push(value.clone()) }
+        }
+    }
+    let members: Vec<str> = Vec.new()
+    for i in 0..props_keys.len() {
+        let pname = props_keys[i].clone()
+        let key = if is_identifier(pname.clone()) { pname.clone() } else { jstr(pname.clone()) }
+        let optional = if vec_has(required.clone(), pname.clone()) { "" } else { "?" }
+        let prop = props_vals[i].clone()
+        let r = render_type(mut tw, root.clone(), prop.clone(), depth + 1, notes_mode, depth_limit, resolving.clone(), mut_exp)
+        if r.2 > mut_exp { mut_exp = r.2 }
+        let note = property_note(prop.clone(), notes_mode.clone())
+        members.push("${key}${optional}: ${r.0}${note}")
+    }
+    let text = "{ ${std.text.join(members, "; ")} }"
+    if title.len() > 0 && tw_find(tw.clone(), title.clone()) < 0 {
+        tw.names.push(title.clone())
+        tw.schemas.push(compact(schema.clone()))
+        tw.notes.push(notes_mode.clone())
+        tw.texts.push(text.clone())
+        return (title, resolving.clone(), mut_exp)
+    }
+    (text, resolving.clone(), mut_exp)
+}
+
+fn tw_declarations(w: TypeWriter) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..w.names.len() { out.push("type ${w.names[i].clone()} = ${w.texts[i].clone()};") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// signature / brief / answer
+// ---------------------------------------------------------------------------
+
+fn first_sentence(text: str) -> str {
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c.to_u64() == 0x0a { break }
+        if d.c.to_u64() == 0x2e {
+            let next_i = i + d.len
+            if next_i >= text.len() {
+                i = next_i
+                break
+            }
+            let nd = std.text.decode_char(text, next_i)
+            if is_ws_cp(nd.c.to_u64()) {
+                i = next_i
+                break
+            }
+        }
+        i += d.len
+    }
+    trim_text(text[0..i].clone())
+}
+
+fn signature(mut tw: TypeWriter, tool: std.json.Value, detail: str) -> str {
+    let desc = trim_text(tool_description(tool.clone()))
+    let first = first_sentence(desc.clone())
+    let whole = detail == "full" || (detail == "hit" && text_chars(desc.clone()) <= HIT_DESCRIPTION_CHARS)
+    let lines: Vec<str> = Vec.new()
+    if whole {
+        let parts = desc.split("\n")
+        for i in 0..parts.len() {
+            let l = parts[i].clone()
+            if l.ends_with("\r") { lines.push(l[0..l.len() - 1].clone()) } else { lines.push(l) }
+        }
+    } else {
+        if text_chars(first.clone()) < text_chars(desc.clone()) { lines.push("${first} …") } else { lines.push(first.clone()) }
+    }
+    let comments: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        if trim_text(lines[i].clone()).len() > 0 { comments.push("// ${json_escape_comment(lines[i].clone())}") }
+    }
+    let type_detail = if detail == "full" { "full" } else { "summary" }
+    let input_notes = if type_detail == "full" { "whole" } else { "short" }
+    let output_notes = if type_detail == "full" { "whole" } else { "none" }
+    let output_depth: i64 = if type_detail == "full" { -1 } else { 2 }
+    let input_final = "unknown".clone()
+    if vget(tool.clone(), "inputSchema") is .Some(s) {
+        let r = render_type(mut tw, s.clone(), s, 0, input_notes, -1, Vec.new(), 0)
+        input_final = r.0
+    }
+    let output_final = "unknown".clone()
+    if vget(tool.clone(), "outputSchema") is .Some(s) {
+        let r = render_type(mut tw, s.clone(), s, 0, output_notes, output_depth, Vec.new(), 0)
+        output_final = r.0
+    }
+    let header = "tools.${pi_mcp.codemode_extra.to_codemode_identifier(tool_name(tool.clone()))}(args: ${input_final}): Promise<${output_final}>;"
+    if comments.len() == 0 { return header }
+    "${std.text.join(comments, "\n")}\n${header}"
+}
+
+fn brief(tool: std.json.Value) -> str {
+    let schema = vget(tool.clone(), "inputSchema") ?? pi_base.types.empty_object()
+    let required: Vec<str> = Vec.new()
+    if vget(schema.clone(), "required") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } { required.push(value.clone()) } }
+    }
+    let params: Vec<str> = Vec.new()
+    if vget(schema.clone(), "properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if vec_has(required.clone(), k.clone()) { params.push(k) } else { params.push("${k}?") }
+        }
+    }
+    "${pi_mcp.codemode_extra.to_codemode_identifier(tool_name(tool.clone()))}(${std.text.join(params, ", ")}) — ${first_sentence(tool_description(tool))}"
+}
+
+struct Answer {
+    blocks: Vec<str>,
+    headers: Vec<str>,
+    types: TypeWriter,
+}
+
+fn answer_line(mut a: Answer, text: str) { a.blocks.push(text.clone()) }
+
+fn answer_connecting(catalog: std.json.Value, tools: Vec<std.json.Value>, ns: std.json.Value) -> bool {
+    let pending = vbool(ns.clone(), "pending") ?? false
+    if !pending { return false }
+    tools_of_namespace(tools, namespace_name(ns)).len() == 0
+}
+
+fn answer_header(mut a: Answer, catalog: std.json.Value, name: str) -> str {
+    if name.len() == 0 || vec_has(a.headers.clone(), name.clone()) { return "".clone() }
+    a.headers.push(name.clone())
+    let ns_opt: Option<std.json.Value> = .None
+    let nss = catalog_namespaces(catalog.clone())
+    for i in 0..nss.len() { if namespace_name(nss[i].clone()) == name { ns_opt = .Some(nss[i].clone()); break } }
+    let tools = catalog_tools(catalog.clone())
+    let connecting = match ns_opt { .Some(ns) => answer_connecting(catalog.clone(), tools.clone(), ns), .None => false }
+    let title = if connecting { "// ${name} (${PENDING_NOTE})" } else { "// ${name}" }
+    match ns_opt {
+        .Some(ns) => {
+            let instr = vstr(ns, "instructions") ?? ""
+            let text = collapse_ws(trim_text(instr))
+            if text.len() == 0 { return title }
+            if text_chars(text.clone()) > INSTRUCTIONS_CHARS { return "${title} (instructions: describeNamespace(\"${name}\"))" }
+            "${title}\n// ${json_escape_comment(text)}"
+        },
+        .None => title,
+    }
+}
+
+fn answer_fitting(mut a: Answer, catalog: std.json.Value, ns: std.json.Value, detail: str) -> bool {
+    let name = namespace_name(ns.clone())
+    let shown = vec_has(a.headers.clone(), name.clone())
+    let tools = tools_of_namespace(catalog_tools(catalog.clone()), name.clone())
+    let local = Answer { blocks: Vec.new(), headers: a.headers.clone(), types: tw_fork(a.types.clone()) }
+    let h = answer_header(mut local, catalog.clone(), name.clone())
+    let text_parts: Vec<str> = Vec.new()
+    if h.len() > 0 { text_parts.push(h) }
+    for i in 0..tools.len() {
+        let sig = signature(mut local.types, tools[i].clone(), detail.clone())
+        text_parts.push(sig)
+    }
+    let text = std.text.join(text_parts, "\n")
+    if text_chars(text.clone()) > NAMESPACE_BUDGET {
+        if !shown {
+            let kept: Vec<str> = Vec.new()
+            for i in 0..a.headers.len() { if a.headers[i] != name { kept.push(a.headers[i].clone()) } }
+            a.headers = kept
+        }
+        return false
+    }
+    tw_adopt(mut a.types, local.types.clone())
+    a.headers = local.headers.clone()
+    a.blocks.push(text)
+    true
+}
+
+fn answer_namespace_view(mut a: Answer, catalog: std.json.Value, ns: std.json.Value) {
+    if answer_fitting(mut a, catalog.clone(), ns.clone(), "full") { return }
+    if answer_fitting(mut a, catalog.clone(), ns.clone(), "summary") { return }
+    let tools = tools_of_namespace(catalog_tools(catalog.clone()), namespace_name(ns.clone()))
+    let name = namespace_name(ns.clone())
+    let header = answer_header(mut a, catalog.clone(), name.clone())
+    let prefix = "${name}__"
+    let names: Vec<str> = Vec.new()
+    let all_prefix = true
+    for i in 0..tools.len() {
+        let tn = tool_name(tools[i].clone())
+        if tn.starts_with(prefix.clone()) { names.push(tn[prefix.len()..].clone()) } else { names.push(tn); all_prefix = false }
+    }
+    let called = if all_prefix { ", called as tools.${pi_mcp.codemode_extra.to_codemode_identifier(prefix.clone())}<name>(args)" } else { "" }
+    let examples: Vec<str> = Vec.new()
+    for i in 0..names.len() {
+        if i >= 2 { break }
+        examples.push(jstr(names[i].clone()))
+    }
+    let lines: Vec<str> = Vec.new()
+    if header.len() > 0 { lines.push(header) }
+    lines.push("// ${tools.len()} tools${called}. Signatures, several names at once: api(${std.text.join(examples, ", ")}); search: api({ query: \"what you want to do\", namespace: \"${name}\" }).")
+    lines.push(std.text.join(names, ", "))
+    a.blocks.push(std.text.join(lines, "\n"))
+}
+
+fn answer_tools(mut a: Answer, catalog: std.json.Value, tools: Vec<std.json.Value>) {
+    let groups: Vec<str> = Vec.new()
+    for i in 0..tools.len() {
+        let parts: Vec<str> = Vec.new()
+        let tns = tool_ns(tools[i].clone())
+        if tns.len() > 0 {
+            let h = answer_header(mut a, catalog.clone(), tns)
+            if h.len() > 0 { parts.push(h) }
+        }
+        let sig = signature(mut a.types, tools[i].clone(), "full".clone())
+        parts.push(sig)
+        groups.push(std.text.join(parts, "\n"))
+    }
+    a.blocks.push(std.text.join(groups, "\n"))
+}
+
+fn answer_unsearched(mut a: Answer, catalog: std.json.Value, within: Option<Vec<std.json.Value>>) {
+    let nss: Vec<std.json.Value> = if within is .Some(w) { w.clone() } else { catalog_namespaces(catalog.clone()) }
+    let tools = catalog_tools(catalog.clone())
+    let names: Vec<str> = Vec.new()
+    for i in 0..nss.len() {
+        if answer_connecting(catalog.clone(), tools.clone(), nss[i].clone()) {
+            names.push(namespace_name(nss[i].clone()))
+        }
+    }
+    if names.len() == 0 { return }
+    answer_line(mut a, "// not searched, still connecting: ${std.text.join(names, ", ")}; look again in a later script, or call a tool by name")
+}
+
+fn answer_search(mut a: Answer, catalog: std.json.Value, query: str, ns: Option<str>, limit: u64) {
+    let within: Option<Vec<std.json.Value>> = match ns {
+        .Some(n) => .Some(find_namespaces(catalog.clone(), n)),
+        .None => .None,
+    }
+    let within_empty = false
+    let within_list: Option<Vec<std.json.Value>> = .None
+    if within is .Some(w) {
+        let wv = w.clone()
+        if wv.len() == 0 { within_empty = true } else {
+            // If every within namespace fits full, show them all full.
+            let trial = Answer { blocks: Vec.new(), headers: Vec.new(), types: tw_fork(a.types.clone()) }
+            let all_fit = true
+            let trial_ns: Vec<Vec<std.json.Value>> = Vec.new()
+            let scratch = Answer { blocks: Vec.new(), headers: Vec.new(), types: tw_fork(a.types.clone()) }
+            for i in 0..wv.len() {
+                // test fitting on scratch (mutates scratch only)
+                if !answer_fitting(mut scratch, catalog.clone(), wv[i].clone(), "full") { all_fit = false; break }
+            }
+            let _ = trial
+            let _ = trial_ns
+            if all_fit {
+                for i in 0..wv.len() {
+                    let _ = answer_fitting(mut a, catalog.clone(), wv[i].clone(), "full")
+                }
+                return
+            }
+            within_list = .Some(wv)
+        }
+    }
+    let where_s = match ns { .Some(n) => " in ${n}", .None => "" }
+    let found: Vec<std.json.Value> = if within_empty || query.len() == 0 { Vec.new() } else { search_catalog(catalog.clone(), query.clone(), limit, within_list.clone()) }
+    if found.len() == 0 {
+        if within_empty {
+            let n = match ns { .Some(v) => v, .None => "".clone() }
+            answer_line(mut a, "// no namespace named \"${n}\"")
+        } else {
+            answer_line(mut a, "// nothing matches \"${query}\"${where_s}")
+            answer_unsearched(mut a, catalog.clone(), within)
+        }
+        return
+    }
+    let lines: Vec<str> = Vec.new()
+    lines.push("// best matches for \"${query}\"${where_s}")
+    for i in 0..found.len() {
+        let tool = found[i].clone()
+        let hum = "".clone()
+        if i < FULL_SEARCH_HITS {
+            let tns = tool_ns(tool.clone())
+            if tns.len() > 0 { hum = answer_header(mut a, catalog.clone(), tns) }
+        }
+        if hum.len() > 0 { lines.push(hum) }
+        if i < FULL_SEARCH_HITS {
+            lines.push(signature(mut a.types, tool, "hit".clone()))
+        } else {
+            lines.push(brief(tool))
+        }
+    }
+    if found.len() > FULL_SEARCH_HITS { lines.push("// full signatures: api(\"<name>\")") }
+    a.blocks.push(std.text.join(lines, "\n"))
+    answer_unsearched(mut a, catalog.clone(), within)
+}
+
+fn answer_text(a: Answer) -> str {
+    let decls = tw_declarations(a.types)
+    let all: Vec<str> = Vec.new()
+    for i in 0..decls.len() { all.push(decls[i].clone()) }
+    for i in 0..a.blocks.len() { all.push(a.blocks[i].clone()) }
+    std.text.join(all, "\n\n")
+}
+
+fn js_string_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value: nv } => nv.text.clone(),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(js_string_of(items[i].clone())) }
+            std.text.join(parts, ",")
+        },
+        _ => "[object Object]".clone(),
+    }
+}
+
+fn flatten_args(args: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a is .List { items } {
+            for j in 0..items.len() { out.push(items[j].clone()) }
+        } else { out.push(a) }
+    }
+    out
+}
+
+fn answer_api(mut a: Answer, catalog: std.json.Value, args: Vec<std.json.Value>) {
+    let flat = flatten_args(args)
+    let tools = catalog_tools(catalog.clone())
+    for i in 0..flat.len() {
+        let arg = flat[i].clone()
+        if is_obj(arg.clone()) {
+            let query_raw = match vstr(arg.clone(), "query") { .Some(q) => q, .None => "".clone() }
+            let query = trim_text(query_raw)
+            let ns_opt = vstr(arg.clone(), "namespace")
+            let limit = API_SEARCH_LIMIT
+            if vget(arg.clone(), "limit") is .Some(.Number { value: nv }) {
+                let n = std.num.parse_f64(nv.text.clone()) catch { _ => 0.0 }
+                if n > 0.0 { limit = std.f64.ceil(n).to_u64() }
+            }
+            if query.len() > 0 {
+                answer_search(mut a, catalog.clone(), query, ns_opt, limit)
+            } else if ns_opt is .Some(n) {
+                let nss = find_namespaces(catalog.clone(), n)
+                if nss.len() == 0 { answer_line(mut a, "// no namespace named \"${n}\"") }
+                for j in 0..nss.len() { answer_namespace_view(mut a, catalog.clone(), nss[j].clone()) }
+            } else {
+                answer_line(mut a, "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }")
+            }
+            continue
+        }
+        let name = js_string_of(arg.clone())
+        let nss = find_namespaces(catalog.clone(), name.clone())
+        if nss.len() > 0 {
+            for j in 0..nss.len() { answer_namespace_view(mut a, catalog.clone(), nss[j].clone()) }
+            continue
+        }
+        let found = find_tools(tools.clone(), name.clone())
+        if found.len() > 0 {
+            answer_tools(mut a, catalog.clone(), found)
+        } else {
+            answer_line(mut a, "// no namespace or tool named \"${name}\"; searching instead")
+            answer_search(mut a, catalog.clone(), name, .None, API_SEARCH_LIMIT)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// public discovery functions
+// ---------------------------------------------------------------------------
+
+fn result_err(msg: str) -> str {
+    "{\"ok\":false,\"defined\":false,\"value\":null,\"message\":${jstr(msg)}}"
+}
+
+fn result_undef() -> str {
+    "{\"ok\":true,\"defined\":false,\"value\":null,\"message\":\"\"}"
+}
+
+fn result_val(raw: str) -> str {
+    "{\"ok\":true,\"defined\":true,\"value\":${jstr(raw)},\"message\":\"\"}"
+}
+
+fn result_json(v: std.json.Value) -> str {
+    "{\"ok\":true,\"defined\":true,\"value\":${compact(v)},\"message\":\"\"}"
+}
+
+/// Answer one discovery global. Returns `{ok, defined, value, message}` where string answers are kept raw in `value`.
+pub fn discover_result_json(catalog_json: str, global_name: str, args_json: str) -> str {
+    let catalog = parse_opt(catalog_json) ?? .Null
+    let args_v = parse_opt(args_json) ?? .Null
+    let args: Vec<std.json.Value> = Vec.new()
+    if args_v is .List { items } {
+        for i in 0..items.len() { args.push(items[i].clone()) }
+    }
+    if global_name == "api" {
+        let a = Answer { blocks: Vec.new(), headers: Vec.new(), types: tw_new() }
+        answer_api(mut a, catalog.clone(), args)
+        return result_val(answer_text(a))
+    }
+    if global_name == "searchTools" {
+        if args.len() == 0 || !(args[0] is .Str { .. }) { return result_err("searchTools() expects a query string") }
+        let query = "".clone()
+        if args[0] is .Str { value } { query = value.clone() }
+        let limit: i64 = DEFAULT_SEARCH_LIMIT.to_i64()
+        let ns: Option<str> = .None
+        if args.len() > 1 && is_obj(args[1].clone()) {
+            let opts = args[1].clone()
+            if vget(opts.clone(), "limit") is .Some(lv) {
+                match lv {
+                    .Null => {
+                        // options.limit = undefined? In JS options?.limit ?? default; null is not undefined -> invalid unless null?? null is not number
+                        return result_err("searchTools() limit must be a positive integer")
+                    },
+                    .Number { value: nv } => {
+                        let f = std.num.parse_f64(nv.text.clone()) catch { _ => return result_err("searchTools() limit must be a positive integer") }
+                        if f != f.floor() || f <= 0.0 { return result_err("searchTools() limit must be a positive integer") }
+                        limit = f.to_i64()
+                    },
+                    _ => return result_err("searchTools() limit must be a positive integer"),
+                }
+            }
+            if vget(opts.clone(), "namespace") is .Some(nsv) {
+                match nsv {
+                    .Null => (),
+                    .Str { value: n } => ns = .Some(n),
+                    _ => return result_err("searchTools() namespace must be a string"),
+                }
+            }
+        }
+        let within: Option<Vec<std.json.Value>> = match ns { .Some(n) => .Some(find_namespaces(catalog.clone(), n)), .None => .None }
+        let found = search_catalog(catalog, query, limit.to_u64(), within)
+        let out: Vec<str> = Vec.new()
+        for i in 0..found.len() {
+            let tool = found[i].clone()
+            let obj = std.json.object()
+            obj.push("name", .Str { value: pi_mcp.codemode_extra.to_codemode_identifier(tool_name(tool.clone())) })
+            obj.push("description", .Str { value: pi_mcp.codemode_extra.render_tool_sample_json(compact(tool), "{}") })
+            out.push(compact(obj.finish()))
+        }
+        let parsed = parse_opt("[${std.text.join(out, ",")}]") ?? .Null
+        return result_json(parsed)
+    }
+    if global_name == "describeTool" {
+        if args.len() == 0 || !(args[0] is .Str { .. }) { return result_err("describeTool() expects a tool name") }
+        let name = "".clone()
+        if args[0] is .Str { value } { name = value.clone() }
+        let tools = catalog_tools(catalog)
+        for i in 0..tools.len() {
+            let tn = tool_name(tools[i].clone())
+            if tn == name || pi_mcp.codemode_extra.to_codemode_identifier(tn) == name {
+                return result_val(pi_mcp.codemode_extra.render_tool_sample_json(compact(tools[i].clone()), "{}"))
+            }
+        }
+        return result_undef()
+    }
+    if global_name == "describeNamespace" {
+        if args.len() == 0 || !(args[0] is .Str { .. }) { return result_err("describeNamespace() expects a namespace name") }
+        let name = "".clone()
+        if args[0] is .Str { value } { name = value.clone() }
+        let id = pi_mcp.codemode_extra.to_codemode_identifier(name.clone())
+        let nss = catalog_namespaces(catalog.clone())
+        for i in 0..nss.len() {
+            let ns = nss[i].clone()
+            let matched = namespace_name(ns.clone()) == name || pi_mcp.codemode_extra.to_codemode_identifier(namespace_name(ns.clone())) == id
+            if !matched {
+                for a in namespace_aliases(ns.clone()) {
+                    if a == name || pi_mcp.codemode_extra.to_codemode_identifier(a) == id { matched = true; break }
+                }
+            }
+            if matched {
+                let tools = tools_of_namespace(catalog_tools(catalog.clone()), namespace_name(ns.clone()))
+                let tool_names = std.buf.new<std.json.Value>()
+                for j in 0..tools.len() {
+                    std.buf.push(mut tool_names, .Str { value: pi_mcp.codemode_extra.to_codemode_identifier(tool_name(tools[j].clone())) })
+                }
+                let obj = std.json.object()
+                obj.push("name", .Str { value: namespace_name(ns.clone()) })
+                if vstr(ns.clone(), "description") is .Some(d) { obj.push("description", .Str { value: d.clone() }) }
+                if vstr(ns.clone(), "instructions") is .Some(ins) { obj.push("instructions", .Str { value: ins.clone() }) }
+                obj.push("tools", pi_base.types.jlist(tool_names))
+                return result_json(obj.finish())
+            }
+        }
+        return result_undef()
+    }
+    result_err("Unknown discovery global: ${global_name}")
+}
+
+/// Raw api(...args) answer string (used by the runtime bridge and tests).
+pub fn discover_api(catalog_json: str, args_json: str) -> str {
+    let res = parse_opt(discover_result_json(catalog_json, "api", args_json)) ?? .Null
+    match vstr(res, "value") { .Some(v) => v, .None => "" }
+}
+
+// ---------------------------------------------------------------------------
+// namedNamespaces
+// ---------------------------------------------------------------------------
+
+pub fn named_namespaces_json(catalog_json: str, global_name: str, args_json: str) -> str {
+    let catalog = parse_opt(catalog_json) ?? .Null
+    let args_v = parse_opt(args_json) ?? .Null
+    let args: Vec<std.json.Value> = Vec.new()
+    if args_v is .List { items } { for i in 0..items.len() { args.push(items[i].clone()) } }
+    let nss = catalog_namespaces(catalog)
+    let picked: Vec<bool> = Vec.new()
+    for i in 0..nss.len() { picked.push(false) }
+    let names_to_match: Vec<str> = Vec.new()
+    if global_name == "api" {
+        for i in 0..args.len() {
+            let arg = args[i].clone()
+            if is_obj(arg.clone()) {
+                if vstr(arg.clone(), "namespace") is .Some(ns) { names_to_match.push(ns.clone()) }
+            } else if arg is .Str { value } {
+                names_to_match.push(value)
+            }
+        }
+    } else if global_name == "searchTools" {
+        if args.len() > 1 && is_obj(args[1].clone()) {
+            if vstr(args[1].clone(), "namespace") is .Some(ns) { names_to_match.push(ns.clone()) }
+        }
+    } else if global_name == "describeTool" || global_name == "describeNamespace" {
+        if args.len() > 0 && args[0] is .Str { value } { names_to_match.push(value.clone()) }
+    }
+    for ni in 0..names_to_match.len() {
+        let wanted = loose_name(names_to_match[ni].clone())
+        for i in 0..nss.len() {
+            let ns = nss[i].clone()
+            let aliases: Vec<str> = Vec.new()
+            aliases.push(namespace_name(ns.clone()))
+            for a in namespace_aliases(ns.clone()) { aliases.push(a.clone()) }
+            let hit = false
+            for ai in 0..aliases.len() {
+                let al = loose_name(aliases[ai].clone())
+                if wanted == al || wanted.starts_with("${al}__") { hit = true; break }
+            }
+            if hit { picked[i] = true }
+        }
+    }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..nss.len() {
+        if picked[i] { std.buf.push(mut out, nss[i].clone()) }
+    }
+    compact(pi_base.types.jlist(out))
+}
+
+// ---------------------------------------------------------------------------
+// codemodeSection
+// ---------------------------------------------------------------------------
+
+struct SectionEntry {
+    name: str,
+    text: str,
+    cost: i64,
+}
+
+fn section_entry_less(a: SectionEntry, b: SectionEntry) -> bool {
+    a.cost < b.cost
+}
+
+fn sort_entries(entries: Vec<SectionEntry>) -> Vec<SectionEntry> {
+    let out: Vec<SectionEntry> = Vec.new()
+    for i in 0..entries.len() { out.push(entries[i].clone()) }
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 && section_entry_less(key.clone(), out[j - 1].clone()) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+fn sort_namespaces(nss: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..nss.len() { out.push(nss[i].clone()) }
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 && namespace_name(key.clone()) < namespace_name(out[j - 1].clone()) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+fn section_filter_inline(es: Vec<SectionEntry>, inline: Vec<str>) -> Vec<SectionEntry> {
+    let out: Vec<SectionEntry> = Vec.new()
+    for i in 0..es.len() { if !vec_has(inline.clone(), es[i].name.clone()) { out.push(es[i].clone()) } }
+    out
+}
+
+fn section_is_shown(shown: Vec<str>, inline: Vec<str>, name: str) -> bool {
+    vec_has(shown, name.clone()) || vec_has(inline, name)
+}
+
+fn section_declarations(entries: Vec<SectionEntry>, shown: Vec<str>, inline: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        if section_is_shown(shown.clone(), inline.clone(), entries[i].name.clone()) {
+            out.push("\n${entries[i].text.clone()}\n")
+        }
+    }
+    out
+}
+
+pub fn codemode_section_json(catalog_json: str, budget: i64, inline_json: str) -> str {
+    let catalog = parse_opt(catalog_json) ?? .Null
+    let tools = catalog_tools(catalog.clone())
+    let nss = sort_namespaces(catalog_namespaces(catalog.clone()))
+    if tools.len() == 0 && nss.len() == 0 { return "null".clone() }
+    let inline_v = parse_opt(inline_json) ?? .Null
+    let inline: Vec<str> = Vec.new()
+    if inline_v is .List { items } {
+        for i in 0..items.len() { if items[i] is .Str { value } { inline.push(value.clone()) } }
+    }
+    let ungrouped: Vec<SectionEntry> = Vec.new()
+    let group_names: Vec<str> = Vec.new()
+    for i in 0..nss.len() { group_names.push(namespace_name(nss[i].clone())) }
+    let groups: Vec<Vec<SectionEntry>> = Vec.new()
+    for i in 0..group_names.len() { groups.push(Vec.new()) }
+    for ti in 0..tools.len() {
+        let tool = tools[ti].clone()
+        let id = pi_mcp.codemode_extra.to_codemode_identifier(tool_name(tool.clone()))
+        let tn = tool_name(tool.clone())
+        let heading = if id == tn { "### `${id}`" } else { "### `${id}` (`${tn}`)" }
+        let sample = trim_text(pi_mcp.codemode_extra.render_tool_sample_json(compact(tool.clone()), "{}"))
+        let text = "${heading}\n${sample}"
+        let chars = text_chars(text.clone())
+        let cost = ((chars + 3) / 4).to_i64()
+        let entry = SectionEntry { name: tn.clone(), text: text, cost: cost }
+        let tns = tool_ns(tool.clone())
+        let placed = false
+        for gi in 0..group_names.len() {
+            if group_names[gi] == tns { groups[gi].push(entry.clone()); placed = true; break }
+        }
+        if !placed { ungrouped.push(entry) }
+    }
+    // Budgeted groups: ungrouped then namespaces; filter out inline tools.
+    let budgeted: Vec<Vec<SectionEntry>> = Vec.new()
+    budgeted.push(sort_entries(section_filter_inline(ungrouped.clone(), inline.clone())))
+    for gi in 0..groups.len() {
+        budgeted.push(sort_entries(section_filter_inline(groups[gi].clone(), inline.clone())))
+    }
+    // selectDeclarations round-robin cheapest.
+    let offsets: Vec<u64> = Vec.new()
+    for i in 0..budgeted.len() { offsets.push(0) }
+    let active: Vec<u64> = Vec.new()
+    for i in 0..budgeted.len() { if budgeted[i].len() > 0 { active.push(i) } }
+    let remaining = budget
+    let shown: Vec<str> = Vec.new()
+    while active.len() > 0 {
+        let next_active: Vec<u64> = Vec.new()
+        for ai in 0..active.len() {
+            let gi = active[ai]
+            let off = offsets[gi]
+            if off >= budgeted[gi].len() { continue }
+            let e = budgeted[gi][off].clone()
+            if e.cost > remaining { continue }
+            remaining -= e.cost
+            shown.push(e.name.clone())
+            offsets[gi] = off + 1
+            if offsets[gi] < budgeted[gi].len() { next_active.push(gi) }
+        }
+        if next_active.len() == active.len() && next_active.len() > 0 {
+            // If no group progressed (all next cost > remaining), stop; detect via remaining check: if all entries cost > remaining.
+            let progressed = false
+            for ai in 0..next_active.len() {
+                let gi = next_active[ai]
+                if offsets[gi] > 0 { progressed = true; break }
+            }
+            if !progressed { break }
+        }
+        active = next_active
+    }
+    let lines: Vec<str> = Vec.new()
+    for l in section_declarations(ungrouped.clone(), shown.clone(), inline.clone()) { lines.push(l.clone()) }
+    let unlisted: Vec<str> = Vec.new()
+    for i in 0..ungrouped.len() {
+        if !section_is_shown(shown.clone(), inline.clone(), ungrouped[i].name.clone()) {
+            unlisted.push(pi_mcp.codemode_extra.to_codemode_identifier(ungrouped[i].name.clone()))
+        }
+    }
+    if unlisted.len() > 0 { lines.push("Tools scripts can call: ${std.text.join(unlisted, ", ")}") }
+    if nss.len() > 0 { lines.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:") }
+    let heads: Vec<str> = Vec.new()
+    for i in 0..nss.len() {
+        let ns = nss[i].clone()
+        let connecting = answer_connecting(catalog.clone(), tools.clone(), ns.clone())
+        let nm = namespace_name(ns)
+        if connecting { heads.push("${nm} (${PENDING_NOTE})") } else { heads.push(nm) }
+    }
+    let names_chars: u64 = 0
+    for i in 0..heads.len() { names_chars += text_chars(heads[i].clone()) + 3 }
+    let denom = if nss.len() > 0 { nss.len() } else { 1 }
+    let inner = if NAMESPACE_LINES_CHARS > names_chars { NAMESPACE_LINES_CHARS - names_chars } else { 0 }
+    let per_line: i64 = (inner / denom).to_i64() - 2
+    for i in 0..nss.len() {
+        let desc_raw = vstr(nss[i].clone(), "description") ?? ""
+        let whole = collapse_ws(trim_text(desc_raw))
+        let whole_chars = text_chars(whole.clone())
+        let summary = whole.clone()
+        if whole_chars > per_line.to_u64() && per_line >= 0 {
+            if per_line > 1 { summary = "${cut_ws_end(slice_chars(whole.clone(), (per_line - 1).to_u64()))}…" } else { summary = "".clone() }
+        } else if per_line < 0 || whole_chars > per_line.to_u64() {
+            summary = "".clone()
+        }
+        let line = if summary.len() > 0 { "- ${heads[i]}${": "}${summary}" } else { "- ${heads[i]}" }
+        lines.push(line)
+        // find group for this namespace by name
+        let nm = namespace_name(nss[i].clone())
+        for gi in 0..group_names.len() {
+            if group_names[gi] == nm {
+                for l in section_declarations(groups[gi].clone(), shown.clone(), inline.clone()) { lines.push(l.clone()) }
+                break
+            }
+        }
+    }
+    jstr(std.text.join(lines, "\n"))
+}
+
+// ---------------------------------------------------------------------------
+// offeredToolsLine
+// ---------------------------------------------------------------------------
+
+pub fn offered_tools_line_json(tools_json: str) -> str {
+    let tools_v = parse_opt(tools_json) ?? .Null
+    if !(tools_v is .List { .. }) { return "null" }
+    let items = match tools_v { .List { items } => items, _ => return "null" }
+    let shapes: Vec<str> = Vec.new()
+    let groups: Vec<Vec<str>> = Vec.new()
+    for i in 0..items.len() {
+        let tool = items[i].clone()
+        let name = tool_name(tool.clone())
+        let out_schema: std.json.Value = match vget(tool.clone(), "outputSchema") { .Some(v) => v, .None => .Null }
+        if out_schema is .Null { continue }
+        let shape_res = pi_mcp.codemode_extra.describe_tool_output_json(name.clone(), compact(out_schema))
+        if shape_res == "null" { continue }
+        let shape = match parse_opt(shape_res) { .Some(.Str { value }) => value, _ => "null".clone() }
+        if shape == "null" { continue }
+        let call = "`tools.${pi_mcp.codemode_extra.to_codemode_identifier(name)}()`"
+        let idx: i64 = -1
+        for s in 0..shapes.len() { if shapes[s] == shape { idx = s.to_i64(); break } }
+        if idx < 0 {
+            shapes.push(shape.clone())
+            let v: Vec<str> = Vec.new()
+            v.push(call)
+            groups.push(v)
+        } else {
+            groups[idx.to_u64()].push(call)
+        }
+    }
+    if shapes.len() == 0 { return "null" }
+    let entries: Vec<str> = Vec.new()
+    for i in 0..shapes.len() {
+        entries.push("${std.text.join(groups[i].clone(), ", ")} to ${shapes[i]}")
+    }
+    jstr("In scripts, the tools you are offered resolve to text, except: ${std.text.join(entries, "; ")}.")
+}
+
+/// Build the discovery catalog from the runtime tools list: tools unchanged, one namespace per
+/// distinct tool namespace in first-seen order (driver's catalog construction).
+pub fn catalog_from_tools_json(tools_json: str) -> str {
+    let tools_v = parse_opt(tools_json) ?? .Null
+    let tools = match tools_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let ns_names: Vec<str> = Vec.new()
+    for i in 0..tools.len() {
+        let ns = tool_ns(tools[i].clone())
+        if ns.len() > 0 && !vec_has(ns_names.clone(), ns.clone()) { ns_names.push(ns) }
+    }
+    let ns_json: Vec<str> = Vec.new()
+    for i in 0..ns_names.len() {
+        let obj = std.json.object()
+        obj.push("name", .Str { value: ns_names[i].clone() })
+        ns_json.push(compact(obj.finish()))
+    }
+    "{\"tools\":${compact(pi_base.types.jlist(tools.clone()))},\"namespaces\":[${std.text.join(ns_json, ",")}]}"
+}

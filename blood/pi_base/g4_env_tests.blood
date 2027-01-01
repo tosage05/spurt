@@ -1,0 +1,182 @@
+/// G4 env tests derived from packages/env/test/{connection,paths,ssh,http,process,terminal,file-search,daemon}.test.ts
+/// and source protocol rules.
+namespace pi_base.g4_env_tests
+
+priv fn hex(s: str) -> str {
+    std.enc.hex_str(std.bytes.of_str(s).view_of())
+}
+priv fn parse_v(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn vget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? .Null }
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, k) ?? .Null) }
+priv fn vbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(pi_base.types.obj_get(v, k) ?? .Null, false) }
+
+test "G4 connection stderr tail and exact withStderr" {
+    // Terminal escapes, C0/C1 removed, tabs/newlines and non-ASCII kept (connection.test.ts).
+    let raw = "\u{1b}[31mred\u{1b}[0m\r\nbell\u{7} del\u{7f}\tc1:\u{85}\u{9d} end\nÜberprüfung fehlgeschlagen ✗\n\n"
+    let msg = pi_base.env_live.connection_with_stderr("pi-env exited with code 1 before it was ready", raw)
+    assert msg == "pi-env exited with code 1 before it was ready\nremote stderr:\nred\nbell del\tc1: end\nÜberprüfung fehlgeschlagen ✗"
+    // No printable stderr => message unchanged.
+    assert pi_base.env_live.connection_with_stderr("msg", " \n\u{7}\u{1b}[0m\n") == "msg"
+    // Last 20 lines kept.
+    let lines: Vec<str> = Vec.new()
+    for i in 0..30u64 { lines.push("line ${i}") }
+    let joined = std.text.join(lines, "\n")
+    let got = pi_base.env_live.connection_with_stderr("m", joined.clone())
+    assert got.contains("line 10")
+    assert !got.contains("line 9\n")
+    assert got.ends_with("line 29")
+    // Session tail keeps last 2000 UTF-16 units; stderr ending in newline trims to 1999 x.
+    let tail = pi_base.env_live.stderr_tail_append("", "first\n${"x".repeat(5000)}\n")
+    let got2 = pi_base.env_live.connection_with_stderr("m", tail)
+    let split = got2.split("\nremote stderr:\n")
+    assert split.len() == 2u64
+    assert split[1].len() == 1999u64
+}
+
+test "G4 connection stream sync noise frames payload and corrupt frame" {
+    let token = "t0k"
+    let marker = "PI-ENV ${token}\n"
+    let s0 = pi_base.env_live.connection_state_new_json()
+    // marker split across chunks with noise before it
+    let chunk1 = "banner\nPI-ENV t"
+    let r1 = parse_v(pi_base.env_live.connection_feed_json(s0, token, hex(chunk1)))
+    let s1 = pi_base.types.encode(vget(r1, "state"))
+    assert pi_base.types.arr_len(vget(r1, "outputs")) == 0u64
+    let frame = pi_base.env_extra.encode_frame_hex(2u8, 7u64, r#"{"ok":true,"v":1}"#, "0001ff")
+    let r2 = parse_v(pi_base.env_live.connection_feed_json(s1, token, "${hex("0k\n")}${frame}"))
+    let outs = vget(r2, "outputs")
+    assert pi_base.types.arr_len(outs.clone()) == 2u64
+    let log_ev = pi_base.types.arr_get(outs.clone(), 0) ?? .Null
+    assert vstr(log_ev, "kind") == "log"
+    assert vstr(log_ev, "text") == "banner"
+    let f = pi_base.types.arr_get(outs, 1) ?? .Null
+    assert vstr(f, "kind") == "frame"
+    assert pi_base.types.value_as_u64(vget(f.clone(), "type"), 0) == 2u64
+    assert pi_base.types.value_as_u64(vget(f.clone(), "id"), 0) == 7u64
+    assert vstr(f.clone(), "json") == "{\"ok\":true,\"v\":1}"
+    assert vstr(f, "payloadHex") == "0001ff"
+    // corrupt frame reports lost error
+    let s2 = pi_base.types.encode(vget(r2, "state"))
+    let bad_header = "00000002"
+    let r3 = parse_v(pi_base.env_live.connection_feed_json(s2, token, bad_header))
+    let o3 = pi_base.types.arr_get(vget(r3, "outputs"), 0) ?? .Null
+    assert vstr(o3, "kind") == "error"
+    assert vstr(o3, "message") == "Corrupt frame from pi-env"
+    assert vbool(o3, "lost")
+}
+
+test "G4 remote path resolution daemon exec validation and framing helpers" {
+    let info = r#"{"os":"linux","home":"/home/ada","cwd":"/work","driveCwds":{}}"#
+    assert pi_base.env_live.remote_resolve_path(info.clone(), "/work", "~") == "/home/ada"
+    assert pi_base.env_live.remote_resolve_path(info.clone(), "/work", "~/a/../b") == "/home/ada/b"
+    assert pi_base.env_live.remote_resolve_path(info.clone(), "/work", "x/./y") == "/work/x/y"
+    assert pi_base.env_live.remote_resolve_path(info.clone(), "/work", "/a//b/../c") == "/a/c"
+    assert pi_base.env_live.remote_resolve_path(info.clone(), "/work", "file:///tmp/a%20b") == "/tmp/a b"
+    let winfo = r#"{"os":"windows","home":"C:\\Users\\ada","cwd":"C:\\work","driveCwds":{"D:":"D:\\alt"}}"#
+    assert pi_base.env_live.remote_resolve_path(winfo.clone(), "C:\\work", "~\\x") == "C:\\Users\\ada\\x"
+    assert pi_base.env_live.remote_resolve_path(winfo.clone(), "C:\\work", "sub\\..\\x") == "C:\\work\\x"
+    assert pi_base.env_live.remote_resolve_path(winfo.clone(), "C:\\work", "D:rel") == "D:\\alt\\rel"
+    // daemon exec validation
+    let req = parse_v(pi_base.env_live.daemon_exec_request_json("\"echo hi\"", r#"{"timeout":2.5,"inheritEnv":false,"env":{"A":"1"},"spill":true,"window":4}"#, "/work", "/bin/sh"))
+    assert vbool(req, "ok")
+    let rq = vget(req, "request")
+    assert vstr(rq.clone(), "command") == "echo hi"
+    assert vstr(rq.clone(), "cwd") == "/work"
+    assert pi_base.types.value_as_u64(vget(rq.clone(), "timeoutMs"), 0) == 2500u64
+    assert !vbool(rq.clone(), "inheritEnv")
+    assert vbool(rq, "spill")
+    let req2 = parse_v(pi_base.env_live.daemon_exec_request_json(r#"["/bin/sh","-c","x"]"#, "{}", "/w", "/bin/zsh"))
+    assert pi_base.types.arr_len(vget(vget(req2, "request"), "argv")) == 3u64
+    assert vstr(vget(req2, "request"), "shellPath") == "/bin/zsh"
+    let bad_t = parse_v(pi_base.env_live.daemon_exec_request_json("\"x\"", r#"{"timeout":0}"#, "/w", ""))
+    assert !vbool(bad_t.clone(), "ok")
+    assert vstr(bad_t.clone(), "code") == "timeout"
+    assert vstr(bad_t, "message") == "Invalid timeout: must be a finite number of seconds"
+    let huge_t = parse_v(pi_base.env_live.daemon_exec_request_json("\"x\"", r#"{"timeout":9999999}"#, "/w", ""))
+    assert vstr(huge_t, "message") == "Invalid timeout: maximum is 2147483.647 seconds"
+    // 2.5 MiB process write chunks
+    let chunks = parse_v(pi_base.env_live.process_write_chunks_json(2500003u64))
+    assert pi_base.types.arr_len(chunks.clone()) == 3u64
+    let c0 = pi_base.types.arr_get(chunks.clone(), 0) ?? .Null
+    assert pi_base.types.value_as_u64(vget(c0.clone(), "length"), 0) == 1048576u64
+    let c2 = pi_base.types.arr_get(chunks, 2) ?? .Null
+    assert pi_base.types.value_as_u64(vget(c2.clone(), "offset"), 0) == 2097152u64
+    assert pi_base.types.value_as_u64(vget(c2, "length"), 0) == 402851u64
+    // terminal request builder
+    let treq = pi_base.env_live.terminal_open_request_json(r#"{"cwd":"/w","argv":["/bin/sh"],"cols":80,"rows":24,"keep":{"scope":"s","tag":{"a":1}}}"#)
+    assert treq.contains("\"keep\":{\"scope\":\"s\",\"tag\":{\"a\":1}}")
+    // watch reconnect backoff
+    assert pi_base.env_live.watch_next_delay_ms(1000u64) == 2000u64
+    assert pi_base.env_live.watch_next_delay_ms(20000u64) == 30000u64
+    let wch = parse_v(pi_base.env_live.watch_event_change_json(r#"{"kind":"change","mode":"polling","overflow":true}"#))
+    assert vstr(wch, "kind") == "overflow"
+    let werr = parse_v(pi_base.env_live.watch_event_change_json(r#"{"kind":"error","code":"permission_denied","message":"no"}"#))
+    assert vstr(werr, "kind") == "failed"
+    assert vstr(vget(werr, "error"), "code") == "permission_denied"
+}
+
+test "G4 listFiles payload launch commands HTTP redirects and host-key file" {
+    provide { std.sys.SystemFs } {
+    assert pi_base.env_live.list_files_options_error_json(r#"{"maxEntries":0,"maxBytes":0,"timeoutMs":0}"#) == ""
+    assert pi_base.env_live.list_files_options_error_json(r#"{"maxEntries":-1}"#).contains("non-negative safe integer")
+    assert pi_base.env_live.file_search_options_error_json(r#"{"maxEntries":0}"#) == "maxEntries must be a positive safe integer"
+    assert pi_base.env_live.file_search_options_error_json(r#"{"maxEntries":2}"#) == ""
+    // records: f + "a.txt" + NUL, d + "dir" + NUL, x bad kind skipped
+    let payload = "66 612e747874 00 64 646972 00 78 626164 00"
+    let payload_clean = payload.replace(" ", "")
+    let lf = parse_v(pi_base.env_live.list_files_decode_payload_json(payload_clean, true))
+    assert vbool(lf.clone(), "truncated")
+    let entries = vget(lf, "entries")
+    assert pi_base.types.arr_len(entries.clone()) == 2u64
+    let e0 = pi_base.types.arr_get(entries.clone(), 0) ?? .Null
+    assert vstr(e0.clone(), "path") == "a.txt" && vstr(e0, "kind") == "file"
+    let e1 = pi_base.types.arr_get(entries, 1) ?? .Null
+    assert vstr(e1.clone(), "path") == "dir" && vstr(e1, "kind") == "directory"
+    // HTTP bodies and redirects
+    assert pi_base.env_live.http_body_error_json(100u64) == ""
+    assert pi_base.env_live.http_body_error_json(pi_base.env_live.HTTP_MAX_BODY + 1u64).contains("at most")
+    let r302 = parse_v(pi_base.env_live.http_redirect_plan_json(302u64, "POST", "https://a.test/x", "https://b.test/y", "follow"))
+    assert vbool(r302.clone(), "isRedirect")
+    assert vstr(r302.clone(), "method") == "GET"
+    assert vbool(r302.clone(), "dropBodyHeaders") && vbool(r302, "dropCredentialHeaders")
+    let r307 = parse_v(pi_base.env_live.http_redirect_plan_json(307u64, "POST", "https://a.test/x", "https://a.test/y", "follow"))
+    assert vstr(r307.clone(), "method") == "POST"
+    assert !vbool(r307.clone(), "dropBodyHeaders") && !vbool(r307.clone(), "dropCredentialHeaders")
+    let r303head = parse_v(pi_base.env_live.http_redirect_plan_json(303u64, "HEAD", "https://a/x", "https://a/y", "follow"))
+    assert vstr(r303head, "method") == "HEAD"
+    let rman = parse_v(pi_base.env_live.http_redirect_plan_json(302u64, "POST", "https://a/x", "https://b/y", "manual"))
+    assert vbool(rman.clone(), "isRedirect") && !vbool(rman, "dropBodyHeaders")
+    let rerr = parse_v(pi_base.env_live.http_redirect_plan_json(302u64, "GET", "https://a/x", "https://a/y", "error"))
+    assert vstr(rerr, "error") == "Redirect not followed"
+    // launch commands: posix quoting/login shell, powershell and cmd special rejection
+    let posix = pi_base.env_live.ssh_launch_command_json(r#"{"platform":"linux"}"#, "\"/home/a b/pi-env\"", false)
+    assert posix == "\"'/home/a b/pi-env'\""
+    let login = pi_base.env_live.ssh_launch_command_json(r#"{"platform":"linux"}"#, "\"/f\"", true)
+    assert login.contains("$$SHELL") && login.contains("$$0") && login.contains("$$@")
+    let ps = pi_base.env_live.ssh_launch_command_json(r#"{"platform":"windows","shell":"powershell"}"#, "\"C:\\\\a b\\\\pi-env.exe\"", false)
+    assert ps == "\"& 'C:\\\\a b\\\\pi-env.exe'\""
+    let cmd = pi_base.env_live.ssh_launch_command_json(r#"{"platform":"windows","shell":"cmd"}"#, "\"C:\\\\a b\\\\pi-env.exe\"", false)
+    assert cmd == "\"\\\"C:\\\\a b\\\\pi-env.exe\\\"\""
+    let badcmd = pi_base.env_live.ssh_launch_command_json(r#"{"platform":"windows","shell":"cmd"}"#, "\"C:\\\\a&b\\\\pi-env.exe\"", false)
+    assert badcmd.contains("cmd.exe cannot start pi-env")
+    // live host-key file accept/change/forget using existing pure merge
+    let alias = "pi-env-test"
+    let key1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    let key2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIATestDifferentKeyAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let path = "/tmp/g4-env-known-hosts-test"
+    let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let target = "{\"hostKeyAlias\":\"${alias}\",\"knownHostsFile\":\"${path}\"}"
+    let a1 = parse_v(pi_base.env_live.ssh_accept_host_key_file_json(target.clone(), "[\"${alias} ${key1}\"]"))
+    assert vbool(a1, "ok")
+    let file1 = std.sys.Fs.read_text(path.clone()) catch { _ => "" }
+    assert file1 == "${alias} ${key1}\n"
+    let changed = parse_v(pi_base.env_live.ssh_accept_host_key_file_json(target.clone(), "[\"${alias} ${key2}\"]"))
+    assert !vbool(changed.clone(), "ok")
+    assert vstr(changed, "name") == "HostKeyChangedError"
+    let forgotten = parse_v(pi_base.env_live.ssh_forget_host_key_file_json(target))
+    assert vbool(forgotten, "ok")
+    let file2 = std.sys.Fs.read_text(path.clone()) catch { _ => "" }
+    assert file2 == ""
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

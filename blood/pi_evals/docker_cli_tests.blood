@@ -1,0 +1,200 @@
+namespace pi_evals.docker_cli_tests
+
+priv fn parse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn sfield(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() { .Some(s) => s, .None => "" }
+}
+
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "requireEvalAuthFile validates existence JSON and provider credential" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let td = std.test.TempDir.with_prefix("pi_eval_auth_")?
+        defer std.test.TempDir.close_quiet(move td)
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", td.path())
+        let err_missing = try {
+            let _ = pi_evals.docker.require_eval_auth_file("fixture")?
+            ""
+        } catch {
+            pi_evals.docker.DockerError { message } => message,
+        }
+        assert err_missing.contains("Eval authentication file does not exist:")
+        write_text(std.path.join(td.path(), "auth.json"), "{bad json")?
+        let err_invalid = try {
+            let _ = pi_evals.docker.require_eval_auth_file("fixture")?
+            ""
+        } catch {
+            pi_evals.docker.DockerError { message } => message,
+        }
+        assert err_invalid.contains("Eval authentication file is invalid:")
+        write_text(std.path.join(td.path(), "auth.json"), "{\"other\":{\"type\":\"api_key\",\"key\":\"k\"}}")?
+        let err_provider = try {
+            let _ = pi_evals.docker.require_eval_auth_file("fixture")?
+            ""
+        } catch {
+            pi_evals.docker.DockerError { message } => message,
+        }
+        assert err_provider.contains("no credential for provider fixture")
+        write_text(std.path.join(td.path(), "auth.json"), "[]")?
+        let err_array = try {
+            let _ = pi_evals.docker.require_eval_auth_file("fixture")?
+            ""
+        } catch {
+            pi_evals.docker.DockerError { message } => message,
+        }
+        assert err_array.contains("no credential for provider fixture")
+        write_text(std.path.join(td.path(), "auth.json"), "{\"fixture\":{\"type\":\"api_key\",\"key\":\"k\"}}")?
+        let path = pi_evals.docker.require_eval_auth_file("fixture")?
+        assert path == std.path.join(td.path(), "auth.json")
+    }
+}
+
+test "createDockerContext carries images artifact auth provider model and runs" {
+    let images = "{\"without_docs\":{\"name\":\"pi-evals-x-without-docs:local\",\"id\":\"id-a\"},\"with_docs\":{\"name\":\"pi-evals-x-with-docs:local\",\"id\":\"id-b\"}}"
+    let ctx = parse(pi_evals.docker.create_docker_context(images, "/tmp/artifacts", "/tmp/auth.json", "fixture", "model", 3))
+    assert sfield(field(field(ctx, "images"), "without_docs"), "name") == "pi-evals-x-without-docs:local"
+    assert sfield(ctx, "artifactDirectory") == "/tmp/artifacts"
+    assert sfield(ctx, "authPath") == "/tmp/auth.json"
+    assert sfield(ctx, "provider") == "fixture"
+    assert sfield(ctx, "model") == "model"
+    assert field(ctx, "runsPerVariant").as_u64() == .Some(3)
+}
+
+test "task_directory_name_json hashes the canonical identity tuple" {
+    let task = "{\"evalSet\":\"tool access\",\"caseId\":\"create\",\"variant\":\"with_docs\",\"model\":\"fixture/model\",\"runNumber\":2}"
+    let identity = "[\"tool access\",\"create\",\"with_docs\",\"fixture/model\",2]"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(identity).view_of())
+    let expected = std.enc.hex_str(digest)
+    assert pi_evals.docker.task_directory_name_json(task) == expected
+}
+
+test "containerPath resolves package-relative eval files and rejects escapes" {
+    let ok = pi_evals.cli.container_path_json("/repo/packages/evals", "evals/models.docs.eval.ts")
+    assert parse(ok).as_str() == .Some("evals/models.docs.eval.ts")
+    let nested = pi_evals.cli.container_path_json("/repo/packages/evals", "evals/sub/a.docs.eval.ts")
+    assert parse(nested).as_str() == .Some("evals/sub/a.docs.eval.ts")
+    let bad = pi_evals.cli.container_path_json("/repo/packages/evals", "../outside.ts")
+    assert sfield(parse(bad), "error").contains("Eval file must be inside")
+    let abs_ok = pi_evals.cli.container_path_json("/repo/packages/evals", "/repo/packages/evals/evals/a.ts")
+    assert parse(abs_ok).as_str() == .Some("evals/a.ts")
+}
+
+test "parseEvalCli parses explicit provider model and runs options" {
+    let opt = parse(pi_evals.cli.parse_eval_cli(
+        "[\"--provider=openai\",\"--model\",\"gpt-5\",\"--runs-per-variant=3\"]",
+        "{}",
+    )?)
+    assert sfield(opt, "provider") == "openai"
+    assert sfield(opt, "model") == "gpt-5"
+    assert field(opt, "runsPerVariant").as_u64() == .Some(3)
+    assert field(opt, "requestedFiles").len() == 0
+}
+
+test "parseEvalCli collects documentation files and discovery filters" {
+    let opt = parse(pi_evals.cli.parse_eval_cli(
+        "[\"evals/a.docs.eval.ts\",\"-t\",\"foo\",\"--testNamePattern=bar\",\"evals/b.docs.eval.ts\"]",
+        "{\"PI_PROVIDER\":\"openai-codex\",\"PI_MODEL\":\"gpt-5.6-sol\"}",
+    )?)
+    assert sfield(opt, "provider") == "openai-codex"
+    assert sfield(opt, "model") == "gpt-5.6-sol"
+    let files = field(opt, "requestedFiles")
+    assert files.len() == 2
+    assert at(files, 0).as_str() == .Some("evals/a.docs.eval.ts")
+    assert at(files, 1).as_str() == .Some("evals/b.docs.eval.ts")
+    let dargs = field(opt, "discoveryArgs")
+    assert dargs.len() == 3
+    assert at(dargs, 0).as_str() == .Some("-t")
+    assert at(dargs, 1).as_str() == .Some("foo")
+    assert at(dargs, 2).as_str() == .Some("--testNamePattern=bar")
+}
+
+test "parseEvalCli uses trimmed environment defaults and runs from env" {
+    let opt = parse(pi_evals.cli.parse_eval_cli(
+        "[]",
+        "{\"PI_PROVIDER\":\" openai-codex \",\"PI_MODEL\":\" gpt-5.6-sol \",\"PI_EVAL_RUNS_PER_VARIANT\":\" 2 \"}",
+    )?)
+    assert sfield(opt, "provider") == "openai-codex"
+    assert sfield(opt, "model") == "gpt-5.6-sol"
+    assert field(opt, "runsPerVariant").as_u64() == .Some(2)
+    let opt_default = parse(pi_evals.cli.parse_eval_cli("[]", "{}")?)
+    assert field(opt_default, "provider") is std.json.Value.Null
+    assert field(opt_default, "model") is std.json.Value.Null
+    assert field(opt_default, "runsPerVariant").as_u64() == .Some(1)
+}
+
+test "parseEvalCli rejects incomplete model selections and missing values" {
+    let cases: [(str, str); 9] = [
+        ("[\"--provider\",\"openai\"]".clone(), "CLI model selection requires both --provider and --model.".clone()),
+        ("[\"--model\",\"gpt\"]".clone(), "CLI model selection requires both --provider and --model.".clone()),
+        ("[\"--provider\"]".clone(), "Missing value for --provider.".clone()),
+        ("[\"--provider\",\"--model\",\"gpt\"]".clone(), "Missing value for --provider.".clone()),
+        ("[\"--model=abc\"]".clone(), "CLI model selection requires both --provider and --model.".clone()),
+        ("[\"--runs-per-variant=\"]".clone(), "Missing value for --runs-per-variant.".clone()),
+        ("[\"-t\"]".clone(), "Missing value for -t.".clone()),
+        ("[\"--testNamePattern=\"]".clone(), "Missing value for --testNamePattern.".clone()),
+        ("[\"--bogus\"]".clone(), "Unsupported eval argument: --bogus".clone()),
+    ]
+    for entry in cases {
+        let err = try {
+            let _ = pi_evals.cli.parse_eval_cli(entry.0.clone(), "{}")?
+            ""
+        } catch {
+            pi_evals.cli.CliError { message } => message,
+        }
+        assert err == entry.1
+    }
+    let err_env = try {
+        let _ = pi_evals.cli.parse_eval_cli("[]", "{\"PI_PROVIDER\":\"openai\"}")?
+        ""
+    } catch {
+        pi_evals.cli.CliError { message } => message,
+    }
+    assert err_env == "Set both PI_PROVIDER and PI_MODEL, or neither."
+}
+
+test "parseEvalCli validates runs per variant as positive safe integer" {
+    for bad in ["0", "-1", "1.5", "abc", "9007199254740992"] {
+        let args = "[\"--runs-per-variant=${bad}\"]"
+        let err = try {
+            let _ = pi_evals.cli.parse_eval_cli(args, "{}")?
+            ""
+        } catch {
+            pi_evals.cli.CliError { message } => message,
+        }
+        assert err == "Runs per variant must be a positive integer."
+    }
+    let err_env = try {
+        let _ = pi_evals.cli.parse_eval_cli("[]", "{\"PI_EVAL_RUNS_PER_VARIANT\":\"0\"}")?
+        ""
+    } catch {
+        pi_evals.cli.CliError { message } => message,
+    }
+    assert err_env == "Runs per variant must be a positive integer."
+    let opt = parse(pi_evals.cli.parse_eval_cli("[]", "{\"PI_EVAL_RUNS_PER_VARIANT\":\"5\"}")?)
+    assert field(opt, "runsPerVariant").as_u64() == .Some(5)
+}
+
+test "parseEvalCli handles equals forms and rejects non-doc files later in runner" {
+    let opt = parse(pi_evals.cli.parse_eval_cli(
+        "[\"--provider=a\",\"--model=b\",\"--runs-per-variant=2\",\"--testNamePattern==\"]",
+        "{}",
+    )?)
+    assert sfield(opt, "provider") == "a"
+    assert sfield(opt, "model") == "b"
+    assert field(opt, "runsPerVariant").as_u64() == .Some(2)
+    let dargs = field(opt, "discoveryArgs")
+    assert at(dargs, 0).as_str() == .Some("--testNamePattern==")
+}

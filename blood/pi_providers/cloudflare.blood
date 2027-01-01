@@ -1,0 +1,221 @@
+/// Cloudflare provider surfaces: packages/ai/src/api/cloudflare.ts,
+/// api/cloudflare-ai-binding.ts, providers/cloudflare-stream.ts,
+/// providers/cloudflare-auth.ts shared constants and wrapping semantics.
+namespace pi_providers.cloudflare
+
+pub const CLOUDFLARE_WORKERS_AI_BASE_URL: str = "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+pub const CLOUDFLARE_WORKERS_AI_REST_BASE_URL: str = "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai"
+pub const CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL: str = "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat"
+pub const CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL: str = "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai"
+pub const CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL: str = "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/anthropic"
+pub const CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL: str = "cloudflare-gateway-binding"
+pub const WORKERS_BINDING_AI_BASE: str = "https://workers-binding.ai"
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn jbool(v: std.json.Value, key: str) -> bool { pi_providers.media.val_bool(v, key, false) }
+
+fn obj_set_local(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        let found = false
+        let i = 0u64
+        while i < keys.len() {
+            if keys[i] == key {
+                out.push(key.clone(), value.clone())
+                found = true
+            } else {
+                out.push(keys[i].clone(), values[i].clone())
+            }
+            i += 1u64
+        }
+        if !found { out.push(key.clone(), value) }
+        return out.finish()
+    }
+    let out2 = std.json.object()
+    out2.push(key.clone(), value)
+    out2.finish()
+}
+
+
+/// All exact endpoint constants as JSON (used by docs/tests and provider factories).
+pub fn constants_json() -> str {
+    "{\"CLOUDFLARE_WORKERS_AI_BASE_URL\":\"${CLOUDFLARE_WORKERS_AI_BASE_URL}\",\"CLOUDFLARE_WORKERS_AI_REST_BASE_URL\":\"${CLOUDFLARE_WORKERS_AI_REST_BASE_URL}\",\"CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL\":\"${CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL}\",\"CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL\":\"${CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL}\",\"CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL\":\"${CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL}\",\"CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL\":\"${CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL}\",\"WORKERS_BINDING_AI_BASE\":\"${WORKERS_BINDING_AI_BASE}\"}".clone()
+}
+
+/// Binding fetch presence check performed at construction by createAiBindingFetch.
+fn binding_exposes_fetch(binding: std.json.Value) -> bool {
+    if !binding.is_object() { return false }
+    let has_fetch_key = binding.get_view("fetch") is .Some(_)
+    if has_fetch_key {
+        let fv = binding.get_view("fetch") ?? std.json.Value.Null
+        if fv.is_null() { return false }
+        if fv.as_bool() is .Some(b) { return b }
+        return true
+    }
+    if binding.get_view("hasFetch") is .Some(hv) {
+        if hv.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+fn binding_error() -> str {
+    "{\"ok\":false,\"error\":\"createAiBindingFetch: the AI binding does not expose fetch()\"}".clone()
+}
+
+/// Validate an AiBinding descriptor. Returns {ok:true,binding:{aiGatewayLogId,fetch:true}} or the exact TypeError message.
+pub fn create_ai_binding_fetch_json(binding_json: str) -> str {
+    let binding = jparse(binding_json)
+    if !binding_exposes_fetch(binding.clone()) { return binding_error() }
+    let log_id = binding.get_view("aiGatewayLogId") ?? std.json.Value.Null
+    let log_text = if log_id.as_str() is .Some(s) { std.json.encode(s.clone()) } else if log_id.is_null() { "null".clone() } else { "null".clone() }
+    "{\"ok\":true,\"binding\":{\"aiGatewayLogId\":${log_text},\"fetch\":true}}".clone()
+}
+
+/// createAiBindingFetch passthrough: validates the binding once, then forwards method, URL, headers,
+/// query, and body stream untouched to the binding. Binding is validated before the request runs.
+pub fn ai_binding_passthrough_request_json(binding_json: str, request_json: str) -> str {
+    let check = jparse(create_ai_binding_fetch_json(binding_json))
+    if !jbool(check.clone(), "ok") {
+        let msg = jstr(check, "error")
+        return "{\"ok\":false,\"error\":${std.json.encode(msg)}}".clone()
+    }
+    let req = jparse(request_json)
+    if !req.is_object() { return "{\"ok\":false,\"error\":\"request must be an object\"}".clone() }
+    // No rewrite, buffering, or re-encoding: method/url/headers/body pass through exactly.
+    "{\"ok\":true,\"passthrough\":true,\"request\":${std.json.Value.encode(req)}}".clone()
+}
+
+/// `createAiBindingFetch` full seam over the canonical Blood HTTP client: when a binding is backed
+/// by a loopback URL (`binding.fetchUrl`), dispatch the untouched request via http.Client; on a
+/// stub client this preserves headers/bodies/streams byte for byte.
+pub fn ai_binding_fetch_json(binding_json: str, request_json: str) -> str needs { http.Client } {
+    let check = jparse(create_ai_binding_fetch_json(binding_json))
+    if !jbool(check.clone(), "ok") {
+        let msg = jstr(check, "error")
+        return "{\"ok\":false,\"error\":${std.json.encode(msg)}}".clone()
+    }
+    let binding = jparse(binding_json)
+    let fetch_url = jstr(binding.clone(), "fetchUrl")
+    let req = jparse(request_json)
+    if fetch_url.len() == 0 {
+        return ai_binding_passthrough_request_json(binding_json, request_json)
+    }
+    let method = jstr(req.clone(), "method")
+    let url = jstr(req.clone(), "url")
+    let headers = req.get_view("headers") ?? std.json.Value.Null
+    let body = jstr(req, "body")
+    let mut_r0 = match method {
+        "POST" => http.ClientRequest.post(url),
+        "PUT" => http.ClientRequest.put(url),
+        "PATCH" => http.ClientRequest.patch(url),
+        "DELETE" => http.ClientRequest.delete(url),
+        "HEAD" => http.ClientRequest.head(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let mut_r = match pi_providers.utils.with_fetch_default_headers(mut_r0.clone()) {
+        .Ok(r) => r,
+        .Err(_) => mut_r0,
+    }
+    if headers is .Object { keys, values } {
+        let hi = 0u64
+        while hi < keys.len() {
+            if values[hi].as_str() is .Some(v) {
+                let backup = mut_r.clone()
+                let hres: Result<http.ClientRequest, http.InvalidHeader> = try { .Ok(mut_r.with_header(keys[hi].clone(), v)?) } catch { err => .Err(err) }
+                match hres { .Ok(r) => { mut_r = r }, .Err(_) => { mut_r = backup } }
+            }
+            hi += 1u64
+        }
+    }
+    if body.len() > 0 { mut_r = mut_r.with_text_body(body) }
+    let res: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(mut_r)?) } catch { err => .Err(err.describe()) }
+    match res {
+        .Ok(r) => {
+            let text = try { r.text()? } catch { _ => "".clone() }
+            let mut_out = std.text.with_capacity(text.len() + 96)
+            mut_out.push("{\"ok\":true,\"status\":")
+            mut_out.push_u64(r.status.to_u64())
+            mut_out.push(",\"body\":")
+            mut_out.push(std.json.encode(text))
+            mut_out.push("}")
+            mut_out
+        },
+        .Err(e) => "{\"ok\":false,\"error\":${std.json.encode(e)}}".clone(),
+    }
+}
+
+fn replace_placeholder(text: str, placeholder: str, env: std.json.Value, key: str) -> str {
+    if !env.is_object() { return text.clone() }
+    if env.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return text.replace(placeholder, s.clone()) }
+    }
+    text.clone()
+}
+
+/// `resolveCloudflareModel(model, env)`: placeholders materialize from provider env; unchanged model returns as-is.
+pub fn resolve_cloudflare_model_json(model_json: str, env_json: str) -> str {
+    let model = jparse(model_json)
+    let env = jparse(env_json)
+    let base = jstr(model.clone(), "baseUrl")
+    let mut_next = replace_placeholder(base.clone(), "{CLOUDFLARE_ACCOUNT_ID}", env.clone(), "CLOUDFLARE_ACCOUNT_ID")
+    mut_next = replace_placeholder(mut_next, "{CLOUDFLARE_GATEWAY_ID}", env, "CLOUDFLARE_GATEWAY_ID")
+    if mut_next == base {
+        return std.json.Value.encode(model)
+    }
+    let mut_obj = obj_set_local(model, "baseUrl", .Str { value: mut_next })
+    std.json.Value.encode(mut_obj)
+}
+
+/// Model endpoint materialization for string baseUrl (same helper as cloudflareStreams/streamSimple).
+pub fn resolve_cloudflare_base_url(base_url: str, env_json: str) -> str {
+    let env = jparse(env_json)
+    let mut_out = replace_placeholder(base_url.clone(), "{CLOUDFLARE_ACCOUNT_ID}", env.clone(), "CLOUDFLARE_ACCOUNT_ID")
+    replace_placeholder(mut_out, "{CLOUDFLARE_GATEWAY_ID}", env, "CLOUDFLARE_GATEWAY_ID")
+}
+
+/// cloudflareStreams wrapper behavior for one provider call request: {model,context,options} -> resolved model.
+pub fn cloudflare_streams_wrap_request_json(request_json: str) -> str {
+    let req = jparse(request_json)
+    let model = req.get_view("model") ?? std.json.Value.Null
+    let options = req.get_view("options") ?? std.json.Value.Null
+    let env = options.get_view("env") ?? std.json.Value.Null
+    let resolved = resolve_cloudflare_model_json(std.json.Value.encode(model), std.json.Value.encode(env))
+    let out = obj_set_local(req, "model", jparse(resolved))
+    std.json.Value.encode(out)
+}
+
+/// cloudflareClassifier detectCompat for Cloudflare Workers AI System One:
+/// clef models accept `images`, all others `assets`; opt-in header off for this transport.
+pub fn system_one_detect_compat_json(model_id: str) -> str {
+    let input = if model_id.starts_with("@cf/cloudflare/clef") { "images" } else { "assets" }
+    "{\"imageInput\":\"${input}\",\"sendImageOptInHeader\":false}".clone()
+}
+
+/// Cloudflare Workers AI System One REST envelope error formatter (cloudflare-workers-ai-system-one.ts).
+pub fn system_one_error_message(errors_json: str) -> str {
+    let errors = jparse(errors_json)
+    if errors.is_array() {
+        let parts: Vec<str> = Vec.new()
+        let i = 0u64
+        while i < errors.len() {
+            if errors.at_view(i) is .Some(e) {
+                let msg = jstr(e, "message")
+                if msg.len() > 0 { parts.push(msg) }
+            }
+            i += 1u64
+        }
+        if parts.len() > 0 {
+            let joined = std.text.join(parts, "; ")
+            return "Cloudflare Workers AI error: ${joined}"
+        }
+    }
+    "Cloudflare Workers AI request failed".clone()
+}
+
+/// Cloudflare AI Gateway auth header shape: sentinel satisfies pi auth check; nulls strip SDK placeholders.
+pub fn gateway_binding_headers_json() -> str {
+    "{\"cf-aig-authorization\":\"Bearer ${CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL}\",\"Authorization\":null,\"x-api-key\":null}".clone()
+}

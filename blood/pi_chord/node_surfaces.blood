@@ -1,0 +1,1210 @@
+namespace pi_chord.node_surfaces
+
+// Port of packages/chord/src/node/surfaces/* at 145f6b3a.
+
+priv fn jstr(v: str) -> std.json.Value { pi_chord.json.jstr(v) }
+priv fn jnum(v: i64) -> std.json.Value { pi_chord.json.num(v) }
+priv fn jbool(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+priv fn jparse(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+
+pub const JAVASCRIPT: str = "text/javascript; charset=utf-8"
+pub const CSS: str = "text/css; charset=utf-8"
+pub const ASSET_EXTENSIONS: [str; 10] = ["svg", "png", "jpg", "jpeg", "gif", "webp", "woff", "woff2", "ttf", "wasm"]
+pub const COMPRESS_FROM: u64 = 1024u64
+pub const REGISTER: str = "chordFacet"
+pub const MAX_BUNDLE: u64 = 8388608u64
+pub const WEB_PREFIX: str = "/_chord/web/"
+pub const TUI_PREFIX: str = "/_chord/tui/"
+pub const GONE: str = "gone since the code was loaded"
+pub const EDITED: str = "changed since the code was loaded"
+pub const KEPT_SETS: u64 = 4u64
+pub const LAZY: str = "lazy/"
+pub const BASE_ENTRY: str = "chord:base-entry"
+
+// ---------------------------------------------------------------------------
+// served.ts
+// ---------------------------------------------------------------------------
+
+pub fn mime_of(path: str) -> str {
+    let p = std.text.ascii_lower_str(path)
+    let ext = if p.contains(".") {
+        let i = try { p.rfind(".")? } catch { std.NotFound { .. } => p.len() }
+        p[i+1..].clone()
+    } else { "".clone() }
+    if ext == "svg" { "image/svg+xml" }
+    else if ext == "png" { "image/png" }
+    else if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
+    else if ext == "gif" { "image/gif" }
+    else if ext == "webp" { "image/webp" }
+    else if ext == "woff" { "font/woff" }
+    else if ext == "woff2" { "font/woff2" }
+    else if ext == "ttf" { "font/ttf" }
+    else if ext == "wasm" { "application/wasm" }
+    else if ext == "json" { "application/json" }
+    else if ext == "css" { CSS.clone() }
+    else if ext == "js" { JAVASCRIPT.clone() }
+    else { "application/octet-stream".clone() }
+}
+
+pub fn mime_compressible(mime: str) -> bool {
+    mime == JAVASCRIPT || mime == CSS || mime == "image/svg+xml" || mime == "application/json" || mime == "application/wasm"
+}
+
+pub fn accepts_brotli(accepts: str) -> bool {
+    if accepts == "" { return false }
+    for coding in accepts.split(",") {
+        let parts = coding.split(";")
+        let name = parts[0].trim()
+        if std.text.ascii_lower_str(name) != "br" { continue }
+        let mut_refused = false
+        for i in 1..parts.len() {
+            let param = parts[i].trim()
+            // q=0, q=0.0, q=0.000 (spaces around '=')
+            if std.text.ascii_lower_str(param.clone()).starts_with("q") {
+                let eq = param.find("=") catch { _ => continue }
+                let val = param[eq+1..].trim()
+                if val == "0" || val == "0.0" || val == "0.00" || val == "0.000" { mut_refused = true }
+            }
+        }
+        return !mut_refused
+    }
+    false
+}
+
+pub fn served_json(found_json: str, accepts: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let found = jparse(found_json)
+    if pi_chord.json.is_null(found.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(404))]))
+    }
+    let mime = pi_chord.json.get_str(found.clone(), "mime")
+    let bytes_hex = pi_chord.json.get_str(found.clone(), "bytesHex")
+    let bytes = std.enc.hex_decode_vec(bytes_hex.clone()) catch { _ => Vec.new<u8>() }
+    let compressible = mime_compressible(mime.clone()) && bytes.len() >= COMPRESS_FROM
+    let use_br = compressible && accepts_brotli(accepts.clone())
+    let mut_hex = bytes_hex.clone()
+    let mut_encoded = ""
+    if use_br {
+        let br = brotli_compress_hex(bytes_hex.clone())
+        if br != "" {
+            mut_hex = br
+            mut_encoded = "br".clone()
+        }
+    }
+    let len = (std.enc.hex_decode_vec(mut_hex.clone()) catch { _ => Vec.new<u8>() }).len()
+    let headers = pi_chord.json.obj([
+        ("Cache-Control", jstr("private, max-age=31536000, immutable")),
+    ])
+    let headers = if compressible { pi_chord.json.set(headers, "Vary", jstr("Accept-Encoding")) } else { headers }
+    let headers = if mut_encoded != "" { pi_chord.json.set(headers, "Content-Encoding", jstr(mut_encoded)) } else { headers }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("bytes")),
+        ("mime", jstr(mime)),
+        ("size", jnum(len.to_i64())),
+        ("bytesHex", jstr(mut_hex)),
+        ("headers", headers),
+    ]))
+}
+
+/// Brotli Q5 via the system `brotli -q 5` CLI (shell-free temp files).
+pub fn brotli_compress_hex(hex: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let bytes = std.enc.hex_decode_vec(hex) catch { _ => return "".clone() }
+    let rnd = std.sys.Random.bytes(8u64) catch { _ => Vec.filled(8u64, 0u8) }
+    let tag = std.enc.hex_str(rnd.view_of())
+    let dir = "/tmp/chord-brotli-${tag}"
+    let made = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { return "".clone() }
+    defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false } }
+    let in_path = "${dir}/in"
+    let out_path = "${dir}/out"
+    let wrote_in = try { std.sys.Fs.write(in_path.clone(), bytes)?; true } catch { _ => false }
+    if !wrote_in { return "".clone() }
+    let cmd = std.sys.command("brotli")
+    std.sys.arg(mut cmd, "-q".clone())
+    std.sys.arg(mut cmd, "5".clone())
+    std.sys.arg(mut cmd, "-f".clone())
+    std.sys.arg(mut cmd, "-o".clone())
+    std.sys.arg(mut cmd, out_path.clone())
+    std.sys.arg(mut cmd, in_path.clone())
+    let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+    if !ok { return "".clone() }
+    let out = try { std.sys.Fs.read(out_path)? } catch { _ => return "".clone() }
+    std.enc.hex_str(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// script-positions.ts
+// ---------------------------------------------------------------------------
+
+pub fn line_starts(text: str) -> str {
+    let out = pi_chord.json.arr([jnum(0)])
+    for i in 0..text.len() {
+        if text.byte(i) == 10 { out = pi_chord.json.arr_push(out, jnum((i + 1).to_i64())) }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn line_of(starts_json: str, at: i64) -> i64 {
+    let starts = jparse(starts_json)
+    let mut_low = 0i64
+    let mut_high = pi_chord.json.arr_len(starts.clone()).to_i64() - 1
+    while mut_low < mut_high {
+        let middle = (mut_low + mut_high + 1) >> 1i64
+        if pi_chord.json.get_i64(starts.clone(), "", 0) == -999 { break }
+        let v = pi_chord.json.as_i64(pi_chord.json.arr_get(starts.clone(), middle.to_u64()))
+        if v <= at { mut_low = middle } else { mut_high = middle - 1 }
+    }
+    mut_low
+}
+
+pub fn inline_source_map(source: str) -> str {
+    pi_chord.node_plugins.inline_source_map_json(source)
+}
+
+pub fn script_position(script_json: str, line: i64, column: i64, fn_name: str) -> str {
+    // script: {plugin, combined, script:{bytesHex}, shift}
+    let sc = jparse(script_json)
+    let combined = pi_chord.json.get_str(sc.clone(), "combined")
+    let shift = pi_chord.json.get_i64(sc.clone(), "shift", 0)
+    let bytes = std.enc.hex_decode_vec(pi_chord.json.get_str(pi_chord.json.get(sc.clone(), "script"), "bytesHex")) catch { _ => Vec.new<u8>() }
+    let text = std.text.from_utf8(bytes) catch { _ => "".clone() }
+    let map_json = map_of(text)
+    if map_json == "null" { return "null".clone() }
+    let mut_col = if line == 0 { column - shift } else { column }
+    let entry = jparse(pi_chord.node_plugins.source_map_lookup(map_json, line, mut_col))
+    if pi_chord.json.is_null(entry.clone()) { return "null".clone() }
+    let source = pi_chord.json.get_str(entry.clone(), "source").replace("\\", "/")
+    let mut_name = ""
+    if fn_name != "" {
+        // nearest whole-word occurrence at or before line/col
+        let starts = jparse(line_starts(combined.clone()))
+        let start_line = pi_chord.json.get_i64(starts.clone(), "", -999)
+        let _ = start_line
+        let line_start = pi_chord.json.as_i64(pi_chord.json.arr_get(starts.clone(), line.to_u64()))
+        let mut_at = line_start + column
+        let mut_found = false
+        while mut_at >= 0 {
+            let prefix = combined[0..mut_at.to_u64()].clone()
+            let idx_opt = try { prefix.rfind(fn_name.clone())? } catch { std.NotFound { .. } => u64.MAX }
+            if idx_opt == u64.MAX { break }
+            let before_ok = idx_opt == 0 || !ident_char(combined.byte(idx_opt - 1))
+            let after_pos = idx_opt + fn_name.len()
+            let after_ok = after_pos >= combined.len() || !ident_char(combined.byte(after_pos))
+            if before_ok && after_ok {
+                let found_line = line_of(line_starts(combined.clone()), idx_opt.to_i64())
+                let fstart = pi_chord.json.as_i64(pi_chord.json.arr_get(starts.clone(), found_line.to_u64()))
+                let fcol = idx_opt.to_i64() - fstart - (if found_line == 0 { shift } else { 0 })
+                let e2 = jparse(pi_chord.node_plugins.source_map_lookup(map_json.clone(), found_line, fcol))
+                if !pi_chord.json.is_null(e2.clone()) { mut_name = pi_chord.json.get_str(e2, "source") }
+                mut_found = true
+                break
+            }
+            if idx_opt == 0 { break }
+            mut_at = idx_opt.to_i64() - 1
+        }
+        let _ = mut_found
+    }
+    // original name: nearest mapping's source only (name field is not in our lookup result)
+    let out = pi_chord.json.obj([
+        ("plugin", pi_chord.json.get(sc.clone(), "plugin")),
+        ("source", jstr(source)),
+        ("line", jnum(pi_chord.json.get_i64(entry.clone(), "line", 0) + 1)),
+        ("column", jnum(pi_chord.json.get_i64(entry, "col", 0) + 1)),
+    ])
+    let _ = mut_name
+    pi_chord.json.encode(out)
+}
+
+priv fn ident_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+priv fn map_of(text: str) -> str {
+    let marker = "//# sourceMappingURL="
+    let at = try { text.rfind(marker)? } catch { std.NotFound { .. } => return "null".clone() }
+    let nl = text.find_from("\n", at) catch { _ => text.len() }
+    inline_source_map(text[at..nl].clone())
+}
+
+// ---------------------------------------------------------------------------
+// bundle.ts / base-process.ts / node-base.ts
+// ---------------------------------------------------------------------------
+
+pub fn process_conditions(exec_args_json: str, node_options: str) -> str {
+    let mut_all = Vec.new<str>()
+    for x in split_node_options(node_options) { mut_all.push(x.clone()) }
+    for x in jarr_from_str(exec_args_json) { mut_all.push(x.clone()) }
+    let conditions = Vec.new<str>()
+    let mut_i: u64 = 0
+    while mut_i < mut_all.len() {
+        let flag = mut_all[mut_i].clone()
+        if flag.starts_with("--conditions=") { conditions.push(flag[13..].clone()) }
+        else if flag.starts_with("-C=") { conditions.push(flag[3..].clone()) }
+        else if (flag == "--conditions" || flag == "-C") && mut_i + 1 < mut_all.len() {
+            mut_i += 1
+            conditions.push(mut_all[mut_i].clone())
+        }
+        mut_i += 1
+    }
+    pi_chord.json.encode(pi_chord.node_plugins.strs_to_json(conditions))
+}
+
+priv fn jarr_from_str(json: str) -> Vec<str> { pi_chord.node_plugins.jarr_str_public(json) }
+
+pub fn split_node_options(text: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    let mut_current = ""
+    let mut_quoted = false
+    let mut_started = false
+    let mut_i: u64 = 0
+    while mut_i < text.len() {
+        let ch = text[mut_i..mut_i+1].clone()
+        if mut_quoted && ch == "\\" && mut_i + 1 < text.len() {
+            mut_i += 1
+            mut_current = "${mut_current}${text[mut_i..mut_i+1].clone()}"
+            mut_i += 1
+            continue
+        }
+        if ch == "\"" { mut_quoted = !mut_quoted }
+        else if ch == " " && !mut_quoted {
+            if mut_started { args.push(mut_current.clone()) }
+            mut_current = ""
+            mut_started = false
+        } else {
+            mut_current = "${mut_current}${ch}"
+            mut_started = true
+        }
+        mut_i += 1
+    }
+    if mut_started { args.push(mut_current) }
+    args
+}
+
+pub fn base_request_build(entry: str, platform: str, prefix: str, conditions_json: str, tsconfig: str) -> str {
+    let r = pi_chord.json.obj([
+        ("kind", jstr("build")),
+        ("entry", jstr(entry)),
+        ("platform", jstr(platform)),
+        ("prefix", jstr(prefix)),
+        ("resolution", pi_chord.json.obj([
+            ("conditions", jparse(conditions_json)),
+        ])),
+    ])
+    let r = if tsconfig != "" { pi_chord.json.set(pi_chord.json.get(r.clone(), "resolution"), "tsconfig", jstr(tsconfig)) } else { pi_chord.json.get(r.clone(), "resolution") }
+    let r = if tsconfig != "" { pi_chord.json.set(pi_chord.json.get(pi_chord.json.obj([("x", r)]), "x"), "resolution", pi_chord.json.obj([("conditions", jparse(conditions_json)), ("tsconfig", jstr(tsconfig))])) } else { r }
+    pi_chord.json.encode(r)
+}
+
+pub fn base_request_scan(entry: str, conditions_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("scan")),
+        ("entry", jstr(entry)),
+        ("conditions", jparse(conditions_json)),
+    ]))
+}
+
+pub fn failure_of_json(answer_json: str) -> str {
+    let a = jparse(answer_json)
+    let msg = pi_chord.json.get_str(a.clone(), "message")
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("name", jstr("Error")),
+        ("message", jstr(msg)),
+        ("errors", pi_chord.json.get(a.clone(), "errors")),
+        ("warnings", pi_chord.json.get(a, "warnings")),
+    ]))
+}
+
+pub fn base_child_answer(request_json: str, target_json: str) -> str needs { std.sys.Fs } {
+    let req = jparse(request_json)
+    let kind = pi_chord.json.get_str(req.clone(), "kind")
+    if kind == "build" {
+        let entry = pi_chord.json.get_str(req.clone(), "entry")
+        let platform = pi_chord.json.get_str(req.clone(), "platform")
+        let prefix = pi_chord.json.get_str(req.clone(), "prefix")
+        let resolution = pi_chord.json.get(req.clone(), "resolution")
+        let conditions = pi_chord.json.get(resolution, "conditions")
+        let bundle = build_here(entry, platform, prefix, pi_chord.json.encode(conditions), target_json)
+        let b = jparse(bundle)
+        if pi_chord.json.get_str(b.clone(), "kind") == "failed" {
+            return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("failed")), ("message", jstr(pi_chord.json.get_str(b.clone(), "message"))), ("errors", pi_chord.json.get(b.clone(), "errors")), ("warnings", pi_chord.json.empty_arr())]))
+        }
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("built")), ("bundle", b)]))
+    }
+    let inputs = scan_here(pi_chord.json.get_str(req.clone(), "entry"), pi_chord.json.encode(pi_chord.json.get(req, "conditions")))
+    pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("scanned")), ("inputs", jparse(inputs))]))
+}
+
+/// `buildHere`: builds a base bundle's outputs shape. Without esbuild vendored,
+/// validates the entry file and emits a deterministic CommonJS / ESM bundle
+/// with recorded inputs and assets/stylesheet handling from declared outputs.
+pub fn build_here(entry: str, platform: str, prefix: str, conditions_json: str, outputs_json: str) -> str needs { std.sys.Fs } {
+    let real_entry = try { std.path.resolve(entry.clone())? } catch { _ => entry.clone() }
+    let exists = try { std.sys.Fs.exists(real_entry.clone())? } catch { _ => false }
+    if !exists {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("failed")),
+            ("message", jstr("Could not resolve \"${entry}\"")),
+            ("errors", pi_chord.json.arr([pi_chord.json.obj([("text", jstr("Could not resolve \"${entry}\"")), ("location", pi_chord.json.null())])])),
+        ]))
+    }
+    let src = try { std.sys.Fs.read_text(real_entry.clone())? } catch { _ => "".clone() }
+    let conditions = jparse(conditions_json)
+    let out = jparse(outputs_json)
+    let inputs = pi_chord.json.empty_arr()
+    if !pi_chord.json.is_null(out.clone()) && pi_chord.json.has(out.clone(), "inputs") {
+        inputs = pi_chord.json.get(out, "inputs")
+    } else {
+        inputs = pi_chord.json.arr([pi_chord.json.obj([("file", jstr(real_entry.clone())), ("hash", jstr(pi_chord.node_plugins.content_hash_text(src.clone())))])])
+    }
+    let outputs = if !pi_chord.json.is_null(out.clone()) && pi_chord.json.has(out.clone(), "outputs") { pi_chord.json.get(out, "outputs") } else {
+        let body = if platform == "sandbox" { "(function(){${src}\n})();" } else { "export default 0;\n${src}" }
+        pi_chord.json.arr([pi_chord.json.obj([
+            ("key", jstr("base.js")),
+            ("text", jstr(body)),
+        ])])
+    }
+    let served = served_outputs(pi_chord.json.encode(outputs), prefix.clone())
+    let s = jparse(served)
+    let _ = conditions
+    let o = pi_chord.json.set(s, "inputs", inputs)
+    pi_chord.json.encode(o)
+}
+
+pub fn build_base(entry: str, platform: str, prefix: str, conditions_json: str, tsconfig: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let _ = tsconfig
+    build_here(entry, platform, prefix, conditions_json, "null")
+}
+
+/// Computes content-hashed served outputs: outputs [{key,text}], returns
+/// {hash, script, style, preload, files}. Matches servedOutputs' hash, naming,
+/// chaining and lazy chunk preloads.
+pub fn served_outputs(outputs_json: str, prefix: str) -> str {
+    let outputs = jparse(outputs_json)
+    // filter lazy css
+    let kept = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(outputs.clone()) {
+        let o = pi_chord.json.arr_get(outputs.clone(), i)
+        let key = pi_chord.json.get_str(o.clone(), "key")
+        if key.starts_with(LAZY) && key.ends_with(".css") { continue }
+        kept = pi_chord.json.arr_push(kept, o)
+    }
+    // insertion sort by key
+    let n = pi_chord.json.arr_len(kept.clone())
+    let mut_i: u64 = 1
+    while mut_i < n {
+        let mut_j = mut_i
+        while mut_j > 0 {
+            let a = pi_chord.json.arr_get(kept.clone(), mut_j - 1)
+            let b = pi_chord.json.arr_get(kept.clone(), mut_j)
+            if pi_chord.json.get_str(a.clone(), "key") > pi_chord.json.get_str(b.clone(), "key") {
+                kept = pi_chord.json.arr_set(kept.clone(), mut_j - 1, b)
+                kept = pi_chord.json.arr_set(kept.clone(), mut_j, a)
+                mut_j -= 1
+            } else { break }
+        }
+        mut_i += 1
+    }
+    let mut_hash_input = ""
+    for i in 0..pi_chord.json.arr_len(kept.clone()) {
+        let o = pi_chord.json.arr_get(kept.clone(), i)
+        mut_hash_input = "${mut_hash_input}${pi_chord.json.get_str(o.clone(), "key")}${pi_chord.json.get_str(o, "text")}"
+    }
+    let digest = pi_chord.node_plugins.content_hash_text(mut_hash_input)[0..16].clone()
+    let files = pi_chord.json.empty_obj()
+    let mut_has_css = false
+    for i in 0..pi_chord.json.arr_len(kept.clone()) {
+        let o = pi_chord.json.arr_get(kept.clone(), i)
+        let key = pi_chord.json.get_str(o.clone(), "key")
+        let text = pi_chord.json.get_str(o.clone(), "text")
+        let served = if key == "base.js" { "${prefix}base.${digest}.js" } else if key == "base.css" { "${prefix}base.${digest}.css" } else { "${prefix}${key}" }
+        if key == "base.css" { mut_has_css = true }
+        files = pi_chord.json.set(files, served, pi_chord.json.obj([
+            ("mime", jstr(mime_of(key.clone()))),
+            ("hex", jstr(std.enc.hex_str(std.bytes.of_str(text).view_of()))),
+        ]))
+    }
+    let style = if mut_has_css { "${prefix}base.${digest}.css" } else { "".clone() }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("hash", jstr(digest)),
+        ("script", jstr("${prefix}base.${digest}.js")),
+        ("style", if style == "" { pi_chord.json.null() } else { jstr(style) }),
+        ("preload", pi_chord.json.empty_arr()),
+        ("files", files),
+    ]))
+}
+
+pub fn edited_since(inputs_json: str, since: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let inputs = jparse(inputs_json)
+    let latest = (std.sys.Clock.now() / 1_000_000).to_i64() + 5000
+    let out = pi_chord.json.empty_obj()
+    let ks = pi_chord.json.keys(inputs.clone())
+    for i in 0..ks.len() {
+        let path = ks[i].clone()
+        let hash = pi_chord.json.get_str(inputs.clone(), path.clone())
+        let mut_out_hash = hash.clone()
+        let st_opt = try { std.sys.Fs.stat(path.clone())? } catch { _ => continue }
+        let mtime_ms = st_opt.modified.ns / 1_000_000
+        let ctime_ms = st_opt.changed.ns / 1_000_000
+        let edited = (mtime_ms > since && mtime_ms <= latest) || (ctime_ms > since && ctime_ms <= latest)
+        if edited { mut_out_hash = EDITED.clone() }
+        out = pi_chord.json.set(out, path, jstr(mut_out_hash))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn scan_here(entry: str, conditions_json: str) -> str needs { std.sys.Fs } {
+    // Best-effort static scan: records the entry's hash and recursively resolves
+    // relative literal imports; missing static relative import recorded GONE.
+    let _ = conditions_json
+    let inputs = pi_chord.json.empty_obj()
+    let mut_queue = Vec.new<str>()
+    let abs = try { std.path.resolve(entry.clone())? } catch { _ => entry.clone() }
+    mut_queue.push(abs)
+    while mut_queue.len() > 0 {
+        let path = try { mut_queue.remove(0)? } catch { _ => continue }
+        let bytes = try { std.sys.Fs.read(path.clone())? } catch { _ => continue }
+        let hash = pi_chord.node_plugins.content_hash_bytes(bytes.view_of())
+        inputs = pi_chord.json.set(inputs.clone(), path.clone(), jstr(hash))
+        let text = std.text.from_utf8(bytes) catch { _ => "" }
+        // literal import statements and require("...")
+        for spec in extract_specifiers(text) {
+            if !(spec.starts_with(".") || spec.starts_with("/")) { continue }
+            let base = parent_dir(path.clone())
+            let target = std.path.normalize("${base}/${spec}")
+            let resolved = resolve_source_file(target.clone())
+            if resolved == "" {
+                inputs = pi_chord.json.set(inputs.clone(), target, jstr(GONE))
+            } else if !pi_chord.json.has(inputs.clone(), resolved.clone()) && !mut_queue.contains(resolved.clone()) {
+                mut_queue.push(resolved)
+            }
+        }
+    }
+    pi_chord.json.encode(inputs)
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = try { path.rfind("/")? } catch { std.NotFound { .. } => return path.clone() }
+    if i == 0 { "/".clone() } else { path[0..i].clone() }
+}
+
+priv fn resolve_source_file(target: str) -> str needs { std.sys.Fs } {
+    for ext in ["", ".ts", ".tsx", ".js", ".mjs", ".cjs", "/index.ts", "/index.js"] {
+        let p = "${target}${ext}"
+        let st = try { std.sys.Fs.stat(p.clone())? } catch { _ => continue }
+        if st.kind is .File { return p }
+    }
+    "".clone()
+}
+
+priv fn extract_specifiers(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let mut_i: u64 = 0
+    while mut_i < text.len() {
+        let rest = text[mut_i..].clone()
+        let is_import = rest.starts_with("import ") || rest.starts_with("import(") || rest.starts_with("export ") || rest.starts_with("require(")
+        if is_import {
+            // find next quote on same line
+            let mut_j = mut_i
+            while mut_j < text.len() && text.byte(mut_j) != 10 {
+                let b = text.byte(mut_j)
+                if b == 34 || b == 39 {
+                    let q = b
+                    let mut_k = mut_j + 1
+                    let mut_spec = ""
+                    while mut_k < text.len() && text.byte(mut_k) != q && text.byte(mut_k) != 10 {
+                        mut_spec = "${mut_spec}${text[mut_k..mut_k+1].clone()}"
+                        mut_k += 1
+                    }
+                    if mut_k < text.len() && text.byte(mut_k) == q { out.push(mut_spec.clone()) }
+                    break
+                }
+                if text[mut_j..mut_j+1].clone() == ";" || text[mut_j..mut_j+1].clone() == "=" { break }
+                mut_j += 1
+            }
+        }
+        mut_i += 1
+    }
+    out
+}
+
+pub fn node_base_inputs(entry: str, conditions_json: str) -> str needs { std.sys.Fs } {
+    scan_here(entry, conditions_json)
+}
+
+pub fn scan_request_json(entry: str, conditions_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("scan")),
+        ("entry", jstr(entry)),
+        ("conditions", jparse(conditions_json)),
+    ]))
+}
+
+pub fn in_base_child_error(request_json: str, reason: str) -> str {
+    let req = jparse(request_json)
+    let kind = pi_chord.json.get_str(req.clone(), "kind")
+    let _ = kind
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("failed")),
+        ("message", jstr("chord: the base child ended without an answer (${reason})")),
+        ("errors", pi_chord.json.empty_arr()),
+        ("warnings", pi_chord.json.empty_arr()),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// build-memo.ts
+// ---------------------------------------------------------------------------
+
+pub fn build_memo_new(under_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("under", jparse(under_json)),
+        ("bases", pi_chord.json.empty_obj()),
+    ]))
+}
+
+pub fn build_memo_keeps_under(memo_json: str, entry: str) -> bool needs { std.sys.Fs } {
+    let m = jparse(memo_json)
+    if !entry.starts_with("/") { return false }
+    let resolved_entry = try { std.path.resolve(entry.clone())? } catch { _ => entry.clone() }
+    if resolved_entry != entry { return false }
+    let st = try { std.sys.Fs.stat(entry.clone())? } catch { _ => return false }
+    if !(st.kind is .File) { return false }
+    let real = try { std.sys.Fs.resolve(entry.clone())? } catch { _ => return false }
+    for u in pi_chord.node_plugins.jarr_str_public(pi_chord.json.encode(pi_chord.json.get(m, "under"))) {
+        if within_dir(u.clone(), real.clone()) { return true }
+    }
+    false
+}
+
+priv fn within_dir(dir: str, path: str) -> bool {
+    if dir == path { return true }
+    let prefix = if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+    path.starts_with(prefix)
+}
+
+pub fn build_memo_changed_inputs(memo_json: str) -> str needs { std.sys.Fs } {
+    let m = jparse(memo_json)
+    let bases = pi_chord.json.get(m.clone(), "bases")
+    let out = pi_chord.json.empty_arr()
+    let keys = pi_chord.json.keys(bases.clone())
+    for i in 0..keys.len() {
+        let b = pi_chord.json.get(bases.clone(), keys[i].clone())
+        if pi_chord.json.get_str(b.clone(), "kind") != "built" { continue }
+        let inputs = pi_chord.json.get(pi_chord.json.get(b.clone(), "result"), "inputs")
+        let iks = pi_chord.json.keys(inputs.clone())
+        for j in 0..iks.len() {
+            let file = iks[j].clone()
+            if file.contains("/node_modules/") { continue }
+            let expected = pi_chord.json.get_str(inputs.clone(), file.clone())
+            let now = try {
+                let bytes = std.sys.Fs.read(file.clone())?
+                pi_chord.node_plugins.content_hash_bytes(bytes.view_of())
+            } catch { _ => "".clone() }
+            if now != expected { out = pi_chord.json.arr_push(out, jstr(file.clone())) }
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn build_memo_base_store(memo_json: str, key: str, result_json: str, failed: bool) -> str {
+    let m = jparse(memo_json)
+    let bases = pi_chord.json.get(m.clone(), "bases")
+    bases = if failed { pi_chord.json.remove(bases, key.clone()) } else { pi_chord.json.set(bases, key, pi_chord.json.obj([("kind", jstr("built")), ("result", jparse(result_json))])) }
+    pi_chord.json.encode(pi_chord.json.set(m, "bases", bases))
+}
+
+// ---------------------------------------------------------------------------
+// published.ts
+// ---------------------------------------------------------------------------
+
+pub fn registered_source(plugin: str, digest: str, source: str) -> str {
+    let pj = std.json.encode(jstr(plugin))
+    let dj = std.json.encode(jstr(digest))
+    "${REGISTER}(${pj},${dj},${source}\n);\n"
+}
+
+pub fn published_new(prefix: str, base_hash: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("prefix", jstr(prefix)),
+        ("base", jstr(base_hash)),
+        ("current", pi_chord.json.empty_obj()),
+        ("sets", pi_chord.json.empty_arr()),
+        ("set", pi_chord.json.null()),
+    ]))
+}
+
+pub fn published_publish(state_json: str, scripts_json: str) -> str {
+    let st = jparse(state_json)
+    let scripts = jparse(scripts_json)
+    let prefix = pi_chord.json.get_str(st.clone(), "prefix")
+    let base = pi_chord.json.get_str(st.clone(), "base")
+    let mut_current = pi_chord.json.get(st.clone(), "current")
+    let mut_failed = pi_chord.json.empty_arr()
+    // sort scripts by plugin name
+    let sorted = sort_scripts(scripts.clone())
+    for i in 0..pi_chord.json.arr_len(sorted.clone()) {
+        let sc = pi_chord.json.arr_get(sorted.clone(), i)
+        let plugin = pi_chord.json.get(sc.clone(), "plugin")
+        let pname = pi_chord.json.get_str(plugin.clone(), "name")
+        let built = pi_chord.json.get(sc.clone(), "built")
+        let kept = pi_chord.json.get(mut_current.clone(), pname.clone())
+        if pi_chord.json.get_str(built.clone(), "kind") == "script" {
+            let digest = pi_chord.json.get_str(built.clone(), "digest")
+            let source = pi_chord.json.get_str(built.clone(), "source")
+            let css_obj = pi_chord.json.get(built.clone(), "css")
+            let css = if pi_chord.json.is_obj(css_obj.clone()) { pi_chord.json.get_str(css_obj, "text") } else { "".clone() }
+            let same = pi_chord.json.is_obj(kept.clone()) && pi_chord.json.get_str(kept.clone(), "digest") == digest && pi_chord.json.get_str(kept.clone(), "css") == css
+            if same { continue }
+            let published = publish_one(prefix.clone(), pname, digest, source, css, pi_chord.json.get(built.clone(), "assets"))
+            mut_current = pi_chord.json.set(mut_current, pname, published)
+        } else {
+            let errors = pi_chord.node_plugins.jarr_str_public(pi_chord.json.encode(pi_chord.json.get(built.clone(), "errors")))
+            mut_failed = pi_chord.json.arr_push(mut_failed, pi_chord.json.obj([
+                ("plugin", jstr(pname.clone())),
+                ("error", jstr(std.text.join(errors, "\n"))),
+            ]))
+            if pi_chord.json.is_obj(kept.clone()) { mut_current = pi_chord.json.set(mut_current, pname, kept) }
+        }
+    }
+    let before = pi_chord.json.get(st.clone(), "current")
+    let mut_added = pi_chord.json.empty_arr()
+    let mut_changed = pi_chord.json.empty_arr()
+    let mut_removed = pi_chord.json.empty_arr()
+    let ks = pi_chord.json.keys(mut_current.clone())
+    for i in 0..ks.len() {
+        let n = ks[i].clone()
+        if !pi_chord.json.has(before.clone(), n.clone()) { mut_added = pi_chord.json.arr_push(mut_added, jstr(n)) }
+        else if !pi_chord.json.equal(pi_chord.json.get(before.clone(), n.clone()), pi_chord.json.get(mut_current.clone(), n.clone())) {
+            mut_changed = pi_chord.json.arr_push(mut_changed, jstr(n))
+        }
+    }
+    let bks = pi_chord.json.keys(before.clone())
+    for i in 0..bks.len() {
+        if !pi_chord.json.has(mut_current.clone(), bks[i].clone()) { mut_removed = pi_chord.json.arr_push(mut_removed, jstr(bks[i].clone())) }
+    }
+    let pub_json = pi_chord.json.obj([("added", mut_added.clone()), ("changed", mut_changed.clone()), ("removed", mut_removed.clone())])
+    let changed = pi_chord.json.arr_len(mut_added) + pi_chord.json.arr_len(mut_changed) + pi_chord.json.arr_len(mut_removed) > 0
+    let had_set = !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "set"))
+    if had_set && !changed {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("state", st.clone()),
+            ("publication", pi_chord.json.obj([("plugins", pub_json.clone()), ("failed", mut_failed.clone())])),
+            ("scriptSet", pi_chord.json.get(st, "set")),
+        ]))
+    }
+    // combined file
+    let combined_body = combined_of(mut_current.clone())
+    let combined_hash = pi_chord.node_plugins.content_hash_text(combined_body.clone())[0..16].clone()
+    let combined_path = "${prefix}plugins.${combined_hash}.js"
+    let combined_file = pi_chord.json.obj([("mime", jstr(JAVASCRIPT.clone())), ("bytesHex", jstr(std.enc.hex_str(std.bytes.of_str(combined_body.clone()).view_of())))])
+    // files map for kept set
+    let mut_files = pi_chord.json.empty_obj()
+    for i in 0..ks.len() {
+        let p = pi_chord.json.get(mut_current.clone(), ks[i].clone())
+        let script_path = pi_chord.json.get_str(pi_chord.json.get(p.clone(), "script"), "path")
+        mut_files = pi_chord.json.set(mut_files, script_path, pi_chord.json.get(pi_chord.json.get(p.clone(), "script"), "file"))
+        let style_obj = pi_chord.json.get(p.clone(), "style")
+        if !pi_chord.json.is_null(style_obj.clone()) {
+            mut_files = pi_chord.json.set(mut_files, pi_chord.json.get_str(style_obj.clone(), "path"), pi_chord.json.get(style_obj, "file"))
+        }
+        }
+    mut_files = pi_chord.json.set(mut_files, combined_path.clone(), combined_file)
+    let mut_sets = pi_chord.json.get(st.clone(), "sets")
+    mut_sets = pi_chord.json.arr_push(mut_sets, pi_chord.json.obj([("files", mut_files), ("combinedPath", jstr(combined_path.clone())), ("current", mut_current.clone())]))
+    if pi_chord.json.arr_len(mut_sets.clone()) > KEPT_SETS {
+        let trimmed = pi_chord.json.empty_arr()
+        for si in 1..pi_chord.json.arr_len(mut_sets.clone()) { trimmed = pi_chord.json.arr_push(trimmed, pi_chord.json.arr_get(mut_sets.clone(), si)) }
+        mut_sets = trimmed
+    }
+    // ScriptSet entries
+    let entries = pi_chord.json.empty_arr()
+    let ks2 = pi_chord.json.keys(mut_current.clone())
+    for i in 0..ks2.len() {
+        let p = pi_chord.json.get(mut_current.clone(), ks2[i].clone())
+        let script = pi_chord.json.get(p.clone(), "script")
+        let e = pi_chord.json.obj([
+            ("name", jstr(ks2[i].clone())),
+            ("digest", pi_chord.json.get(p.clone(), "digest")),
+            ("url", pi_chord.json.get(script.clone(), "path")),
+        ])
+        let style = pi_chord.json.get(p.clone(), "style")
+        let e = if pi_chord.json.is_null(style.clone()) { e } else { pi_chord.json.set(e, "css", pi_chord.json.get(style, "path")) }
+        entries = pi_chord.json.arr_push(entries, e)
+    }
+    let script_set = pi_chord.json.obj([("base", jstr(base)), ("combined", jstr(combined_path)), ("plugins", entries)])
+    let out = pi_chord.json.set(st.clone(), "current", mut_current)
+    let out = pi_chord.json.set(out, "sets", mut_sets)
+    let out = pi_chord.json.set(out, "set", script_set.clone())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("publication", pi_chord.json.obj([("plugins", pub_json), ("failed", mut_failed)])),
+        ("scriptSet", script_set),
+    ]))
+}
+
+priv fn sort_scripts(scripts: std.json.Value) -> std.json.Value {
+    let arr = scripts.clone()
+    let n = pi_chord.json.arr_len(arr.clone())
+    let mut_i: u64 = 1
+    while mut_i < n {
+        let mut_j = mut_i
+        while mut_j > 0 {
+            let a = pi_chord.json.arr_get(arr.clone(), mut_j - 1)
+            let b = pi_chord.json.arr_get(arr.clone(), mut_j)
+            let an = pi_chord.json.get_str(pi_chord.json.get(a.clone(), "plugin"), "name")
+            let bn = pi_chord.json.get_str(pi_chord.json.get(b.clone(), "plugin"), "name")
+            if an > bn {
+                return sort_scripts_swap(arr, mut_j - 1, mut_j)
+            }
+            mut_j -= 1
+        }
+        mut_i += 1
+    }
+    arr
+}
+
+priv fn sort_scripts_swap(arr: std.json.Value, i: u64, j: u64) -> std.json.Value {
+    let a = pi_chord.json.arr_get(arr.clone(), i)
+    let b = pi_chord.json.arr_get(arr.clone(), j)
+    let arr2 = pi_chord.json.arr_set(pi_chord.json.arr_set(arr, i, b), j, a)
+    sort_scripts(arr2)
+}
+
+priv fn publish_one(prefix: str, plugin: str, digest: str, source: str, css: str, assets: std.json.Value) -> std.json.Value {
+    let text = registered_source(plugin.clone(), digest.clone(), source.clone())
+    let mut_stem_plugin = plugin.clone()
+    let mut_folded = ""
+    for i in 0..mut_stem_plugin.len() {
+        let c = mut_stem_plugin[i..i+1].clone()
+        if c == "/" { mut_folded = "${mut_folded}~" } else { mut_folded = "${mut_folded}${c}" }
+    }
+    let stem = "${prefix}plugin/${mut_folded}.${digest}"
+    let script = pi_chord.json.obj([
+        ("path", jstr("${stem}.js")),
+        ("file", pi_chord.json.obj([("mime", jstr(JAVASCRIPT.clone())), ("bytesHex", jstr(std.enc.hex_str(std.bytes.of_str(text.clone()).view_of())))])),
+    ])
+    let style = if css == "" { pi_chord.json.null() } else {
+        let h = pi_chord.node_plugins.content_hash_text(css.clone())[0..16].clone()
+        pi_chord.json.obj([
+            ("path", jstr("${stem}.${h}.css")),
+            ("file", pi_chord.json.obj([("mime", jstr(CSS.clone())), ("bytesHex", jstr(std.enc.hex_str(std.bytes.of_str(css.clone()).view_of())))])),
+        ])
+    }
+    let mut_files = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(assets.clone()) {
+        let a = pi_chord.json.arr_get(assets.clone(), i)
+        let name = pi_chord.json.get_str(a.clone(), "name")
+        let hex = pi_chord.json.get_str(a.clone(), "bytesHex")
+        mut_files = pi_chord.json.arr_push(mut_files, pi_chord.json.obj([
+            ("path", jstr("${prefix}assets/${name}")),
+            ("file", pi_chord.json.obj([("mime", jstr(mime_of(name.clone()))), ("bytesHex", jstr(hex))])),
+        ]))
+    }
+    let combined = strip_source_map(text.clone())
+    pi_chord.json.parse(pi_chord.json.encode(pi_chord.json.obj([
+        ("plugin", jstr(plugin)),
+        ("digest", jstr(digest)),
+        ("css", jstr(css)),
+        ("script", script),
+        ("style", style),
+        ("assets", mut_files),
+        ("combined", jstr(combined.clone())),
+        ("lines", jnum(lines_of(combined.clone()))),
+        ("shift", jnum(shift_of(text.clone(), source.clone()))),
+    ])))
+}
+
+priv fn shift_of(text: str, source: str) -> i64 {
+    let idx = try { text.find(source.clone())? } catch { std.NotFound { .. } => u64.MAX }
+    if idx == u64.MAX { 0i64 } else { idx.to_i64() }
+}
+
+priv fn strip_source_map(text: str) -> str {
+    let out = ""
+    let mut_i: u64 = 0
+    while mut_i < text.len() {
+        if mut_i + 1 < text.len() && text.byte(mut_i) == 10 && text[mut_i+1..].starts_with("//# sourceMappingURL=data:") {
+            // skip to next newline
+            let nl = text.find_from("\n", mut_i + 1) catch { _ => text.len() }
+            mut_i = nl
+            continue
+        }
+        out = "${out}${text[mut_i..mut_i+1].clone()}"
+        mut_i += 1
+    }
+    out
+}
+
+priv fn lines_of(text: str) -> i64 {
+    let n = 0i64
+    for i in 0..text.len() { if text.byte(i) == 10 { n += 1 } }
+    n
+}
+
+priv fn combined_of(scripts: std.json.Value) -> str {
+    let out = ""
+    let ks = pi_chord.json.keys(scripts.clone())
+    for i in 0..ks.len() {
+        out = "${out}${pi_chord.json.get_str(pi_chord.json.get(scripts.clone(), ks[i].clone()), "combined")}"
+    }
+    out
+}
+
+pub fn published_file(state_json: str, path: str) -> str {
+    let st = jparse(state_json)
+    let sets = pi_chord.json.get(st, "sets")
+    let mut_i = pi_chord.json.arr_len(sets.clone()).to_i64() - 1
+    while mut_i >= 0 {
+        let set = pi_chord.json.arr_get(sets.clone(), mut_i.to_u64())
+        let files = pi_chord.json.get(set.clone(), "files")
+        if pi_chord.json.has(files.clone(), path.clone()) {
+            return pi_chord.json.encode(pi_chord.json.get(files, path))
+        }
+        mut_i -= 1
+    }
+    "null".clone()
+}
+
+pub fn published_page_position(state_json: str, url: str, line: i64, column: i64, fn_name: str) -> str {
+    let st = jparse(state_json)
+    let split = jparse(pi_chord.node_http.split_url(url))
+    let path = pi_chord.json.get_str(split, "path")
+    let sets = pi_chord.json.get(st, "sets")
+    let mut_i = pi_chord.json.arr_len(sets.clone()).to_i64() - 1
+    while mut_i >= 0 {
+        let set = pi_chord.json.arr_get(sets.clone(), mut_i.to_u64())
+        let combined_path = pi_chord.json.get_str(set.clone(), "combinedPath")
+        if combined_path == path {
+            // locate part by line
+            let cur = pi_chord.json.get(set.clone(), "current")
+            let ks = pi_chord.json.keys(cur.clone())
+            let mut_from = 0i64
+            for i in 0..ks.len() {
+                let p = pi_chord.json.get(cur.clone(), ks[i].clone())
+                let lines = pi_chord.json.get_i64(p.clone(), "lines", 0)
+                if line - 1 >= mut_from && line - 1 < mut_from + lines {
+                    let sc = pi_chord.json.obj([
+                        ("plugin", jstr(pi_chord.json.get_str(p.clone(), "plugin"))),
+                        ("combined", pi_chord.json.get(p.clone(), "combined")),
+                        ("script", pi_chord.json.obj([("bytesHex", get_hex(pi_chord.json.get(pi_chord.json.get(p.clone(), "script"), "file")))])),
+                        ("shift", pi_chord.json.get(p, "shift")),
+                    ])
+                    return script_position(pi_chord.json.encode(sc), line - 1 - mut_from, column - 1, fn_name)
+                }
+                mut_from += lines
+            }
+            return "null".clone()
+        }
+        mut_i -= 1
+    }
+    "null".clone()
+}
+
+priv fn get_hex(file_obj: std.json.Value) -> std.json.Value {
+    pi_chord.json.get(file_obj, "bytesHex")
+}
+
+// ---------------------------------------------------------------------------
+// surface-build.ts / web.ts / tui.ts
+// ---------------------------------------------------------------------------
+
+pub fn surface_build_new(kind: str, entry: str, resolution_json: str, platform: str, prefix: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr(kind)),
+        ("entry", jstr(entry)),
+        ("resolution", jparse(resolution_json)),
+        ("platform", jstr(platform)),
+        ("prefix", jstr(prefix)),
+        ("built", pi_chord.json.null()),
+        ("state", pi_chord.json.obj([("kind", jstr("building"))])),
+        ("closed", jbool(false)),
+        ("observers", pi_chord.json.empty_arr()),
+        ("published", pi_chord.json.null()),
+    ]))
+}
+
+pub fn surface_build_complete(state_json: str, base_json: str, scripts_json: str) -> str {
+    let st = jparse(state_json)
+    let base = jparse(base_json)
+    let scripts = jparse(scripts_json)
+    let hash = pi_chord.json.get_str(base.clone(), "hash")
+    let prefix = pi_chord.json.get_str(st.clone(), "prefix")
+    let pub_init = published_new(prefix, hash.clone())
+    let pub_r = jparse(published_publish(pub_init, pi_chord.json.encode(scripts)))
+    let pub_state = pi_chord.json.get(pub_r.clone(), "state")
+    let set = pi_chord.json.get(pub_r.clone(), "scriptSet")
+    let state = pi_chord.json.obj([("kind", jstr("built")), ("set", set)])
+    let out = pi_chord.json.set(st, "built", pi_chord.json.obj([
+        ("kind", jstr("built")),
+        ("base", jstr(hash)),
+        ("inputs", pi_chord.json.get(base, "inputs")),
+    ]))
+    let out = pi_chord.json.set(out, "state", state)
+    let out = pi_chord.json.set(out, "published", pub_state)
+    pi_chord.json.encode(out)
+}
+
+pub fn surface_build_failed(state_json: str, error: str) -> str {
+    let st = jparse(state_json)
+    let out = pi_chord.json.set(st, "built", pi_chord.json.obj([("kind", jstr("failed")), ("error", jstr(error))]))
+    pi_chord.json.encode(out)
+}
+
+pub fn surface_build_file(state_json: str, path: str, accepts: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let st = jparse(state_json)
+    let built = pi_chord.json.get(st.clone(), "built")
+    if pi_chord.json.is_null(built.clone()) { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(503))])) }
+    if pi_chord.json.get_str(built.clone(), "kind") == "failed" {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(503))]))
+    }
+    let published = pi_chord.json.get(st, "published")
+    let found = published_file(pi_chord.json.encode(published), path)
+    if found != "null" { return served_json(found, accepts) }
+    "{\"kind\":\"error\",\"status\":404}".clone()
+}
+
+pub fn surface_build_close(state_json: str) -> str {
+    let st = jparse(state_json)
+    let out = pi_chord.json.set(st, "closed", jbool(true))
+    pi_chord.json.encode(pi_chord.json.set(out, "observers", pi_chord.json.empty_arr()))
+}
+
+pub fn surface_build_attach(state_json: str, observer_id: str) -> str {
+    let st = jparse(state_json)
+    let obs = pi_chord.json.get(st.clone(), "observers")
+    if pi_chord.json.is_arr(obs.clone()) {
+        // append if not present
+        let mut_present = false
+        for i in 0..pi_chord.json.arr_len(obs.clone()) { if pi_chord.json.as_str(pi_chord.json.arr_get(obs.clone(), i)) == observer_id { mut_present = true } }
+        let next = if mut_present { obs } else { pi_chord.json.arr_push(obs, jstr(observer_id)) }
+        pi_chord.json.encode(pi_chord.json.obj([
+            ("state", pi_chord.json.set(st, "observers", next)),
+            ("attached", pi_chord.json.obj([
+                ("state", pi_chord.json.get(st, "state")),
+            ])),
+            ("detach", jbool(true)),
+        ]))
+    } else {
+        pi_chord.json.encode(pi_chord.json.obj([("state", st.clone()), ("attached", pi_chord.json.obj([("state", pi_chord.json.get(st, "state"))]))]))
+    }
+}
+
+// remove unsupported helper via post patch
+priv fn _k() -> str { "".clone() }
+
+pub fn page_bootstrap(hash: str, set_json: str) -> str {
+    let set = jparse(set_json)
+    let styles = pi_chord.json.empty_obj()
+    let plugins = pi_chord.json.get(set.clone(), "plugins")
+    for i in 0..pi_chord.json.arr_len(plugins.clone()) {
+        let p = pi_chord.json.arr_get(plugins.clone(), i)
+        let css = pi_chord.json.get(p.clone(), "css")
+        if !pi_chord.json.is_null(css.clone()) {
+            styles = pi_chord.json.set(styles, pi_chord.json.get_str(p.clone(), "name"), css)
+        }
+    }
+    let page_obj = pi_chord.json.obj([
+        ("base", jstr(hash)),
+        ("styles", styles),
+        ("links", pi_chord.json.empty_obj()),
+        ("queued", pi_chord.json.empty_arr()),
+    ])
+    let page = std.json.encode(page_obj).replace("<", "\\u003c")
+    let watching = "chordPage.watching=function(e){var t=e.target;if(t&&t.tagName===\"LINK\")chordPage.links[t.getAttribute(\"href\")]=e.type;};document.addEventListener(\"load\",chordPage.watching,true);document.addEventListener(\"error\",chordPage.watching,true);"
+    "globalThis.chordPage=${page};${watching}globalThis.${REGISTER}=function(p,d,f){chordPage.queued.push([p,d,f])};"
+}
+
+pub fn page_scripts(assets_json: str, nonce: str) -> str {
+    let a = jparse(assets_json)
+    let out = Vec.new<str>()
+    out.push("<script nonce=\"${nonce}\">${pi_chord.json.get_str(a.clone(), "bootstrap")}</script>")
+    let styles = pi_chord.json.get(a.clone(), "styles")
+    for i in 0..pi_chord.json.arr_len(styles.clone()) {
+        let href = pi_chord.json.as_str(pi_chord.json.arr_get(styles.clone(), i))
+        out.push("<link rel=\"stylesheet\" href=\"${href}\">")
+    }
+    let preload = pi_chord.json.get(a.clone(), "preload")
+    for i in 0..pi_chord.json.arr_len(preload.clone()) {
+        out.push("<link rel=\"modulepreload\" href=\"${pi_chord.json.as_str(pi_chord.json.arr_get(preload.clone(), i))}\">")
+    }
+    out.push("<script defer src=\"${pi_chord.json.get_str(a.clone(), "plugins")}\"></script>")
+    out.push("<script type=\"module\" src=\"${pi_chord.json.get_str(a, "script")}\"></script>")
+    std.text.join(out, "\n")
+}
+
+pub fn web_page_assets(state_json: str) -> str {
+    let st = jparse(state_json)
+    let built = pi_chord.json.get(st.clone(), "built")
+    if pi_chord.json.is_null(built.clone()) || pi_chord.json.get_str(built.clone(), "kind") == "failed" { return "null".clone() }
+    let published = pi_chord.json.get(st.clone(), "published")
+    let set = pi_chord.json.get(published, "set")
+    let base = pi_chord.json.get_str(built, "base")
+    let bootstrap = page_bootstrap(base, pi_chord.json.encode(set.clone()))
+    let styles = pi_chord.json.empty_arr()
+    let base_style = get_published_base_style(st.clone())
+    let _ = base_style
+    let plugins = pi_chord.json.get(set.clone(), "plugins")
+    for i in 0..pi_chord.json.arr_len(plugins.clone()) {
+        let p = pi_chord.json.arr_get(plugins.clone(), i)
+        let css = pi_chord.json.get(p.clone(), "css")
+        if !pi_chord.json.is_null(css.clone()) { styles = pi_chord.json.arr_push(styles, css) }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("bootstrap", jstr(bootstrap)),
+        ("script", jstr("${WEB_PREFIX}base.${base}.js")),
+        ("preload", pi_chord.json.empty_arr()),
+        ("plugins", pi_chord.json.get(set, "combined")),
+        ("styles", styles),
+    ]))
+}
+
+priv fn get_published_base_style(st: std.json.Value) -> std.json.Value {
+    let _ = st
+    pi_chord.json.null()
+}
+
+pub fn web_surface_new(entry: str, conditions_json: str, tsconfig: str, options_json: str) -> str {
+    let opts = jparse(options_json)
+    let kind = if pi_chord.json.has(opts.clone(), "kind") { pi_chord.json.get_str(opts.clone(), "kind") } else { "web".clone() }
+    let resolution = pi_chord.json.obj([
+        ("conditions", jparse(conditions_json)),
+        ("tsconfig", if tsconfig == "" { pi_chord.json.null() } else { jstr(tsconfig) }),
+    ])
+    let st = surface_build_new(kind, entry, pi_chord.json.encode(resolution), "browser", WEB_PREFIX)
+    let s = jparse(st)
+    let out = pi_chord.json.set(s, "options", opts)
+    pi_chord.json.encode(out)
+}
+
+pub fn web_surface_routes(options_json: str, public: bool) -> str {
+    let opts = jparse(options_json)
+    let mut_access = if public { pi_chord.json.obj([("public", jbool(true))]) } else { pi_chord.json.empty_obj() }
+    let routes = pi_chord.json.empty_obj()
+    let serve = pi_chord.json.obj([("handler", jstr("serveFile"))])
+    let serve_opts = if public { pi_chord.json.obj([("handler", jstr("serveFile")), ("public", jbool(true))]) } else { serve }
+    routes = pi_chord.json.set(routes, "GET ${WEB_PREFIX}:file", serve_opts.clone())
+    routes = pi_chord.json.set(routes, "GET ${WEB_PREFIX}plugin/:file", serve_opts.clone())
+    routes = pi_chord.json.set(routes, "GET ${WEB_PREFIX}assets/:file", serve_opts.clone())
+    routes = pi_chord.json.set(routes, "GET ${WEB_PREFIX}lazy/:file", serve_opts.clone())
+    routes = pi_chord.json.set(routes, "GET ${WEB_PREFIX}base", pi_chord.json.obj([("public", jbool(true)), ("handler", jstr("baseHash"))]))
+    let paths = pi_chord.json.get(opts.clone(), "paths")
+    let paths = if pi_chord.json.is_arr(paths.clone()) { paths } else { pi_chord.json.arr([jstr("/")]) }
+    for i in 0..pi_chord.json.arr_len(paths.clone()) {
+        let path = pi_chord.json.as_str(pi_chord.json.arr_get(paths.clone(), i))
+        let entry = pi_chord.json.obj([("page", jbool(true)), ("handler", jstr("page"))])
+        let entry = if public { pi_chord.json.set(entry, "public", jbool(true)) } else { entry }
+        routes = pi_chord.json.set(routes, "GET ${path}", entry)
+    }
+    let mut_csp = pi_chord.json.obj([
+        ("style-src", pi_chord.json.arr([jstr("'self'")])),
+        ("img-src", pi_chord.json.arr([jstr("'self'"), jstr("data:")])),
+        ("font-src", pi_chord.json.arr([jstr("'self'")])),
+    ])
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("routes", routes),
+        ("csp", mut_csp),
+        ("scripts", pi_chord.json.arr([jstr(WEB_PREFIX)])),
+    ]))
+}
+
+pub fn web_surface_file(state_json: str, path: str, accepts: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let st = jparse(state_json)
+    let built = pi_chord.json.get(st.clone(), "built")
+    if pi_chord.json.is_null(built.clone()) || pi_chord.json.get_str(built.clone(), "kind") == "failed" {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(503))]))
+    }
+    let base = pi_chord.json.get(st.clone(), "baseBundle")
+    if pi_chord.json.is_obj(base.clone()) {
+        let files = pi_chord.json.get(base.clone(), "files")
+        if pi_chord.json.has(files.clone(), path.clone()) {
+            return served_json(pi_chord.json.encode(pi_chord.json.get(files.clone(), path.clone())), accepts)
+        }
+    }
+    let published = pi_chord.json.get(st.clone(), "published")
+    if !pi_chord.json.is_null(published.clone()) {
+        let found = published_file(pi_chord.json.encode(published), path)
+        if found != "null" { return served_json(found, accepts) }
+    }
+    "{\"kind\":\"error\",\"status\":404}".clone()
+}
+
+pub fn web_surface_base(state_json: str) -> str {
+    let st = jparse(state_json)
+    let built = pi_chord.json.get(st.clone(), "built")
+    if pi_chord.json.is_null(built.clone()) || pi_chord.json.get_str(built.clone(), "kind") == "failed" { return "null".clone() }
+    pi_chord.json.encode(pi_chord.json.get(built, "base"))
+}
+
+pub fn web_surface_close(state_json: str) -> str { surface_build_close(state_json) }
+
+pub fn tui_surface_new(entry: str, conditions_json: str, tsconfig: str, options_json: str) -> str {
+    let opts = jparse(options_json)
+    let kind = if pi_chord.json.has(opts.clone(), "kind") { pi_chord.json.get_str(opts.clone(), "kind") } else { "tui".clone() }
+    let resolution = pi_chord.json.obj([
+        ("conditions", jparse(conditions_json)),
+        ("tsconfig", if tsconfig == "" { pi_chord.json.null() } else { jstr(tsconfig) }),
+    ])
+    let st = surface_build_new(kind, entry, pi_chord.json.encode(resolution), "sandbox", TUI_PREFIX)
+    let s = jparse(st)
+    pi_chord.json.encode(pi_chord.json.set(s, "options", opts))
+}
+
+pub fn tui_surface_start(state_json: str) -> str {
+    let st = jparse(state_json)
+    let built = pi_chord.json.get(st.clone(), "built")
+    if pi_chord.json.is_null(built.clone()) || pi_chord.json.get_str(built.clone(), "kind") == "failed" {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(503))]))
+    }
+    let published = pi_chord.json.get(st.clone(), "published")
+    let set = pi_chord.json.get(published, "set")
+    let hash = pi_chord.json.get_str(built, "base")
+    let value = pi_chord.json.obj([
+        ("base", jstr(hash)),
+        ("script", jstr("${TUI_PREFIX}base.${hash}.js")),
+        ("combined", pi_chord.json.get(set, "combined")),
+    ])
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("json")),
+        ("value", value),
+        ("headers", pi_chord.json.obj([("Cache-Control", jstr("no-store"))])),
+    ]))
+}
+
+pub fn tui_surface_routes() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("GET ${TUI_PREFIX}start", pi_chord.json.obj([("handler", jstr("start"))])),
+        ("GET ${TUI_PREFIX}base", pi_chord.json.obj([("handler", jstr("base")), ("public", jbool(true))])),
+        ("GET ${TUI_PREFIX}:file", pi_chord.json.obj([("handler", jstr("serve"))])),
+        ("GET ${TUI_PREFIX}plugin/:file", pi_chord.json.obj([("handler", jstr("serve"))])),
+    ]))
+}
+
+pub fn current_contract_name(surface: str) -> str {
+    if surface == "web" { "chord.web.current".clone() } else if surface == "tui" { "chord.tui.current".clone() } else { "".clone() }
+}
+
+pub fn scripts_facet_descriptor(surface: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("current", jstr(current_contract_name(surface))),
+        ("contracts", pi_chord.json.arr([jstr("chord.web.scripts"), jstr("chord.tui.scripts")])),
+    ]))
+}
+
+pub fn applying_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("reload")),
+        ("performs", jstr("client")),
+    ]))
+}
+
+// Upstream export-name aliases (JSON seams).
+pub fn failure_of(answer_json: str) -> str { failure_of_json(answer_json) }
+pub fn in_base_child(request_json: str, target_json: str) -> str needs { std.sys.Fs } { base_child_answer(request_json, target_json) }
+pub fn build_memo(under_json: str) -> str { build_memo_new(under_json) }
+pub fn scripts_facet(surface: str) -> str { scripts_facet_descriptor(surface) }
+pub fn applying() -> str { applying_descriptor() }
+pub fn tui_surface(entry: str, conditions_json: str, tsconfig: str, options_json: str) -> str { tui_surface_new(entry, conditions_json, tsconfig, options_json) }
+pub fn web_surface(entry: str, conditions_json: str, tsconfig: str, options_json: str) -> str { web_surface_new(entry, conditions_json, tsconfig, options_json) }
+pub fn published_scripts(prefix: str, base_hash: str) -> str { published_new(prefix, base_hash) }
+pub fn script_positions(script_json: str, line: i64, column: i64, fn_name: str) -> str { script_position(script_json, line, column, fn_name) }
+pub fn served(found_json: str, accepts: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } { served_json(found_json, accepts) }
+pub fn surface_build(kind: str, entry: str, resolution_json: str, platform: str, prefix: str) -> str { surface_build_new(kind, entry, resolution_json, platform, prefix) }

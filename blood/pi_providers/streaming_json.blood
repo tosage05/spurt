@@ -1,0 +1,954 @@
+/// Incremental tolerant JSON parser with immutable snapshots and change events, port of
+/// packages/ai/src/utils/streaming-json.ts (`StreamingJsonParser`, `ToolCallArgumentsStream`).
+/// Arena-backed with iterative snapshot encoding so 200k+ nesting works without recursion overflow.
+namespace pi_providers.streaming_json
+
+pub enum PathSeg { Key { key: str }, Index { index: u64 } }
+
+pub enum Slot { Root, Member { key: str }, Element { index: u64 } }
+
+/// Public legacy node shape retained for source compatibility.
+pub struct JNode {
+    kind: str = "null"
+    text: str = ""
+    b: bool = false
+    arr: Vec<JNode> = []
+    keys: Vec<str> = []
+    vals: Vec<JNode> = []
+}
+
+pub fn jnull() -> JNode { JNode { kind: "null" } }
+pub fn jbool(b: bool) -> JNode { JNode { kind: "bool", b } }
+pub fn jnum(raw: str) -> JNode { JNode { kind: "num", text: raw.clone() } }
+pub fn jstr(s: str) -> JNode { JNode { kind: "str", text: s.clone() } }
+pub fn jarr() -> JNode { JNode { kind: "arr" } }
+pub fn jobj() -> JNode { JNode { kind: "obj" } }
+
+struct NodeRec {
+    kind: str = "null"
+    text: str = ""
+    b: bool = false
+    keys: Vec<str> = []
+    children: Vec<u64> = []
+}
+
+pub struct Change {
+    kind: str = "set"
+    path: Vec<PathSeg> = []
+    value_json: str = ""
+    text: str = ""
+    is_string: bool = false
+}
+
+pub struct Frame {
+    node: u64 = 0
+    slot: Option<Slot> = .None
+    path: Option<Vec<PathSeg>> = .None
+    reports_inside: bool = true
+    size: u64 = 0
+    key: Option<str> = .None
+    phase: str = "key"
+}
+
+pub struct OpenString {
+    target: str = "value"
+    slot: Option<Slot> = .None
+    text: str = ""
+    escape: str = ""
+    high: u32 = 0
+    path: Option<Vec<PathSeg>> = .None
+    change_idx: Option<u64> = .None
+}
+
+pub struct StreamingJsonParser {
+    nodes: Vec<NodeRec> = []
+    has_root: bool = false
+    root_id: u64 = 0
+    done: bool = false
+    stack: Vec<Frame> = []
+    open_string: Option<OpenString> = .None
+    string_node: Option<u64> = .None
+    scalar: str = ""
+    scalar_slot: Option<Slot> = .None
+    path_cost: u64 = 0
+    credit: u64 = 0
+    dirty: bool = false
+    has_snapshot: bool = false
+    snapshot_text: str = ""
+    changes: Vec<Change> = []
+}
+
+pub fn StreamingJsonParser.new() -> StreamingJsonParser {
+    StreamingJsonParser {}
+}
+
+priv fn alloc(mut p: StreamingJsonParser, move rec: NodeRec) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(rec)
+    id
+}
+
+priv fn clone_rec(p: StreamingJsonParser, id: u64) -> NodeRec {
+    if id >= p.nodes.len() { return NodeRec { kind: "null".clone() } }
+    p.nodes[id].clone()
+}
+
+priv fn truncate_nodes(mut p: StreamingJsonParser, to: u64) {
+    while p.nodes.len() > to {
+        let _ = try { p.nodes.pop()? } catch { std.NotFound { .. } => break }
+    }
+}
+
+fn set_slot_in_node(mut p: StreamingJsonParser, node_id: u64, slot: Slot, value: u64) -> bool {
+    if node_id >= p.nodes.len() { return false }
+    let out = p.nodes[node_id].clone()
+    let added = false
+    match slot {
+        Slot.Root => {
+            // handled by place_slot directly, not child mutation
+            return false
+        },
+        Slot.Member { key } => {
+            let mut_idx = out.keys.len()
+            let i: u64 = 0
+            while i < out.keys.len() {
+                if out.keys[i] == key { mut_idx = i; break }
+                i += 1
+            }
+            if mut_idx == out.keys.len() {
+                out.keys.push(key.clone())
+                out.children.push(value)
+                added = true
+            } else {
+                out.children[mut_idx] = value
+            }
+        },
+        Slot.Element { index } => {
+            if index < out.children.len() {
+                out.children[index] = value
+            } else {
+                out.children.push(value)
+                added = true
+            }
+        },
+    }
+    p.nodes[node_id] = out
+    added
+}
+
+fn place_slot(mut p: StreamingJsonParser, slot_opt: Option<Slot>, value: u64) {
+    let .Some(slot) = slot_opt else { return }
+    p.dirty = true
+    match slot {
+        Slot.Root => {
+            p.root_id = value
+            p.has_root = true
+        },
+        Slot.Member { .. } | Slot.Element { .. } => {
+            let .Some(frame0) = pop_frame(mut p) else { return }
+            let added = set_slot_in_node(mut p, frame0.node, slot, value)
+            let frame = Frame { node: frame0.node, slot: frame0.slot, path: frame0.path, reports_inside: frame0.reports_inside, size: frame0.size, key: frame0.key, phase: frame0.phase }
+            // frame is immutable binding; build mutable copy below
+            let nf = frame
+            if added {
+                nf.size += 1
+                p.path_cost += 1
+            }
+            p.stack.push(nf)
+        },
+    }
+}
+
+fn pop_frame(mut p: StreamingJsonParser) -> Option<Frame> {
+    if p.stack.len() == 0 { return .None }
+    let f = try { p.stack.pop()? } catch { std.NotFound { .. } => return .None }
+    .Some(f)
+}
+
+fn top_phase_set(mut p: StreamingJsonParser, phase: str) {
+    if p.stack.len() == 0 { return }
+    let .Some(f) = pop_frame(mut p) else { return }
+    let nf = Frame { node: f.node, slot: f.slot, path: f.path, reports_inside: f.reports_inside, size: f.size, key: f.key, phase: phase.clone() }
+    p.stack.push(nf)
+}
+
+fn reported_path(p: StreamingJsonParser, slot_opt: Option<Slot>) -> Option<Vec<PathSeg>> {
+    let slot_owned = slot_opt.clone()
+    let .Some(slot) = slot_owned else { return .None }
+    match slot {
+        Slot.Root => Option.Some(Vec.new<PathSeg>()),
+        Slot.Member { key } => {
+            if p.stack.len() == 0 { return .None }
+            let idx = p.stack.len() - 1u64
+            if !p.stack[idx].reports_inside { return .None }
+            let path: Vec<PathSeg> = Vec.new()
+            if p.stack[idx].path.clone() is .Some(pp) { for seg in pp { path.push(seg.clone()) } }
+            path.push(PathSeg.Key { key })
+            Option.Some(path)
+        },
+        Slot.Element { index } => {
+            if p.stack.len() == 0 { return .None }
+            let idx = p.stack.len() - 1u64
+            if !p.stack[idx].reports_inside { return .None }
+            let path: Vec<PathSeg> = Vec.new()
+            if p.stack[idx].path.clone() is .Some(pp) { for seg in pp { path.push(seg.clone()) } }
+            path.push(PathSeg.Index { index })
+            Option.Some(path)
+        },
+    }
+}
+
+fn value_slot(p: StreamingJsonParser) -> Option<Slot> {
+    if p.stack.len() == 0 {
+        if !p.has_root { return Option.Some(Slot.Root) }
+        return .None
+    }
+    let idx = p.stack.len() - 1u64
+    let node_kind = if p.stack[idx].node < p.nodes.len() { p.nodes[p.stack[idx].node].kind.clone() } else { "".clone() }
+    if node_kind == "arr" {
+        let len = if p.stack[idx].node < p.nodes.len() { p.nodes[p.stack[idx].node].children.len() } else { 0u64 }
+        return Option.Some(Slot.Element { index: len })
+    }
+    if p.stack[idx].phase == "value" || p.stack[idx].phase == "colon" {
+        if p.stack[idx].key is .Some(k) { return Option.Some(Slot.Member { key: k.clone() }) }
+    }
+    .None
+}
+
+fn report_set_json(mut p: StreamingJsonParser, path: Vec<PathSeg>, value_json: str) {
+    p.changes.push(Change { kind: "set".clone(), path: path.clone(), value_json: value_json.clone(), text: "", is_string: false })
+}
+
+fn report_string_start(mut p: StreamingJsonParser, move open: OpenString) -> OpenString {
+    if open.path is .Some(path) {
+        let cloned = clone_path(path)
+        let idx = p.changes.len()
+        p.changes.push(Change { kind: "set".clone(), path: cloned, value_json: "", text: "", is_string: true })
+        return OpenString { target: open.target, slot: open.slot, text: open.text, escape: open.escape, high: open.high, path: open.path, change_idx: .Some(idx) }
+    }
+    open
+}
+
+fn clone_path(path: Vec<PathSeg>) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.new()
+    for seg in path {
+        match seg {
+            PathSeg.Key { key } => out.push(PathSeg.Key { key: key.clone() }),
+            PathSeg.Index { index } => out.push(PathSeg.Index { index }),
+        }
+    }
+    out
+}
+
+// ---------- string escape decoding ----------
+
+fn simple_escape(ch: u8) -> Option<str> {
+    match ch {
+        '"' => .Some("\"".clone()),
+        '\\' => .Some("\\".clone()),
+        '/' => .Some("/".clone()),
+        'b' => .Some("\u{0008}".clone()),
+        'f' => .Some("\u{000c}".clone()),
+        'n' => .Some("\n".clone()),
+        'r' => .Some("\r".clone()),
+        't' => .Some("\t".clone()),
+        _ => .None,
+    }
+}
+
+fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u32() + 10 }
+    0
+}
+
+fn flush_high(mut open: OpenString) {
+    if open.high != 0 {
+        std.text.push_scalar(mut open.text, 0xfffdu32)
+        open.high = 0
+    }
+}
+
+fn append_decoded(mut p: StreamingJsonParser, move open: OpenString, cp: u32) -> OpenString {
+    let cur = open
+    if cp >= 0xd800u32 && cp <= 0xdbffu32 {
+        flush_high(mut cur)
+        cur.high = cp
+        return cur
+    }
+    if cp >= 0xdc00u32 && cp <= 0xdfffu32 && cur.high != 0 {
+        let scalar = 0x10000u32 + ((cur.high - 0xd800u32) << 10) + (cp - 0xdc00u32)
+        cur.high = 0
+        let text = std.text.from_scalar(scalar)
+        return append_string_text(mut p, move cur, text)
+    }
+    flush_high(mut cur)
+    let safe_cp = if cp >= 0xd800u32 && cp <= 0xdfffu32 { 0xfffdu32 } else { cp }
+    let text = std.text.from_scalar(safe_cp)
+    append_string_text(mut p, move cur, text)
+}
+
+fn append_string_text(mut p: StreamingJsonParser, move open: OpenString, text: str) -> OpenString {
+    if open.high != 0 { flush_high(mut open) }
+    if text.len() == 0 { return open }
+    open.text.push(text.clone())
+    if open.target != "value" { return open }
+    if p.string_node is .Some(nid) {
+        if nid < p.nodes.len() {
+            p.nodes[nid].text.push(text.clone())
+        }
+        p.dirty = true
+    }
+    if open.path is .Some(path) {
+        if open.change_idx is .Some(idx) {
+            if idx == p.changes.len() - 1u64 {
+                if p.changes[idx].kind == "set" && p.changes[idx].is_string {
+                    p.changes[idx].text.push(text.clone())
+                    return open
+                }
+                if p.changes[idx].kind == "append" {
+                    p.changes[idx].text.push(text.clone())
+                    return open
+                }
+            }
+        }
+        let idx = p.changes.len()
+        let cloned = clone_path(path)
+        p.changes.push(Change { kind: "append".clone(), path: cloned, value_json: "", text: text.clone(), is_string: true })
+        let cur = open
+        cur.change_idx = .Some(idx)
+        return cur
+    }
+    open
+}
+
+pub struct EscapeResult {
+    open: OpenString = OpenString {}
+    handled: bool = false
+    emit: str = ""
+    has_scalar: bool = false
+    scalar: u32 = 0
+}
+
+fn continue_escape(move open: OpenString, ch: u8, ch_str: str) -> EscapeResult {
+    let cur = open
+    if cur.escape == "\\" {
+        if simple_escape(ch) is .Some(dec) {
+            return EscapeResult { open: OpenString { escape: "".clone(), ..cur }, handled: true, emit: dec, has_scalar: false, scalar: 0 }
+        }
+        if ch == 'u' {
+            return EscapeResult { open: OpenString { escape: "\\u".clone(), ..cur }, handled: true, emit: "".clone(), has_scalar: false, scalar: 0 }
+        }
+        return EscapeResult { open: OpenString { escape: "".clone(), ..cur }, handled: false, emit: "\\".clone(), has_scalar: false, scalar: 0 }
+    }
+    if is_hex_byte(ch) {
+        cur.escape.push(ch_str)
+        if cur.escape.len() < 6 {
+            return EscapeResult { open: cur, handled: true, emit: "".clone(), has_scalar: false, scalar: 0 }
+        }
+        let tail = cur.escape[2..6].clone()
+        let mut_code = 0u32
+        let mut_i: u64 = 0
+        while mut_i < tail.len() {
+            mut_code = (mut_code << 4) | hex_val(tail.byte(mut_i))
+            mut_i += 1
+        }
+        return EscapeResult { open: OpenString { escape: "".clone(), ..cur }, handled: true, emit: "".clone(), has_scalar: true, scalar: mut_code }
+    }
+    let literal = cur.escape.clone()
+    return EscapeResult { open: OpenString { escape: "".clone(), ..cur }, handled: false, emit: literal, has_scalar: false, scalar: 0 }
+}
+
+fn end_string(mut p: StreamingJsonParser, move open: OpenString) {
+    if open.high != 0 { flush_high(mut open) }
+    if open.target == "key" {
+        if p.stack.len() == 0 { return }
+        let .Some(f) = pop_frame(mut p) else { return }
+        let nf = Frame { node: f.node, slot: f.slot, path: f.path, reports_inside: f.reports_inside, size: f.size, key: .Some(open.text), phase: "colon".clone() }
+        p.stack.push(nf)
+        return
+    }
+    p.string_node = .None
+    value_ended(mut p)
+}
+
+// ---------- scalars ----------
+
+fn delimiter(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == ':' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == '"'
+}
+
+fn is_valid_number(token: str) -> bool {
+    if token.len() == 0 { return false }
+    let v = try { std.json.Value.parse(token.clone())? } catch { std.json.Bad { .. } => return false }
+    v.is_number()
+}
+
+fn scalar_rec(token: str) -> Option<NodeRec> {
+    if token == "true" { return .Some(NodeRec { kind: "bool", b: true }) }
+    if token == "false" { return .Some(NodeRec { kind: "bool", b: false }) }
+    if token == "null" { return .Some(NodeRec { kind: "null" }) }
+    if is_valid_number(token.clone()) { return .Some(NodeRec { kind: "num", text: token.clone() }) }
+    .None
+}
+
+fn scalar_json(token: str) -> str {
+    if token == "true" || token == "false" || token == "null" { return token.clone() }
+    token.clone()
+}
+
+fn pending_scalar_rec(token: str) -> Option<NodeRec> {
+    for lit in ["true", "false", "null"] {
+        if lit.starts_with(token.clone()) {
+            if lit == "true" { return .Some(NodeRec { kind: "bool", b: true }) }
+            if lit == "false" { return .Some(NodeRec { kind: "bool", b: false }) }
+            return .Some(NodeRec { kind: "null" })
+        }
+    }
+    if is_valid_number(token.clone()) { return .Some(NodeRec { kind: "num", text: token.clone() }) }
+    if token.len() > 1 {
+        let last = token.byte(token.len() - 1u64)
+        if last == 'e' || last == 'E' || last == '+' || last == '-' {
+            let cut = token.len()
+            if last == '+' || last == '-' {
+                if cut >= 2 && (token.byte(cut - 2u64) == 'e' || token.byte(cut - 2u64) == 'E') { cut -= 2u64 }
+            } else { cut -= 1u64 }
+            if cut > 0 {
+                let mant = token[0..cut].clone()
+                if is_valid_number(mant.clone()) { return .Some(NodeRec { kind: "num", text: mant }) }
+            }
+        }
+    }
+    .None
+}
+
+fn end_scalar(mut p: StreamingJsonParser) {
+    let token = p.scalar.clone()
+    let slot = p.scalar_slot.clone()
+    p.scalar = ""
+    p.scalar_slot = .None
+    if scalar_rec(token.clone()) is .Some(rec) {
+        let id = alloc(mut p, rec)
+        place_slot(mut p, slot.clone(), id)
+        if reported_path(p, slot) is .Some(path) {
+            report_set_json(mut p, path, scalar_json(token))
+        }
+    }
+    value_ended(mut p)
+}
+
+fn pending_scalar(p: StreamingJsonParser) -> Option<(Slot, NodeRec)> {
+    if p.scalar.len() == 0 || p.scalar.len() > 64u64 { return .None }
+    let slot_opt = p.scalar_slot.clone()
+    let .Some(slot) = slot_opt else { return .None }
+    let pv = pending_scalar_rec(p.scalar.clone())
+    match pv {
+        .Some(v) => Option.Some((slot, v)),
+        .None => .None,
+    }
+}
+
+fn read_scalar(mut p: StreamingJsonParser, text: str, start: u64) -> u64 {
+    let end = start
+    let mut_e = end
+    while mut_e < text.len() && !delimiter(text.byte(mut_e)) { mut_e += 1 }
+    if mut_e > start {
+        p.scalar.push(text[start..mut_e].clone())
+        if p.scalar_slot is .Some(_) { p.dirty = true }
+    }
+    if mut_e < text.len() { end_scalar(mut p) }
+    mut_e
+}
+
+fn value_ended(mut p: StreamingJsonParser) {
+    if p.stack.len() == 0 {
+        if p.has_root { p.done = true }
+        return
+    }
+    top_phase_set(mut p, "comma")
+}
+
+// ---------- structural ----------
+
+fn open_container(mut p: StreamingJsonParser, is_object: bool) {
+    let slot = value_slot(p)
+    let path = reported_path(p, slot)
+    let rec = if is_object { NodeRec { kind: "obj".clone() } } else { NodeRec { kind: "arr".clone() } }
+    let container_id = alloc(mut p, rec)
+    place_slot(mut p, slot.clone(), container_id)
+    let reports_inside = if path is .Some(pp) { pp.len() < 32u64 } else { false }
+    let path_copy: Option<Vec<PathSeg>> = if path.clone() is .Some(pp) { Option.Some(clone_path(pp)) } else { Option.None }
+    p.stack.push(Frame { node: container_id, slot: slot, path: path_copy, reports_inside, size: 0, key: .None, phase: if is_object { "key".clone() } else { "value".clone() } })
+    p.path_cost += 1
+    p.dirty = true
+    if path is .Some(pp) {
+        report_set_json(mut p, pp, if is_object { "{}".clone() } else { "[]".clone() })
+    }
+}
+
+fn close_container(mut p: StreamingJsonParser) {
+    let .Some(frame) = pop_frame(mut p) else { return }
+    if p.path_cost >= frame.size + 1 { p.path_cost -= frame.size + 1 } else { p.path_cost = 0 }
+    p.dirty = true
+    if frame.path is .Some(fp) {
+        if !frame.reports_inside {
+            let val = encode_node_string(p, frame.node)
+            report_set_json(mut p, clone_path(fp), val)
+        }
+    }
+    value_ended(mut p)
+}
+
+fn start_string(mut p: StreamingJsonParser) {
+    if p.stack.len() > 0 {
+        let f = p.stack[p.stack.len() - 1u64]
+        let kind = if f.node < p.nodes.len() { p.nodes[f.node].kind.clone() } else { "".clone() }
+        if kind == "obj" && (f.phase == "key" || f.phase == "comma") {
+            p.open_string = .Some(OpenString { target: "key".clone(), slot: .None, text: "", escape: "", high: 0, path: .None, change_idx: .None })
+            p.string_node = .None
+            return
+        }
+    }
+    let slot = value_slot(p)
+    let path = reported_path(p, slot)
+    p.string_node = .None
+    if slot is .Some(s) {
+        let sid = alloc(mut p, NodeRec { kind: "str".clone(), text: "" })
+        place_slot(mut p, slot.clone(), sid)
+        p.string_node = .Some(sid)
+    }
+    let mut_open = OpenString { target: "value".clone(), slot: slot, text: "", escape: "", high: 0, path, change_idx: .None }
+    mut_open = report_string_start(mut p, move mut_open)
+    p.open_string = .Some(mut_open)
+}
+
+fn structural(mut p: StreamingJsonParser, ch: u8) {
+    if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { return }
+    if ch == '"' { start_string(mut p); return }
+    if ch == '{' { open_container(mut p, true); return }
+    if ch == '[' { open_container(mut p, false); return }
+    if ch == '}' || ch == ']' { close_container(mut p); return }
+    if ch == ':' {
+        if p.stack.len() > 0 {
+            let f = p.stack[p.stack.len() - 1u64]
+            let kind = if f.node < p.nodes.len() { p.nodes[f.node].kind.clone() } else { "".clone() }
+            if kind == "obj" && f.phase == "colon" { top_phase_set(mut p, "value") }
+        }
+        return
+    }
+    if ch == ',' {
+        if p.stack.len() > 0 {
+            let f = p.stack[p.stack.len() - 1u64]
+            let kind = if f.node < p.nodes.len() { p.nodes[f.node].kind.clone() } else { "".clone() }
+            let np = if kind == "arr" { "value".clone() } else { "key".clone() }
+            top_phase_set(mut p, np)
+        }
+        return
+    }
+    // Start scalar (number or literal); invalid words are read and dropped at end.
+    p.scalar = ""
+    p.scalar.push_byte(ch)
+    p.scalar_slot = value_slot(p)
+    if p.scalar_slot is .Some(_) { p.dirty = true }
+}
+
+// ---------- iterative node encoder ----------
+
+struct EncTask {
+    kind: u8 = 0 // 0=value(id),1=raw,2=comma,3=colon,4=],5=}
+    id: u64 = 0
+    text: str = ""
+}
+
+fn encode_node_at(p: StreamingJsonParser, root_id: u64, mut out: str) {
+    let tasks: Vec<EncTask> = Vec.new()
+    tasks.push(EncTask { kind: 0u8, id: root_id })
+    let mut_guard: u64 = 0
+    while tasks.len() > 0 {
+        mut_guard += 1
+        if mut_guard > 50_000_000u64 { break }
+        let task = tasks[tasks.len() - 1u64].clone()
+        let _ = try { tasks.pop()? } catch { std.NotFound { .. } => break }
+        if task.kind == 1u8 {
+            out.push(task.text.clone())
+        } else if task.kind == 2u8 {
+            out.push(",")
+        } else if task.kind == 3u8 {
+            out.push(":")
+        } else if task.kind == 4u8 {
+            out.push("]")
+        } else if task.kind == 5u8 {
+            out.push("}")
+        } else {
+            if task.id >= p.nodes.len() { out.push("null"); continue }
+            let node = p.nodes[task.id].clone()
+            if node.kind == "null" {
+                out.push("null")
+            } else if node.kind == "bool" {
+                if node.b { out.push("true") } else { out.push("false") }
+            } else if node.kind == "num" {
+                out.push(node.text.clone())
+            } else if node.kind == "str" {
+                out.push(std.json.encode(node.text.clone()))
+            } else if node.kind == "arr" {
+                out.push("[")
+                tasks.push(EncTask { kind: 4u8 })
+                let n = node.children.len()
+                let mut_i = n
+                while mut_i > 0 {
+                    mut_i -= 1
+                    tasks.push(EncTask { kind: 0u8, id: node.children[mut_i] })
+                    if mut_i > 0 { tasks.push(EncTask { kind: 2u8 }) }
+                }
+            } else {
+                out.push("{")
+                tasks.push(EncTask { kind: 5u8 })
+                let n = node.children.len()
+                let mut_i = n
+                while mut_i > 0 {
+                    mut_i -= 1
+                    tasks.push(EncTask { kind: 0u8, id: node.children[mut_i] })
+                    tasks.push(EncTask { kind: 3u8 })
+                    let k = if mut_i < node.keys.len() { node.keys[mut_i].clone() } else { "".clone() }
+                    tasks.push(EncTask { kind: 1u8, text: std.json.encode(k) })
+                    if mut_i > 0 { tasks.push(EncTask { kind: 2u8 }) }
+                }
+            }
+        }
+    }
+}
+
+fn encode_node_string(p: StreamingJsonParser, root_id: u64) -> str {
+    let out = std.text.with_capacity(64)
+    encode_node_at(p, root_id, mut out)
+    out
+}
+
+// ---------- append ----------
+
+/// Read next piece, returning change events as JSON array.
+pub fn StreamingJsonParser.append(mut p: StreamingJsonParser, text: str) -> str {
+    p.credit += 256u64 + 8u64 * text.len()
+    p.changes = Vec.new<Change>()
+    let open_opt = p.open_string.clone()
+    if open_opt is .Some(os) {
+        p.open_string = .Some(OpenString { target: os.target.clone(), slot: os.slot.clone(), text: os.text.clone(), escape: os.escape.clone(), high: os.high, path: os.path.clone(), change_idx: .None })
+    }
+    let idx = 0u64
+    while idx < text.len() && !p.done {
+        if p.open_string is .Some(_) {
+            let open_opt = p.open_string.clone()
+            let .Some(os) = open_opt else { break }
+            p.open_string = .None
+            let next = parse_string_piece(mut p, move os, text, idx)
+            if next.keep_open {
+                p.open_string = .Some(next.open)
+                idx = next.index
+                break
+            }
+            idx = next.index
+            continue
+        }
+        if p.scalar.len() > 0 {
+            idx = read_scalar(mut p, text, idx)
+            continue
+        }
+        let ch = text.byte(idx)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '"' || ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ':' || ch == ',' {
+            structural(mut p, ch)
+            idx += 1
+        } else {
+            p.scalar = ""
+            p.scalar.push_byte(ch)
+            p.scalar_slot = value_slot(p)
+            if p.scalar_slot is .Some(_) { p.dirty = true }
+            idx += 1
+        }
+    }
+    changes_json(p)
+}
+
+pub struct StringPieceResult {
+    open: OpenString = OpenString {}
+    index: u64 = 0
+    keep_open: bool = false
+}
+
+fn parse_string_piece(mut p: StreamingJsonParser, move open0: OpenString, text: str, start: u64) -> StringPieceResult {
+    let cur = open0
+    let mut_idx = start
+    while mut_idx < text.len() {
+        if cur.escape.len() > 0 {
+            let ch = text.byte(mut_idx)
+            let ch_str = text[mut_idx..mut_idx + 1u64].clone()
+            let res = continue_escape(cur, ch, ch_str)
+            cur = res.open
+            if res.emit.len() > 0 {
+                cur = append_string_text(mut p, move cur, res.emit)
+            }
+            if res.has_scalar {
+                cur = append_decoded(mut p, move cur, res.scalar)
+            }
+            if res.handled {
+                mut_idx += 1u64
+                continue
+            }
+            // Invalid escape: continue and process this character normally below.
+        }
+        let run_start = mut_idx
+        while mut_idx < text.len() {
+            let nc = text.byte(mut_idx)
+            if nc == '"' || nc == '\\' { break }
+            mut_idx += 1u64
+        }
+        if mut_idx > run_start {
+            let seg = text[run_start..mut_idx].clone()
+            cur = append_string_text(mut p, move cur, seg)
+        }
+        if mut_idx >= text.len() { break }
+        let ch = text.byte(mut_idx)
+        if ch == '"' {
+            if cur.high != 0 { flush_high(mut cur) }
+            end_string(mut p, move cur)
+            return StringPieceResult { open: OpenString {}, index: mut_idx + 1u64, keep_open: false }
+        }
+        cur.escape = "\\".clone()
+        mut_idx += 1u64
+    }
+    StringPieceResult { open: cur, index: text.len(), keep_open: true }
+}
+
+// ---------- snapshots ----------
+
+/// Allocate snapshot copies bottom-up and return root id (allocated >= base), or None.
+fn copy_open_path(mut p: StreamingJsonParser, pending: Option<(Slot, u64)>, base: u64) -> Option<u64> {
+    if p.stack.len() == 0 {
+        if pending is .Some(pair0) {
+            let pair = pair0.clone()
+            let (slot, val) = pair
+            match slot.clone() {
+                Slot.Root => return Option.Some(val),
+                _ => (),
+            }
+        }
+        if p.open_string is .Some(os) && os.target == "value" {
+            if p.string_node is .Some(nid) {
+                let rec = clone_rec(p, nid)
+                let sid = alloc(mut p, rec)
+                return Option.Some(sid)
+            }
+        }
+        if p.has_root { return .Some(p.root_id) }
+        return .None
+    }
+    let mut_has_child = false
+    let mut_child: u64 = 0
+    let mut_child_slot: Option<Slot> = Option.None
+    let mut_depth = p.stack.len()
+    while mut_depth > 0 {
+        mut_depth -= 1
+        let fr = p.stack[mut_depth].clone()
+        let rec = clone_rec(p, fr.node)
+        let copy_id = alloc(mut p, rec)
+        if mut_depth == p.stack.len() - 1u64 {
+            if pending is .Some(pair0) {
+                let pair = pair0.clone()
+                let (pslot, pid) = pair
+                let _ = set_slot_in_node(mut p, copy_id, pslot.clone(), pid)
+            }
+            if p.open_string is .Some(os) && os.target == "value" {
+                if p.string_node is .Some(nid) {
+                    let leaf_rec = clone_rec(p, nid)
+                    let leaf_id = alloc(mut p, leaf_rec)
+                    if os.slot is .Some(sl) {
+                        let _ = set_slot_in_node(mut p, copy_id, sl.clone(), leaf_id)
+                    }
+                }
+            }
+        }
+        if mut_has_child {
+            if mut_child_slot is .Some(cs) {
+                let _ = set_slot_in_node(mut p, copy_id, cs.clone(), mut_child)
+                mut_has_child = false
+            }
+        }
+        mut_child = copy_id
+        mut_has_child = true
+        mut_child_slot = fr.slot.clone()
+    }
+    if mut_has_child {
+        if mut_child_slot is .Some(cs) {
+            match cs.clone() {
+                Slot.Root => return Option.Some(mut_child),
+                _ => (),
+            }
+        }
+    }
+    if p.has_root { return .Some(p.root_id) }
+    let _ = base
+    .None
+}
+
+fn refresh_snapshot(mut p: StreamingJsonParser) {
+    if !p.dirty { return }
+    let base = p.nodes.len()
+    let pending_rec = pending_scalar(p)
+    let pending_pair: Option<(Slot, u64)> = Option.None
+    if pending_rec is .Some(pair0) {
+        let pair = pair0.clone()
+        let (slot, rec) = pair
+        let pid = alloc(mut p, rec)
+        pending_pair = Option.Some((slot, pid))
+    }
+    let cost = p.path_cost + if pending_pair is .Some(_) { 1u64 } else { 0u64 }
+    if cost > p.credit {
+        truncate_nodes(mut p, base)
+        return
+    }
+    p.credit -= cost
+    p.dirty = false
+    let root_opt = copy_open_path(mut p, pending_pair, base)
+    if root_opt is .Some(root_id) {
+        let text = encode_node_string(p, root_id)
+        p.snapshot_text = text
+        p.has_snapshot = true
+    } else {
+        p.snapshot_text = ""
+        p.has_snapshot = false
+    }
+    truncate_nodes(mut p, base)
+}
+
+/// The immutable snapshot of the text read so far as JSON, or "" before a value starts / while stale.
+pub fn StreamingJsonParser.snapshot(p: StreamingJsonParser) -> str {
+    if !p.has_snapshot { return "" }
+    p.snapshot_text.clone()
+}
+
+fn changes_json(p: StreamingJsonParser) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("[")
+    let first = true
+    for ch in p.changes {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"kind\":")
+        out.push(std.json.encode(ch.kind))
+        out.push(",\"path\":")
+        encode_path(clone_path(ch.path), mut out)
+        if ch.kind == "set" {
+            out.push(",\"value\":")
+            if ch.is_string {
+                out.push(std.json.encode(ch.text))
+            } else {
+                out.push(ch.value_json)
+            }
+        } else {
+            out.push(",\"text\":")
+            out.push(std.json.encode(ch.text))
+        }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+fn encode_path(path: Vec<PathSeg>, mut out: str) {
+    out.push("[")
+    let first = true
+    for seg in path {
+        if !first { out.push(",") }
+        first = false
+        match seg {
+            PathSeg.Key { key } => out.push(std.json.encode(key)),
+            PathSeg.Index { index } => out.push_u64(index),
+        }
+    }
+    out.push("]")
+}
+
+/// Snapshot plus snapshot refresh; expose append_with_snapshot returning {snapshot, changes}? Tests use separate calls.
+pub fn StreamingJsonParser.take_snapshot(mut p: StreamingJsonParser) -> str {
+    refresh_snapshot(mut p)
+    StreamingJsonParser.snapshot(p)
+}
+
+/// Convenience: append a piece and return the new snapshot JSON ("" before value/while stale).
+pub fn StreamingJsonParser.append_and_snapshot(mut p: StreamingJsonParser, text: str) -> str {
+    let _ = StreamingJsonParser.append(mut p, text)
+    StreamingJsonParser.take_snapshot(mut p)
+}
+
+// ---------- ToolCallArgumentsStream ----------
+
+pub struct ToolCallArgumentsStream {
+    text: str = ""
+    parser: StreamingJsonParser = StreamingJsonParser {}
+    has_snapshot: bool = false
+    snapshot_text: str = ""
+    arguments_json: str = "{}"
+}
+
+pub fn ToolCallArgumentsStream.new() -> ToolCallArgumentsStream {
+    ToolCallArgumentsStream {}
+}
+
+pub fn ToolCallArgumentsStream.text(s: ToolCallArgumentsStream) -> str {
+    s.text.clone()
+}
+
+fn args_from_snapshot(snapshot_json: str) -> str {
+    if snapshot_json.len() > 0 && snapshot_json.byte(0) == '{' { snapshot_json } else { "{}".clone() }
+}
+
+pub fn ToolCallArgumentsStream.append(mut s: ToolCallArgumentsStream, delta: str) -> str {
+    s.text.push(delta.clone())
+    let _changes = StreamingJsonParser.append(mut s.parser, delta)
+    let snap = StreamingJsonParser.take_snapshot(mut s.parser)
+    if s.has_snapshot && snap == s.snapshot_text { return s.arguments_json.clone() }
+    s.has_snapshot = true
+    s.snapshot_text = snap.clone()
+    s.arguments_json = args_from_snapshot(snap)
+    s.arguments_json.clone()
+}
+
+/// Returns JSON `{delta: string|null, arguments: object}`.
+pub fn ToolCallArgumentsStream.replace(mut s: ToolCallArgumentsStream, text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 64)
+    out.push("{\"delta\":")
+    if text.starts_with(s.text.clone()) {
+        let delta = text[s.text.len()..].clone()
+        out.push(std.json.encode(delta.clone()))
+        out.push(",\"arguments\":")
+        let args = if delta.len() == 0 { s.arguments_json.clone() } else { ToolCallArgumentsStream.append(mut s, delta.clone()) }
+        out.push(args)
+        out.push("}")
+        return out
+    }
+    out.push("null,\"arguments\":")
+    s.text = "".clone()
+    s.parser = StreamingJsonParser.new()
+    s.has_snapshot = false
+    s.snapshot_text = ""
+    s.arguments_json = "{}"
+    let args = ToolCallArgumentsStream.append(mut s, text)
+    out.push(args)
+    out.push("}")
+    out
+}
+
+pub fn ToolCallArgumentsStream.finish(s: ToolCallArgumentsStream) -> str {
+    pi_providers.utils.parse_tool_call_arguments(s.text)
+}
+
+/// Pure snapshot helper matching upstream `parseStreamingJson` for complete text is in utils.
+pub fn streaming_json_snapshot(text: str) -> str {
+    let p = StreamingJsonParser.new()
+    StreamingJsonParser.append(mut p, text)
+    StreamingJsonParser.take_snapshot(mut p)
+}

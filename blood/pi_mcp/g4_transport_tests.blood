@@ -1,0 +1,187 @@
+/// G4 MCP transports tests derived from packages/mcp/test/lines.test.ts and pipe.test.ts.
+namespace pi_mcp.g4_transport_tests
+
+priv fn hex_of(s: str) -> str {
+    std.enc.hex_str(std.bytes.of_str(s).view_of())
+}
+
+priv fn parse_v(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn vget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? std.json.Value.Null }
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, k) ?? .Null) }
+priv fn arr_len(v: std.json.Value) -> u64 { pi_base.types.arr_len(v) }
+priv fn arr_at(v: std.json.Value, i: u64) -> std.json.Value { pi_base.types.arr_get(v, i) ?? .Null }
+
+priv fn line_feed(state_json: str, text: str, chunk_size: u64) -> (str, Vec<str>, Vec<str>) {
+    let state = state_json.clone()
+    let messages: Vec<str> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    let all_hex = hex_of(text)
+    let total_hex = all_hex.len()
+    let step = chunk_size * 2
+    let i: u64 = 0
+    while i < total_hex {
+        let end = if i + step < total_hex { i + step } else { total_hex }
+        let chunk_hex = all_hex[i..end].clone()
+        let r = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(state.clone(), chunk_hex))
+        state = vstr(r.clone(), "state")
+        let ms = vget(r.clone(), "messages")
+        for j in 0..arr_len(ms.clone()) { messages.push(pi_base.types.encode(arr_at(ms.clone(), j))) }
+        let es = vget(r, "errors")
+        for j in 0..arr_len(es.clone()) {
+            errors.push(pi_base.types.value_as_str(arr_at(es.clone(), j)))
+        }
+        i = end
+    }
+    (state, messages, errors)
+}
+
+test "G4 JsonRpcLineReader joins chunks multi-byte CRLF and blanks at every split" {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"héllo 🌍\"}}\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}\r\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n"
+    let n = pi_base.types.value_as_u64(pi_base.types.parse_or_null("${input.len()}"), 0u64)
+    let input_bytes = std.bytes.of_str(input.clone())
+    let n = input_bytes.len()
+    for chunk_size in 1..n + 1 {
+        let (st, msgs, errs) = line_feed(pi_mcp.transports_extra.line_reader_new_json("{}"), input.clone(), chunk_size)
+        let end_r = parse_v(pi_mcp.transports_extra.line_reader_end_json(st))
+        let end_errs = vget(end_r, "errors")
+        assert msgs.len() == 3u64
+        assert msgs[0].contains("\"héllo 🌍\"")
+        assert msgs[1].contains("notifications/x")
+        assert msgs[2].contains("\"id\":2")
+        assert errs.len() == 1u64
+        assert end_errs.len() == 0u64
+    }
+    // split a single message across chunks with no newline until the end
+    let s0 = pi_mcp.transports_extra.line_reader_new_json("{}")
+    let part = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"text\":\"aaaaaaaaaaaaaaaaaaaa\"}}"
+    let r1 = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(s0, hex_of(part[0..10].clone())))
+    let s1 = vstr(r1, "state")
+    assert arr_len(vget(r1, "messages")) == 0u64
+    let r2 = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(s1, hex_of("${part[10..].clone()}\n")))
+    assert arr_len(vget(r2, "messages")) == 1u64
+    assert arr_len(vget(r2, "errors")) == 0u64
+}
+
+test "G4 JsonRpcLineReader max message bytes bounded stderr tail and end error" {
+    let opts = "{\"maxMessageBytes\":64}"
+    let s0 = pi_mcp.transports_extra.line_reader_new_json(opts)
+    let r1 = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(s0, hex_of("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+    let s1 = vstr(r1, "state")
+    let next = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    let r2 = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(s1, hex_of("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n${next}\n")))
+    let errs = vget(r2.clone(), "errors")
+    assert arr_len(errs.clone()) >= 1u64
+    assert pi_base.types.value_as_str(arr_at(errs, 0)) == "MCP stdio message exceeds 64 bytes"
+    let msgs = vget(r2, "messages")
+    assert arr_len(msgs.clone()) == 1u64
+    assert pi_base.types.encode(arr_at(msgs, 0)).contains("\"id\":2")
+    // oversized complete line dropped and next one read
+    let r3 = parse_v(pi_mcp.transports_extra.line_reader_read_stdout_json(pi_mcp.transports_extra.line_reader_new_json("{\"maxMessageBytes\":48}"), hex_of("{\"jsonrpc\":\"2.0\",\"method\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n${next}\n")))
+    assert arr_len(vget(r3.clone(), "messages")) == 1u64
+    assert pi_base.types.value_as_str(arr_at(vget(r3.clone(), "errors"), 0)) == "MCP stdio message exceeds 48 bytes"
+    // bounded stderr tail: 8 bytes keeps "g\nready\n"
+    let e0 = pi_mcp.transports_extra.line_reader_new_json("{\"maxStderrBytes\":8}")
+    let er1 = parse_v(pi_mcp.transports_extra.line_reader_read_stderr_json(e0, hex_of("starting\n")))
+    let es1 = vstr(er1.clone(), "state")
+    assert vstr(er1, "stderrChunk") == "starting\n"
+    let er2 = parse_v(pi_mcp.transports_extra.line_reader_read_stderr_json(es1, hex_of("ready\n")))
+    let es2 = vstr(er2.clone(), "state")
+    assert vstr(er2, "stderrChunk") == "ready\n"
+    assert pi_mcp.transports_extra.line_reader_stderr(es2) == "g\nready\n"
+    // message without its newline at end is an error
+    let (st, msgs, errs) = line_feed(pi_mcp.transports_extra.line_reader_new_json("{}"), "{\"jsonrpc\":\"2.0\",", 4)
+    assert msgs.len() == 0u64
+    let end_r = parse_v(pi_mcp.transports_extra.line_reader_end_json(st))
+    assert pi_base.types.value_as_str(arr_at(vget(end_r, "errors"), 0)) == "MCP stdio server closed with an incomplete JSON-RPC message"
+    let _ = errs
+}
+
+test "G4 PipeTransport framing writes close lifecycle and errors" {
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+    let s0 = pi_mcp.transports_extra.pipe_new_json("{}")
+    // start
+    let start_r = parse_v(pi_mcp.transports_extra.pipe_start_json(s0))
+    assert pi_base.types.value_as_bool(vget(start_r.clone(), "ok"), false)
+    assert vstr(start_r.clone(), "action") == "open"
+    let s1 = pi_base.types.encode(vget(start_r, "state"))
+    // open
+    let open_r = parse_v(pi_mcp.transports_extra.pipe_opened_json(s1))
+    assert pi_base.types.value_as_bool(vget(open_r.clone(), "ok"), false)
+    let s2 = pi_base.types.encode(vget(open_r, "state"))
+    // framing: split message and several in one chunk
+    let first = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let second = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+    let third = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"
+    let out1 = parse_v(pi_mcp.transports_extra.pipe_stdout_json(s2, hex_of(first[0..10].clone())))
+    let s3 = pi_base.types.encode(vget(out1, "state"))
+    let out2 = parse_v(pi_mcp.transports_extra.pipe_stdout_json(s3, hex_of("${first[10..].clone()}\n${second}")))
+    assert arr_len(vget(out2.clone(), "messages")) == 1u64
+    let s4 = pi_base.types.encode(vget(out2, "state"))
+    let out3 = parse_v(pi_mcp.transports_extra.pipe_stdout_json(s4, hex_of("\n${third}\n")))
+    assert arr_len(vget(out3.clone(), "messages")) == 2u64
+    assert arr_len(vget(out3.clone(), "errors")) == 0u64
+    let s5 = pi_base.types.encode(vget(out3, "state"))
+    let sent = parse_v(pi_mcp.transports_extra.pipe_send_json(s5, ping))
+    assert pi_base.types.value_as_bool(vget(sent.clone(), "ok"), false)
+    assert vstr(sent.clone(), "written") == "${ping}\n"
+    let s6 = pi_base.types.encode(vget(sent, "state"))
+    // close -> closeStdin, then exit closes event
+    let close_r = parse_v(pi_mcp.transports_extra.pipe_close_json(s6))
+    let acts = vget(close_r.clone(), "actions")
+    assert pi_base.types.value_as_str(arr_at(acts, 0)) == "closeStdin"
+    let s7 = pi_base.types.encode(vget(close_r, "state"))
+    let exit_r = parse_v(pi_mcp.transports_extra.pipe_exit_json(s7, ""))
+    let close_acts = vget(exit_r.clone(), "actions")
+    assert pi_base.types.value_as_str(arr_at(close_acts, 0)) == "close"
+    let s8 = pi_base.types.encode(vget(exit_r, "state"))
+    // send after end is connection closed
+    let send_after = parse_v(pi_mcp.transports_extra.pipe_send_json(s8, ping.clone()))
+    assert !pi_base.types.value_as_bool(vget(send_after, "ok"), true)
+    assert vstr(send_after, "code") == "connection_closed"
+    // close twice keeps closeStdin once
+    let fresh0 = parse_v(pi_mcp.transports_extra.pipe_start_json(pi_mcp.transports_extra.pipe_new_json("{}")))
+    let fresh1 = pi_base.types.encode(vget(parse_v(pi_mcp.transports_extra.pipe_opened_json(pi_base.types.encode(vget(fresh0, "state")))), "state"))
+    let c1 = parse_v(pi_mcp.transports_extra.pipe_close_json(fresh1.clone()))
+    let c1_state = pi_base.types.encode(vget(c1, "state"))
+    let c2 = parse_v(pi_mcp.transports_extra.pipe_close_json(c1_state))
+    assert arr_len(vget(c2.clone(), "actions")) == 0u64
+    // close timeout kills unexited program
+    let timeout_r = parse_v(pi_mcp.transports_extra.pipe_close_timeout_json(pi_base.types.encode(vget(c1, "state"))))
+    assert vstr(timeout_r, "action") == "close"
+    // exit with incomplete message reports incomplete then closes
+    let f0 = parse_v(pi_mcp.transports_extra.pipe_start_json(pi_mcp.transports_extra.pipe_new_json("{}")))
+    let f1 = pi_base.types.encode(vget(parse_v(pi_mcp.transports_extra.pipe_opened_json(pi_base.types.encode(vget(f0, "state")))), "state"))
+    let f2 = pi_base.types.encode(vget(parse_v(pi_mcp.transports_extra.pipe_stdout_json(f1, hex_of("{\"jsonrpc\":\"2.0\""))), "state"))
+    let ex = parse_v(pi_mcp.transports_extra.pipe_exit_json(f2, ""))
+    assert pi_base.types.value_as_str(arr_at(vget(ex.clone(), "errors"), 0)) == "MCP stdio server closed with an incomplete JSON-RPC message"
+    assert pi_base.types.value_as_str(arr_at(vget(ex, "actions"), 0)) == "close"
+    // rejected exit reports error unless closed, then closes
+    let g0 = parse_v(pi_mcp.transports_extra.pipe_start_json(pi_mcp.transports_extra.pipe_new_json("{}")))
+    let g1 = pi_base.types.encode(vget(parse_v(pi_mcp.transports_extra.pipe_opened_json(pi_base.types.encode(vget(g0, "state")))), "state"))
+    let fail = parse_v(pi_mcp.transports_extra.pipe_exit_json(g1, "connection lost"))
+    assert pi_base.types.value_as_str(arr_at(vget(fail.clone(), "errors"), 0)) == "connection lost"
+    assert pi_base.types.value_as_str(arr_at(vget(fail, "actions"), 0)) == "close"
+    // close while starting then open kills it with connection closed
+    let h0 = parse_v(pi_mcp.transports_extra.pipe_start_json(pi_mcp.transports_extra.pipe_new_json("{}")))
+    let h1 = pi_base.types.encode(vget(parse_v(pi_mcp.transports_extra.pipe_close_json(pi_base.types.encode(vget(h0, "state")))), "state"))
+    let hopen = parse_v(pi_mcp.transports_extra.pipe_opened_json(h1))
+    assert !pi_base.types.value_as_bool(vget(hopen.clone(), "ok"), true)
+    assert vstr(hopen, "code") == "connection_closed"
+    // start twice and start after close errors
+    let d0 = pi_mcp.transports_extra.pipe_new_json("{}")
+    let d1 = parse_v(pi_mcp.transports_extra.pipe_start_json(d0))
+    let d1s = pi_base.types.encode(vget(d1, "state"))
+    let d2 = parse_v(pi_mcp.transports_extra.pipe_start_json(d1s))
+    assert vstr(d2, "message") == "MCP pipe transport already started"
+    let closed0 = parse_v(pi_mcp.transports_extra.pipe_close_json(pi_mcp.transports_extra.pipe_new_json("{}")))
+    let closed_s = pi_base.types.encode(vget(closed0, "state"))
+    let start_closed = parse_v(pi_mcp.transports_extra.pipe_start_json(closed_s))
+    assert vstr(start_closed, "code") == "connection_closed"
+    // stderr bounded via pipe
+    let p0 = pi_mcp.transports_extra.pipe_new_json("{\"maxStderrBytes\":8}")
+    let ps0 = parse_v(pi_mcp.transports_extra.pipe_stderr_json(p0, hex_of("starting\n")))
+    let ps1 = pi_base.types.encode(vget(ps0, "state"))
+    let ps2 = parse_v(pi_mcp.transports_extra.pipe_stderr_json(ps1, hex_of("ready\n")))
+    assert vstr(ps2.clone(), "stderrChunk") == "ready\n"
+    assert pi_mcp.transports_extra.pipe_stderr_text(pi_base.types.encode(vget(ps2, "state"))) == "g\nready\n"
+}

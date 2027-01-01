@@ -1,0 +1,1138 @@
+namespace pi_agent
+
+// ============================================================================
+// llama.cpp extension surface (extensions/llama/*)
+// ============================================================================
+
+pub fn llama_format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        let s = ""
+        s.push_u64(bytes)
+        s.push(" B")
+        return s
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    let unit_idx: u64 = 0
+    let value = bytes.to_f64() / 1024.0
+    while unit_idx + 1 < 4 && value >= 1024.0 {
+        value = value / 1024.0
+        unit_idx += 1
+    }
+    let cents: i64 = (value * if value >= 10.0 { 10.0 } else { 100.0 } + 0.5).to_i64()
+    let whole = if value >= 10.0 { cents / 10 } else { cents / 100 }
+    let frac_digits: u64 = if value >= 10.0 { 1 } else { 2 }
+    let frac_scale: i64 = if value >= 10.0 { 10 } else { 100 }
+    let mut_frac = cents - whole * frac_scale
+    let out = ""
+    out.push_i64(whole)
+    out.push(".")
+    if frac_digits == 2 {
+        out.push_i64(mut_frac / 10)
+        out.push_i64(mut_frac % 10)
+    } else {
+        out.push_i64(mut_frac)
+    }
+    out.push(" ")
+    out.push(units[unit_idx].clone())
+    out
+}
+
+pub fn llama_normalize_server_url(value: str) -> Result<str, str> {
+    let trimmed = value.trim()
+    let scheme = if trimmed.starts_with("http://") { "http://" }
+        else if trimmed.starts_with("https://") { "https://" }
+        else { return .Err("Server URL must use http or https") }
+    let rest = trimmed[scheme.len()..].clone()
+    // strip hash then query
+    let hash_at = find_str(rest.clone(), "#", 0)
+    let no_hash = if hash_at is .Some(h) { rest[0..h].clone() } else { rest.clone() }
+    let q_at = find_str(no_hash.clone(), "?", 0)
+    let no_query = if q_at is .Some(q) { no_hash[0..q].clone() } else { no_hash.clone() }
+    let slash = find_str(no_query.clone(), "/", 0)
+    let host = if slash is .Some(s) { no_query[0..s].clone() } else { no_query.clone() }
+    let path = if slash is .Some(s) { no_query[s..].clone() } else { "".clone() }
+    if host.len() == 0 { return .Err("Invalid URL") }
+    let mut_path = path.clone()
+    while mut_path.ends_with("/") { mut_path = mut_path[0..mut_path.len() - 1].clone() }
+    if mut_path.ends_with("/v1") { mut_path = mut_path[0..mut_path.len() - 3].clone() }
+    let out = scheme
+    out.push(host)
+    if mut_path.len() > 0 && mut_path != "/" {
+        out.push(mut_path)
+    }
+    .Ok(out)
+}
+
+pub fn llama_normalize_server_url_json(value: str) -> str {
+    match llama_normalize_server_url(value) {
+        .Ok(u) => {
+            let b = std.json.object()
+            b.push("ok", j_bool(true))
+            b.push("url", j_str(u))
+            b.finish().encode()
+        },
+        .Err(e) => {
+            let b = std.json.object()
+            b.push("ok", j_bool(false))
+            b.push("error", j_str(e))
+            b.finish().encode()
+        },
+    }
+}
+
+pub fn llama_inference_url(server_url: str) -> str {
+    match llama_normalize_server_url(server_url) {
+        .Ok(u) => { let s = u.clone(); s.push("/v1"); s },
+        .Err(_) => server_url.clone(),
+    }
+}
+
+fn llama_repo_of_preset_args(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag { return .Some(std.text.ascii_lower_str(args[i + 1].clone())) }
+        i += 1
+    }
+    .None
+}
+
+fn cache_matches_repo(id: str, repo: str) -> bool {
+    let lower = std.text.ascii_lower_str(id)
+    if repo.contains(":") { return lower == repo }
+    let prefix = repo.clone()
+    prefix.push(":")
+    lower.starts_with(prefix)
+}
+
+pub fn llama_classify_models_json(catalog_json: str) -> str {
+    let catalog = parse_json_or_null(catalog_json)
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if catalog is std.json.Value.List { items: list } {
+        for i in 0..list.len() { items.push(list[i].clone()) }
+    }
+    // collect preset repos and draft repos from all presets
+    let repos: Vec<(str, str)> = Vec.new<(str, str)>()
+    let drafts: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..items.len() {
+        let m = items[i].clone()
+        if j_get_str(m.clone(), "source", "") != "preset" { continue }
+        let mid = j_get_str(m.clone(), "id", "")
+        let args = json_string_list_local(j_get(j_get(m.clone(), "status"), "args"))
+        if llama_repo_of_preset_args(args.clone(), "--hf-repo") is .Some(r) { repos.push((mid.clone(), r)) }
+        if llama_repo_of_preset_args(args, "--hf-repo-draft") is .Some(r) { drafts.push((mid, r)) }
+    }
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() {
+        let m = items[i].clone()
+        let source = j_get_str(m.clone(), "source", "")
+        let kind = ""
+        let rank: u64 = 0
+        let mut_label = ""
+        if source == "preset" { kind = "preset"; rank = 0; mut_label = "preset" }
+        else if source == "models_dir" { kind = "models-dir"; rank = 0; mut_label = "models-dir" }
+        else if source == "cache" {
+            let id = j_get_str(m.clone(), "id", "")
+            let found = false
+            for r in 0..repos.len() {
+                if cache_matches_repo(id.clone(), repos[r].1.clone()) {
+                    kind = "preset-repo"; rank = 2
+                    let l = "hf cache · same repo as "
+                    l.push(repos[r].0.clone())
+                    mut_label = l
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                for d in 0..drafts.len() {
+                    if cache_matches_repo(id.clone(), drafts[d].1.clone()) {
+                        kind = "preset-draft"; rank = 3
+                        let l = "hf cache · draft for "
+                        l.push(drafts[d].0.clone())
+                        mut_label = l
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found { kind = "cache"; rank = 1; mut_label = "hf cache" }
+        } else {
+            kind = "unknown"; rank = 0
+        }
+        let b = std.json.object()
+        b.push("id", j_str(j_get_str(m, "id", "")))
+        b.push("rank", j_u64(rank))
+        if mut_label.len() > 0 { b.push("label", j_str(mut_label)) }
+        b.push("kind", j_str(kind))
+        out.push(b.finish())
+    }
+    j_arr(out).encode()
+}
+
+fn json_string_list_local(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if v is std.json.Value.List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some(s) { out.push(s) } }
+    }
+    out
+}
+
+fn llama_context_window(model: std.json.Value, cached: u64) -> u64 {
+    let meta = j_get(model.clone(), "meta")
+    let nctx = j_opt_u64(meta.clone(), "n_ctx") ?? 0
+    if nctx > 0 { return nctx }
+    let args = json_string_list_local(j_get(j_get(model.clone(), "status"), "args"))
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let flag = args[i].clone()
+        if flag == "--ctx-size" || flag == "-c" || flag == "-ctx" {
+            let parsed_ctx: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1].trim())?) } catch { _ => .None }
+            if parsed_ctx is .Some(v) {
+                if v > 0 { return v }
+            }
+        }
+        i += 1
+    }
+    if cached > 0 { return cached }
+    let train = j_opt_u64(meta.clone(), "n_ctx_train") ?? 0
+    if train > 0 { return train }
+    let cl = j_opt_u64(model, "context_length") ?? 0
+    if cl > 0 { return cl }
+    128000
+}
+
+fn llama_is_loaded(model: std.json.Value) -> bool {
+    let st = j_get_str(j_get(model, "status"), "value", "")
+    st == "loaded" || st == "sleeping"
+}
+
+fn llama_model_id_less(a: str, b: str) -> bool {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    if la != lb { return la < lb }
+    a < b
+}
+
+pub fn llama_provider_models_json(catalog_json: str, server_url: str, options_json: str) -> str {
+    let catalog = parse_json_or_null(catalog_json)
+    let options = parse_json_or_null(options_json)
+    let router_autoload = j_get_bool(options.clone(), "routerAutoload", false)
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if catalog is std.json.Value.List { items: list } {
+        for i in 0..list.len() { items.push(list[i].clone()) }
+    }
+    let classified = parse_json_or_null(llama_classify_models_json(catalog_json.clone()))
+    let entries: Vec<(str, u64, str, bool, bool)> = Vec.new<(str, u64, str, bool, bool)>()
+    // (id, rank, label, selectable, is_chat)
+    if classified is std.json.Value.List { items: list } {
+        for i in 0..list.len() {
+            let c = list[i].clone()
+            let m = items[i].clone()
+            let st = j_get_str(j_get(m.clone(), "status"), "value", "")
+            let failed = j_get_bool(j_get(m.clone(), "status"), "failed", false)
+            let loaded = st == "loaded" || st == "sleeping"
+            let selectable = loaded || (router_autoload && st == "unloaded" && !failed)
+            let out_mods = j_get(j_get(m.clone(), "architecture"), "output_modalities")
+            let decision = out_mods.is_array() && json_string_list_local(out_mods.clone()).contains("decisions".clone())
+            let has_text_mod = !decision || json_string_list_local(out_mods.clone()).contains("text".clone())
+            let is_chat = has_text_mod
+            entries.push((j_get_str(c.clone(), "id", ""), j_get_u64(c.clone(), "rank", 0), j_get_str(c.clone(), "label", ""), selectable, is_chat))
+        }
+    }
+    // sort indices by loaded desc, rank asc, id less
+    let order: Vec<u64> = Vec.new<u64>()
+    for i in 0..entries.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let ma = items[a].clone()
+        let mb = items[b].clone()
+        let la = if llama_is_loaded(ma) { 1u64 } else { 0u64 }
+        let lb = if llama_is_loaded(mb) { 1u64 } else { 0u64 }
+        if la != lb { lb.cmp(la) }
+        else if entries[a].1 != entries[b].1 { entries[a].1.cmp(entries[b].1) }
+        else if llama_model_id_less(entries[a].0.clone(), entries[b].0.clone()) { .Less }
+        else if llama_model_id_less(entries[b].0.clone(), entries[a].0.clone()) { .Greater }
+        else { a.cmp(b) }
+    }
+    let cached_ctx = j_opt_u64(options.clone(), "cachedContextWindow") ?? 0
+    let models: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let classifiers: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let inference_url = llama_inference_url(server_url.clone())
+    let normalized = match llama_normalize_server_url(server_url.clone()) { .Ok(u) => u, .Err(_) => server_url.clone() }
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        let e = entries[idx].clone()
+        if !e.3 { continue }
+        let m = items[idx].clone()
+        let id = e.0.clone()
+        let ctx = llama_context_window(m.clone(), cached_ctx)
+        let input_has_image = json_string_list_local(j_get(j_get(m.clone(), "architecture"), "input_modalities")).contains("image".clone())
+        if e.4 {
+            let b = std.json.object()
+            b.push("id", j_str(id.clone()))
+            b.push("name", j_str(id.clone()))
+            b.push("api", j_str("openai-completions"))
+            b.push("provider", j_str("llama.cpp"))
+            b.push("baseUrl", j_str(inference_url.clone()))
+            let thinking_raw = j_get(options.clone(), "thinking")
+            let thinking = if thinking_raw.get_view(id.clone()) is .Some(tv) { tv.to_owned() } else { std.json.Value.Null }
+            let reasoning = j_get_bool(thinking.clone(), "reasoning", false)
+            b.push("reasoning", j_bool(reasoning))
+            if thinking.get_view("thinkingLevelMap") is .Some(tm) { b.push("thinkingLevelMap", tm.to_owned()) }
+            let input: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            input.push(j_str("text"))
+            if input_has_image { input.push(j_str("image")) }
+            b.push("input", j_arr(input))
+            let cost = std.json.object()
+            cost.push("input", std.json.Value.from_f64(0.0))
+            cost.push("output", std.json.Value.from_f64(0.0))
+            cost.push("cacheRead", std.json.Value.from_f64(0.0))
+            cost.push("cacheWrite", std.json.Value.from_f64(0.0))
+            b.push("cost", cost.finish())
+            b.push("contextWindow", j_u64(ctx))
+            b.push("maxTokens", j_u64(ctx))
+            b.push("rank", j_u64(e.1))
+            if e.2.len() > 0 { b.push("label", j_str(e.2.clone())) }
+            let cb = std.json.object()
+            cb.push("supportsStore", j_bool(false))
+            cb.push("supportsUsageInStreaming", j_bool(true))
+            cb.push("supportsStrictMode", j_bool(false))
+            cb.push("maxTokensField", j_str("max_tokens"))
+            if thinking.get_view("compat") is .Some(tc) {
+                if tc is std.json.Value.Object { keys, values } {
+                    for k in 0..keys.len() {
+                        let kk = keys[k].clone()
+                        if kk == "supportsStore" || kk == "supportsUsageInStreaming" || kk == "supportsStrictMode" || kk == "maxTokensField" { continue }
+                        cb.push(kk, values[k].clone())
+                    }
+                }
+            } else {
+                cb.push("supportsReasoningEffort", j_bool(false))
+            }
+            b.push("compat", cb.finish())
+            models.push(b.finish())
+        }
+        // classifier for every selectable entry
+        let decision = json_string_list_local(j_get(j_get(m.clone(), "architecture"), "output_modalities")).contains("decisions".clone())
+        let cc = std.json.object()
+        cc.push("type", j_str("classifier"))
+        cc.push("id", j_str(id.clone()))
+        cc.push("name", j_str(id.clone()))
+        cc.push("api", j_str(if decision { "typesafe-system-one" } else { "llama-cpp-classify" }))
+        cc.push("provider", j_str("llama.cpp"))
+        cc.push("baseUrl", j_str(if decision { inference_url.clone() } else { normalized.clone() }))
+        let cinput: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        cinput.push(j_str("text"))
+        if decision && input_has_image { cinput.push(j_str("image")) }
+        cc.push("input", j_arr(cinput))
+        let cost = std.json.object()
+        cost.push("input", std.json.Value.from_f64(0.0))
+        cost.push("output", std.json.Value.from_f64(0.0))
+        cost.push("cacheRead", std.json.Value.from_f64(0.0))
+        cost.push("cacheWrite", std.json.Value.from_f64(0.0))
+        cc.push("cost", cost.finish())
+        cc.push("contextWindow", j_u64(ctx))
+        cc.push("rank", j_u64(e.1))
+        if e.2.len() > 0 { cc.push("label", j_str(e.2.clone())) }
+        classifiers.push(cc.finish())
+    }
+    let out = std.json.object()
+    out.push("models", j_arr(models))
+    out.push("classifiers", j_arr(classifiers))
+    out.finish().encode()
+}
+
+pub fn llama_thinking_from_props_json(props_json: str) -> str {
+    let props = parse_json_or_null(props_json)
+    let levels = json_string_list_local(j_get(j_get(props.clone(), "chat_template_caps"), "reasoning_effort_levels"))
+    let effort_levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let any_effort = false
+    for i in 0..effort_levels.len() { if levels.contains(effort_levels[i].clone()) { any_effort = true } }
+    let out = std.json.object()
+    if any_effort {
+        out.push("reasoning", j_bool(true))
+        let map = std.json.object()
+        if levels.contains("none") { map.push("off", j_str("none")) }
+        for i in 0..effort_levels.len() {
+            let lv = effort_levels[i].clone()
+            if levels.contains(lv.clone()) { map.push(lv, j_str(lv)) }
+            else { map.push(lv, std.json.Value.Null) }
+        }
+        out.push("thinkingLevelMap", map.finish())
+        let compat = std.json.object()
+        compat.push("supportsReasoningEffort", j_bool(false))
+        compat.push("thinkingFormat", j_str("chat-template"))
+        let kw = std.json.object()
+        let eth = std.json.object()
+        eth.push("$$var", j_str("thinking.enabled"))
+        let re = std.json.object()
+        re.push("$$var", j_str("thinking.effort"))
+        kw.push("enable_thinking", eth.finish())
+        kw.push("reasoning_effort", re.finish())
+        compat.push("chatTemplateKwargs", kw.finish())
+        out.push("compat", compat.finish())
+        return out.finish().encode()
+    }
+    let template = j_get_str(props.clone(), "chat_template", "")
+    if template.contains("enable_thinking") {
+        out.push("reasoning", j_bool(true))
+        let map = std.json.object()
+        map.push("off", j_str("off"))
+        map.push("minimal", std.json.Value.Null)
+        map.push("low", std.json.Value.Null)
+        map.push("medium", j_str("medium"))
+        map.push("high", std.json.Value.Null)
+        map.push("xhigh", std.json.Value.Null)
+        out.push("thinkingLevelMap", map.finish())
+        let compat = std.json.object()
+        compat.push("supportsReasoningEffort", j_bool(false))
+        compat.push("thinkingFormat", j_str("qwen-chat-template"))
+        out.push("compat", compat.finish())
+        return out.finish().encode()
+    }
+    out.push("reasoning", j_bool(false))
+    let compat = std.json.object()
+    compat.push("supportsReasoningEffort", j_bool(false))
+    out.push("compat", compat.finish())
+    out.finish().encode()
+}
+
+// ============================================================================
+// Hugging Face helpers (extensions/llama/huggingface.ts)
+// ============================================================================
+
+pub fn llama_huggingface_search_json(payload_json: str) -> str {
+    let payload = parse_json_or_null(payload_json)
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if payload is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let v = items[i].clone()
+            if !v.is_object() { continue }
+            let id = j_get_str(v.clone(), "id", "")
+            if id.len() == 0 { continue }
+            let b = std.json.object()
+            b.push("id", j_str(id))
+            b.push("downloads", j_u64(j_opt_u64(v, "downloads") ?? 0))
+            out.push(b.finish())
+        }
+    }
+    j_arr(out).encode()
+}
+
+fn hf_is_5digits(s: str) -> bool {
+    if s.len() != 5 { return false }
+    for i in 0..5 { let c = s.byte(i); if c < '0' || c > '9' { return false } }
+    true
+}
+
+fn hf_quantization(filename: str) -> str {
+    let low = std.text.ascii_lower_str(filename.clone())
+    let stem = if low.ends_with(".gguf") { filename[0..filename.len() - 5].clone() } else { filename.clone() }
+    let parts = stem.split("-")
+    let kept: Vec<str> = Vec.new<str>()
+    let last3 = parts.len()
+    for i in 0..parts.len() {
+        if i + 2 < parts.len() && hf_is_5digits(parts[i].clone()) && parts[i + 1] == "of" && hf_is_5digits(parts[i + 2].clone()) {
+            break
+        }
+        kept.push(parts[i].clone())
+    }
+    let _ = last3
+    let s = std.text.join(kept, "-")
+    let upper = std.text.ascii_upper_str(s)
+    let toks = upper.split("-")
+    if toks.len() > 0 {
+        let last = toks[toks.len() - 1].clone()
+        let under = last.split("_")
+        let first = if under.len() > 0 { under[0].clone() } else { last.clone() }
+        if first == "BF16" || first == "F16" || first == "F32" || first.starts_with("MXFP") || first.starts_with("Q") || first.starts_with("IQ") {
+            return last
+        }
+    }
+    ""
+}
+
+pub fn llama_huggingface_details_json(payload_json: str, fallback_id: str) -> str {
+    let payload = parse_json_or_null(payload_json)
+    if !payload.is_object() {
+        let eb = std.json.object()
+        eb.push("ok", j_bool(false))
+        eb.push("error", j_str("Hugging Face returned invalid model details"))
+        return eb.finish().encode()
+    }
+    let id = j_get_str(payload.clone(), "id", fallback_id)
+    let gated_raw = j_get_str(payload.clone(), "gated", "")
+    let gated = if gated_raw == "auto" || gated_raw == "manual" { gated_raw } else { "false".clone() }
+    let sizes: Map<str, (u64, bool)> = Map.new()
+    let order: Vec<str> = Vec.new<str>()
+    let sib = j_get(payload, "siblings")
+    if sib is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let file = items[i].clone()
+            let rf = j_get_str(file.clone(), "rfilename", "")
+            let low = std.text.ascii_lower_str(rf.clone())
+            if !low.ends_with(".gguf") { continue }
+            let base = std.path.file_name(rf.clone()) ?? rf.clone()
+            let lowbase = std.text.ascii_lower_str(base.clone())
+            if lowbase.starts_with("mmproj") { continue }
+            let q = hf_quantization(base)
+            if q == "" { continue }
+            let size = j_opt_u64(file, "size")
+            if !sizes.contains(q.clone()) { sizes.insert(q.clone(), (0, true)); order.push(q.clone()) }
+            let cur = sizes.lookup(q.clone()) ?? (0, true)
+            let mut_total = cur.0
+            let mut_complete = cur.1
+            if size is .Some(sz) { mut_total += sz } else { mut_complete = false }
+            sizes.insert(q.clone(), (mut_total, mut_complete))
+    }
+    }
+    // sort quantizations: Q4_K_M first, then size (undefined last), then name
+    let qs = order.clone()
+    qs.sort_by { a, b =>
+        if a == "Q4_K_M" && b != "Q4_K_M" { .Less }
+        else if b == "Q4_K_M" && a != "Q4_K_M" { .Greater }
+        else {
+            let sa = sizes.lookup(a.clone()) ?? (0, true)
+            let sb = sizes.lookup(b.clone()) ?? (0, true)
+            let va = if sa.1 { sa.0 } else { 18446744073709551615u64 }
+            let vb = if sb.1 { sb.0 } else { 18446744073709551615u64 }
+            if va != vb { va.cmp(vb) } else { a.cmp(b) }
+        }
+    }
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..qs.len() {
+        let name = qs[i].clone()
+        let sz = sizes.lookup(name.clone()) ?? (0, true)
+        let qb = std.json.object()
+        qb.push("name", j_str(name))
+        if sz.1 { qb.push("size", j_u64(sz.0)) }
+        arr.push(qb.finish())
+    }
+    let out = std.json.object()
+    out.push("ok", j_bool(true))
+    out.push("id", j_str(id))
+    if gated == "false" { out.push("gated", j_bool(false)) } else { out.push("gated", j_str(gated)) }
+    out.push("quantizations", j_arr(arr))
+    out.finish().encode()
+}
+
+pub fn llama_find_huggingface_token_json() -> str needs { std.sys.Host } {
+    let token = ""
+    let found = false
+    if std.sys.Env.var("HF_TOKEN") is .Some(v) {
+        let t = v.trim()
+        if t.len() > 0 { token = t; found = true }
+    }
+    if !found {
+        let paths: Vec<str> = Vec.new<str>()
+        if std.sys.Env.var("HF_TOKEN_PATH") is .Some(p) { paths.push(p) }
+        if std.sys.Env.var("HF_HOME") is .Some(h) { paths.push(std.path.join(h, "token")) }
+        if std.sys.Env.var("XDG_CACHE_HOME") is .Some(h) { paths.push(std.path.join(std.path.join(h, "huggingface"), "token")) }
+        paths.push(std.path.join(std.path.join(std.sys.Env.var("HOME") ?? "/", ".cache"), "huggingface/token"))
+        for i in 0..paths.len() {
+            let t = (try { std.sys.Fs.read_text(paths[i].clone())? } catch { _ => "" }).trim()
+            if t.len() > 0 { token = t; found = true; break }
+        }
+    }
+    let b = std.json.object()
+    if found { b.push("token", j_str(token)) } else { b.push("token", std.json.Value.Null) }
+    b.finish().encode()
+}
+
+// ============================================================================
+// llama.cpp HTTP client over canonical http.Client
+// ============================================================================
+
+fn llama_http_request(method: str, url: str, api_key: str, body: str) -> Result<(u64, str), str> needs { std.sys.Host, http.Client } {
+    let req = if method == "GET" { http.ClientRequest.get(url.clone()) } else { http.ClientRequest.post(url.clone()).with_json_body(body.clone()) }
+        .with_timeout(http.ClientTimeout { total_ms: 15000 })
+        .with_max_response_bytes(16 * 1024 * 1024)
+    let r1: Option<http.ClientRequest> = try {
+        if api_key != "" {
+            let auth = "Bearer "
+            auth.push(api_key.clone())
+            .Some(req.clone().with_header("Authorization", auth)?)
+        } else { .Some(req.clone()) }
+    } catch { _ => .None }
+    let final_req = match r1 {
+        .Some(r) => r,
+        .None => return .Err("Could not reach llama.cpp server: invalid header"),
+    }
+    let outcome: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(final_req)?) } catch { err => .Err(err) }
+    match outcome {
+        .Ok(resp) => .Ok((resp.status.to_u64(), std.text.from_utf8_lossy(resp.bytes()))),
+        .Err(e) => .Err(e.describe()),
+    }
+}
+
+pub fn llama_list_models_json(server_url: str, api_key: str, reload: bool) -> str needs { std.sys.Host, http.Client } {
+    let norm = match llama_normalize_server_url(server_url.clone()) { .Ok(u) => u, .Err(e) => {
+        let eb = std.json.object(); eb.push("ok", j_bool(false)); eb.push("error", j_str(e)); return eb.finish().encode()
+    } }
+    let url = norm.clone()
+    url.push("/models")
+    if reload { url.push("?reload=1") }
+    match llama_http_request("GET", url, api_key, "") {
+        .Err(e) => { let eb = std.json.object(); eb.push("ok", j_bool(false)); eb.push("error", j_str("Could not reach llama.cpp server at ${norm}: $e")); eb.finish().encode() },
+        .Ok((status, body)) => {
+            let parsed = parse_json_or_null(body)
+            if status < 200 || status >= 300 {
+                let msg = llama_payload_error(body.clone(), "llama.cpp returned HTTP $status")
+                let eb = std.json.object(); eb.push("ok", j_bool(false)); eb.push("error", j_str(msg)); return eb.finish().encode()
+            }
+            let data = j_get(parsed.clone(), "data")
+            if !data.is_array() {
+                let eb = std.json.object(); eb.push("ok", j_bool(false)); eb.push("error", j_str("llama.cpp returned an invalid model catalog")); return eb.finish().encode()
+            }
+            let mut_all_valid = true
+            if data is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    let it = items[i].clone()
+                    if !(j_get_str(it.clone(), "id", "") != "" && j_get_str(j_get(it, "status"), "value", "") != "") { mut_all_valid = false }
+                }
+            }
+            if !mut_all_valid {
+                let eb = std.json.object(); eb.push("ok", j_bool(false)); eb.push("error", j_str("Server is not running in llama.cpp router mode")); return eb.finish().encode()
+            }
+            let out = std.json.object()
+            out.push("ok", j_bool(true))
+            out.push("models", data)
+            out.finish().encode()
+        },
+    }
+}
+
+pub fn llama_props_json(server_url: str, api_key: str, model: str) -> str needs { std.sys.Host, http.Client } {
+    let norm = match llama_normalize_server_url(server_url) { .Ok(u) => u, .Err(e) => return "{\"ok\":false,\"error\":${std.json.encode(e)}}" }
+    let url = norm.clone()
+    url.push("/props")
+    if model != "" {
+        url.push("?model=")
+        url.push(llama_percent_encode(model))
+        url.push("&autoload=false")
+    }
+    match llama_http_request("GET", url, api_key, "") {
+        .Err(e) => {
+            let msg = "Could not reach llama.cpp server at $norm: $e"
+            "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+        },
+        .Ok((status, body)) => {
+            if status < 200 || status >= 300 {
+                let msg = llama_payload_error(body.clone(), "llama.cpp returned HTTP $status")
+                return "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+            }
+            let parsed = parse_json_or_null(body)
+            let props = std.json.object()
+            if parsed.is_object() {
+                if j_get_bool(parsed.clone(), "models_autoload", false) { props.push("models_autoload", j_bool(true)) }
+                if parsed.get_view("chat_template") is .Some(ct) { props.push("chat_template", ct.to_owned()) }
+                if parsed.get_view("chat_template_caps") is .Some(caps) {
+                    let levels = json_string_list_local(j_get(caps.to_owned(), "reasoning_effort_levels"))
+                    if levels.len() > 0 {
+                        let lv: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                        for i in 0..levels.len() { lv.push(j_str(levels[i].clone())) }
+                        let cb = std.json.object(); cb.push("reasoning_effort_levels", j_arr(lv))
+                        props.push("chat_template_caps", cb.finish())
+                    }
+                }
+            }
+            let out = std.json.object()
+            out.push("ok", j_bool(true))
+            out.push("props", props.finish())
+            out.finish().encode()
+        },
+    }
+}
+
+pub fn llama_percent_encode(s: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if keep { out.push_byte(c) }
+        else {
+            out.push("%")
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn llama_load_model_json(server_url: str, api_key: str, model: str) -> str needs { std.sys.Host, http.Client } {
+    llama_model_action(server_url, api_key, "/models/load", model)
+}
+
+pub fn llama_unload_model_json(server_url: str, api_key: str, model: str) -> str needs { std.sys.Host, http.Client } {
+    llama_model_action(server_url, api_key, "/models/unload", model)
+}
+
+pub fn llama_download_model_json(server_url: str, api_key: str, model: str) -> str needs { std.sys.Host, http.Client } {
+    llama_model_action(server_url, api_key, "/models", model)
+}
+
+fn llama_model_action(server_url: str, api_key: str, path: str, model: str) -> str needs { std.sys.Host, http.Client } {
+    let norm = match llama_normalize_server_url(server_url) { .Ok(u) => u, .Err(e) => return "{\"ok\":false,\"error\":${std.json.encode(e)}}" }
+    let url = norm.clone()
+    url.push(path)
+    let body = std.json.object()
+    body.push("model", j_str(model))
+    match llama_http_request("POST", url, api_key, body.finish().encode()) {
+        .Err(e) => {
+            let msg = "Could not reach llama.cpp server at $norm: $e"
+            "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+        },
+        .Ok((status, rbody)) => {
+            if status >= 200 && status < 300 { "{\"ok\":true}" } else {
+                let msg = llama_payload_error(rbody, "llama.cpp returned HTTP $status")
+                "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+            }
+        },
+    }
+}
+
+
+// ============================================================================
+// llama.cpp client events/progress and Hugging Face live client helpers
+// (extensions/llama/client.ts, huggingface.ts, index.ts remaining surface)
+// ============================================================================
+
+pub fn llama_payload_error(payload_json: str, fallback: str) -> str {
+    let payload = parse_json_or_null(payload_json)
+    if payload.is_object() {
+        let err = j_get(payload, "error")
+        if err.is_object() {
+            let msg = j_get_str(err, "message", "")
+            if msg.len() > 0 { return msg }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn llama_error_message_json(payload_json: str, fallback: str) -> str {
+    std.json.encode(llama_payload_error(payload_json, fallback))
+}
+
+fn llama_json_number_or_i64(v: std.json.Value) -> bool {
+    v.as_f64() is .Some(_) || v.as_i64() is .Some(_) || v.as_u64() is .Some(_)
+}
+
+fn llama_json_f64(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(f) { return f }
+    if v.as_i64() is .Some(i) { return i.to_f64() }
+    if v.as_u64() is .Some(u) { return u.to_f64() }
+    0.0
+}
+
+pub fn llama_parse_load_progress_json(data_json: str) -> str {
+    let data = parse_json_or_null(data_json)
+    if !data.is_object() { return "null" }
+    let progress = j_get(data, "progress")
+    if !progress.is_object() { return "null" }
+    let current = j_get(progress.clone(), "current")
+    let stage = j_get(progress.clone(), "stage")
+    let mut_stage = ""
+    if current.as_str() is .Some(s) { mut_stage = s }
+    else if stage.as_str() is .Some(s) { mut_stage = s }
+    let stages: Vec<str> = Vec.new<str>()
+    let stages_v = j_get(progress.clone(), "stages")
+    if stages_v is std.json.Value.List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some(s) { stages.push(s) } }
+    }
+    let value_v = j_get(progress, "value")
+    let has_stage_ratio = llama_json_number_or_i64(value_v.clone())
+    let mut_stage_ratio: f64 = 0.0
+    let mut_has_ratio = false
+    if has_stage_ratio {
+        let raw = llama_json_f64(value_v)
+        mut_stage_ratio = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+        mut_has_ratio = true
+    }
+    let mut_ratio = mut_stage_ratio
+    let mut_has = mut_has_ratio
+    if mut_stage != "" && stages.len() > 0 {
+        let mut_index: i64 = -1
+        for i in 0..stages.len() { if stages[i] == mut_stage { mut_index = i.to_i64() } }
+        if mut_index >= 0 {
+            let base = if mut_has_ratio { mut_stage_ratio } else { 0.0 }
+            mut_ratio = (mut_index.to_f64() + base) / stages.len().to_f64()
+            mut_has = true
+        }
+    }
+    let message = if mut_stage != "" {
+        let m = "Loading "
+        m.push(mut_stage.replace("_", " "))
+        m
+    } else { "Loading model".clone() }
+    let b = std.json.object()
+    b.push("message", j_str(message))
+    if mut_has { b.push("ratio", std.json.Value.from_f64(mut_ratio)) }
+    b.finish().encode()
+}
+
+pub fn llama_parse_download_progress_json(data_json: str) -> str {
+    let data = parse_json_or_null(data_json)
+    if !data.is_object() { return "null" }
+    let nested = j_get(data.clone(), "progress")
+    let files = if nested.is_object() { nested } else { data }
+    let mut_done: f64 = 0.0
+    let mut_total: f64 = 0.0
+    if files is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let entry = values[i].clone()
+            if !entry.is_object() { continue }
+            let d = j_get(entry.clone(), "done")
+            let t = j_get(entry, "total")
+            if llama_json_number_or_i64(d.clone()) && llama_json_number_or_i64(t.clone()) {
+                mut_done += llama_json_f64(d)
+                mut_total += llama_json_f64(t)
+            }
+        }
+    }
+    if mut_total <= 0.0 { return "null" }
+    let ratio = mut_done / mut_total
+    let mut_detail = llama_format_bytes(mut_done.to_u64())
+    mut_detail.push(" / ")
+    mut_detail.push(llama_format_bytes(mut_total.to_u64()))
+    let b = std.json.object()
+    b.push("message", j_str("Downloading model"))
+    b.push("ratio", std.json.Value.from_f64(ratio))
+    b.push("detail", j_str(mut_detail))
+    b.finish().encode()
+}
+
+fn llama_sse_parse_events(sse_body: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let normalized = sse_body.replace("\r\n", "\n")
+    let blocks = normalized.split("\n\n")
+    for bi in 0..blocks.len() {
+        let block = blocks[bi].clone()
+        if block.trim() == "" { continue }
+        let lines = block.split("\n")
+        let data_acc = ""
+        let has_data = false
+        for li in 0..lines.len() {
+            let line = lines[li].clone()
+            if !line.starts_with("data:") { continue }
+            let mut_val = line[5..].clone()
+            if mut_val.starts_with(" ") { mut_val = mut_val[1..].clone() }
+            if has_data { data_acc.push("\n") }
+            data_acc.push(mut_val)
+            has_data = true
+        }
+        if !has_data || data_acc == "" { continue }
+        let parsed = parse_json_or_null(data_acc)
+        if parsed.is_object() {
+            if j_get_str(parsed.clone(), "model", "").len() > 0 && j_get_str(parsed.clone(), "event", "").len() > 0 {
+                out.push(parsed)
+            }
+        }
+    }
+    out
+}
+
+pub fn llama_watch_events_json(sse_body: str) -> str {
+    j_arr(llama_sse_parse_events(sse_body)).encode()
+}
+
+pub fn llama_parse_huggingface_model_json(value: str) -> str {
+    let slash = find_str(value.clone(), "/", 0)
+    let mut_colon: Option<u64> = .None
+    if slash is .Some(si) {
+        let colon = find_str(value.clone(), ":", si + 1)
+        if colon is .Some(ci) { mut_colon = .Some(ci) }
+    }
+    let b = std.json.object()
+    if mut_colon is .Some(ci) {
+        b.push("repository", j_str(value[0..ci].clone()))
+        b.push("quantization", j_str(value[ci + 1..].clone()))
+    } else {
+        b.push("repository", j_str(value.clone()))
+    }
+    b.finish().encode()
+}
+
+pub fn llama_quantization_option_label_json(entry_json: str) -> str {
+    let entry = parse_json_or_null(entry_json)
+    let name = j_get_str(entry.clone(), "name", "")
+    let mut_has_size = false
+    let mut_size_lbl = ""
+    if entry.get_view("size") is .Some(sv) {
+        if llama_json_number_or_i64(sv.to_owned()) {
+            mut_size_lbl = llama_format_bytes(llama_json_f64(sv.to_owned()).to_u64())
+            mut_has_size = true
+        }
+    }
+    let recommended = name == "Q4_K_M"
+    let detail = ""
+    if mut_has_size { detail.push(mut_size_lbl.clone()) }
+    if recommended {
+        if detail.len() > 0 { detail.push(" · ") }
+        detail.push("recommended")
+    }
+    let label = if detail.len() > 0 {
+        let l = name.clone()
+        l.push(" · ")
+        l.push(detail)
+        l
+    } else { name }
+    std.json.encode(label)
+}
+
+pub fn llama_quantization_choice_name_json(details_json: str, choice: str) -> str {
+    let details = parse_json_or_null(details_json)
+    let qs = j_get(details, "quantizations")
+    if qs is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let entry = items[i].clone()
+            let lbl = parse_json_or_null(llama_quantization_option_label_json(entry.clone().encode()))
+            if lbl.as_str() is .Some(s) {
+                if s == choice { return std.json.encode(j_get_str(entry, "name", "")) }
+            }
+        }
+    }
+    "null"
+}
+
+pub fn llama_connection_error_message_json(message: str) -> str {
+    let low = std.text.ascii_lower_str(message.clone())
+    let is_conn = low.contains("fetch failed") || low.contains("timeout") || low.contains("network")
+    if is_conn { return std.json.encode("Could not connect to the server.") }
+    std.json.encode(message)
+}
+
+fn llama_parse_rate_limit_delay(ratelimit: str) -> Option<u64> {
+    let t = find_str(ratelimit.clone(), "t=", 0)
+    if t is .Some(idx) {
+        let rest = ratelimit[idx + 2..].clone()
+        let digits = ""
+        let i: u64 = 0
+        while i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' {
+            digits.push_byte(rest.byte(i))
+            i += 1
+        }
+        if digits.len() > 0 {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+            if parsed is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+fn llama_hf_request_json(token: str, url: str) -> Result<(u64, str, Option<u64>), str> needs { std.sys.Host, http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 15000 })
+        .with_max_response_bytes(16 * 1024 * 1024)
+    let authed: Option<http.ClientRequest> = try {
+        if token != "" {
+            let auth = "Bearer "
+            auth.push(token.clone())
+            .Some(req.clone().with_header("Authorization", auth)?)
+        } else { .Some(req.clone()) }
+    } catch { _ => .None }
+    let final_req = match authed { .Some(r) => r, .None => return .Err("invalid header") }
+    let outcome: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(final_req)?) } catch { err => .Err(err) }
+    match outcome {
+        .Err(e) => .Err(e.describe()),
+        .Ok(resp) => {
+            let retry_h = resp.header("retry-after")
+            let rate_h = resp.header("ratelimit")
+            let status = resp.status.to_u64()
+            let body = std.text.from_utf8_lossy(resp.bytes())
+            let mut_delay: Option<u64> = .None
+            if retry_h is .Some(rv) {
+                let parsed_retry: Option<u64> = try { .Some(std.num.parse_u64(rv.trim())?) } catch { _ => .None }
+                if parsed_retry is .Some(n) { mut_delay = .Some(n) }
+            }
+            if mut_delay is .None && rate_h is .Some(rv) {
+                mut_delay = llama_parse_rate_limit_delay(rv)
+            }
+            .Ok((status, body, mut_delay))
+        },
+    }
+}
+
+pub fn llama_huggingface_search_live_json(token: str, base_url: str, query: str) -> str needs { std.sys.Host, http.Client } {
+    let mut_base = base_url.clone()
+    while mut_base.ends_with("/") { mut_base = mut_base[0..mut_base.len() - 1].clone() }
+    let url = mut_base.clone()
+    url.push("/api/models?search=")
+    url.push(llama_percent_encode(query))
+    url.push("&filter=gguf&sort=downloads&direction=-1&limit=20")
+    match llama_hf_request_json(token, url) {
+        .Err(e) => "{\"ok\":false,\"error\":${std.json.encode(e)}}",
+        .Ok((status, body, delay)) => {
+            if status < 200 || status >= 300 {
+                let msg = if status == 429 {
+                    if delay is .Some(secs) { "Hugging Face rate limit reached; retry in $secs" } else { "Hugging Face rate limit reached" }
+                } else { llama_payload_error(body.clone(), "Hugging Face returned HTTP $status") }
+                return "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+            }
+            let payload = parse_json_or_null(body)
+            if !payload.is_array() {
+                return "{\"ok\":false,\"error\":\"Hugging Face returned invalid search results\"}"
+            }
+            let out = parse_json_or_null(llama_huggingface_search_json(payload.encode()))
+            "{\"ok\":true,\"models\":${out.encode()}}"
+        },
+    }
+}
+
+fn llama_encode_hf_id(id: str) -> str {
+    let parts = id.split("/")
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(llama_percent_encode(parts[i].clone()))
+    }
+    out
+}
+
+pub fn llama_huggingface_details_live_json(token: str, base_url: str, id: str) -> str needs { std.sys.Host, http.Client } {
+    let mut_base = base_url.clone()
+    while mut_base.ends_with("/") { mut_base = mut_base[0..mut_base.len() - 1].clone() }
+    let url = mut_base.clone()
+    url.push("/api/models/")
+    url.push(llama_encode_hf_id(id.clone()))
+    url.push("?blobs=true")
+    match llama_hf_request_json(token, url) {
+        .Err(e) => "{\"ok\":false,\"error\":${std.json.encode(e)}}",
+        .Ok((status, body, delay)) => {
+            if status < 200 || status >= 300 {
+                let msg = if status == 429 {
+                    if delay is .Some(secs) { "Hugging Face rate limit reached; retry in $secs" } else { "Hugging Face rate limit reached" }
+                } else { llama_payload_error(body.clone(), "Hugging Face returned HTTP $status") }
+                return "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+            }
+            let payload = parse_json_or_null(body)
+            if !payload.is_object() {
+                return "{\"ok\":false,\"error\":\"Hugging Face returned invalid model details\"}"
+            }
+            let details = parse_json_or_null(llama_huggingface_details_json(payload.encode(), id.clone()))
+            if j_get_bool(details.clone(), "ok", false) {
+                let out = std.json.object()
+                out.push("ok", j_bool(true))
+                out.push("details", details)
+                out.finish().encode()
+            } else {
+                let emsg = j_get_str(details, "error", "Hugging Face returned invalid model details")
+                "{\"ok\":false,\"error\":${std.json.encode(emsg)}}"
+            }
+        },
+    }
+}
+
+
+pub fn llama_provider_id() -> str { "llama.cpp" }
+pub fn llama_default_server_url() -> str { "http://127.0.0.1:9931" }
+pub fn llama_command_description() -> str { "Manage llama.cpp router models" }
+
+pub fn llama_unload_and_wait_json(server_url: str, api_key: str, model: str, max_polls: u64) -> str needs { std.sys.Host, std.sys.Clock, http.Client } {
+    let u = parse_json_or_null(llama_unload_model_json(server_url.clone(), api_key.clone(), model.clone()))
+    if !j_get_bool(u.clone(), "ok", false) {
+        return std.json.encode(u.clone())
+    }
+    let polls = if max_polls == 0 { 600 } else { max_polls }
+    let i: u64 = 0
+    while i < polls {
+        let listed = parse_json_or_null(llama_list_models_json(server_url.clone(), api_key.clone(), false))
+        if !j_get_bool(listed.clone(), "ok", false) { return std.json.encode(listed) }
+        let models = j_get(listed, "models")
+        let found = false
+        let done = false
+        if models is std.json.Value.List { items } {
+            for k in 0..items.len() {
+                let m = items[k].clone()
+                if j_get_str(m.clone(), "id", "") == model {
+                    found = true
+                    if j_get_str(j_get(m, "status"), "value", "") == "unloaded" { done = true }
+                }
+            }
+        }
+        if !found || done { return "{\"ok\":true}" }
+        std.sys.Clock.sleep(std.time.millis(100))
+        i += 1
+    }
+    "{\"ok\":false,\"error\":\"Timed out waiting for model to unload\"}"
+}
+
+pub fn llama_load_and_wait_json(server_url: str, api_key: str, model: str, max_polls: u64) -> str needs { std.sys.Host, std.sys.Clock, http.Client } {
+    let u = parse_json_or_null(llama_load_model_json(server_url.clone(), api_key.clone(), model.clone()))
+    if !j_get_bool(u.clone(), "ok", false) { return std.json.encode(u) }
+    let polls = if max_polls == 0 { 600 } else { max_polls }
+    let i: u64 = 0
+    while i < polls {
+        let listed = parse_json_or_null(llama_list_models_json(server_url.clone(), api_key.clone(), false))
+        if !j_get_bool(listed.clone(), "ok", false) { return std.json.encode(listed) }
+        let models = j_get(listed, "models")
+        if models is std.json.Value.List { items } {
+            for k in 0..items.len() {
+                let m = items[k].clone()
+                if j_get_str(m.clone(), "id", "") == model {
+                    let status = j_get(m.clone(), "status")
+                    let sv = j_get_str(status.clone(), "value", "")
+                    if sv == "loaded" {
+                        let b = std.json.object()
+                        b.push("ok", j_bool(true))
+                        b.push("model", m)
+                        return b.finish().encode()
+                    }
+                    if j_get_bool(status.clone(), "failed", false) {
+                        let mut_msg = if j_opt_u64(status.clone(), "exit_code") is .Some(code) {
+                            "Model exited with code $code"
+                        } else { "Model failed to load".clone() }
+                        let b = std.json.object()
+                        b.push("ok", j_bool(false))
+                        b.push("error", j_str(mut_msg))
+                        return b.finish().encode()
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+        i += 1
+    }
+    "{\"ok\":false,\"error\":\"Timed out waiting for model to load\"}"
+}
+
+pub fn llama_download_and_wait_json(server_url: str, api_key: str, model: str, max_polls: u64) -> str needs { std.sys.Host, std.sys.Clock, http.Client } {
+    let u = parse_json_or_null(llama_download_model_json(server_url.clone(), api_key.clone(), model.clone()))
+    if !j_get_bool(u.clone(), "ok", false) { return std.json.encode(u) }
+    let polls = if max_polls == 0 { 1200 } else { max_polls }
+    let i: u64 = 0
+    let mut_saw_downloading = false
+    let mut_poll_count: u64 = 0
+    while i < polls {
+        let listed = parse_json_or_null(llama_list_models_json(server_url.clone(), api_key.clone(), false))
+        if !j_get_bool(listed.clone(), "ok", false) { return std.json.encode(listed) }
+        let models = j_get(listed, "models")
+        let mut_entry_found = false
+        let mut_entry_downloading = false
+        if models is std.json.Value.List { items } {
+            for k in 0..items.len() {
+                let m = items[k].clone()
+                if j_get_str(m.clone(), "id", "") == model {
+                    mut_entry_found = true
+                    if j_get_str(j_get(m, "status"), "value", "") == "downloading" { mut_entry_downloading = true }
+                }
+            }
+        }
+        mut_poll_count += 1
+        if mut_entry_downloading {
+            mut_saw_downloading = true
+        } else if mut_entry_found && (mut_saw_downloading || mut_poll_count >= 2) {
+            let reloaded = parse_json_or_null(llama_list_models_json(server_url.clone(), api_key.clone(), true))
+            if !j_get_bool(reloaded.clone(), "ok", false) { return std.json.encode(reloaded) }
+            let b = std.json.object()
+            b.push("ok", j_bool(true))
+            b.push("models", j_get(reloaded, "models"))
+            return b.finish().encode()
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+        i += 1
+    }
+    "{\"ok\":false,\"error\":\"Timed out waiting for model download\"}"
+}

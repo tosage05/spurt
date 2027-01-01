@@ -1,0 +1,591 @@
+/// D2 staged failing regression tests — each test encodes EXACT upstream pi v1.12.0 semantics
+/// (primary source @earendil-works/pi-ai dist) and fails on Spurt snapshot 145f6b3a.
+namespace pi_providers.d2_defects_tests
+
+priv fn jv_owned(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn jv_ati(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) ?? std.json.Value.Null
+}
+
+priv fn jv_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn jv_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+priv fn jv_u64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+    }
+    0
+}
+
+priv fn jv_f64(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { return n }
+        if x.as_i64() is .Some(i) { return i.to_f64() }
+        if x.as_u64() is .Some(u) { return u.to_f64() }
+    }
+    0.0
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some
+}
+
+priv fn close_f64(a: f64, b: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= 0.000000001
+}
+
+priv fn last_request() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let rs = http.ClientStubCtrl.requests()
+    assert rs.len() > 0
+    rs[rs.len() - 1].clone()
+}
+
+priv fn last_url() -> str needs { http.ClientStubCtrl } {
+    let r = last_request()
+    r.url.clone()
+}
+
+priv fn last_body() -> str needs { http.ClientStubCtrl } {
+    let r = last_request()
+    match r.body {
+        .Json { data } => data.clone(),
+        .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        .Empty => "",
+    }
+}
+
+priv fn body_json() -> std.json.Value needs { http.ClientStubCtrl } fails { std.json.Bad } {
+    std.json.Value.parse(last_body())?
+}
+
+priv struct RetryPlan {
+    opens: u64 = 0,
+    fail_status: u16 = 500,
+    fail_count: u64 = 0,
+    fail_body: str = "{}",
+    ok_status: u16 = 200,
+    ok_body: str = "",
+    path: str = "/v1/chat/completions",
+    header_name: str = "",
+    header_value: str = "",
+}
+
+priv layer RetryStub(plan: std.sync.Shared<std.sync.Mutex<RetryPlan>>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<RetryPlan, ()>(plan, |mut s: RetryPlan| {
+            http.ClientStubCtrl.clear_routes()
+            if s.opens < s.fail_count {
+                if s.header_name.len() > 0 {
+                    let h = http.ClientHeaders.new()
+                    h.set(s.header_name.clone(), s.header_value.clone()) ?? ()
+                    let route = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: s.path.clone() }, s.fail_status, move h, std.bytes.of_str(s.fail_body.clone()))
+                    http.ClientStubCtrl.add_route(route)
+                } else {
+                    http.ClientStubCtrl.on_post(s.path.clone(), s.fail_status, s.fail_body.clone())
+                }
+            } else {
+                http.ClientStubCtrl.on_post(s.path.clone(), s.ok_status, s.ok_body.clone())
+            }
+            s.opens += 1
+        })
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+// DEF-01: upstream SseDecoder.flush() drops an empty event field with no data (`if (!this.event && data.length === 0)`).
+test "DEF-01 SSE empty event field with empty data must dispatch no event" {
+    let out = pi_providers.sse.sse_events("event:\n\n")
+    let v = std.json.Value.parse(out)?
+    assert v.len() == 0
+}
+
+// DEF-02: upstream SseDecoder uses TextDecoder, which strips a leading UTF-8 BOM.
+test "DEF-02 SSE strips leading UTF-8 BOM before parsing first field" {
+    let out = pi_providers.sse.sse_events("\u{FEFF}data: bom\n\n")
+    let v = std.json.Value.parse(out)?
+    assert v.len() == 1
+    assert jv_str(jv_ati(v, 0), "data") == "bom"
+}
+
+// DEF-03: anthropic-messages.js buildParams line 1082-1087 omits params.temperature when thinkingEnabled.
+test "DEF-03 Anthropic request omits temperature while extended thinking is enabled" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":4096,"temperature":0.5,"thinking":"medium","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        assert !has_key(b, "temperature")
+    }
+}
+
+// DEF-04: anthropic-messages.js getCacheControl/buildParams adds cache_control:{type:"ephemeral"} on system, last tool and last conversation block (default cacheRetention "short").
+test "DEF-04 Anthropic request emits prompt cache_control breakpoints by default" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":4096,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"tools":[{"name":"t","description":"d","parameters":{"type":"object","properties":{}}}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let sys = jv_owned(b, "system")
+        assert sys.is_array()
+        let s0 = jv_ati(sys, 0)
+        assert jv_str(s0, "type") == "text"
+        let sc = jv_owned(s0, "cache_control")
+        assert jv_str(sc, "type") == "ephemeral"
+        let tools = jv_owned(b, "tools")
+        let tl = jv_ati(tools, tools.len() - 1)
+        assert jv_str(jv_owned(tl, "cache_control"), "type") == "ephemeral"
+        let msgs = jv_owned(b, "messages")
+        let last = jv_ati(msgs, msgs.len() - 1)
+        let content = jv_owned(last, "content")
+        assert content.is_array()
+        let lb = jv_ati(content, content.len() - 1)
+        assert jv_str(jv_owned(lb, "cache_control"), "type") == "ephemeral"
+    }
+}
+
+// DEF-05: anthropic-messages.js streamSimpleWith/adjustMaxTokensForThinking + display:"summarized" in thinking config.
+test "DEF-05 Anthropic thinking includes display summarized and clamps xhigh budget to high" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-haiku-4-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":4096,"thinking":"xhigh","messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let th = jv_owned(b, "thinking")
+        assert jv_str(th, "type") == "enabled"
+        assert jv_str(th, "display") == "summarized"
+        assert jv_u64(th, "budget_tokens") == 16384
+    }
+}
+
+// DEF-06: anthropic-messages.js convertTools always builds input_schema with required[] and strips unsupported root keywords.
+test "DEF-06 Anthropic tool input_schema includes required array and drops unsupported root anyOf" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":4096,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"t","description":"d","parameters":{"type":"object","anyOf":[{"type":"object"}],"properties":{"x":{"type":"string"}}}}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let tool = jv_ati(jv_owned(b, "tools"), 0)
+        let schema = jv_owned(tool, "input_schema")
+        assert schema.get_view("required") is .Some
+        assert !has_key(schema, "anyOf")
+        assert jv_owned(schema, "required").is_array()
+    }
+}
+
+// DEF-07: anthropic-messages.js convertContentBlocks preserves tool_result images as content blocks and always includes is_error.
+test "DEF-07 Anthropic tool_result preserves image blocks and is_error flag" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":4096,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"fn","arguments":{}}]},{"role":"toolResult","toolCallId":"call_1","toolName":"fn","content":[{"type":"text","text":"caption"},{"type":"image","mimeType":"image/png","data":"QUJD"}]}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let msgs = jv_owned(b, "messages")
+        let last = jv_ati(msgs, msgs.len() - 1)
+        let result = jv_ati(jv_owned(last, "content"), 0)
+        assert jv_str(result, "type") == "tool_result"
+        assert result.get_view("is_error") is .Some
+        assert !jv_bool(result, "is_error")
+        let content = jv_owned(result, "content")
+        assert content.is_array()
+        assert jv_str(jv_ati(content, 1), "type") == "image"
+        assert jv_str(jv_owned(jv_ati(content, 1), "source"), "data") == "QUJD"
+    }
+}
+
+// DEF-08: anthropic-messages.js stream handles redacted_thinking content_block_start as thinking "[Reasoning redacted]".
+test "DEF-08 Anthropic stream maps redacted_thinking block to [Reasoning redacted]" {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, body)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","stream":true,"maxTokens":128,"messages":[{"role":"user","content":"hi"}]}"#
+        let resp = pi_providers.providers.request_json(req)
+        let rv = std.json.Value.parse(resp)?
+        assert jv_bool(rv, "ok")
+        assert jv_str(rv, "thinking") == "[Reasoning redacted]"
+    }
+}
+
+// DEF-09: anthropic-messages.js stream content blocks use arbitrary index (no 64-block cap); input_json_delta index 70 must accumulate.
+test "DEF-09 Anthropic stream accumulates tool arguments beyond block index 63" {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":70,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_70\",\"name\":\"fn\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":70,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, body)
+        let req = r#"{"provider":"anthropic","model":"claude-fable-5","baseUrl":"https://stub.test","apiKey":"k","stream":true,"maxTokens":128,"messages":[{"role":"user","content":"hi"}]}"#
+        let resp = pi_providers.providers.request_json(req)
+        let rv = std.json.Value.parse(resp)?
+        let tc = jv_ati(jv_owned(rv, "toolCalls"), 0)
+        assert jv_u64(jv_owned(tc, "arguments"), "x") == 1
+    }
+}
+
+// DEF-10: openai-completions.js buildParams sends store:false when supportsStore and convertMessages uses developer role for reasoning OpenAI models.
+test "DEF-10 OpenAI chat sends store false and developer role for reasoning models" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        assert has_key(b, "store")
+        assert !jv_bool(b, "store")
+        let msgs = jv_owned(b, "messages")
+        assert jv_str(jv_ati(msgs, 0), "role") == "developer"
+    }
+}
+
+// DEF-11: openai-completions.js detectCompat: groq is not in useMaxTokens -> max_completion_tokens; not nonStandard -> store:false.
+test "DEF-11 OpenAI chat honors host compat maxTokensField and store for Groq" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let req = r#"{"provider":"groq","model":"openai/gpt-oss-120b","baseUrl":"https://api.groq.com/openai/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        assert jv_u64(b, "max_completion_tokens") == 32
+        assert !has_key(b, "max_tokens")
+        assert has_key(b, "store") && !jv_bool(b, "store")
+    }
+}
+
+// DEF-12: openai-completions.js convertMessages replays thinkingSignature field as reasoning_content and requires reasoning_content on DeepSeek assistant messages.
+test "DEF-12 OpenAI chat replays thinking blocks and fills DeepSeek reasoning_content" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let req = r#"{"provider":"deepseek","model":"deepseek-flash","baseUrl":"https://api.deepseek.com","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"chain","thinkingSignature":"reasoning_content"},{"type":"text","text":"answer"}]},{"role":"assistant","content":[{"type":"text","text":"plain"}]}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let msgs = jv_owned(b, "messages")
+        assert jv_str(jv_ati(msgs, 1), "reasoning_content") == "chain"
+        assert jv_str(jv_ati(msgs, 2), "reasoning_content") == ""
+    }
+}
+
+// DEF-13: openai-completions.js convertMessages appends a user image turn "Attached image(s) from tool result:" for toolResult images.
+test "DEF-13 OpenAI chat forwards tool_result images as a user content turn" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"fn","arguments":{}}]},{"role":"toolResult","toolCallId":"call_1","toolName":"fn","content":[{"type":"text","text":"caption"},{"type":"image","mimeType":"image/png","data":"QUJD"}]}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let msgs = jv_owned(b, "messages")
+        assert msgs.len() == 4
+        let imgmsg = jv_ati(msgs, 3)
+        assert jv_str(imgmsg, "role") == "user"
+        let c = jv_owned(imgmsg, "content")
+        assert jv_str(jv_ati(c, 0), "text") == "Attached image(s) from tool result:"
+        assert jv_str(jv_ati(c, 1), "type") == "image_url"
+        assert jv_str(jv_owned(jv_ati(c, 1), "image_url"), "url") == "data:image/png;base64,QUJD"
+    }
+}
+
+// DEF-14: openai-completions.js mapStopReason: content_filter/unknown finish_reason produce errors with exact messages, not ok=true.
+test "DEF-14 OpenAI chat maps content_filter and unknown finish_reason to errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"x"},"finish_reason":"content_filter"}]}"#)
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "Provider finish_reason: content_filter"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c2","choices":[{"message":{"role":"assistant","content":"x"},"finish_reason":"weird_reason"}]}"#)
+        let rv2 = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv2, "ok")
+        assert jv_str(rv2, "error") == "Provider finish_reason: weird_reason"
+    }
+}
+
+// DEF-15: openai-completions.js mapStopReason("stop") is stop; tool calls do not rewrite stopReason.
+test "DEF-15 OpenAI chat keeps stopReason stop when finish_reason is stop despite tool calls" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert jv_bool(rv, "ok")
+        assert jv_str(rv, "stopReason") == "stop"
+    }
+}
+
+// DEF-16: openai-completions.js stream end throws "Stream ended without finish_reason" when compat.supportsFinishReason is true.
+test "DEF-16 OpenAI chat stream ending without finish_reason is an error" {
+    let body = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, body)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"k","stream":true,"maxTokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "Stream ended without finish_reason"
+    }
+}
+
+// DEF-17: openai-completions.js convertTools includes strict:false when compat.supportsStrictMode is true.
+test "DEF-17 OpenAI chat tool definitions include strict false when compatible" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","description":"d","parameters":{"type":"object","properties":{}}}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let fnv = jv_owned(jv_ati(jv_owned(b, "tools"), 0), "function")
+        assert fnv.get_view("strict") is .Some
+        assert !jv_bool(fnv, "strict")
+    }
+}
+
+// DEF-18: openai-responses-shared.js renderResponsesTranscript places system as developer message in input and user string as input_text array; buildParams sends no top-level instructions.
+test "DEF-18 Responses request keeps system in input as developer and wraps user text in input_text" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, r#"{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":64,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        assert !has_key(b, "instructions")
+        let input = jv_owned(b, "input")
+        assert input.len() == 2
+        let m0 = jv_ati(input, 0)
+        assert jv_str(m0, "role") == "developer"
+        assert jv_str(m0, "content") == "sys"
+        let m1 = jv_ati(input, 1)
+        assert jv_str(m1, "role") == "user"
+        let c1 = jv_owned(m1, "content")
+        assert c1.is_array() && c1.len() == 1
+        assert jv_str(jv_ati(c1, 0), "type") == "input_text"
+        assert jv_str(jv_ati(c1, 0), "text") == "hi"
+    }
+}
+
+// DEF-19: openai-responses.js buildParams clamps max_output_tokens to >=16 and sends reasoning:{effort: thinkingLevelMap.off ?? "none"} when off.
+test "DEF-19 Responses request clamps max_output_tokens to 16 and sends disabled reasoning effort" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, r#"{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":8,"messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        assert jv_u64(b, "max_output_tokens") == 16
+        let rsn = jv_owned(b, "reasoning")
+        assert jv_str(rsn, "effort") == "none"
+    }
+}
+
+// DEF-20: openai-responses-shared.js replays assistant text as message item with id/status/annotations and function_call with status completed.
+test "DEF-20 Responses request replays assistant and tool call items in upstream item shape" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, r#"{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"prev"},{"type":"toolCall","id":"call_1","name":"fn","arguments":{"a":1}}]},{"role":"toolResult","toolCallId":"call_1","toolName":"fn","content":[{"type":"text","text":"done"}]}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let input = jv_owned(b, "input")
+        let item1 = jv_ati(input, 1)
+        assert jv_str(item1, "type") == "message"
+        assert jv_str(item1, "role") == "assistant"
+        assert jv_str(item1, "status") == "completed"
+        let c = jv_owned(item1, "content")
+        assert jv_str(jv_ati(c, 0), "type") == "output_text"
+        assert jv_owned(jv_ati(c, 0), "annotations").is_array()
+        let item2 = jv_ati(input, 2)
+        assert jv_str(item2, "type") == "function_call"
+        assert jv_str(item2, "call_id") == "call_1"
+        assert jv_str(item2, "status") == "completed"
+    }
+}
+
+// DEF-21: openai-responses-shared.js mapStopReason maps incomplete content_filter to error with message "Response incomplete: content_filter".
+test "DEF-21 Responses incomplete non-token reason maps to error completion" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, r#"{"id":"r1","status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}"#)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "Response incomplete: content_filter"
+        assert jv_str(rv, "stopReason") == "error"
+    }
+}
+
+// DEF-22: openai-responses-shared.js processResponsesStream throws when stream ends without terminal response event.
+test "DEF-22 Responses stream without terminal response event is an error" {
+    let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, body)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","stream":true,"maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "OpenAI Responses stream ended before a terminal response event"
+    }
+}
+
+// DEF-23: openai-responses-shared.js processResponsesStream throws on SSE event type "error".
+test "DEF-23 Responses SSE error event aborts stream with error code and message" {
+    let body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"code\":\"bad\",\"message\":\"boom\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/responses", 200, body)
+        let req = r#"{"provider":"openai","model":"chat-latest","baseUrl":"https://stub.test/v1","apiKey":"k","stream":true,"maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "Error Code bad: boom"
+    }
+}
+
+// DEF-24: google-vertex.js model baseUrl expands {location} from request options; current emits literal {location} and invalid URL.
+test "DEF-24 Google Vertex default baseUrl expands location placeholder" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"v"}]},"finishReason":"STOP"}]}"#)
+        let req = r#"{"provider":"google-vertex","model":"gemini-2.5-pro","apiKey":"tok","project":"p1","location":"us-central1","maxTokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert jv_bool(rv, "ok")
+        assert last_url() == "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent"
+    }
+}
+
+// DEF-25: google-shared.js clampThinkingLevel + resolveGoogleThinkingLevel map xhigh->high on models whose thinkingLevelMap lacks xhigh.
+test "DEF-25 Google level-model thinking clamps xhigh to HIGH" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-3-flash-preview:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)
+        let req = r#"{"provider":"google","model":"gemini-3-flash-preview","baseUrl":"https://stub.test/v1beta","apiKey":"k","maxTokens":64,"thinking":"xhigh","messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let tc = jv_owned(jv_owned(b, "generationConfig"), "thinkingConfig")
+        assert jv_str(tc, "thinkingLevel") == "HIGH"
+        assert !has_key(tc, "thinkingBudget")
+    }
+}
+
+// DEF-26: google-shared.js getDisabledGoogleThinkingConfig returns fallback thinkingLevel (MINIMAL) for level models when thinking disabled.
+test "DEF-26 Google level-model disabled thinking uses fallback thinkingLevel MINIMAL" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-3-flash-preview:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)
+        let req = r#"{"provider":"google","model":"gemini-3-flash-preview","baseUrl":"https://stub.test/v1beta","apiKey":"k","maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req)
+        let b = body_json()?
+        let tc = jv_owned(jv_owned(b, "generationConfig"), "thinkingConfig")
+        assert jv_str(tc, "thinkingLevel") == "MINIMAL"
+        assert !has_key(tc, "thinkingBudget")
+    }
+}
+
+// DEF-27: google-shared.js getGoogleBudget per-model budgets: 2.5-pro minimal=128, high=32768 (current uses generic 1024/16384).
+test "DEF-27 Google 2.5-pro thinking budgets match per-model defaults" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-pro:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)
+        let req_high = r#"{"provider":"google","model":"gemini-2.5-pro","baseUrl":"https://stub.test/v1beta","apiKey":"k","maxTokens":64,"thinking":"high","messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req_high)
+        let b = body_json()?
+        let tc = jv_owned(jv_owned(b, "generationConfig"), "thinkingConfig")
+        assert jv_u64(tc, "thinkingBudget") == 32768
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-pro:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#)
+        let req_min = r#"{"provider":"google","model":"gemini-2.5-pro","baseUrl":"https://stub.test/v1beta","apiKey":"k","maxTokens":64,"thinking":"minimal","messages":[{"role":"user","content":"hi"}]}"#
+        let _ = pi_providers.providers.request_json(req_min)
+        let b2 = body_json()?
+        let tc2 = jv_owned(jv_owned(b2, "generationConfig"), "thinkingConfig")
+        assert jv_u64(tc2, "thinkingBudget") == 128
+    }
+}
+
+// DEF-28: google-generative-ai.js throws "Provider stopped with: <rawStopReason>" on finishReason error; completion ok must be false.
+test "DEF-28 Google SAFETY finishReason produces error completion" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-pro:generateContent", 200, r#"{"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"SAFETY"}]}"#)
+        let req = r#"{"provider":"google","model":"gemini-2.5-pro","baseUrl":"https://stub.test/v1beta","apiKey":"k","maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        assert !jv_bool(rv, "ok")
+        assert jv_str(rv, "error") == "Provider stopped with: SAFETY"
+        assert jv_str(rv, "stopReason") == "error"
+    }
+}
+
+// DEF-29: models.js calculateCost applies cost.tiers inputTokensAbove + Anthropic cacheWrite1h (2x input rate).
+test "DEF-29 Anthropic cost applies tier pricing and 1h cache write rate" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":200000,"output_tokens":1000,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_1h_input_tokens":50}}}"#)
+        let req = r#"{"provider":"anthropic","model":"claude-haiku-5-5","baseUrl":"https://stub.test","apiKey":"k","maxTokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+        let rv = std.json.Value.parse(pi_providers.providers.request_json(req))?
+        let c = jv_owned(jv_owned(rv, "usage"), "cost")
+        assert close_f64(jv_f64(c, "input"), 0.1)
+        assert close_f64(jv_f64(c, "output"), 0.0025)
+        assert close_f64(jv_f64(c, "cacheWrite"), 0.00008125)
+        assert close_f64(jv_f64(c, "total"), 0.10258125)
+    }
+}
+
+// DEF-30: env-api-keys.js getEnvApiKey("google-vertex") returns "<authenticated>" with existing ADC file + project + location.
+test "DEF-30 google-vertex ADC env resolves authenticated" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("GOOGLE_APPLICATION_CREDENTIALS", "/etc/hostname")
+        std.sys.Env.Test.set("GOOGLE_CLOUD_PROJECT", "proj")
+        std.sys.Env.Test.set("GOOGLE_CLOUD_LOCATION", "us-central1")
+        assert pi_providers.auth.get_env_api_key("google-vertex") == "<authenticated>"
+    }
+}
+
+// DEF-31: provider-retry.js isRetryableProviderError retries status 408 and 409.
+test "DEF-31 retry policy retries HTTP 408 and 409" {
+    let p408 = retry_case_hdr(408u16, 1u64, 1u64, "", "")
+    assert p408.0 == 2
+    assert jv_bool(std.json.Value.parse(p408.1)?, "ok")
+    let p409 = retry_case_hdr(409u16, 1u64, 1u64, "", "")
+    assert p409.0 == 2
+    assert jv_bool(std.json.Value.parse(p409.1)?, "ok")
+}
+
+// DEF-32: provider-retry.js getRetryDelayMs honors retry-after-ms; validateServerRetryDelayMs throws beyond 60s default.
+test "DEF-32 retry policy rejects server retry delay above 60s using retry-after-ms" {
+    let p = retry_case_hdr(500u16, 1u64, 1u64, "Retry-After-Ms", "120000")
+    assert p.0 == 1
+    let rv = std.json.Value.parse(p.1)?
+    assert !jv_bool(rv, "ok")
+    assert jv_str(rv, "error").contains("Server requested 120s retry delay (max: 60s)")
+}
+
+// DEF-33: provider-retry.js isRetryableProviderError honors x-should-retry:false over 5xx status.
+test "DEF-33 retry policy honors x-should-retry false" {
+    let p = retry_case_hdr(500u16, 1u64, 1u64, "x-should-retry", "false")
+    assert p.0 == 1
+    assert !jv_bool(std.json.Value.parse(p.1)?, "ok")
+}
+
+// DEF-34: provider-retry.js isRetryableProviderError honors x-should-retry:true over non-retryable 400 status.
+test "DEF-34 retry policy honors x-should-retry true" {
+    let p = retry_case_hdr(400u16, 1u64, 1u64, "x-should-retry", "true")
+    assert p.0 == 2
+    assert jv_bool(std.json.Value.parse(p.1)?, "ok")
+}
+
+priv fn retry_case_hdr(fail_status: u16, fail_count: u64, max_retries: u64, header_name: str, header_value: str) -> (u64, str) {
+    let plan = std.sync.Shared.new_mutex<RetryPlan>(RetryPlan {
+        fail_status,
+        fail_count,
+        fail_body: r#"{"error":{"message":"transient failure"}}"#,
+        ok_body: r#"{"id":"retry-ok","choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        header_name: header_name.clone(),
+        header_value: header_value.clone(),
+    })
+    defer std.sync.Shared.release_mutex(move plan)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), RetryStub(plan), std.sys.Clock.Fixed } {
+        let req = "{\"provider\":\"openai\",\"api\":\"openai-completions\",\"model\":\"gpt-4o-mini\",\"baseUrl\":\"https://stub.test/v1\",\"apiKey\":\"k\",\"maxRetries\":${max_retries},\"maxTokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let resp = pi_providers.providers.request_json(req)
+        let n = http.ClientStubCtrl.request_count()
+        (n, resp)
+    }
+}

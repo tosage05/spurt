@@ -1,0 +1,315 @@
+namespace pi_agent
+
+test "tool definitions expose seven builtin tools" {
+    let defs = try { std.json.Value.parse(tool_definitions_json())? } catch { _ => std.json.Value.Null }
+    if defs is std.json.Value.List { items } {
+        assert items.len() == 7
+        assert j_get_str(items[0], "name", "") == "read"
+        assert j_get_str(items[1], "name", "") == "bash"
+        assert j_get_str(items[2], "name", "") == "edit"
+        assert j_get_str(items[3], "name", "") == "write"
+        assert j_get_str(items[4], "name", "") == "ls"
+        assert j_get_str(items[5], "name", "") == "find"
+        assert j_get_str(items[6], "name", "") == "grep"
+    } else {
+        assert false
+    }
+}
+
+test "format_size and truncation helpers" {
+    assert format_size(512) == "512B"
+    assert format_size(1024) == "1.0KB"
+    assert format_size(1536) == "1.5KB"
+    assert format_size(1048576) == "1.0MB"
+    let tr = truncate_head("a\nb\nc\nd", 2, 1000)
+    assert tr.truncated && tr.truncated_by == "lines" && tr.content == "a\nb"
+    assert tr.total_lines == 4 && tr.output_lines == 2
+    let tb = truncate_tail("a\nb\nc\nd", 2, 1000)
+    assert tb.truncated && tb.truncated_by == "lines" && tb.content == "c\nd"
+    let tl = truncate_line("abcdef", 3)
+    assert tl.was_truncated && tl.text == "abc... [truncated]"
+}
+
+test "read and write tools on temp workspace" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let dir = "/tmp/pi-agent-w3-test-rw"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+        let wargs = std.json.Value.parse("{\"path\":\"sub/file.txt\",\"content\":\"l1\\nl2\\nl3\\nl4\\nl5\"}") ?? std.json.Value.Null
+        let wres = try { std.json.Value.parse(run_write(wargs, dir))? } catch { _ => std.json.Value.Null }
+        assert !j_get_bool(wres, "isError", true)
+        let rargs = std.json.Value.parse("{\"path\":\"sub/file.txt\",\"offset\":2,\"limit\":2}") ?? std.json.Value.Null
+        let rres = try { std.json.Value.parse(run_read(rargs, dir))? } catch { _ => std.json.Value.Null }
+        assert !j_get_bool(rres, "isError", true)
+        assert content_text(j_get(rres, "content")) == "l2\nl3\n\n[2 more lines in file. Use offset=4 to continue.]"
+        let rmiss = std.json.Value.parse("{\"path\":\"missing.txt\"}") ?? std.json.Value.Null
+        let mres = try { std.json.Value.parse(run_read(rmiss, dir))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(mres, "isError", false)
+        let oob = std.json.Value.parse("{\"path\":\"sub/file.txt\",\"offset\":99}") ?? std.json.Value.Null
+        let ores = try { std.json.Value.parse(run_read(oob, dir))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(ores, "isError", false)
+        assert content_text(j_get(ores, "content")).contains("beyond end of file")
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+test "edit tool exact, unique and multi-edit semantics" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let dir = "/tmp/pi-agent-w3-test-edit"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+        try { std.sys.Fs.write(std.path.join(dir, "a.txt"), std.bytes.of_str("alpha\nbeta\ngamma\nbeta\n"))? } catch { _ => {} }
+        let dup = std.json.Value.parse("{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"beta\",\"newText\":\"B\"}]}") ?? std.json.Value.Null
+        let dres = try { std.json.Value.parse(run_edit(dup, dir))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(dres, "isError", false)
+        let miss = std.json.Value.parse("{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"zzz\",\"newText\":\"x\"}]}") ?? std.json.Value.Null
+        let mres = try { std.json.Value.parse(run_edit(miss, dir))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(mres, "isError", false)
+        let multi = std.json.Value.parse("{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"alpha\",\"newText\":\"ALPHA\"},{\"oldText\":\"gamma\",\"newText\":\"GAMMA\"}]}") ?? std.json.Value.Null
+        let ok = try { std.json.Value.parse(run_edit(multi, dir))? } catch { _ => std.json.Value.Null }
+        assert !j_get_bool(ok, "isError", true)
+        let after = read_text_or_empty(std.path.join(dir, "a.txt"))
+        assert after == "ALPHA\nbeta\nGAMMA\nbeta\n"
+        let det = j_get(ok, "details")
+        assert j_get_str(det, "diff", "").contains("+1 ALPHA")
+        assert j_get_str(det, "patch", "").contains("--- a.txt")
+        let overlap = std.json.Value.parse("{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"ALPHA\\nbeta\",\"newText\":\"x\"},{\"oldText\":\"beta\\nGAMMA\",\"newText\":\"y\"}]}") ?? std.json.Value.Null
+        let ores = try { std.json.Value.parse(run_edit(overlap, dir))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(ores, "isError", false)
+        assert content_text(j_get(ores, "content")).contains("overlap")
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+test "ls find and grep" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let dir = "/tmp/pi-agent-w3-test-search"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(std.path.join(dir, "src"))? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(std.path.join(dir, ".git"))? } catch { _ => {} }
+        try { std.sys.Fs.write(std.path.join(dir, "src/a.ts"), std.bytes.of_str("const foo = 1;\nlet bar = 2;\nconst baz = foo;\n"))? } catch { _ => {} }
+        try { std.sys.Fs.write(std.path.join(dir, "src/b.js"), std.bytes.of_str("foo\n"))? } catch { _ => {} }
+        try { std.sys.Fs.write(std.path.join(dir, ".gitignore"), std.bytes.of_str("ignored.txt\n"))? } catch { _ => {} }
+        try { std.sys.Fs.write(std.path.join(dir, "ignored.txt"), std.bytes.of_str("foo ignored\n"))? } catch { _ => {} }
+        let largs = std.json.Value.parse("{\"path\":\".\"}") ?? std.json.Value.Null
+        let lres = try { std.json.Value.parse(run_ls(largs, dir))? } catch { _ => std.json.Value.Null }
+        let lout = content_text(j_get(lres, "content"))
+        assert lout.contains("src/") && lout.contains(".gitignore")
+        let fargs = std.json.Value.parse("{\"pattern\":\"*.ts\",\"path\":\".\"}") ?? std.json.Value.Null
+        let fres = try { std.json.Value.parse(run_find(fargs, dir))? } catch { _ => std.json.Value.Null }
+        assert content_text(j_get(fres, "content")) == "src/a.ts"
+        let gargs = std.json.Value.parse("{\"pattern\":\"foo\",\"path\":\".\"}") ?? std.json.Value.Null
+        let gres = try { std.json.Value.parse(run_grep(gargs, dir))? } catch { _ => std.json.Value.Null }
+        let gout = content_text(j_get(gres, "content"))
+        assert gout.contains("src/a.ts:1: const foo = 1;")
+        assert gout.contains("src/a.ts:3: const baz = foo;")
+        assert gout.contains("src/b.js:1: foo")
+        assert !gout.contains("ignored.txt")
+        let glargs = std.json.Value.parse("{\"pattern\":\"foo\",\"path\":\".\",\"glob\":\"*.js\"}") ?? std.json.Value.Null
+        let glres = try { std.json.Value.parse(run_grep(glargs, dir))? } catch { _ => std.json.Value.Null }
+        assert content_text(j_get(glres, "content")) == "src/b.js:1: foo"
+        let ctxargs = std.json.Value.parse("{\"pattern\":\"bar\",\"path\":\"src/a.ts\",\"context\":1}") ?? std.json.Value.Null
+        let ctxres = try { std.json.Value.parse(run_grep(ctxargs, dir))? } catch { _ => std.json.Value.Null }
+        let cout = content_text(j_get(ctxres, "content"))
+        assert cout.contains("a.ts-1- const foo = 1;")
+        assert cout.contains("a.ts:2: let bar = 2;")
+        assert cout.contains("a.ts-3- const baz = foo;")
+        let litargs = std.json.Value.parse("{\"pattern\":\"const (foo\",\"path\":\".\",\"literal\":true}") ?? std.json.Value.Null
+        let litres = try { std.json.Value.parse(run_grep(litargs, dir))? } catch { _ => std.json.Value.Null }
+        assert content_text(j_get(litres, "content")) == "No matches found"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+test "bash execution and tool" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let rjson = bash_run("printf 'out'; printf 'err' >&2; exit 3", "/tmp", 5000, "{\"PI_AGENT_TEST_ENV\":\"hello\"}")
+        let v = try { std.json.Value.parse(rjson)? } catch { _ => std.json.Value.Null }
+        assert j_get_u64(v, "exitCode", 0) == 3
+        let out = j_get_str(v, "output", "")
+        assert out.contains("out") && out.contains("err")
+        let envjson = bash_run("printf \"$$PI_AGENT_TEST_ENV\"", "/tmp", 5000, "{\"PI_AGENT_TEST_ENV\":\"hello\"}")
+        let ev = try { std.json.Value.parse(envjson)? } catch { _ => std.json.Value.Null }
+        assert j_get_str(ev, "output", "") == "hello"
+        let targs = std.json.Value.parse("{\"command\":\"printf ok\"}") ?? std.json.Value.Null
+        let tres = try { std.json.Value.parse(run_bash(targs, "/tmp"))? } catch { _ => std.json.Value.Null }
+        assert !j_get_bool(tres, "isError", true)
+        assert content_text(j_get(tres, "content")) == "ok"
+        let fargs = std.json.Value.parse("{\"command\":\"echo bad; exit 2\"}") ?? std.json.Value.Null
+        let fres = try { std.json.Value.parse(run_bash(fargs, "/tmp"))? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(fres, "isError", false)
+        assert content_text(j_get(fres, "content")).contains("Command exited with code 2")
+    }
+}
+
+test "system prompt sections and slash commands" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let sp_json = system_prompt_json("/work", "[]", "[{\"path\":\"/work/AGENTS.md\",\"content\":\"rules here\"}]")
+        let sp = try { std.json.Value.parse(sp_json)? } catch { _ => std.json.Value.Null }
+        let prompt = j_get_str(sp, "prompt", "")
+        assert prompt.contains("You are a coding assistant running inside pi")
+        assert prompt.contains("<tools>") && prompt.contains("<rules>") && prompt.contains("<docs>")
+        assert prompt.contains("<project_context>") && prompt.contains("rules here")
+        assert prompt.contains("<cwd>\n/work\n</cwd>")
+        let sk = system_prompt_json("/work", "[{\"name\":\"demo\",\"description\":\"Demo skill\",\"filePath\":\"/skills/demo/SKILL.md\"}]", "[]")
+        let skv = try { std.json.Value.parse(sk)? } catch { _ => std.json.Value.Null }
+        assert j_get_str(skv, "prompt", "").contains("<available_skills>")
+        assert j_get_str(skv, "prompt", "").contains("<name>demo</name>")
+    }
+    let sc = try { std.json.Value.parse(slash_commands_json())? } catch { _ => std.json.Value.Null }
+    if sc is std.json.Value.List { items } {
+        assert items.len() == 24
+        assert j_get_str(items[1], "name", "") == "model"
+        assert j_get_str(items[1], "argumentHint", "") == "<provider/model>"
+    }
+}
+
+test "tool render labels" {
+    let r = try { std.json.Value.parse(tool_render_json("read", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":3}", "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}"))? } catch { _ => std.json.Value.Null }
+    assert j_get_str(r, "call", "").contains("read")
+    assert j_get_str(r, "result", "").contains("hi")
+    let b = try { std.json.Value.parse(tool_render_json("bash", "{\"command\":\"ls\",\"timeout\":5}", "{\"content\":[],\"isError\":false}"))? } catch { _ => std.json.Value.Null }
+    assert j_get_str(b, "call", "") == "bash $ ls (timeout 5 s)"
+    let g = try { std.json.Value.parse(tool_render_json("grep", "{\"pattern\":\"foo\",\"path\":\"src\",\"glob\":\"*.ts\",\"limit\":10}", "{}"))? } catch { _ => std.json.Value.Null }
+    assert j_get_str(g, "call", "").contains("grep /foo/ in src (*.ts) limit 10")
+}
+
+test "compaction summarizes history and keeps tail" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let long = ""
+        for i in 0..120 { long.push("this is old history text that should be compacted away. ") }
+        let msgs = "[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$long\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"edit\",\"arguments\":{\"path\":\"a.txt\"}}]},{\"role\":\"toolResult\",\"toolCallId\":\"t1\",\"toolName\":\"edit\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"isError\":false},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"recent\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"recent answer\"}]}]"
+        let out = compact_messages_json(msgs, 5)
+        let v = try { std.json.Value.parse(out)? } catch { _ => std.json.Value.Null }
+        let summary = j_get_str(v, "summary", "")
+        assert summary.contains("## Goal")
+        assert summary.contains("<modified-files>\na.txt\n</modified-files>")
+        let tb = j_get_u64(v, "tokensBefore", 0)
+        let ta = j_get_u64(v, "tokensAfter", 0)
+        assert tb > ta
+        let m = j_get(v, "messages")
+        if m is std.json.Value.List { items } {
+            assert items.len() >= 3
+            assert j_get_str(items[0], "role", "") == "system"
+            assert j_get_str(items[1], "role", "") == "compactionSummary"
+            assert j_get_str(items[items.len() - 1], "role", "") == "assistant"
+        }
+        // No compaction needed when max_tokens very large keeps first valid cut -> still compacts; test estimate
+        assert estimate_tokens_json("{\"role\":\"user\",\"content\":\"12345678\"}") == 2
+    }
+}
+
+test "agent loop mock tool call round trip" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = "/tmp/pi-agent-w3-test-loop"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+        let req = "{\"model\":\"mock-model\",\"provider\":\"mock\",\"workspace\":\""
+        req.push(dir.clone())
+        req.push("\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"write a file\"}],\"timestamp\":1}],\"maxTurns\":5,\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call1\",\"name\":\"write\",\"arguments\":{\"path\":\"out.txt\",\"content\":\"hello loop\"}}],\"stopReason\":\"toolUse\",\"usage\":{\"input\":5,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":7}},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\",\"usage\":{\"input\":6,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":7}}]}")
+        let res = run_agent_loop_json(req)
+        let v = try { std.json.Value.parse(res)? } catch { _ => std.json.Value.Null }
+        assert j_get_str(v, "stopReason", "") == "stop"
+        assert j_get_u64(j_get(v, "usage"), "totalTokens", 0) == 14
+        assert read_text_or_empty(std.path.join(dir, "out.txt")) == "hello loop"
+        let msgs = j_get(v, "messages")
+        if msgs is std.json.Value.List { items } {
+            assert items.len() == 4
+            assert j_get_str(items[2], "role", "") == "toolResult"
+            assert j_get_str(items[2], "toolName", "") == "write"
+            assert j_get_str(items[3], "role", "") == "assistant"
+        }
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+test "agent loop abort and error" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let req = "{\"provider\":\"mock\",\"model\":\"m\",\"messages\":[],\"abort\":true}"
+    let v = try { std.json.Value.parse(run_agent_loop_json(req))? } catch { _ => std.json.Value.Null }
+    assert j_get_str(v, "stopReason", "") == "aborted"
+    assert j_get_str(v, "error", "") == "Operation aborted"
+    let req2 = "{\"provider\":\"mock\",\"model\":\"m\",\"messages\":[],\"mockResponses\":[{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"boom\"}]}"
+    let v2 = try { std.json.Value.parse(run_agent_loop_json(req2))? } catch { _ => std.json.Value.Null }
+    assert j_get_str(v2, "stopReason", "") == "error"
+    assert j_get_str(v2, "error", "") == "boom"
+    }
+}
+
+test "execute_tool dispatch and unknown tool" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let res = execute_tool("nope", "{}", "/tmp")
+        let v = try { std.json.Value.parse(res)? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(v, "isError", false)
+        assert content_text(j_get(v, "content")) == "Tool nope not found"
+    }
+}
+
+test "bash timeout sets timedOut" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let r = bash_run("sleep 5", "/tmp", 100, "")
+        let v = try { std.json.Value.parse(r)? } catch { _ => std.json.Value.Null }
+        assert j_get_bool(v, "timedOut", false)
+        let ec: Option<i64> = if v.get_view("exitCode") is .Some(ev) { ev.as_i64() } else { .None }
+        assert ec == .Some(-1)
+    }
+}
+
+test "output guard and limits json" {
+    assert output_guard_check("hello", 10) == "hello"
+    let g = output_guard_check("hello world", 5)
+    assert g.contains("hello") && g.contains("6 bytes omitted")
+    let lim = try { std.json.Value.parse(nested_calls_limits_json())? } catch { _ => std.json.Value.Null }
+    assert j_get_u64(lim, "maxCalls", 0) == 256
+}
+
+test "provider HTTP requests use canonical http.Client with exact headers and body" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#)
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#)
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-pro:generateContent", 200, r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"#)
+
+        let req_openai = "{\"provider\":\"openai\",\"model\":\"gpt-4o-mini\",\"api\":\"openai-completions\",\"apiKey\":\"sk-test\",\"baseUrl\":\"https://api.openai.com/v1\",\"workspace\":\"/tmp\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"maxTurns\":1}"
+        let vo = try { std.json.Value.parse(run_agent_loop_json(req_openai))? } catch { _ => std.json.Value.Null }
+        assert j_get_str(vo, "stopReason", "") == "stop"
+
+        let req_anthropic = "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet\",\"api\":\"anthropic-messages\",\"apiKey\":\"sk-ant\",\"baseUrl\":\"https://api.anthropic.com\",\"workspace\":\"/tmp\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"maxTurns\":1}"
+        let va = try { std.json.Value.parse(run_agent_loop_json(req_anthropic))? } catch { _ => std.json.Value.Null }
+        assert j_get_str(va, "stopReason", "") == "stop"
+
+        let req_google = "{\"provider\":\"google\",\"model\":\"gemini-2.5-pro\",\"api\":\"google-generative-ai\",\"apiKey\":\"sk-google\",\"baseUrl\":\"https://generativelanguage.googleapis.com\",\"workspace\":\"/tmp\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"maxTurns\":1}"
+        let vg = try { std.json.Value.parse(run_agent_loop_json(req_google))? } catch { _ => std.json.Value.Null }
+        assert j_get_str(vg, "stopReason", "") == "stop"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+
+        let r0 = reqs[0]
+        assert r0.method == http.Method.Post
+        assert r0.url == "https://api.openai.com/v1/chat/completions"
+        let h0 = r0.headers.entries()
+        assert h0.len() == 2
+        assert h0[0].name == "Content-Type" && std.text.from_utf8_lossy(h0[0].value.view_of()) == "application/json"
+        assert h0[1].name == "Authorization" && std.text.from_utf8_lossy(h0[1].value.view_of()) == "Bearer sk-test"
+        assert r0.body == http.ClientBody.Json { data: "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}" }
+
+        let r1 = reqs[1]
+        assert r1.method == http.Method.Post
+        assert r1.url == "https://api.anthropic.com/v1/messages"
+        let h1 = r1.headers.entries()
+        assert h1.len() == 3
+        assert h1[0].name == "Content-Type" && std.text.from_utf8_lossy(h1[0].value.view_of()) == "application/json"
+        assert h1[1].name == "anthropic-version" && std.text.from_utf8_lossy(h1[1].value.view_of()) == "2023-06-01"
+        assert h1[2].name == "x-api-key" && std.text.from_utf8_lossy(h1[2].value.view_of()) == "sk-ant"
+        assert r1.body == http.ClientBody.Json { data: "{\"model\":\"claude-sonnet\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}" }
+
+        let r2 = reqs[2]
+        assert r2.method == http.Method.Post
+        assert r2.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=sk-google"
+        let h2 = r2.headers.entries()
+        assert h2.len() == 1
+        assert h2[0].name == "Content-Type" && std.text.from_utf8_lossy(h2[0].value.view_of()) == "application/json"
+        assert r2.body == http.ClientBody.Json { data: "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}" }
+    }
+}

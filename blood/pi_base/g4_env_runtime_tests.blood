@@ -1,0 +1,229 @@
+/// G4 env runtime tests: live Connection protocol over a real fake pi-env daemon process,
+/// RemoteExecutionEnv file/exec RPCs, terminal/process/watch events and reconnect helpers.
+namespace pi_base.g4_env_runtime_tests
+
+priv fn parse_v(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn vget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? .Null }
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, k) ?? .Null) }
+priv fn vbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(pi_base.types.obj_get(v, k) ?? .Null, false) }
+
+priv fn fake_daemon_py() -> str {
+r###"import sys, json, struct
+out = sys.stdout.buffer
+inp = sys.stdin.buffer
+token = sys.argv[sys.argv.index('--token') + 1] if '--token' in sys.argv else 't'
+out.write(('PI-ENV ' + token + '\n').encode())
+out.flush()
+def frame(typ, fid, obj, payload=b''):
+    body = json.dumps(obj).encode()
+    hdr = struct.pack('>IBII', 9 + len(body) + len(payload), typ, fid, len(body))
+    out.write(hdr + body + payload)
+    out.flush()
+def read_frame():
+    hdr = inp.read(4)
+    if len(hdr) < 4: return None
+    n = struct.unpack('>I', hdr)[0]
+    rest = inp.read(n)
+    typ = rest[0]
+    fid = struct.unpack('>I', rest[1:5])[0]
+    jl = struct.unpack('>I', rest[5:9])[0]
+    body = json.loads(rest[9:9+jl].decode())
+    payload = rest[9+jl:]
+    return typ, fid, body, payload
+features = ['listFiles','search','fsyncdir','stagedWrite','process','pty','keptPty']
+handles = {}
+while True:
+    fr = read_frame()
+    if fr is None: break
+    typ, fid, body, payload = fr
+    if typ != 1: continue
+    op = body.get('op')
+    if op == 'hello':
+        frame(2, fid, {'protocol':1,'version':'test','os':'linux','arch':'x86_64','home':'/home/test','tmpdir':'/tmp','separator':'/','cwd':'/work','driveCwds':{},'pid':4242,'features':features})
+    elif op == 'lstat':
+        p = body.get('path','')
+        if p.endswith('/missing'):
+            frame(3, fid, {'code':'ENOENT','message':'No such file','path':p})
+        else:
+            frame(2, fid, {'name':'x.txt','kind':'file','size':3,'mtimeSec':10,'mtimeNsec':500000000})
+    elif op == 'open':
+        h = 7
+        handles[str(h)] = body.get('path','')
+        frame(2, fid, {'handle':h,'stat':{'kind':'file','size':3,'mtimeSec':1,'mtimeNsec':0}})
+    elif op == 'pread':
+        off = body.get('offset',0)
+        data = b'abc' if off < 3 else b''
+        frame(2, fid, {}, data)
+    elif op == 'close':
+        frame(2, fid, {})
+    elif op == 'write':
+        frame(2, fid, {'handle':9})
+    elif op == 'writeChunk' or op == 'stageChunk' or op == 'commit':
+        frame(2, fid, {})
+    elif op == 'truncate' or op == 'fsync' or op == 'fsyncdir' or op == 'rename' or op == 'mkdir' or op == 'rm' or op == 'ptyClose':
+        frame(2, fid, {})
+    elif op == 'exec':
+        frame(4, fid, {'kind':'output','stream':'stdout'}, b'hello\n')
+        frame(4, fid, {'kind':'output','stream':'stderr'}, b'warn\n')
+        frame(2, fid, {'exitCode':0})
+    elif op == 'listFiles':
+        frame(2, fid, {'truncated':True}, b'fa.txt\x00db\x00')
+    elif op == 'pty':
+        frame(4, fid, {'kind':'started','pid':123})
+        frame(4, fid, {'kind':'output','offset':0}, b'tty')
+        frame(2, fid, {'exitCode':0})
+    elif op == 'ptyAttach':
+        frame(4, fid, {'kind':'attached','pid':123,'from':0,'skipped':0,'end':3,'cols':80,'rows':24})
+        frame(2, fid, {'exitCode':0})
+    elif op == 'ptyList':
+        frame(2, fid, {'terminals':[{'id':'k1','pid':123,'tag':None,'cols':80,'rows':24,'startedAt':1000,'end':3,'exitCode':None}]})
+    elif op == 'process':
+        frame(4, fid, {'kind':'started','pid':321})
+        frame(4, fid, {'kind':'output','stream':'stdout'}, b'out')
+        frame(4, fid, {'kind':'output','stream':'stderr'}, b'err')
+        frame(2, fid, {'exitCode':7})
+    elif op == 'watch':
+        frame(4, fid, {'kind':'ready','mode':'polling'})
+    elif op == 'searchOpen':
+        frame(2, fid, {'handle':31})
+    elif op == 'searchQuery':
+        frame(2, fid, {'matches':[{'path':'a.txt','score':1}],'scanned':2,'complete':True,'truncated':False})
+    elif op == 'mkdtemp':
+        frame(2, fid, {'path':'/tmp/tmp-xyz'})
+    elif op == 'opendir':
+        frame(2, fid, {'handle':41})
+    elif op == 'readdir':
+        frame(2, fid, {'entries':[{'name':'a.txt','info':{'name':'a.txt','kind':'file','size':1,'mtimeSec':1,'mtimeNsec':0}}],'done':True})
+    elif op == 'scanLines':
+        frame(2, fid, {'lines':[{'number':1,'text':'abc'}]})
+    elif op == 'echo':
+        frame(2, fid, {'op':op,'value':body.get('value')})
+    else:
+        frame(3, fid, {'code':'EINVAL','message':'unknown op ' + str(op)})
+"###.clone()
+}
+
+priv struct Live {
+    mu: Vec<()>,
+}
+
+test "G4 env runtime spawns daemon performs hello echo exec file terminal process listFiles watch" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    let script = "/tmp/g4-fake-pi-env-daemon.py"
+    let _ = try { std.sys.Fs.remove(script.clone())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.write(script.clone(), std.bytes.of_str(fake_daemon_py()))?
+    let spawn = pi_base.env_runtime.connection_spawn("/usr/bin/python3", "[\"${script}\"]", "tok-123".clone(), 5000u64)
+    let conn = match spawn { .Ok(c) => c, .Err(e) => { assert false; return } }
+    let info = parse_v(pi_base.env_runtime.Connection.info(conn))
+    assert vstr(info.clone(), "version") == "test"
+    assert vstr(info, "cwd") == "/work"
+    // echo request/reply
+    let echo = parse_v(pi_base.env_runtime.Connection.request(mut conn, "echo", "{\"value\":42}", "", 3000u64))
+    assert vbool(echo.clone(), "ok")
+    assert vstr(vget(echo, "json"), "op") == "echo"
+    let env = pi_base.env_runtime.RemoteEnv.attach(conn, "pi-env:test".clone(), "/work".clone(), "".clone(), "{}")
+    // listFiles payload decoding
+    let lf = parse_v(pi_base.env_runtime.RemoteEnv.exec(mut env, "\"printf\"", "{}", "", 3000u64))
+    assert vbool(lf.clone(), "ok")
+    assert pi_base.types.value_as_i64(vget(vget(lf.clone(), "value"), "exitCode"), -1) == 0
+    assert vstr(lf.clone(), "stdout") == "hello\n"
+    assert vstr(lf, "stderr") == "warn\n"
+    // read file
+    let txt = parse_v(pi_base.env_runtime.RemoteEnv.read_text_file(mut env, "x.txt", 3000u64))
+    assert vbool(txt.clone(), "ok")
+    assert vstr(txt, "value") == "abc"
+    // binary file
+    let bin = parse_v(pi_base.env_runtime.RemoteEnv.read_binary_file(mut env, "x.txt", 3000u64))
+    assert vbool(bin.clone(), "ok")
+    assert vstr(bin, "valueBase64") == "YWJj"
+    // write file (small chunk)
+    let wr = parse_v(pi_base.env_runtime.RemoteEnv.write_file(mut env, "new.txt", "6869", false, 3000u64))
+    assert vbool(wr, "ok")
+    // file info and missing
+    let fi = parse_v(pi_base.env_runtime.RemoteEnv.file_info(mut env, "x.txt", 3000u64))
+    assert vbool(fi.clone(), "ok")
+    assert vstr(vget(fi, "value"), "kind") == "file"
+    let miss = parse_v(pi_base.env_runtime.RemoteEnv.exists(mut env, "missing", 3000u64))
+    assert vbool(miss.clone(), "ok")
+    assert !vbool(miss, "value")
+    // terminal open: started + output, ptyAttach, list/close
+    let pty = parse_v(pi_base.env_runtime.RemoteEnv.terminal_open(mut env, "pty", "{\"cwd\":\"/work\",\"cols\":80,\"rows\":24}", 3000u64))
+    assert vbool(pty.clone(), "ok")
+    assert pi_base.types.value_as_i64(vget(vget(pty.clone(), "started"), "pid"), 0) == 123
+    // process open
+    let proc = parse_v(pi_base.env_runtime.RemoteEnv.open_process(mut env, "{\"cwd\":\"/work\",\"argv\":[\"x\"]}", 3000u64))
+    assert vbool(proc.clone(), "ok")
+    assert pi_base.types.value_as_i64(vget(vget(proc, "started"), "pid"), 0) == 321
+    // kept terminals list and close
+    let terms = parse_v(pi_base.env_runtime.RemoteEnv.list_terminals(mut env, "scope", 3000u64))
+    dbg(terms.clone())
+    assert vbool(terms.clone(), "ok")
+    assert vstr(pi_base.types.arr_get(vget(terms, "value"), 0) ?? .Null, "id") == "k1"
+    let closed = parse_v(pi_base.env_runtime.RemoteEnv.close_terminal(mut env, "scope", "k1", 3000u64))
+    assert vbool(closed, "ok")
+    // watch returns ready event
+    let w = parse_v(pi_base.env_runtime.RemoteEnv.watch_open(mut env, "{\"targets\":[]}", 3000u64))
+    assert vbool(w.clone(), "ok")
+    assert vstr(vget(w, "started"), "kind") == "ready"
+    assert vstr(vget(w, "started"), "mode") == "polling"
+    // listFiles payload decode
+    let lf = parse_v(pi_base.env_runtime.RemoteEnv.list_files(mut env, ".", "{\"maxEntries\":2}", 3000u64))
+    assert vbool(lf.clone(), "ok")
+    let lfv = vget(lf, "value")
+    assert vbool(lfv.clone(), "truncated")
+    let le = pi_base.types.arr_get(vget(lfv, "entries"), 0) ?? .Null
+    assert vstr(le.clone(), "path") == "a.txt" && vstr(le, "kind") == "file"
+    // file search open/query/close
+    let so = parse_v(pi_base.env_runtime.RemoteEnv.file_search_open(mut env, ".", "{}", 3000u64))
+    assert vbool(so.clone(), "ok")
+    let sh = pi_base.types.value_as_u64(vget(vget(so, "value"), "handle"), 0)
+    assert sh == 31u64
+    let sq = parse_v(pi_base.env_runtime.RemoteEnv.file_search_query(mut env, sh, "abc", "{\"limit\":5}", 3000u64))
+    assert vbool(sq.clone(), "ok")
+    assert vstr(pi_base.types.arr_get(vget(vget(sq, "value"), "matches"), 0) ?? .Null, "path") == "a.txt"
+    let sc = parse_v(pi_base.env_runtime.RemoteEnv.file_search_close(mut env, sh, 3000u64))
+    assert vbool(sc, "ok")
+    // temp dir, listDir, dir reader, text line reader, binary range/scan
+    let td = parse_v(pi_base.env_runtime.RemoteEnv.create_temp_dir(mut env, "p-", 3000u64))
+    assert vbool(td.clone(), "ok") && vstr(td, "value") == "/tmp/tmp-xyz"
+    let ld = parse_v(pi_base.env_runtime.RemoteEnv.list_dir(mut env, ".", 3000u64))
+    assert vbool(ld.clone(), "ok")
+    assert vstr(pi_base.types.arr_get(vget(ld, "value"), 0) ?? .Null, "name") == "a.txt"
+    let dr = parse_v(pi_base.env_runtime.RemoteEnv.open_dir_reader(mut env, ".", 3000u64))
+    assert vbool(dr.clone(), "ok")
+    let drs = pi_base.types.encode(vget(dr, "value"))
+    let dn = parse_v(pi_base.env_runtime.RemoteEnv.dir_reader_next(mut env, drs.clone(), 10u64, 3000u64))
+    assert vbool(dn, "ok")
+    let ldc = parse_v(pi_base.env_runtime.RemoteEnv.dir_reader_close(mut env, drs, 3000u64))
+    assert vbool(ldc, "ok")
+    let tl = parse_v(pi_base.env_runtime.RemoteEnv.text_line_open(mut env, "x.txt", 3000u64))
+    assert vbool(tl.clone(), "ok")
+    let tls = pi_base.types.encode(vget(tl, "value"))
+    let tr = parse_v(pi_base.env_runtime.RemoteEnv.text_line_read(mut env, tls.clone(), 3000u64))
+    assert vbool(tr.clone(), "ok")
+    assert vstr(vget(tr, "value"), "text") == "abc"
+    let tlc = parse_v(pi_base.env_runtime.RemoteEnv.text_line_close(mut env, tls, 3000u64))
+    assert vbool(tlc, "ok")
+    let br = parse_v(pi_base.env_runtime.RemoteEnv.binary_read_range(mut env, "x.txt", 0u64, 3u64, 3000u64))
+    assert vbool(br.clone(), "ok")
+    assert vstr(br, "value") == "YWJj"
+    let sl = parse_v(pi_base.env_runtime.RemoteEnv.binary_scan_lines(mut env, "x.txt", 0u64, -1i64, 3000u64))
+    assert vbool(sl, "ok")
+    pi_base.env_runtime.RemoteEnv.close(move env)
+    let _ = try { std.sys.Fs.remove(script.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "G4 env runtime watch reconnect backoff and lost predicate" {
+    let s0 = parse_v(pi_base.env_runtime.watch_reconnect_step_json(true, false, 0u64))
+    assert vstr(s0.clone(), "action") == "wait"
+    assert pi_base.types.value_as_u64(vget(s0, "delayMs"), 0) == 1000u64
+    let s1 = parse_v(pi_base.env_runtime.watch_reconnect_step_json(true, false, 1u64))
+    assert pi_base.types.value_as_u64(vget(s1, "delayMs"), 0) == 2000u64
+    let s2 = parse_v(pi_base.env_runtime.watch_reconnect_step_json(true, true, 0u64))
+    assert vstr(s2, "action") == "stop"
+    let s3 = parse_v(pi_base.env_runtime.watch_reconnect_step_json(false, false, 0u64))
+    assert vstr(s3, "action") == "overflow"
+    assert pi_base.env_runtime.Connection.is_connection_lost("{\"lost\":true}")
+    assert !pi_base.env_runtime.Connection.is_connection_lost("{\"code\":\"ENOENT\"}")
+}

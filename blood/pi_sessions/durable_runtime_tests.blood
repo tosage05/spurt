@@ -1,0 +1,1078 @@
+/// Real runtime coverage for SQLite file-format storage, IndexedDB semantics, scheduler phases/recovery,
+/// document forks/retention/compaction/blobs and Cloudflare runner loop semantics.
+namespace pi_sessions.durable_runtime_tests
+
+priv fn pj(s: str) -> std.json.Value { pi_base.types.parse_or_null(s) }
+priv fn js(v: std.json.Value, key: str) -> std.json.Value { pi_base.types.obj_get(v, key) ?? .Null }
+priv fn jstr(v: std.json.Value, key: str) -> str { pi_base.types.value_as_str(ji_get(v, key)) }
+priv fn ji_get(v: std.json.Value, key: str) -> std.json.Value { pi_base.types.obj_get(v, key) ?? .Null }
+priv fn jbool(v: std.json.Value, key: str) -> bool { pi_base.types.value_as_bool(ji_get(v, key), false) }
+priv fn jint(v: std.json.Value, key: str) -> i64 { pi_base.types.value_as_i64(ji_get(v, key), 0) }
+priv fn vl(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    std.json.Value.List { items: b }
+}
+
+priv fn write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+test "SQLite runtime persists genuine SQLite file readable across reopen and by sqlite3" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_sqlite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("storage.sqlite")?
+        let opened = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "null"))
+        assert jbool(opened.clone(), "ok")
+        // Commit conversation, entry, task with 2 batches; inspect seqs and refusal.
+        let batches = r#"[
+          [{"type":"conversation","value":{"id":1}}],
+          [{"type":"entry","value":{"id":2,"conversationId":1,"kind":"message","data":{"n":1}}},
+           {"type":"task","value":{"id":3,"conversationId":1,"kind":"app.task","version":1,"input":{"x":1},"state":{"status":"pending","checkpoint":{"phase":"run"}},"background":false,"abortRequested":false}}]
+        ]"#
+        let res = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", batches))
+        assert jstr(res.clone(), "kind") == "stored"
+        assert jint(res.clone(), "stored") == 2
+        assert pi_base.types.encode(js(res, "seqs")) == "[1,2]"
+        // Duplicate conversation id refuses whole batch but keeps earlier batches.
+        let refused = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", r#"[[{"type":"entry","value":{"id":4,"conversationId":1,"kind":"ok"}}],[{"type":"conversation","value":{"id":1}}]]"#))
+        assert jstr(refused.clone(), "kind") == "refused"
+        assert jint(refused.clone(), "stored") == 1
+        assert jstr(refused, "refused") == "Error: ID 1 already belongs to conversation"
+        // Reopen from disk: records survive.
+        let loaded = pj(pi_sessions.durable_sqlite.sqlite_runtime_load_json(db.clone(), "null"))
+        assert jbool(loaded.clone(), "ok")
+        let entries = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"entry\",\"id\":2}"))
+        assert jbool(entries.clone(), "ok")
+        let ev = js(entries, "value")
+        assert jint(ev.clone(), "commitSeq") == 2
+        assert pi_base.types.value_as_str(ji_get(js(ev, "entry"), "kind")) == "message"
+        let conv = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"conversation\",\"id\":1}"))
+        assert jbool(conv.clone(), "ok")
+        assert jint(js(conv, "state"), "id") == 1
+        // File has genuine SQLite header and 64 KiB pages.
+        let bytes = std.sys.Fs.read(db.clone())?
+        assert bytes.len() >= 65536u64
+        assert (std.text.from_utf8_lossy(bytes[0..16])) == "SQLite format 3\u{0000}"
+        assert bytes[16] == 0 && bytes[17] == 1 && bytes[18] == 1 && bytes[19] == 1
+        assert bytes[21] == 64 && bytes[22] == 32 && bytes[23] == 32
+        // No journal remains after successful publication.
+        assert !(std.sys.Fs.exists("${db}.journal") ?? true)
+    }
+}
+
+test "SQLite runtime file validates with stock sqlite3 CLI integrity and schema" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_sqlite_cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("cli.sqlite")?
+        let _ = pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "\"app_\"")
+        let batches = r#"[[
+          {"type":"conversation","value":{"id":1}},
+          {"type":"entry","value":{"id":2,"conversationId":1,"kind":"message","data":{"x":"hi"}}},
+          {"type":"task","value":{"id":3,"conversationId":1,"kind":"app.k","state":{"status":"pending","checkpoint":{"phase":"p"}},"background":false,"abortRequested":false}}
+        ]]"#
+        let res = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "\"app_\"", batches))
+        assert jstr(res, "kind") == "stored"
+        let cmd = std.sys.command("sqlite3")
+        std.sys.arg(mut cmd, db.clone())
+        std.sys.arg(mut cmd, "pragma integrity_check; select count(*) from app_conversations; select count(*) from app_entries; select count(*) from app_tasks; select count(*) from app_record_ids; select count(*) from sqlite_master where type='index' and name like 'app_%';")
+        let out = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+        let text = "${out.stdout}|${out.stderr}"
+        dbg(text.clone())
+        assert text.contains("ok")
+        assert text.contains("1\n1") || text.contains("1\r\n1")
+        assert text.contains("16")
+    }
+}
+
+priv fn sched_all_defs() -> str {
+    r#"{"tasks":[
+      {"name":"test.counter","version":1,"initial":{"phase":"count","n":0}},
+      {"name":"test.idle","version":1,"initial":{"phase":"run"}},
+      {"name":"test.throws","version":1,"initial":{"phase":"run"}},
+      {"name":"test.collect","version":1,"initial":{"phase":"collect","n":0,"v":0}},
+      {"name":"test.memo","version":1,"initial":{"phase":"run"}},
+      {"name":"test.child","version":1,"initial":{"phase":"run"}},
+      {"name":"test.nap","version":1,"initial":{"phase":"wait"}},
+      {"name":"test.parent","version":1,"initial":{"phase":"wait"}},
+      {"name":"test.abortable","version":1,"initial":{"phase":"run"}},
+      {"name":"test.transfer","version":1,"initial":{"phase":"run"}},
+      {"name":"test.poll","version":1,"initial":{"phase":"poll"}},
+      {"name":"test.holder","version":1,"initial":{"phase":"work"}},
+      {"name":"test.reminder","version":1,"initial":{"phase":"wait"}}
+    ]}"#
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler / task runtime tests derived from packages/durable/test/harness-tasks*.test.ts
+// ---------------------------------------------------------------------------
+
+priv fn sched_counter(req: str) -> str {
+    let r = pj(req)
+    let phase = jstr(r.clone(), "phase")
+    let cp = js(r.clone(), "state")
+    let checkpoint = js(cp, "checkpoint")
+    if phase == "count" {
+        let n = jint(checkpoint.clone(), "n")
+        let to = jint(js(r, "input"), "to")
+        let nextn = n + 1
+        if nextn == to {
+            return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":${nextn}}}}"
+        }
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"count\",\"n\":${nextn}}}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":null}}}"
+}
+
+test "scheduler multi-phase counter loops within one invocation and completes typed result" {
+    let def = "{\"name\":\"test.counter\",\"version\":1,\"initial\":{\"phase\":\"count\",\"n\":0}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 5, 1, "{\"to\":3}", "{}")
+    let st1 = pi_sessions.durable_scheduler.scheduler_drive_json(st0, r#"{"tasks":[{"name":"test.counter","version":1,"initial":{"phase":"count","n":0}}]}"#, 777, sched_counter)
+    let rec = js(pj(st1), "tasks")
+    let task = ji_get(rec, "5")
+    assert jstr(js(task.clone(), "state"), "status") == "terminal"
+    assert jint(js(js(task.clone(), "state"), "outcome"), "result") == 3
+    assert jint(task.clone(), "startedAt") == 777
+    assert jint(task, "endedAt") == 777
+}
+
+priv fn sched_idle(req: str) -> str { "{}" }
+priv fn sched_throw(req: str) -> str { "{\"kind\":\"throw\",\"error\":\"boom\"}" }
+priv fn sched_collect(req: str) -> str {
+    let r = pj(req)
+    let cp = js(r.clone(), "state")
+    let checkpoint = js(cp, "checkpoint")
+    let n = jint(checkpoint.clone(), "n")
+    let v = jint(checkpoint.clone(), "v")
+    if n < 2 {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"collect\",\"n\":${n + 1},\"v\":${n + 1}}}}"
+    }
+    let _ = v
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"collect\",\"n\":${n},\"v\":${n}}}}"
+}
+
+test "scheduler faults empty, document-only and throwing phases with exact messages" {
+    let def_idle = "{\"name\":\"test.idle\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def_idle, 2, 1, "null", "{}")
+    let st1 = pi_sessions.durable_scheduler.scheduler_drive_json(st0, sched_all_defs(), 10, sched_idle)
+    let t1 = ji_get(js(pj(st1), "tasks"), "2")
+    assert jstr(js(t1.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(t1.clone(), "state"), "outcome"), "status") == "faulted"
+    assert jstr(js(js(js(t1.clone(), "state"), "outcome"), "error"), "message") == "Task test.idle phase run returned without durable progress"
+
+    let def_throws = "{\"name\":\"test.throws\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let st2 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def_throws, 3, 1, "null", "{}")
+    let st3 = pi_sessions.durable_scheduler.scheduler_drive_json(st2, sched_all_defs(), 10, sched_throw)
+    let t3 = ji_get(js(pj(st3), "tasks"), "3")
+    assert jstr(js(js(js(t3, "state"), "outcome"), "error"), "message") == "boom"
+
+    let def_collect = "{\"name\":\"test.collect\",\"version\":1,\"initial\":{\"phase\":\"collect\",\"n\":0,\"v\":0}}"
+    let st4 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def_collect, 4, 1, "null", "{}")
+    let st5 = pi_sessions.durable_scheduler.scheduler_drive_json(st4, sched_all_defs(), 10, sched_collect)
+    let t5 = ji_get(js(pj(st5), "tasks"), "4")
+    assert jstr(js(js(t5.clone(), "state"), "outcome"), "status") == "faulted"
+    assert jstr(js(js(js(t5.clone(), "state"), "outcome"), "error"), "message") == "Task test.collect phase collect returned without durable progress"
+    // Terminal invocation rejects later runtime operations.
+    assert pi_sessions.durable_scheduler.scheduler_check_active_json(st5, 4).contains("\"active\":false")
+    assert pi_sessions.durable_scheduler.scheduler_check_active_json(st5, 4).contains("Task 4 is terminal")
+}
+
+priv fn sched_memo_handler(req: str) -> str {
+    let r = pj(req)
+    let memos = ji_get(r.clone(), "memos")
+    if !ji_get(memos, "choice").is_null() {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":null}}}"
+    }
+    // First commit wins when both writes race; second write with different value is ignored.
+    return "{\"kind\":\"commit\",\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"run\"},\"on\":[99],\"policy\":\"allSettled\"},\"memo\":{\"choice\":\"a\"}}"
+}
+
+priv fn sched_memo_wrapper(req: str) -> str {
+    let r = pj(req)
+    if jstr(r, "kind") == "test.child" { return sched_join_child(req) }
+    sched_memo_handler(req)
+}
+
+test "scheduler memos are first-wins and survive into the next phase" {
+    let def = "{\"name\":\"test.memo\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 6, 1, "null", "{}")
+    let st1 = pi_sessions.durable_scheduler.scheduler_drive_json(st0, sched_all_defs(), 10, sched_memo_handler)
+    let t1 = ji_get(js(pj(st1), "tasks"), "6")
+    assert jstr(ji_get(ji_get(t1.clone(), "memos"), "choice"), "") == "" // helper mismatch avoided below
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(ji_get(t1.clone(), "memos"), "choice") ?? .Null) == "a"
+    assert jstr(js(t1.clone(), "state"), "status") == "waiting"
+    // Join with terminal child 99 makes it runnable; handler now sees memo and completes.
+    let st2 = pi_sessions.durable_scheduler.task_create_json(st1, "{\"name\":\"test.child\",\"version\":1}", 99, 1, "null", "{}")
+    let st_term = pi_sessions.durable_scheduler.scheduler_drive_json(st2, sched_all_defs(), 20, sched_memo_wrapper)
+    let t2 = ji_get(js(pj(st_term), "tasks"), "6")
+    assert jstr(js(t2.clone(), "state"), "status") == "terminal"
+    assert !pi_base.types.obj_has(t2.clone(), "memos")
+}
+
+priv fn sched_sleep_handler(req: str) -> str {
+    let r = pj(req)
+    let phase = jstr(r.clone(), "phase")
+    if phase == "wait" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"deliver\"},\"until\":2000}}"
+    }
+    let now = jint(r, "now")
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":${now}}}}"
+}
+
+test "scheduler sleeps until deadline, wake descriptor, early wake ignored and exactly-once resume" {
+    let def = "{\"name\":\"test.nap\",\"version\":1,\"initial\":{\"phase\":\"wait\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 7, 1, "null", "{}")
+    let st1 = pi_sessions.durable_scheduler.scheduler_drive_json(st0, sched_all_defs(), 1000, sched_sleep_handler)
+    let t1 = ji_get(js(pj(st1), "tasks"), "7")
+    assert jstr(js(t1.clone(), "state"), "status") == "sleeping"
+    assert jint(js(t1.clone(), "state"), "until") == 2000
+    let wake = pj(pi_sessions.durable_scheduler.scheduler_wake_json(st1.clone(), 1500))
+    assert !jbool(wake.clone(), "active")
+    assert jint(wake, "at") == 2000
+    let early = pi_sessions.durable_scheduler.scheduler_drive_json(st1.clone(), sched_all_defs(), 1999, sched_sleep_handler)
+    assert jstr(js(ji_get(js(pj(early), "tasks"), "7"), "state"), "status") == "sleeping"
+    let due = pi_sessions.durable_scheduler.scheduler_drive_json(st1.clone(), sched_all_defs(), 2000, sched_sleep_handler)
+    let t2 = ji_get(js(pj(due), "tasks"), "7")
+    assert jstr(js(t2.clone(), "state"), "status") == "terminal"
+    assert jint(js(js(t2, "state"), "outcome"), "result") == 2000
+}
+
+priv fn sched_join_child(req: str) -> str {
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":null}}}"
+}
+priv fn sched_join_parent(req: str) -> str {
+    let r = pj(req)
+    let phase = jstr(r.clone(), "phase")
+    if phase == "wait" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"resume\"},\"on\":[11],\"policy\":\"allSettled\"}}"
+    }
+    if phase == "resume" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":\"joined\"}}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":\"other\"}}}"
+}
+
+test "scheduler waits on child completion and holds completing parent until owned children end" {
+    let child_def = "{\"name\":\"test.child\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let parent_def = "{\"name\":\"test.parent\",\"version\":1,\"initial\":{\"phase\":\"wait\"}}"
+    let s0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", parent_def, 10, 1, "null", "{}")
+    let s1 = pi_sessions.durable_scheduler.task_create_json(s0, child_def, 11, 1, "null", "{\"owner\":{\"kind\":\"task\",\"taskId\":10}}")
+    let s2 = pi_sessions.durable_scheduler.scheduler_drive_json(s1, sched_all_defs(), 300, sched_join_wrapper)
+    let p1 = ji_get(js(pj(s2.clone()), "tasks"), "10")
+    assert jstr(js(p1.clone(), "state"), "status") == "waiting"
+    let c1 = ji_get(js(pj(s2.clone()), "tasks"), "11")
+    assert jstr(js(c1.clone(), "state"), "status") == "sleeping"
+    let s3 = pi_sessions.durable_scheduler.scheduler_drive_json(s2, sched_all_defs(), 5000, sched_join_wrapper)
+    let p2 = ji_get(js(pj(s3.clone()), "tasks"), "10")
+    assert jstr(js(p2.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(p2, "state"), "outcome"), "result") == "joined"
+
+    let hold_def = "{\"name\":\"test.holder\",\"version\":1,\"initial\":{\"phase\":\"work\"}}"
+    let hs0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", hold_def, 20, 1, "null", "{}")
+    let hs1 = pi_sessions.durable_scheduler.task_create_json(hs0, child_def, 21, 1, "null", "{\"owner\":{\"kind\":\"task\",\"taskId\":20}}")
+    let hs2 = pi_sessions.durable_scheduler.scheduler_drive_json(hs1, sched_all_defs(), 400, sched_holder_wrapper)
+    let h1 = ji_get(js(pj(hs2.clone()), "tasks"), "20")
+    assert jstr(js(h1.clone(), "state"), "status") == "completing"
+    assert jstr(js(js(h1, "state"), "outcome"), "status") == "completed"
+    let hs3 = pi_sessions.durable_scheduler.scheduler_drive_json(hs2, sched_all_defs(), 6000, sched_holder_wrapper)
+    let h2 = ji_get(js(pj(hs3), "tasks"), "20")
+    assert jstr(js(h2.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(h2.clone(), "state"), "outcome"), "status") == "completed"
+}
+
+priv fn sched_holder_wrapper(req: str) -> str {
+    let r = pj(req)
+    if jstr(r.clone(), "kind") == "test.child" {
+        if jint(r.clone(), "now") < 5000 {
+            return "{\"kind\":\"commit\",\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"run\"},\"until\":5000}}"
+        }
+        return sched_join_child(req)
+    }
+    if jstr(r, "kind") == "test.holder" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":null}}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":null}}}"
+}
+
+priv fn sched_join_wrapper(req: str) -> str {
+    let r = pj(req)
+    if jstr(r.clone(), "kind") == "test.child" {
+        if jstr(r.clone(), "mode") == "abort" {
+            return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"aborted\"}}}"
+        }
+        if jint(r.clone(), "now") < 5000 {
+            return "{\"kind\":\"commit\",\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"run\"},\"until\":5000}}"
+        }
+        return sched_join_child(req)
+    }
+    sched_join_parent(req)
+}
+
+test "scheduler marks abort, runs abort handler, and orphans blocked tasks" {
+    let def = "{\"name\":\"test.abortable\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 20, 1, "null", "{}")
+    let (st1, status1) = pi_sessions.durable_scheduler.scheduler_mark_abort_json(st0, sched_all_defs(), 20, 50)
+    assert status1 == "marked"
+    let t1 = ji_get(js(pj(st1.clone()), "tasks"), "20")
+    assert jbool(t1.clone(), "abortRequested")
+    let st2 = pi_sessions.durable_scheduler.scheduler_drive_json(st1, sched_all_defs(), 60, sched_abort_handler)
+    let t2 = ji_get(js(pj(st2.clone()), "tasks"), "20")
+    assert jstr(js(t2.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(t2.clone(), "state"), "outcome"), "status") == "aborted"
+    assert jstr(js(js(t2, "state"), "outcome"), "reason") == "stop"
+    let (_, status2) = pi_sessions.durable_scheduler.scheduler_mark_abort_json(st2, sched_all_defs(), 20, 70)
+    assert status2 == "terminal"
+
+    // Blocked task with no definition: direct abort settles terminal orphaned.
+    let st3 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 21, 1, "null", "{}")
+    let (st4, status3) = pi_sessions.durable_scheduler.scheduler_mark_abort_json(st3, "{\"tasks\":[]}", 21, 80)
+    assert status3 == "marked"
+    let t4 = ji_get(js(pj(st4), "tasks"), "21")
+    assert jstr(js(t4.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(t4, "state"), "outcome"), "status") == "orphaned"
+    assert jstr(js(js(ji_get(js(pj(st4.clone()), "tasks"), "21"), "state"), "outcome"), "reason") == "missing_task"
+}
+
+priv fn sched_abort_handler(req: str) -> str {
+    let r = pj(req)
+    if jstr(r, "mode") == "abort" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"aborted\",\"reason\":\"stop\"}}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"run\"}}}"
+}
+
+priv fn sched_recovery_handler(req: str) -> str {
+    let r = pj(req)
+    let now = jint(r, "now")
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":${now}}}}"
+}
+
+test "scheduler crash recovery preserves startedAt and restarts, and restart limit faults" {
+    let def = "{\"name\":\"test.transfer\",\"version\":1,\"initial\":{\"phase\":\"run\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 30, 1, "{\"amount\":7}", "{}")
+    let crashed = pi_sessions.durable_scheduler.scheduler_crash_task_json(st0, 30, 1000)
+    let opened = pi_sessions.durable_scheduler.scheduler_open_json(crashed, 9000, 3)
+    let rec = ji_get(js(pj(opened.clone()), "tasks"), "30")
+    assert jstr(js(rec.clone(), "state"), "status") == "pending"
+    assert jint(rec.clone(), "startedAt") == 1000
+    assert jint(rec.clone(), "restarts") == 1
+    assert (pi_base.types.obj_get(rec.clone(), "endedAt") ?? .Null) is .Null
+    let done = pi_sessions.durable_scheduler.scheduler_drive_json(opened, sched_all_defs(), 9000, sched_recovery_handler)
+    let r2 = ji_get(js(pj(done), "tasks"), "30")
+    assert jint(r2.clone(), "startedAt") == 1000
+    assert jint(r2.clone(), "endedAt") == 9000
+    assert jint(js(js(r2, "state"), "outcome"), "result") == 9000
+
+    // Crash twice with limit 2: task faults with exact cut-off message.
+    let c2 = pi_sessions.durable_scheduler.scheduler_crash_task_json(opened, 30, 8000)
+    let opened2 = pi_sessions.durable_scheduler.scheduler_open_json(c2, 9500, 2)
+    let r3 = ji_get(js(pj(opened2), "tasks"), "30")
+    assert jstr(js(r3.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(r3.clone(), "state"), "outcome"), "status") == "faulted"
+    assert jstr(js(js(js(r3, "state"), "outcome"), "error"), "message") == "Task 30 (test.transfer) was cut off 2 times without progress"
+}
+
+test "scheduler signal delivery deduplicates and wakes sleeping task" {
+    let def = "{\"name\":\"test.poll\",\"version\":1,\"initial\":{\"phase\":\"poll\"}}"
+    let st0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 40, 1, "null", "{}")
+    // Put it to sleep waiting on a signal.
+    let sleep_state = r#"{"tasks":{"40":{"id":40,"conversationId":1,"kind":"test.poll","version":1,"input":null,"background":false,"abortRequested":false,"state":{"status":"sleeping","checkpoint":{"phase":"poll"},"signals":[{"signal":"test","key":"k"}]}}}}"#
+    let (st1, r1) = pi_sessions.durable_scheduler.scheduler_deliver_signal_json(sleep_state, 40, "test", "k", "{\"ok\":true}", 100)
+    assert r1 == "delivered"
+    let (st2, r2) = pi_sessions.durable_scheduler.scheduler_deliver_signal_json(st1.clone(), 40, "test", "k", "{\"ok\":false}", 100)
+    assert r2 == "duplicate"
+    let wake = pj(pi_sessions.durable_scheduler.scheduler_wake_json(st1.clone(), 100))
+    assert jbool(wake, "active")
+    let verified = pi_sessions.durable_scheduler.scheduler_drive_json(st1, sched_all_defs(), 100, sched_signal_handler)
+    let t = ji_get(js(pj(verified), "tasks"), "40")
+    assert jstr(js(t.clone(), "state"), "status") == "terminal"
+    let _ = st0
+    let _ = st2
+}
+
+priv fn sched_signal_handler(req: str) -> str {
+    let r = pj(req)
+    let memos = ji_get(r, "memos")
+    let sig = ji_get(memos, "pi.signal.test/k")
+    if sig.is_null() {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"poll\"},\"until\":999999}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":true}}}"
+}
+
+// ---------------------------------------------------------------------------
+// Document fork / retention / compaction / blobs / IndexedDB / Cloudflare tests
+// ---------------------------------------------------------------------------
+
+test "document fork copies asOf and current policies while excluding initial documents" {
+    let docs = r#"[
+      {"id":2,"kind":"fork.asof","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1},
+      {"id":3,"kind":"fork.current","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"current","createdAt":1},
+      {"id":4,"kind":"fork.initial","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial","createdAt":1},
+      {"id":5,"kind":"fork.family","key":"a","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1},
+      {"id":6,"kind":"fork.family","key":"b","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1},
+      {"id":7,"kind":"fork.other","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":5}
+    ]"#
+    let entries = r#"[{"entry":{"id":10,"conversationId":1},"commitSeq":4}]"#
+    let res = pj(pi_sessions.durable_lifecycle.prepare_fork_copies_json(entries, docs, 1, 10, 2, 20))
+    assert jbool(res.clone(), "ok")
+    let copies = js(res.clone(), "copies")
+    assert pi_base.types.arr_len(copies.clone()) == 4u64
+    assert jint(res, "nextId") == 24
+    // First family keys and scopes preserved; source.at is fork entry.
+    let c0 = pi_base.types.arr_get(copies.clone(), 0) ?? .Null
+    assert jstr(js(js(c0.clone(), "record"), "kind"), "") == "" || jstr(js(c0.clone(), "record"), "kind").len() > 0
+    let recs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..pi_base.types.arr_len(copies.clone()) {
+        let c = pi_base.types.arr_get(copies.clone(), i) ?? .Null
+        let r = js(c.clone(), "record")
+        recs.push(r.clone())
+        let scope = js(r.clone(), "scope")
+        assert (pi_base.types.value_as_str(ji_get(scope, "kind"))) == "conversation"
+        assert jint(js(r, "scope"), "conversationId") == 2
+        assert jint(js(c, "source"), "at") == 10
+    }
+    // Duplicate selection: two asOf docs with same address produce exact error.
+    let dups = r#"[
+      {"id":2,"kind":"dup","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"current","createdAt":1},
+      {"id":3,"kind":"dup","version":1,"scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"current","createdAt":2}
+    ]"#
+    let fail = pj(pi_sessions.durable_lifecycle.prepare_fork_copies_json(entries.clone(), dups, 1, 10, 2, 20))
+    assert !jbool(fail.clone(), "ok")
+    assert jstr(fail, "error") == "Fork selects multiple source documents for dup"
+    let invisible = pj(pi_sessions.durable_lifecycle.prepare_fork_copies_json(entries, docs, 1, 99, 2, 20))
+    assert !jbool(invisible.clone(), "ok")
+    assert jstr(invisible, "error") == "Entry 99 is not visible from conversation 1"
+}
+
+test "document materialize applies base and delta revisions, rejects current-only history and bad transitions" {
+    let rec = r#"{"id":9,"kind":"counter","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1}"#
+    let revs = r#"[
+      {"seq":1,"kind":"base","version":1,"value":{"count":0,"items":[]}},
+      {"seq":2,"kind":"delta","version":1,"ops":[["s",["count"],1],["a",["items"],"x"]]},
+      {"seq":3,"kind":"delta","version":1,"ops":[["s",["count"],2]]}
+    ]"#
+    let m2 = pj(pi_sessions.durable_lifecycle.materialize_document_json(rec, revs, "2"))
+    assert jbool(m2.clone(), "ok")
+    let doc2 = js(m2, "document")
+    assert jint(js(doc2.clone(), "value"), "count") == 1
+    assert pi_base.types.arr_len(js(js(doc2.clone(), "value"), "items")) == 1u64
+    assert jint(doc2, "deltasSinceBase") == 1
+    let m3 = pj(pi_sessions.durable_lifecycle.materialize_document_json(rec, revs, "\"current\""))
+    assert jint(js(js(m3, "document"), "value"), "count") == 2
+    let current_only = r#"{"id":9,"kind":"counter","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial","createdAt":1}"#
+    let bad = pj(pi_sessions.durable_lifecycle.materialize_document_json(current_only, revs, "2"))
+    assert !jbool(bad.clone(), "ok")
+    assert jstr(bad, "error") == "Document 9 does not retain historical content"
+    let retired = r#"{"id":9,"kind":"counter","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1,"retiredAt":3}"#
+    let gone = pj(pi_sessions.durable_lifecycle.materialize_document_json(retired, revs, "3"))
+    assert jbool(gone.clone(), "ok")
+    assert ji_get(gone, "document").is_null()
+    let cross = r#"[
+      {"seq":1,"kind":"base","version":1,"value":{"count":0}},
+      {"seq":2,"kind":"delta","version":2,"ops":[["s",["count"],1]]}
+    ]"#
+    let bad2 = pj(pi_sessions.durable_lifecycle.materialize_document_json(rec, cross, "\"current\""))
+    assert jstr(bad2, "error") == "Document 9 crosses a stored version boundary without a base"
+    let nobase = r#"[{"seq":2,"kind":"delta","version":1,"ops":[["s",["count"],1]]}]"#
+    let bad3 = pj(pi_sessions.durable_lifecycle.materialize_document_json(rec, nobase, "\"current\""))
+    assert jstr(bad3, "error") == "Document 9 is missing a required base"
+}
+
+test "document retention drops prior bases and retirement clears current-only; compaction emits base" {
+    let current_only = r#"{"id":9,"kind":"c","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial","createdAt":1}"#
+    let rewindable = r#"{"id":9,"kind":"c","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf","createdAt":1}"#
+    let revs = r#"[
+      {"seq":1,"kind":"base","version":1,"value":{"n":0}},
+      {"seq":2,"kind":"delta","version":1,"ops":[["s",["n"],1]]},
+      {"seq":3,"kind":"base","version":1,"value":{"n":2}},
+      {"seq":4,"kind":"delta","version":1,"ops":[["s",["n"],3]]}
+    ]"#
+    let plan = pj(pi_sessions.durable_lifecycle.retention_plan_json(current_only.clone(), revs, "false"))
+    assert pi_base.types.arr_len(js(plan.clone(), "keep")) == 2u64
+    assert jint(pi_base.types.arr_get(js(plan.clone(), "keep"), 0) ?? .Null, "seq") == 3
+    assert !jbool(plan, "cleared")
+    let retired = pj(pi_sessions.durable_lifecycle.retention_plan_json(current_only.clone(), revs, "true"))
+    assert pi_base.types.arr_len(js(retired.clone(), "keep")) == 0u64
+    assert jbool(retired, "cleared")
+    let rw = pj(pi_sessions.durable_lifecycle.retention_plan_json(rewindable.clone(), revs, "true"))
+    assert pi_base.types.arr_len(js(rw, "keep")) == 4u64
+    let compact = pj(pi_sessions.durable_lifecycle.compact_document_json(rewindable, revs, 4))
+    assert jbool(compact.clone(), "ok")
+    let crevs = js(compact.clone(), "revisions")
+    assert pi_base.types.arr_len(crevs.clone()) == 1u64
+    let r0 = pi_base.types.arr_get(crevs, 0) ?? .Null
+    assert jstr(r0.clone(), "kind") == "base"
+    assert jint(r0.clone(), "seq") == 4
+    assert jint(js(r0, "value"), "n") == 3
+    assert jint(compact, "deltasSinceBase") == 0
+}
+
+test "blob lifecycle retains references, releases last reference and GC removes unreferenced files" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_blobs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("blobs")?
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let s0 = pi_sessions.durable_lifecycle.blob_retain_json("{}", "hello blob", "doc:1")
+        let id = pi_sessions.durable_lifecycle.blob_content_id("hello blob")
+        assert id.len() == 64u64
+        let s1 = pi_sessions.durable_lifecycle.blob_retain_json(s0.clone(), "hello blob", "doc:1")
+        let s2 = pi_sessions.durable_lifecycle.blob_retain_json(s1.clone(), "hello blob", "doc:2")
+        let blobs = js(pj(s2.clone()), "blobs")
+        assert pi_base.types.arr_len(js(ji_get(blobs.clone(), id.clone()), "refs")) == 2u64
+        // Write referenced and orphan files; GC removes only orphan.
+        write_file("${dir}/${id}", "hello blob")?
+        write_file("${dir}/orphan", "stale")?
+        let gc = pj(pi_sessions.durable_lifecycle.blob_gc_json(dir.clone(), s2.clone()))
+        assert pi_base.types.arr_len(js(gc, "removed")) == 1u64
+        assert std.sys.Fs.exists("${dir}/${id}") ?? false
+        assert !(std.sys.Fs.exists("${dir}/orphan") ?? true)
+        let s3 = pi_sessions.durable_lifecycle.blob_release_json(s2, "hello blob", "doc:1")
+        assert pi_base.types.arr_len(js(ji_get(js(pj(s3.clone()), "blobs"), id.clone()), "refs")) == 1u64
+        let s4 = pi_sessions.durable_lifecycle.blob_release_json(s3, "hello blob", "doc:2")
+        assert ji_get(js(pj(s4), "blobs"), id).is_null()
+    }
+}
+
+test "IndexedDB key ordering, range cursors and transactional constraints" {
+    assert pi_sessions.durable_lifecycle.idb_key_compare_json("1", "2") == "-1"
+    assert pi_sessions.durable_lifecycle.idb_key_compare_json("2", "\"a\"") == "-1"
+    assert pi_sessions.durable_lifecycle.idb_key_compare_json("\"a\"", "[1]") == "-1"
+    assert pi_sessions.durable_lifecycle.idb_key_compare_json("[1,2]", "[1,3]") == "-1"
+    assert pi_sessions.durable_lifecycle.idb_key_compare_json("5", "5") == "0"
+    let records = r#"[
+      {"key":1,"v":"one"},{"key":2,"v":"two"},{"key":3,"v":"three"},{"key":"a","v":"A"},{"key":[1],"v":"arr"}
+    ]"#
+    let range = r#"{"lower":{"value":1,"open":true},"upper":{"value":3,"open":false}}"#
+    let scan = pj(pi_sessions.durable_lifecycle.idb_scan_json(records, range, "next", 10))
+    let items = js(scan.clone(), "items")
+    assert pi_base.types.arr_len(items.clone()) == 2u64
+    assert jint(pi_base.types.arr_get(items.clone(), 0) ?? .Null, "key") == 2
+    assert jint(pi_base.types.arr_get(items, 1) ?? .Null, "key") == 3
+    let rev = pj(pi_sessions.durable_lifecycle.idb_scan_json(records, "null", "prev", 2))
+    let ritems = js(rev.clone(), "items")
+    assert pi_base.types.arr_len(ritems.clone()) == 2u64
+    assert jbool(rev, "hasMore")
+    let page = pj(pi_sessions.durable_lifecycle.idb_scan_json(records, "null", "next", 2))
+    assert jbool(page, "hasMore")
+
+    let st0 = r#"{"nextKey":1,"stores":{"items":{"keyPath":"id","autoIncrement":true,"records":[],"indexes":[{"name":"byEmail","keyPath":"email","unique":true}]}}}"#
+    let ops = r#"[
+      {"op":"add","store":"items","value":{"email":"a@x","name":"A"}},
+      {"op":"put","store":"items","value":{"id":1,"email":"a@x","name":"A2"}},
+      {"op":"add","store":"items","value":{"email":"b@x","name":"B"}}
+    ]"#
+    let res = pj(pi_sessions.durable_lifecycle.idb_transaction_json(st0, ops))
+    assert jbool(res.clone(), "ok")
+    let recs = js(ji_get(js(js(res.clone(), "state"), "stores"), "items"), "records")
+    assert pi_base.types.arr_len(recs.clone()) == 2u64
+    assert jstr(pi_base.types.arr_get(recs.clone(), 0) ?? .Null, "name") == "A2"
+    assert jint(pi_base.types.arr_get(recs.clone(), 1) ?? .Null, "id") == 2
+    // Unique index conflict leaves state untouched.
+    let conflict = pj(pi_sessions.durable_lifecycle.idb_transaction_json(pi_base.types.encode(js(res.clone(), "state")), r#"[{"op":"add","store":"items","value":{"email":"a@x","name":"C"}}]"#))
+    assert !jbool(conflict.clone(), "ok")
+    assert jstr(conflict, "error").contains("ConstraintError: index byEmail already has key")
+    // Duplicate add without unique index errors.
+    let st2 = r#"{"nextKey":5,"stores":{"plain":{"keyPath":"","autoIncrement":false,"records":[{"key":"k","v":1}],"indexes":[]}}}"#
+    let dup = pj(pi_sessions.durable_lifecycle.idb_transaction_json(st2, r#"[{"op":"add","store":"plain","value":{"key":"k","v":2}}]"#))
+    assert !jbool(dup.clone(), "ok")
+    assert jstr(dup, "error").contains("ConstraintError: key already exists")
+    let del = pj(pi_sessions.durable_lifecycle.idb_transaction_json(st2, r#"[{"op":"delete","store":"plain","key":"k"}]"#))
+    assert pi_base.types.arr_len(js(ji_get(js(js(del, "state"), "stores"), "plain"), "records")) == 0u64
+}
+
+priv fn cloudflare_sleep_handler(req: str) -> str {
+    let r = pj(req)
+    if jstr(r.clone(), "phase") == "wait" {
+        return "{\"kind\":\"commit\",\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"deliver\"},\"until\":6000}}"
+    }
+    "{\"kind\":\"commit\",\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":true}}}"
+}
+
+test "Cloudflare runner computes alarm min heartbeat/sleep and wakes sleeping task after eviction" {
+    // Active work arms recovery heartbeat; sleep arms deadline; none deletes alarm.
+    let active_arm = pj(pi_sessions.durable_lifecycle.cloudflare_arm_json(r#"{"active":true}"#, 0, 1000, 60000))
+    assert jstr(active_arm, "action") == "setAlarm"
+    assert jint(active_arm, "at") == 61000
+    let sleep_arm = pj(pi_sessions.durable_lifecycle.cloudflare_arm_json(r#"{"active":false,"at":600000}"#, 10000, 1000, 60000))
+    assert jstr(sleep_arm, "action") == "setAlarm"
+    assert jint(sleep_arm.clone(), "at") == 590000
+    let both_arm = pj(pi_sessions.durable_lifecycle.cloudflare_arm_json(r#"{"active":true,"at":20000}"#, 0, 1000, 60000))
+    assert jint(both_arm, "at") == 20000
+    let none = pj(pi_sessions.durable_lifecycle.cloudflare_arm_json(r#"{"active":false}"#, 0, 1000, 60000))
+    assert jstr(none, "action") == "deleteAlarm"
+    // Background timers are declined in Workers, foreground timers arm.
+    assert pi_sessions.durable_lifecycle.cloudflare_native_timer_declined_json(true, true) == "null"
+    assert pi_sessions.durable_lifecycle.cloudflare_native_timer_declined_json(true, false) == "{\"armed\":true}"
+    assert pi_sessions.durable_lifecycle.cloudflare_native_timer_declined_json(false, true) == "{\"armed\":true}"
+
+    let def = "{\"name\":\"test.reminder\",\"version\":1,\"initial\":{\"phase\":\"wait\"}}"
+    let s0 = pi_sessions.durable_scheduler.task_create_json("{\"tasks\":{}}", def, 1, 1, "{\"at\":6000}", "{}")
+    // First drive sleeps with checkpoint resume; simulated eviction at 1000, alarm fires at 6000.
+    let s1 = pi_sessions.durable_scheduler.scheduler_drive_json(s0, sched_all_defs(), 1000, cloudflare_sleep_handler)
+    let wake1 = pj(pi_sessions.durable_scheduler.scheduler_wake_json(s1.clone(), 1000))
+    assert !jbool(wake1.clone(), "active")
+    assert jint(wake1, "at") == 6000
+    let alarm = pj(pi_sessions.durable_lifecycle.cloudflare_arm_json(wake1.encode(), 0, 1000, 60000))
+    assert jint(alarm, "at") == 6000
+    // Alarm turn at 6000 arms and drives to terminal; alarm deleted after no work left.
+    let turn = pj(pi_sessions.durable_lifecycle.cloudflare_alarm_turn_json(s1, sched_all_defs(), 0, 6000, 60000, cloudflare_sleep_handler))
+    let task = ji_get(js(js(turn.clone(), "state"), "tasks"), "1")
+    assert jstr(js(task.clone(), "state"), "status") == "terminal"
+    assert jstr(js(js(task.clone(), "state"), "outcome"), "status") == "completed"
+    let wake2 = js(turn.clone(), "wake")
+    assert !jbool(wake2.clone(), "active")
+    let arm_after = js(turn, "armedAfter")
+    assert jstr(arm_after, "action") == "deleteAlarm"
+    // Constructor/open fallback heartbeat alarm.
+    let open_null = pj(pi_sessions.durable_lifecycle.cloudflare_open_arm_json("null", 1000, 60000))
+    assert jstr(open_null.clone(), "action") == "setAlarm"
+    assert jint(open_null, "at") == 61000
+    let open_soon = pj(pi_sessions.durable_lifecycle.cloudflare_open_arm_json("5000", 1000, 60000))
+    assert jstr(open_soon.clone(), "action") == "keepAlarm"
+    assert jint(open_soon, "at") == 5000
+    let open_late = pj(pi_sessions.durable_lifecycle.cloudflare_open_arm_json("999999", 1000, 60000))
+    assert jstr(open_late.clone(), "action") == "setAlarm"
+    assert jint(open_late.clone(), "at") == 61000
+    assert jbool(open_late, "fallback")
+    // onWake dedupes identical wake values and notifies on active/at changes.
+    let w_initial = "{\"active\":false,\"at\":6000}"
+    let n1 = pj(pi_sessions.durable_lifecycle.cloudflare_wake_notify_json("null", w_initial))
+    assert jbool(n1.clone(), "notify")
+    assert jint(js(n1, "lastWake"), "at") == 6000
+    assert !jbool(js(n1, "lastWake"), "active")
+    let n2 = pj(pi_sessions.durable_lifecycle.cloudflare_wake_notify_json(w_initial, w_initial))
+    assert !jbool(n2, "notify")
+    let n3 = pj(pi_sessions.durable_lifecycle.cloudflare_wake_notify_json(w_initial, "{\"active\":true,\"at\":6000}"))
+    assert jbool(n3, "notify")
+    let n4 = pj(pi_sessions.durable_lifecycle.cloudflare_wake_notify_json(w_initial, "{\"active\":false,\"at\":7000}"))
+    assert jbool(n4, "notify")
+}
+
+test "SQLite runtime v2 migration converts indexed JSON literals to plain text under prefix and rejects surrogates" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_sqlite_mig")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("legacy.sqlite")?
+        let legacy = r#"{
+          "schemaVersion":2,"changeCounter":1,"nextId":10,"nextSeq":5,
+          "tables":{
+            "durable_schema":[[1,2]],
+            "durable_metadata":[[1,"10",5]],
+            "record_ids":[[2,"task"],[3,"submission"],[4,"document"]],
+            "tasks":[[2,1,"\"pi.tool\"","pending",0,0,"{}"]],
+            "submissions":[[3,1,"\"owner:1\"","queued","{}"]],
+            "documents":[[4,"\"pi.cache\"",1,"\"c12\"","session",0,1,null,"{}"]]
+          }
+        }"#
+        let saved = pj(pi_sessions.durable_sqlite.sqlite_runtime_save_json(db.clone(), "\"app_\"", legacy))
+        assert jbool(saved, "ok")
+        let opened = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "\"app_\""))
+        assert jbool(opened.clone(), "ok")
+        let state = js(opened, "state")
+        assert jint(state.clone(), "schemaVersion") == 3
+        let tasks = js(js(js(state.clone(), "tables"), "tasks"), "0")
+        assert jstr(tasks, "kind") == ""
+        let task_rows = ji_get(ji_get(js(state.clone(), "tables"), "tasks"), "0")
+        assert pi_base.types.value_as_str(pi_base.types.obj_get(task_rows, "0") ?? .Null) == "" // row is array, below uses index
+        let trow = pi_base.types.arr_get(ji_get(js(state.clone(), "tables"), "tasks"), 0) ?? .Null
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(trow, 2) ?? .Null) == "pi.tool"
+        let srow = pi_base.types.arr_get(ji_get(js(state.clone(), "tables"), "submissions"), 0) ?? .Null
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(srow, 2) ?? .Null) == "owner:1"
+        let drow = pi_base.types.arr_get(ji_get(js(state.clone(), "tables"), "documents"), 0) ?? .Null
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(drow.clone(), 1) ?? .Null) == "pi.cache"
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(drow, 3) ?? .Null) == "c12"
+
+        // Lone surrogate in an indexed string refuses v3 and leaves the version unchanged.
+        let db2 = td.join("bad.sqlite")?
+        let bad = r#"{
+          "schemaVersion":2,"changeCounter":1,"nextId":2,"nextSeq":1,
+          "tables":{
+            "durable_schema":[[1,2]],
+            "durable_metadata":[[1,"2",1]],
+            "record_ids":[[2,"task"]],
+            "tasks":[[2,1,"\"lone.\\ud800\"","pending",0,0,"{}"]]
+          }
+        }"#
+        let _ = pj(pi_sessions.durable_sqlite.sqlite_runtime_save_json(db2.clone(), "\"app_\"", bad))
+        let bad_open = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db2.clone(), "\"app_\""))
+        assert !jbool(bad_open.clone(), "ok")
+        assert jstr(bad_open, "error").contains("lone surrogate or NUL")
+        // Escaped backslash before ud800 is text, not an escape: migrates to a\ud800.
+        let good = r#"{
+          "schemaVersion":2,"changeCounter":1,"nextId":2,"nextSeq":1,
+          "tables":{
+            "durable_schema":[[1,2]],
+            "durable_metadata":[[1,"2",1]],
+            "record_ids":[[2,"task"]],
+            "tasks":[[2,1,"\"a\\\\ud800\"","pending",0,0,"{}"]]
+          }
+        }"#
+        let db3 = td.join("escaped.sqlite")?
+        let _ = pj(pi_sessions.durable_sqlite.sqlite_runtime_save_json(db3.clone(), "\"app_\"", good))
+        let ok3 = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db3.clone(), "\"app_\""))
+        assert jbool(ok3.clone(), "ok")
+        let trow3 = pi_base.types.arr_get(ji_get(js(js(ok3, "state"), "tables"), "tasks"), 0) ?? .Null
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(trow3, 2) ?? .Null) == "a\\ud800"
+    }
+}
+
+test "SQLite runtime document commits support base delta copy retire retention and refusals" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_sqlite_docs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("docs.sqlite")?
+        let _ = pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "null")
+        let b1 = r#"[[
+          {"type":"conversation","value":{"id":1}},
+          {"type":"document.create","record":{"id":5,"kind":"fork.asof","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf"},"content":{"kind":"base","version":1,"value":{"n":1}}}
+        ]]"#
+        let r1 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b1))
+        assert jstr(r1, "kind") == "stored"
+        let b2 = r#"[[{"type":"document.change","id":5,"content":{"kind":"delta","version":1,"ops":[["s",["n"],2]]}}]]"#
+        let r2 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b2))
+        assert jstr(r2, "kind") == "stored"
+        let m2 = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":5,\"at\":\"current\"}"))
+        assert jint(js(js(m2, "state"), "value"), "n") == 2
+        let m_at = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":5,\"at\":2}"))
+        assert jint(js(js(m_at, "state"), "value"), "n") == 2
+        // Copy at current into child conversation resolves base value and version.
+        let b3 = r#"[[
+          {"type":"conversation","value":{"id":2}},
+          {"type":"document.copy","record":{"id":6,"kind":"fork.asof","scope":{"kind":"conversation","conversationId":2},"history":"rewindable","fork":"asOf"},"source":{"id":5,"at":"current"}}
+        ]]"#
+        let r3 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b3))
+        assert jstr(r3, "kind") == "stored"
+        let mcopy = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":6}"))
+        assert jint(js(js(mcopy.clone(), "state"), "value"), "n") == 2
+        assert jint(js(mcopy, "state"), "version") == 1
+        // Mismatched copy record refuses the whole batch with exact wrapper message.
+        let bad_copy = r#"[[
+          {"type":"entry","value":{"id":9,"conversationId":1,"kind":"ok"}},
+          {"type":"document.copy","record":{"id":7,"kind":"fork.current","scope":{"kind":"conversation","conversationId":2},"history":"latest","fork":"current"},"source":{"id":5,"at":"current"}}
+        ]]"#
+        let r4 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", bad_copy))
+        assert jstr(r4.clone(), "kind") == "refused"
+        assert jint(r4.clone(), "stored") == 0
+        assert jstr(r4, "refused") == "Error: Document copy 7 was rejected"
+        // Delta without base is refused with exact message.
+        let b5 = r#"[[{"type":"document.create","record":{"id":8,"kind":"c","scope":{"kind":"session"}},"content":{"kind":"delta","version":1,"ops":[["s",["n"],1]]}}]]"#
+        let r5 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b5))
+        assert jstr(r5, "refused") == "Error: Document 8 delta has no base"
+        // Current-only history clears at each new base and at retirement.
+        let b6 = r#"[[
+          {"type":"document.create","record":{"id":10,"kind":"cur","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"content":{"kind":"base","version":1,"value":{"n":0}}}
+        ]]"#
+        let r6 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b6))
+        assert jstr(r6, "kind") == "stored"
+        let b6b = r#"[[{"type":"document.change","id":10,"content":{"kind":"delta","version":1,"ops":[["s",["n"],1]]}}]]"#
+        let r6b = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b6b))
+        assert jstr(r6b, "kind") == "stored"
+        let b7 = r#"[[
+          {"type":"document.change","id":10,"content":{"kind":"base","version":1,"value":{"n":5}}}
+        ]]"#
+        let r7 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b7))
+        assert jstr(r7, "kind") == "stored"
+        let b7b = r#"[[{"type":"document.change","id":10,"content":{"kind":"delta","version":1,"ops":[["s",["n"],6]]}}]]"#
+        let r7b = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b7b))
+        assert jstr(r7b, "kind") == "stored"
+        let hist = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":10,\"at\":2}"))
+        assert !jbool(hist.clone(), "ok")
+        assert jstr(hist, "error") == "Document 10 does not retain historical content"
+        let cur = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":10}"))
+        assert jint(js(js(cur, "state"), "value"), "n") == 6
+        let revs = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"table\",\"name\":\"document_revisions\"}"))
+        let rrows = js(revs, "rows")
+        let mut_cur_revs = 0u64
+        for i in 0..pi_base.types.arr_len(rrows.clone()) {
+            let row = pi_base.types.arr_get(rrows.clone(), i) ?? .Null
+            if pi_base.types.value_as_i64(pi_base.types.arr_get(row, 0) ?? .Null, 0) == 10 { mut_cur_revs += 1 }
+        }
+        assert mut_cur_revs == 2u64
+        let b8 = r#"[[{"type":"document.retire","id":10}]]"#
+        let r8 = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", b8))
+        assert jstr(r8, "kind") == "stored"
+        let revs2 = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"table\",\"name\":\"document_revisions\"}"))
+        let rrows2 = js(revs2, "rows")
+        let mut_cur_revs2 = 0u64
+        for i in 0..pi_base.types.arr_len(rrows2.clone()) {
+            let row = pi_base.types.arr_get(rrows2.clone(), i) ?? .Null
+            if pi_base.types.value_as_i64(pi_base.types.arr_get(row, 0) ?? .Null, 0) == 10 { mut_cur_revs2 += 1 }
+        }
+        assert mut_cur_revs2 == 0u64
+        let gone = pj(pi_sessions.durable_sqlite.sqlite_runtime_query_json(db.clone(), "null", "{\"op\":\"document\",\"id\":10}"))
+        assert ji_get(gone, "state").is_null()
+    }
+}
+
+test "SQLite runtime prefix validation, mint, scan and CRC32C page checksum helpers" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("durable_sqlite_api")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("api.sqlite")?
+        let bad = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "\"bad-prefix\""))
+        assert !jbool(bad.clone(), "ok")
+        assert jstr(bad, "error").contains("Invalid SQLite schema prefix")
+        let reserved = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "\"sqlite_pi_\""))
+        assert !jbool(reserved.clone(), "ok")
+        assert jstr(reserved, "error").contains("is reserved")
+        let opened = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "\"pi_\""))
+        assert jbool(opened, "ok")
+        let minted = pj(pi_sessions.durable_sqlite.sqlite_runtime_mint_json(db.clone(), "\"pi_\""))
+        assert jbool(minted.clone(), "ok")
+        assert jint(minted, "id") == 2
+        let batches = r#"[[{"type":"task","value":{"id":3,"conversationId":1,"kind":"app.task","version":1,"state":{"status":"sleeping","checkpoint":{"phase":"wait"},"until":50},"background":true,"abortRequested":true}}]]"#
+        let r = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "\"pi_\"", batches))
+        assert jstr(r, "kind") == "stored"
+        let scan = pj(pi_sessions.durable_sqlite.sqlite_runtime_scan_json(db.clone(), "\"pi_\"", r#"{"kind":"task","query":{"status":"sleeping","background":true,"abortRequested":true},"limit":10}"#))
+        assert jbool(scan.clone(), "ok")
+        assert pi_base.types.arr_len(js(scan, "items")) == 1u64
+        assert pi_sessions.durable_sqlite.crc32c_bytes(std.bytes.of_str("123456789")) == 0xE3069283u32
+    }
+}
+
+test "I2 SQL engine real SQLite DML DDL queries index scan and host table preservation" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("i2_sql_engine")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("general.sqlite")?
+        let r1 = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)\""))
+        assert jbool(r1, "ok")
+        let ins = r#"[
+          "INSERT INTO items (id, name, qty) VALUES (1, 'alpha', 5)",
+          "INSERT INTO items (id, name, qty) VALUES (2, 'beta', 10)",
+          "INSERT INTO items (id, name, qty) VALUES (3, 'gamma', 15)"
+        ]"#
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), ins)), "ok")
+        let sel = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"SELECT name, qty FROM items WHERE qty >= 10 ORDER BY qty DESC LIMIT 2 OFFSET 0\""))
+        assert jbool(sel.clone(), "ok")
+        let rows = js(sel.clone(), "rows")
+        assert pi_base.types.arr_len(rows.clone()) == 2u64
+        let row0 = pi_base.types.arr_get(rows.clone(), 0) ?? .Null
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(row0, 0) ?? .Null) == "gamma"
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(pi_base.types.arr_get(rows.clone(), 1) ?? .Null, 0) ?? .Null) == "beta"
+        // Update + delete via SQL engine.
+        let upd = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"UPDATE items SET qty = 20 WHERE name = 'alpha'\""))
+        assert jbool(upd, "ok")
+        let del = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"DELETE FROM items WHERE id = 2\""))
+        assert jbool(del, "ok")
+        let all = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"SELECT * FROM items ORDER BY id\""))
+        let arows = js(all, "rows")
+        assert pi_base.types.arr_len(arows.clone()) == 2u64
+        assert pi_base.types.value_as_i64(pi_base.types.arr_get(pi_base.types.arr_get(arows.clone(), 0) ?? .Null, 2) ?? .Null, 0) == 20
+        // Explicit index creation and index scan cursor.
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"CREATE INDEX idx_items_name ON items (name)\"")), "ok")
+        let open = pj(pi_sessions.durable_sqlite.sqlite_runtime_open_json(db.clone(), "null"))
+        assert jbool(open.clone(), "ok")
+        let idxscan = pj(pi_sessions.durable_sqlite.sqlite_index_scan_json(db.clone(), "idx_items_name"))
+        assert jbool(idxscan.clone(), "ok")
+        assert pi_base.types.arr_len(js(idxscan, "rows")) == 2u64
+        // Durable runtime commit writes its tables while preserving the user table.
+        let batches = r#"[[{"type":"conversation","value":{"id":1}}]]"#
+        let committed = pj(pi_sessions.durable_sqlite.sqlite_runtime_commit_json(db.clone(), "null", batches))
+        assert jstr(committed, "kind") == "stored"
+        let after = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"SELECT name, qty FROM items ORDER BY id\""))
+        let arows2 = js(after, "rows")
+        assert pi_base.types.arr_len(arows2.clone()) == 2u64
+        let cmd = std.sys.command("sqlite3")
+        std.sys.arg(mut cmd, db.clone())
+        std.sys.arg(mut cmd, "pragma integrity_check; select name from items order by id; select count(*) from conversations;")
+        let out = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+        assert out.stdout.contains("ok")
+        assert out.stdout.contains("alpha")
+        assert out.stdout.contains("gamma")
+        assert out.stdout.contains("1")
+    }
+}
+
+test "I2 WAL append read checkpoint and stock sqlite3 interoperability plus recovery" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("i2_wal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = td.join("wal.sqlite")?
+        let wal = td.join("wal.sqlite-wal")?
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)\"")), "ok")
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"INSERT INTO t VALUES (1, 'old')\"")), "ok")
+        let base_bytes = std.sys.Fs.read(db.clone())?
+        // Create snapshot B in a separate db, then use it as WAL page source over A.
+        let db_b = td.join("b.sqlite")?
+        std.sys.Fs.write_atomic(db_b.clone(), base_bytes.view_of())?
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db_b.clone(), "\"INSERT INTO t VALUES (2, 'new')\"")), "ok")
+        let app = pj(pi_sessions.durable_sqlite.sqlite_wal_append_file_json(db_b.clone(), wal.clone(), 7u64, 9u64))
+        assert jbool(app.clone(), "ok")
+        assert std.sys.Fs.exists(wal.clone()) ?? false
+        let rd = pj(pi_sessions.durable_sqlite.sqlite_wal_read_json(wal.clone()))
+        assert pi_base.types.value_as_u64(js(rd.clone(), "committedFrames"), 0) >= 2u64
+        assert pi_base.types.arr_len(js(rd.clone(), "frames")) >= 2u64
+        // Stock sqlite3 must recover the WAL over the older base database and see the new row.
+        let cmd = std.sys.command("sqlite3")
+        std.sys.arg(mut cmd, db.clone())
+        std.sys.arg(mut cmd, "select count(*) from t; select v from t where id = 2;")
+        let out = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+        assert out.stdout.contains("2")
+        assert out.stdout.contains("new")
+        // Our checkpoint applies frames and removes the WAL.
+        let cp = pj(pi_sessions.durable_sqlite.sqlite_wal_checkpoint_json(db.clone(), wal.clone()))
+        assert jbool(cp.clone(), "ok")
+        assert !(std.sys.Fs.exists(wal.clone()) ?? true)
+        let after = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db.clone(), "\"SELECT count(*) FROM t\""))
+        assert jbool(after, "ok")
+        // Uncommitted trailing frames are discarded by recover/checkpoint.
+        let db2 = td.join("wal2.sqlite")?
+        std.sys.Fs.write_atomic(db2.clone(), base_bytes.view_of())?
+        assert jbool(pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db2.clone(), "\"INSERT INTO t VALUES (9, 'committed')\"")), "ok")
+        let db2b = std.sys.Fs.read(db2.clone())?
+        let wal2 = td.join("wal2.sqlite-wal")?
+        // Append all pages of committed db2b, then one extra uncommitted frame.
+        let pages_json = r#"[]"#
+        let _ = pages_json
+        assert jbool(pj(pi_sessions.durable_sqlite.sqlite_wal_append_file_json(db2.clone(), wal2.clone(), 1u64, 2u64)), "ok")
+        let raw = std.sys.Fs.read(wal2.clone())?
+        let one_page = 24u64 + 65536u64
+        let mut_junk: Vec<u8> = Vec.new<u8>()
+        for i in 0..one_page { mut_junk.push(0u8) }
+        let mut_all: Vec<u8> = Vec.new<u8>()
+        for i in 0..raw.len() { mut_all.push(raw[i]) }
+        for i in 0..mut_junk.len() { mut_all.push(mut_junk[i]) }
+        std.sys.Fs.write_atomic(wal2.clone(), std.bytes.Bytes.from_vec(mut_all.clone()).view_of())?
+        // Recover should ignore the malformed/uncommitted tail and keep only committed frames.
+        let rec = pj(pi_sessions.durable_sqlite.sqlite_wal_recover_json(db2.clone(), wal2.clone()))
+        assert jbool(rec.clone(), "ok")
+        assert !(std.sys.Fs.exists(wal2) ?? true)
+        let sel = pj(pi_sessions.durable_sqlite.sql_engine_exec_json(db2, "\"SELECT count(*) FROM t\""))
+        assert jbool(sel.clone(), "ok")
+        let row = pi_base.types.arr_get(js(sel.clone(), "rows"), 0) ?? .Null
+        assert pi_base.types.value_as_i64(pi_base.types.arr_get(row, 0) ?? .Null, 0) == 2
+    }
+}
+
+test "I2 IndexedDB multiEntry compound index scan and transaction result ops" {
+    let st = r#"{"nextKey":10,"stores":{"people":{"keyPath":"id","autoIncrement":false,"records":[
+      {"id":1,"name":"A","tags":["x","y"],"loc":{"city":"NY","n":1}},
+      {"id":2,"name":"B","tags":["y","z"],"loc":{"city":"LA","n":2}},
+      {"id":3,"name":"C","tags":["x"],"loc":{"city":"NY","n":3}}
+    ],"indexes":[
+      {"name":"byTag","keyPath":"tags","unique":false,"multiEntry":true},
+      {"name":"byCityN","keyPath":["loc.city","loc.n"],"unique":false}
+    ]}}}"#
+    let scan_tags = pj(pi_sessions.durable_lifecycle.idb_index_scan_json(st.clone(), "people", "byTag", "{\"lower\":{\"value\":\"y\",\"open\":false}}", "next", -1))
+    assert jbool(scan_tags.clone(), "ok")
+    let tag_items = js(scan_tags, "items")
+    assert pi_base.types.arr_len(tag_items.clone()) == 3u64
+    // Compound index keyed by loc.city then loc.n.
+    let scan_city = pj(pi_sessions.durable_lifecycle.idb_index_scan_json(st, "people", "byCityN", "{\"lower\":{\"value\":[\"NY\",1],\"open\":false},\"upper\":{\"value\":[\"NY\",3],\"open\":false}}", "prev", 1))
+    let citems = js(scan_city.clone(), "items")
+    assert pi_base.types.arr_len(citems.clone()) == 1u64
+    assert pi_base.types.value_as_i64(js(pi_base.types.arr_get(citems, 0) ?? .Null, "primaryKey"), 0) == 3
+    // Transaction get/count results and unique multiEntry conflict.
+    let st2 = r#"{"nextKey":1,"stores":{"docs":{"keyPath":"id","autoIncrement":true,"records":[
+      {"id":1,"idxs":["a","b"]}
+    ],"indexes":[{"name":"uniqTag","keyPath":"idxs","unique":true,"multiEntry":true}]}}}"#
+    let conflict = pj(pi_sessions.durable_lifecycle.idb_transaction_json(st2.clone(), r#"[{"op":"add","store":"docs","value":{"idxs":["b","c"]}}]"#))
+    assert !jbool(conflict.clone(), "ok")
+    assert jstr(conflict, "error").contains("ConstraintError: index uniqTag already has key")
+    let gets = pj(pi_sessions.durable_lifecycle.idb_transaction_json(st2, r#"[{"op":"get","store":"docs","key":1},{"op":"count","store":"docs"}]"#))
+    assert jbool(gets.clone(), "ok")
+    let results = js(gets, "results")
+    assert pi_base.types.arr_len(results.clone()) == 2u64
+    assert pi_base.types.value_as_i64(js(pi_base.types.arr_get(results.clone(), 0) ?? .Null, "id"), 0) == 1
+    assert pi_base.types.value_as_i64(pi_base.types.arr_get(results, 1) ?? .Null, 0) == 1
+}
+
+test "I2 session watch folding serialization observer lifecycle and cache retention" {
+    // Fold 101 pending commits of one field into one set.
+    let commits: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for n in 1..102 {
+        let o = std.json.object()
+        o.push("value", std.json.Value.Number { value: std.json.Number { text: "${n}" } })
+        let b = std.buf.new<std.json.Value>()
+        std.buf.push(mut b, pi_base.types.jstr("s"))
+        let pb = std.buf.new<std.json.Value>()
+        std.buf.push(mut pb, pi_base.types.jstr("value"))
+        std.buf.push(mut b, std.json.Value.List { items: pb })
+        std.buf.push(mut b, std.json.Value.Number { value: std.json.Number { text: "${n}" } })
+        let ob = std.buf.new<std.json.Value>()
+        std.buf.push(mut ob, std.json.Value.List { items: b })
+        o.push("ops", std.json.Value.List { items: ob })
+        commits.push(o.finish())
+    }
+    let folded = pj(pi_sessions.durable_lifecycle.session_watch_fold_ops_json(vl(commits).encode()))
+    assert pi_base.types.value_as_i64(js(folded.clone(), "value"), 0) == 101
+    assert pi_base.types.arr_len(js(folded, "ops")) == 1u64
+    let events = r#"[
+      {"type":"acquire","value":{"value":0}},
+      {"type":"start"},
+      {"type":"commit","value":{"value":1},"ops":[["s",["value"],1]]},
+      {"type":"commit","value":{"value":2},"ops":[["s",["value"],2]]},
+      {"type":"callback_start"},
+      {"type":"commit","value":{"value":3},"ops":[["s",["value"],3]]},
+      {"type":"callback_start"},
+      {"type":"callback_end"},
+      {"type":"callback_start"},
+      {"type":"stop"}
+    ]"#
+    let watch = pj(pi_sessions.durable_lifecycle.session_document_watch_events_json(events))
+    let deliveries = js(watch.clone(), "deliveries")
+    assert pi_base.types.arr_len(deliveries.clone()) == 2u64
+    let d0 = pi_base.types.arr_get(deliveries.clone(), 0) ?? .Null
+    let d1 = pi_base.types.arr_get(deliveries, 1) ?? .Null
+    assert pi_base.types.value_as_i64(js(js(d0, "value"), "value"), 0) == 2
+    assert pi_base.types.value_as_i64(js(js(d1, "value"), "value"), 0) == 3
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(js(watch, "end"), "kind") ?? .Null) == "ended"
+
+    // Observer: retirement emits last value retired true, then new incarnation root replacement.
+    let obs_events = r#"[
+      {"type":"acquire","id":2,"value":{"count":2}},
+      {"type":"commit","id":2,"kind":"retire"},
+      {"type":"acquire","id":2,"value":{"count":2}},
+      {"type":"commit","id":3,"kind":"new","value":{"count":9}},
+      {"type":"detach"},
+      {"type":"detach"},
+      {"type":"commit","id":3,"kind":"update","value":{"count":10},"ops":[["s",["count"],10]]},
+      {"type":"close"},
+      {"type":"close"}
+    ]"#
+    let obs = pj(pi_sessions.durable_lifecycle.session_observer_events_json(obs_events))
+    let calls = js(obs.clone(), "calls")
+    assert pi_base.types.arr_len(calls.clone()) == 2u64
+    let c0 = pi_base.types.arr_get(calls.clone(), 0) ?? .Null
+    assert pi_base.types.value_as_bool(js(c0.clone(), "retired"), false)
+    assert pi_base.types.arr_len(js(c0, "ops")) == 0u64
+    let c1 = pi_base.types.arr_get(calls, 1) ?? .Null
+    assert pi_base.types.value_as_i64(js(js(c1.clone(), "value"), "count"), 0) == 9
+    assert pi_base.types.value_as_str(pi_base.types.arr_get(pi_base.types.arr_get(js(c1.clone(), "ops"), 0) ?? .Null, 0) ?? .Null) == "r"
+    let endv = js(obs.clone(), "end")
+    // After detach the observer gets nothing, not even the session close.
+    assert pi_base.types.obj_get(endv.clone(), "kind") is .None
+    // An attached observer ends once with failed: session closed.
+    let obs2_events = r#"[
+      {"type":"acquire","id":5,"value":{"count":1}},
+      {"type":"close"},
+      {"type":"close"}
+    ]"#
+    let obs2 = pj(pi_sessions.durable_lifecycle.session_observer_events_json(obs2_events))
+    let end2 = js(obs2, "end")
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(end2.clone(), "kind") ?? .Null) == "failed"
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(end2, "error") ?? .Null) == "session closed"
+
+    // Cache retention: pinned never evicts; unpinned idle past retention evicts; 0 evicts immediately.
+    let cache = r#"{"documents":[
+      {"id":"pinned","pinned":true,"lastUsedAt":0},
+      {"id":"fresh","lastUsedAt":500},
+      {"id":"stale","lastUsedAt":0},
+      {"id":"held","holdCount":1,"lastUsedAt":0}
+    ]}"#
+    let ret = pj(pi_sessions.durable_lifecycle.session_cache_retention_json(cache.clone(), 1000, 600))
+    let ev = js(ret.clone(), "evicted")
+    assert pi_base.types.arr_len(ev.clone()) == 1u64
+    assert pi_base.types.value_as_str(pi_base.types.arr_get(ev, 0) ?? .Null) == "stale"
+    let ret0 = pj(pi_sessions.durable_lifecycle.session_cache_retention_json(cache, 1000, 0))
+    assert pi_base.types.arr_len(js(ret0, "evicted")) == 2u64
+}

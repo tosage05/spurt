@@ -1,0 +1,410 @@
+/// pi_tui.tree_selector_state — exact port of the interactive tree selector's
+/// filtering, folding, selection and branch-navigation state machine from
+/// packages/coding-agent/src/modes/interactive/components/tree-selector.ts
+/// (pi v1.12.0, 145f6b3a).
+namespace pi_tui.tree_selector_state
+
+const FILTER_MODES: Vec<str> = ["default", "no-tools", "user-only", "labeled-only", "all"]
+priv fn own_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn own(s: str) -> str { std.text.from_utf8_lossy(std.bytes.of_str(s)) }
+
+priv fn index_of(items: Vec<str>, needle: str) -> i64 {
+    let i: u64 = 0
+    while i < items.len() { if items[i] == needle { return i.to_i64() }; i += 1 }
+    -1
+}
+
+const SETTINGS_TYPES: Vec<str> = ["label", "context_edit", "custom", "model_change", "thinking_level_change", "session_info"]
+
+/// Build a pre-order list of entry IDs from `parentId` links (roots first, in entry order).
+priv fn child_ids(entries: Vec<std.json.Value>, parent_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        let pid = pi_tui.terminal.jstr(e, "parentId")
+        if pid == parent_id { out.push(pi_tui.terminal.jstr(e, "id").clone()) }
+    }
+    out
+}
+
+/// Build a pre-order list of entry IDs from `parentId` links (roots first, in entry order).
+priv fn preorder_ids(entries: Vec<std.json.Value>) -> Vec<str> {
+    let roots: Vec<str> = []
+    for e in entries {
+        let pid = pi_tui.terminal.jstr(e, "parentId")
+        if pid.is_empty() { roots.push(pi_tui.terminal.jstr(e, "id").clone()) }
+    }
+    let out: Vec<str> = []
+    let stack: Vec<str> = []
+    let i = roots.len()
+    while i > 0 { i -= 1; stack.push(roots[i].clone()) }
+    while stack.len() > 0 {
+        let popped = stack.pop() catch { _ => "" }
+        let id = popped.clone()
+        out.push(id.clone())
+        let kids = child_ids(entries, id)
+        let k = kids.len()
+        while k > 0 { k -= 1; stack.push(kids[k].clone()) }
+    }
+    out
+}
+
+priv fn entry_by_id(entries: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for e in entries { if pi_tui.terminal.jstr(e, "id") == id { return e.clone() } }
+    std.json.Value.Null
+}
+
+priv fn is_settings_entry(e: std.json.Value) -> bool {
+    SETTINGS_TYPES.contains(pi_tui.terminal.jstr(e, "type"))
+}
+
+priv fn has_text_content(content: std.json.Value) -> bool {
+    if content.is_str() { return !(content.as_str() ?? "").is_empty() }
+    if content.is_array() {
+        for b in pi_tui.terminal.jvalues(content) {
+            if pi_tui.terminal.jstr(b, "type") == "text" && !pi_tui.terminal.jstr(b, "text").is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn searchable_text(e: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let label = pi_tui.terminal.jstr(e, "label")
+    if !label.is_empty() { parts.push(label) }
+    let ty = pi_tui.terminal.jstr(e, "type")
+    if ty == "message" {
+        let msg = pi_tui.terminal.jget(e, "message")
+        parts.push(pi_tui.terminal.jstr(msg, "role"))
+        parts.push(pi_tui.terminal.jstr(e, "text"))
+        let content = pi_tui.terminal.jget(msg, "content")
+        if content.is_array() {
+            for b in pi_tui.terminal.jvalues(content) {
+                let t = pi_tui.terminal.jstr(b, "type")
+                if t == "text" { parts.push(pi_tui.terminal.jstr(b, "text")) }
+            }
+        }
+        let cmd = pi_tui.terminal.jstr(msg, "command")
+        if !cmd.is_empty() { parts.push(cmd) }
+    } else if ty == "custom_message" {
+        parts.push(pi_tui.terminal.jstr(e, "customType"))
+        parts.push(pi_tui.terminal.jstr(e, "text"))
+    } else if ty == "compaction" {
+        parts.push("compaction")
+    } else if ty == "branch_summary" {
+        parts.push("branch summary")
+        parts.push(pi_tui.terminal.jstr(e, "summary"))
+    } else if ty == "session_info" {
+        parts.push("title")
+        parts.push(pi_tui.terminal.jstr(e, "name"))
+    } else if ty == "model_change" {
+        parts.push("model")
+        parts.push(pi_tui.terminal.jstr(e, "modelId"))
+    } else if ty == "thinking_level_change" {
+        parts.push("thinking")
+        parts.push(pi_tui.terminal.jstr(e, "thinkingLevel"))
+    } else if ty == "custom" {
+        parts.push("custom")
+        parts.push(pi_tui.terminal.jstr(e, "customType"))
+    } else if ty == "context_edit" {
+        parts.push("context edit")
+        parts.push(if pi_tui.terminal.jget(e, "replacement").is_null() { "omit" } else { "replace" })
+        parts.push(pi_tui.terminal.jstr(e, "targetId"))
+    } else if ty == "label" {
+        parts.push("label")
+        parts.push(pi_tui.terminal.jstr(e, "label"))
+    }
+    std.text.lower(std.text.join(parts, " "))
+}
+
+/// Compute the visible entry IDs given entries, filterMode, searchQuery, folded IDs, currentLeafId.
+pub fn tree_visible_ids(entries_json: str, filter_mode: str, search_query: str, folded_json: str, current_leaf_id: str) -> str {
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(entries_json))
+    let preorder = preorder_ids(entries)
+    let folded = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(folded_json))
+    let tokens = std.text.lower(search_query).split(" ")
+    let query_tokens: Vec<str> = []
+    for t in tokens { if !t.is_empty() { query_tokens.push(t.clone()) } }
+
+    let visible: Vec<str> = []
+    for id in preorder {
+        let e = entry_by_id(entries, id.clone())
+        let pid = pi_tui.terminal.jstr(e, "parentId")
+        let skip = false
+        for f in folded {
+            let fid = f.as_str() ?? ""
+            let cur = pid.clone()
+            while !cur.is_empty() {
+                if cur == fid { skip = true; break }
+                cur = pi_tui.terminal.jstr(entry_by_id(entries, cur), "parentId")
+            }
+            if skip { break }
+        }
+        if skip { continue }
+        let ty = pi_tui.terminal.jstr(e, "type")
+        if ty == "usage" { continue }
+        let is_current = !current_leaf_id.is_empty() && id == current_leaf_id
+        if ty == "message" && pi_tui.terminal.jstr(pi_tui.terminal.jget(e, "message"), "role") == "assistant" && !is_current {
+            let msg = pi_tui.terminal.jget(e, "message")
+            let sr = pi_tui.terminal.jstr(msg, "stopReason")
+            let err_or_aborted = !sr.is_empty() && sr != "stop" && sr != "toolUse"
+            if !has_text_content(pi_tui.terminal.jget(msg, "content")) && !err_or_aborted { continue }
+        }
+        let passes = match filter_mode {
+            "user-only" => ty == "message" && pi_tui.terminal.jstr(pi_tui.terminal.jget(e, "message"), "role") == "user",
+            "no-tools" => !is_settings_entry(e) && !(ty == "message" && pi_tui.terminal.jstr(pi_tui.terminal.jget(e, "message"), "role") == "toolResult"),
+            "labeled-only" => !pi_tui.terminal.jstr(e, "label").is_empty(),
+            "all" => true,
+            _ => !is_settings_entry(e),
+        }
+        if !passes { continue }
+        if query_tokens.len() > 0 {
+            let text = searchable_text(e)
+            let all = true
+            for tok in query_tokens { if !text.contains(tok) { all = false; break } }
+            if !all { continue }
+        }
+        visible.push(id.clone())
+    }
+    let enc: Vec<str> = []
+    for v in visible { enc.push(pi_tui.terminal.jquote(v)) }
+    "[${std.text.join(enc, ",")}]"
+}
+
+priv fn nearest_visible(visible: Vec<str>, entries: Vec<std.json.Value>, last_id: str) -> str {
+    if visible.len() == 0 { return "" }
+    let cur = last_id.clone()
+    while !cur.is_empty() {
+        if visible.contains(cur.clone()) { return cur }
+        cur = pi_tui.terminal.jstr(entry_by_id(entries, cur), "parentId")
+    }
+    visible[visible.len() - 1].clone()
+}
+
+/// State JSON: `{entries,currentLeafId,filterMode,searchQuery,folded,selectedId,lastSelectedId,maxVisibleLines}`.
+pub fn tree_state_new(entries_json: str, current_leaf_id: str, filter_mode: str, max_visible_lines: u64) -> str {
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(entries_json))
+    let vis = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(tree_visible_ids(entries_json, filter_mode, "", "[]", current_leaf_id)))
+    let vis_ids: Vec<str> = []
+    for v in vis { vis_ids.push(v.as_str() ?? "") }
+    let sel = nearest_visible(vis_ids, entries, current_leaf_id)
+    pi_tui.terminal.jobj([
+        ("entries", entries_json.clone()),
+        ("currentLeafId", pi_tui.terminal.jquote(current_leaf_id)),
+        ("filterMode", pi_tui.terminal.jquote(filter_mode)),
+        ("searchQuery", "\"\""),
+        ("folded", "[]"),
+        ("selectedId", pi_tui.terminal.jquote(sel.clone())),
+        ("lastSelectedId", pi_tui.terminal.jquote(sel)),
+        ("maxVisibleLines", "${max_visible_lines}"),
+    ])
+}
+
+pub fn tree_state_selected_id(state_json: str) -> str {
+    pi_tui.terminal.jstr(pi_tui.terminal.jparse(state_json), "selectedId")
+}
+
+pub fn tree_state_visible_ids(state_json: str) -> str {
+    let s = pi_tui.terminal.jparse(state_json)
+    tree_visible_ids(
+        pi_tui.terminal.jstr(s, "entries"),
+        pi_tui.terminal.jstr(s, "filterMode"),
+        pi_tui.terminal.jstr(s, "searchQuery"),
+        pi_tui.terminal.jget(s, "folded").encode(),
+        pi_tui.terminal.jstr(s, "currentLeafId"),
+    )
+}
+
+priv fn obj_set(obj: str, key: str, raw: str) -> str {
+    let needle = "\"${key}\":"
+    let pos = try { (obj.find(needle)?).to_i64() } catch { std.NotFound { .. } => -1 }
+    if pos >= 0 {
+        let vstart = pos.to_u64() + needle.len()
+        let vend = vstart
+        let depth: u64 = 0
+        while vend < obj.len() {
+            let ch = obj.byte(vend)
+            if ch == 123 || ch == 91 { depth += 1 }
+            if ch == 125 || ch == 93 { if depth == 0 { break }; depth -= 1 }
+            if depth == 0 && (ch == 44 || ch == 125) { break }
+            vend += 1
+        }
+        let head: str = obj[0..vstart]
+        let tail: str = obj[vend..]
+        let out: str = "${head}${raw}${tail}"
+        return out
+    }
+    let cut = obj.len() - 1
+    let head: str = obj[0..cut]
+    let tail: str = obj[cut..]
+    let out: str = "${head},\"${key}\":${raw}${tail}"
+    out
+}
+
+priv fn encode_strs(items: Vec<str>) -> str {
+    let q: Vec<str> = []
+    for it in items { q.push(pi_tui.terminal.jquote(it)) }
+    "[${std.text.join(q, ",")}]"
+}
+
+/// Apply one semantic action (`up`,`down`,`pageUp`,`pageDown`,`foldOrUp`,`unfoldOrDown`,
+/// `cancel`,`filter:<mode>`,`filterNext`,`filterPrev`,`search:<text>`,`backspace`).
+pub fn tree_state_input(state_json: str, action: str) -> str {
+    let s = state_json.clone()
+    let parsed = pi_tui.terminal.jparse(s.clone())
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jget(parsed, "entries"))
+    let folded: Vec<str> = []
+    for f in pi_tui.terminal.jvalues(pi_tui.terminal.jget(parsed, "folded")) { folded.push(f.as_str() ?? "") }
+    let max_vis = pi_tui.terminal.ju64(parsed, "maxVisibleLines")
+    let last_id = pi_tui.terminal.jstr(parsed, "lastSelectedId")
+    let selected = pi_tui.terminal.jstr(parsed, "selectedId")
+    let leaf = pi_tui.terminal.jstr(parsed, "currentLeafId")
+    let entries_str = pi_tui.terminal.jstr(parsed, "entries")
+    let mode = pi_tui.terminal.jstr(parsed, "filterMode")
+    let query = pi_tui.terminal.jstr(parsed, "searchQuery")
+
+    let new_mode = std.text.from_utf8_lossy(std.bytes.of_str(mode))
+    let new_query = std.text.from_utf8_lossy(std.bytes.of_str(query))
+    let new_folded = folded.clone()
+
+    if action.starts_with("filter:") {
+        let target = own(action[7..])
+        if target == "default" { new_mode = own("default") }
+        else { new_mode = own(if mode == target { "default" } else { target }) }
+        new_folded = []
+    } else if action == "filterNext" {
+        let idx = index_of(FILTER_MODES, new_mode.clone())
+        new_mode = own(FILTER_MODES[(idx.to_u64() + 1) % FILTER_MODES.len()])
+        new_folded = []
+    } else if action == "filterPrev" {
+        let idx = index_of(FILTER_MODES, new_mode.clone())
+        new_mode = own(FILTER_MODES[(idx.to_u64() + FILTER_MODES.len() - 1) % FILTER_MODES.len()])
+        new_folded = []
+    } else if action == "cancel" {
+        if !new_query.is_empty() { new_query = own(""); new_folded = [] }
+    } else if action.starts_with("search:") {
+        new_query = own(action[7..])
+        new_folded = []
+    } else if action == "backspace" {
+        if !new_query.is_empty() { new_query = own(new_query[0..new_query.len() - 1]); new_folded = [] }
+    }
+
+    let fa = encode_strs(new_folded)
+    let vis = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(tree_visible_ids(entries_str, new_mode.clone(), new_query.clone(), fa, leaf)))
+    let vis_ids: Vec<str> = []
+    for v in vis { vis_ids.push(v.as_str() ?? "") }
+
+    let new_sel = std.text.from_utf8_lossy(std.bytes.of_str(selected))
+    let idx = index_of(vis_ids, selected)
+
+    if action == "up" || action == "down" || action == "pageUp" || action == "pageDown" ||
+       action == "foldOrUp" || action == "unfoldOrDown" {
+        if action == "up" {
+            new_sel = if idx <= 0 { vis_ids[vis_ids.len() - 1].clone() } else { vis_ids[(idx - 1).to_u64()].clone() }
+        } else if action == "down" {
+            new_sel = if (idx + 1).to_u64() >= vis_ids.len() { vis_ids[0].clone() } else { vis_ids[(idx + 1).to_u64()].clone() }
+        } else if action == "pageUp" {
+            let ni = if idx > max_vis.to_i64() { (idx - max_vis.to_i64()).to_u64() } else { 0 }
+            new_sel = vis_ids[ni].clone()
+        } else if action == "pageDown" {
+            let ni = idx.to_u64() + max_vis
+            new_sel = vis_ids[if ni < vis_ids.len() { ni } else { vis_ids.len() - 1 }].clone()
+        } else if action == "foldOrUp" {
+            let foldable = is_foldable(selected, entries, encode_strs(new_folded), vis_ids)
+            if foldable && !new_folded.contains(selected) {
+                new_folded.push(selected)
+                let nv = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(tree_visible_ids(entries_str, new_mode.clone(), new_query.clone(), encode_strs(new_folded), leaf)))
+                let nids: Vec<str> = []
+                for v in nv { nids.push(v.as_str() ?? "") }
+                new_sel = nearest_visible(nids, entries, last_id)
+            } else {
+                new_sel = branch_segment_start(selected, entries, vis_ids, "up")
+            }
+        } else if action == "unfoldOrDown" {
+            if new_folded.contains(selected) {
+                let nf: Vec<str> = []
+                for f in new_folded { if f != selected { nf.push(f.clone()) } }
+                new_folded = nf
+                let nv = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(tree_visible_ids(entries_str, new_mode.clone(), new_query.clone(), encode_strs(new_folded), leaf)))
+                let nids: Vec<str> = []
+                for v in nv { nids.push(v.as_str() ?? "") }
+                new_sel = nearest_visible(nids, entries, last_id)
+            } else {
+                new_sel = branch_segment_start(selected, entries, vis_ids, "down")
+            }
+        }
+    }
+
+    else {
+        new_sel = nearest_visible(vis_ids, entries, last_id)
+    }
+    let new_last = std.text.from_utf8_lossy(std.bytes.of_str(if !new_sel.is_empty() { new_sel.clone() } else { last_id }))
+    let out = obj_set(s.clone(), "filterMode", pi_tui.terminal.jquote(new_mode.clone()))
+    let out = obj_set(out, "searchQuery", pi_tui.terminal.jquote(new_query.clone()))
+    let out = obj_set(out, "folded", encode_strs(new_folded))
+    let out = obj_set(out, "selectedId", pi_tui.terminal.jquote(new_sel.clone()))
+    obj_set(out, "lastSelectedId", pi_tui.terminal.jquote(new_last))
+}
+
+priv fn is_hidden_by_fold(entries: Vec<std.json.Value>, folded: Vec<str>, e: std.json.Value) -> bool {
+    let cur = pi_tui.terminal.jstr(e, "parentId")
+    let guard: u64 = 0
+    while !cur.is_empty() && guard < 1000 {
+        for f in folded {
+            if f == cur { return true }
+        }
+        cur = pi_tui.terminal.jstr(entry_by_id(entries, cur), "parentId")
+        guard += 1
+    }
+    false
+}
+
+/// Upstream `isFoldable` over visible entries.
+priv fn is_foldable(id: str, entries: Vec<std.json.Value>, folded_json: str, vis: Vec<str>) -> bool {
+    let folded: Vec<str> = []
+    for f in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(folded_json)) { folded.push(f.as_str() ?? "") }
+    let kids: Vec<str> = []
+    for e in entries {
+        if !is_hidden_by_fold(entries, folded, e) && pi_tui.terminal.jstr(e, "parentId") == id {
+            kids.push(pi_tui.terminal.jstr(e, "id"))
+        }
+    }
+    if kids.len() == 0 { return false }
+    let parent_id = pi_tui.terminal.jstr(entry_by_id(entries, id), "parentId")
+    if parent_id.is_empty() { return true }
+    let siblings: u64 = 0
+    for e in entries {
+        if !is_hidden_by_fold(entries, folded, e) && pi_tui.terminal.jstr(e, "parentId") == parent_id { siblings += 1 }
+    }
+    siblings > 1
+}
+
+/// Upstream `findBranchSegmentStart`.
+priv fn branch_segment_start(id: str, entries: Vec<std.json.Value>, vis: Vec<str>, dir: str) -> str {
+    let cur = own(id.clone())
+    if dir == "down" {
+        let guard: u64 = 0
+        while guard < 1000 {
+            let kids = child_ids(entries, cur.clone())
+            if kids.len() == 0 { return cur }
+            if kids.len() > 1 { return kids[0].clone() }
+            cur = kids[0].clone()
+            guard += 1
+        }
+        return cur
+    }
+    let guard: u64 = 0
+    while guard < 1000 {
+        let pid = pi_tui.terminal.jstr(entry_by_id(entries, cur.clone()), "parentId")
+        if pid.is_empty() { break }
+        let kids = child_ids(entries, pid)
+        if kids.len() > 1 && index_of(vis, cur.clone()) < index_of(vis, id.clone()) { return cur }
+        cur = own(pid)
+        guard += 1
+    }
+    cur
+}

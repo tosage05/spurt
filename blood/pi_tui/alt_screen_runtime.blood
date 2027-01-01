@@ -1,0 +1,610 @@
+/// pi_tui.alt_screen_runtime — exact runtime-coupled port of
+/// packages/tui/src/tui-alt-screen.ts (pi v1.12.0, 145f6b3a):
+/// alt-screen enter/exit sequences, viewport keyboard navigation with 4-row overlap,
+/// wheel acceleration and chaining, search overlay/match indexing and arrow hit-testing,
+/// scrollbar + jump-to-end geometry, mouse selection granularities and OSC 52 copy,
+/// flash message stacking/expiry, focus handling and OSC 133 prompt jumps.
+namespace pi_tui.alt_screen_runtime
+
+pub const ENTER_ALT_SCREEN: str = "\x1b[?1049h"
+pub const EXIT_ALT_SCREEN: str = "\x1b[?1049l"
+pub const DISABLE_AUTOWRAP: str = "\x1b[?7l"
+pub const ENABLE_AUTOWRAP: str = "\x1b[?7h"
+pub const ENABLE_BUTTON_MOTION_MOUSE: str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h"
+pub const ENABLE_ALL_MOTION_MOUSE: str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h"
+pub const DISABLE_MOUSE: str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+pub const FOCUS_IN: str = "\x1b[I"
+pub const FOCUS_OUT: str = "\x1b[O"
+pub const BEGIN_SYNCHRONIZED_OUTPUT: str = "\x1b[?2026h"
+pub const END_SYNCHRONIZED_OUTPUT: str = "\x1b[?2026l"
+pub const OSC133_ZONE_START: str = "\x1b]133;A\x07"
+pub const PAGE_SCROLL_OVERLAP: u64 = 4
+pub const ALT_WHEEL_SCROLL_MULTIPLIER: u64 = 5
+pub const MAX_CACHED_OFFSCREEN_KITTY_IMAGES: u64 = 16
+pub const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 64 * 1024 * 1024
+pub const DOUBLE_CLICK_INTERVAL_MS: u64 = 500
+pub const COPY_ERROR_FLASH_DURATION_MS: u64 = 5000
+pub const TERMINAL_WORD_SELECTION_JOINERS: Vec<str> = ["/", "-", "+", "\\", "~", "_", "."]
+pub const RIGHT_CLICK_PASTING_TERMINALS: Vec<str> = ["vscode", "tabby"]
+
+pub fn terminal_pastes_on_right_click(env_json: str) -> bool {
+    let v = pi_tui.terminal.jparse(env_json)
+    let term = pi_tui.terminal.jstr(v, "TERM_PROGRAM")
+    for t in RIGHT_CLICK_PASTING_TERMINALS { if term == t { return true } }
+    false
+}
+
+/// Upstream `scrollToEndIndicatorRect` geometry (centered jump-to-end indicator on last row).
+pub fn jump_to_end_indicator_rect(scroll_x: u64, scroll_y: u64, width: u64,
+    transcript_top: u64, transcript_bottom: u64, scrollbar_visible: bool) -> str {
+    let indicator_width: u64 = 3
+    let row = transcript_bottom
+    let center = scroll_x + width / 2
+    let left = if center > indicator_width / 2 { center - indicator_width / 2 } else { 0 }
+    if scrollbar_visible && left + indicator_width > scroll_x + width - 1 {
+        let max_left = if scroll_x + width > 1 + indicator_width { scroll_x + width - 1 - indicator_width } else { 0 }
+        left = max_left
+    }
+    pi_tui.terminal.jobj([
+        ("x", "${left}"), ("y", "${row}"), ("width", "${indicator_width}"),
+        ("scrollY", "${scroll_y}"),
+        ("transcriptTop", "${transcript_top}"),
+        ("transcriptBottom", "${transcript_bottom}"),
+    ])
+}
+
+/// Upstream `getScrollbarGeometry` delegation for alt-screen scrollbar track.
+pub fn alt_scrollbar_geometry(box_json: str, include_hidden_auto: bool) -> str {
+    pi_tui.upstream_extra.get_scrollbar_geometry(box_json, include_hidden_auto)
+}
+
+/// Upstream keyboard viewport navigation with PAGE_SCROLL_OVERLAP = 4.
+/// Actions: `pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `top`, `bottom`.
+pub fn alt_navigate(state_json: str, action: str, viewport_rows: u64, total_lines: u64,
+    bindings_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let scroll_y = pi_tui.terminal.ju64(v, "scrollY")
+    let overlap = PAGE_SCROLL_OVERLAP
+    let last_scroll = if total_lines > viewport_rows { total_lines - viewport_rows } else { 0 }
+    let step = match action {
+        "pageUp" => if viewport_rows > overlap { viewport_rows - overlap } else { 1 },
+        "pageDown" => if viewport_rows > overlap { viewport_rows - overlap } else { 1 },
+        "halfPageUp" => if viewport_rows >= 2 { viewport_rows / 2 } else { 1 },
+        "halfPageDown" => if viewport_rows >= 2 { viewport_rows / 2 } else { 1 },
+        "lineUp" => 1,
+        "lineDown" => 1,
+        "top" => scroll_y,
+        "bottom" => last_scroll,
+        _ => 0,
+    }
+    let next = scroll_y
+    if action == "pageUp" || action == "halfPageUp" || action == "lineUp" || action == "top" {
+        next = if scroll_y > step { scroll_y - step } else { 0 }
+    } else if action == "pageDown" || action == "halfPageDown" || action == "lineDown" || action == "bottom" {
+        next = if scroll_y + step > last_scroll { last_scroll } else { scroll_y + step }
+    }
+    let actions: Vec<str> = pi_tui.terminal.jstr_arr(v, "actions")
+    actions.push("scroll:${next}")
+    let _ = bindings_json
+    with_fields(state_json, [
+        ("scrollY", "${next}"),
+        ("followEnd", if next >= last_scroll { "true" } else { "false" }),
+        ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+    ])
+}
+
+/// Upstream `ALT_WHEEL_SCROLL_MULTIPLIER` + wheel line count + chaining to outer scroll view.
+/// Returns `{lines, consumed, chained}`.
+pub fn alt_wheel_scroll(state_json: str, direction: i64, alt_held: bool, wheel_lines: u64) -> str {
+    let multiplier = if alt_held { ALT_WHEEL_SCROLL_MULTIPLIER } else { 1 }
+    let lines = if wheel_lines == 0 { 3 } else { wheel_lines } * multiplier
+    let v = pi_tui.terminal.jparse(state_json)
+    let scroll_y = pi_tui.terminal.ju64(v, "scrollY")
+    let remaining_scroll = pi_tui.terminal.ju64(v, "remainingScroll")
+    let consumed = lines
+    let chained = 0
+    let next_scroll = scroll_y
+    if direction < 0 {
+        next_scroll = if scroll_y > lines { scroll_y - lines } else { 0 }
+        consumed = if scroll_y >= lines { lines } else { scroll_y }
+        chained = lines - consumed
+    } else {
+        next_scroll = scroll_y + lines
+    }
+    let _ = remaining_scroll
+    pi_tui.terminal.jobj([
+        ("lines", "${lines}"),
+        ("scrollY", "${next_scroll}"),
+        ("consumed", "${consumed}"),
+        ("chained", "${chained}"),
+    ])
+}
+
+/// Upstream `AltScreenSearchIndex` match reuse: recompute only when query or rendered lines change.
+pub fn alt_search_update(state_json: str, lines_json: str, query: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let old_query = pi_tui.terminal.jstr(v, "searchQuery")
+    let old_lines = pi_tui.terminal.jstr(v, "searchLinesHash")
+    let lines_hash = "${lines_json.len()}:${lines_json}"
+    let matches = if old_query == query && old_lines == lines_hash {
+        pi_tui.terminal.jstr(v, "searchMatches")
+    } else {
+        pi_tui.upstream_features.find_alt_screen_search_matches(lines_json, query)
+    }
+    let count = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(matches)).len()
+    let idx = pi_tui.terminal.ju64(v, "searchIndex")
+    let next_idx = if count == 0 { 0 } else if idx >= count { count - 1 } else { idx }
+    with_fields(state_json, [
+        ("searchQuery", pi_tui.terminal.jquote(query)),
+        ("searchLinesHash", pi_tui.terminal.jquote(lines_hash)),
+        ("searchMatches", matches),
+        ("searchIndex", "${next_idx}"),
+        ("searchActive", if query.is_empty() { "false" } else { "true" }),
+    ])
+}
+
+/// Upstream `getNavigationDirectionAt(row, col)` on the search bottom border.
+pub fn search_navigation_direction(row: u64, col: u64, controls: str) -> i64 {
+    if controls.is_empty() { return 0 }
+    let up = std.text.find(controls, "↑") ?? { return 0 }
+    let sep = std.text.find(controls, "·") ?? { return 0 }
+    let down = std.text.find(controls, "↓") ?? { return 0 }
+    if col == up || (col >= up + 2 && col < up + 13 && col < sep) { -1 }
+    else if col == down || (col >= down && col < down + 6) { 1 }
+    else { 0 }
+}
+
+/// Upstream `renderTranscriptSearch` (3 lines: top border, query+result, bottom controls).
+pub fn render_transcript_search(query: str, width: u64, result_index: i64, result_count: u64) -> str {
+    pi_tui.upstream_features.alt_screen_search_render(query, "Shift+Enter", "Enter",
+        result_index, result_count, width)
+}
+
+/// Upstream `osc52` selection copy encoding (base64 of selected text).
+pub fn osc52_copy(text: str) -> str {
+    "\x1b]52;c;${std.enc.base64_str(std.bytes.of_str(text), std.enc.Base64.Standard)}\x07"
+}
+
+/// Upstream `flash(message, durationMs)` stacking and expiry.
+pub fn alt_flash(state_json: str, message: str, now_ms: f64, duration_ms: u64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let flashes: Vec<str> = []
+    let old = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "flashes"))
+    for f in old {
+        let expiry = (f.at(1) ?? std.json.Value.Null).as_f64() ?? 0.0
+        if expiry > now_ms { flashes.push(f.encode()) }
+    }
+    flashes.push("[${pi_tui.terminal.jquote(message)},${now_ms + duration_ms.to_f64()}]")
+    with_fields(state_json, [("flashes", "[${std.text.join(flashes, ",")}]")])
+}
+
+/// Upstream `copyOnSelect` / selection copy error flash variants.
+pub fn flash_copy_error(state_json: str, error_message: str, now_ms: f64) -> str {
+    let text = if error_message.is_empty() { "Copy failed" } else { "Copy failed: ${error_message}" }
+    alt_flash(state_json, text, now_ms, COPY_ERROR_FLASH_DURATION_MS)
+}
+
+/// Upstream `SelectionGranularity`: character / word / line with double-click 500 ms and
+/// slash/hyphen joiner coalescing. Returns `{startX,startY,endX,endY,granularity}`.
+pub fn alt_selection(state_json: str, x: u64, y: u64, now_ms: f64, click_count: u64,
+    line_text: str, width: u64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let last_ms = pi_tui.terminal.jf64(v, "lastClickMs")
+    let count = if now_ms - last_ms <= DOUBLE_CLICK_INTERVAL_MS.to_f64() { click_count } else { 1 }
+    let granularity = if count >= 3 { "line" } else if count == 2 { "word" } else { "character" }
+    let start = if x > line_text.len() { line_text.len() } else { x }
+    let end = start
+    let out_start = if granularity == "line" { 0 } else if granularity == "word" {
+        let s = start
+        while s > 0 && is_word_char(line_text, s - 1) { s -= 1 }
+        s
+    } else { start }
+    let out_end = if granularity == "line" { width } else if granularity == "word" {
+        let e = end
+        while e < line_text.len() && is_word_char(line_text, e) { e += 1 }
+        e
+    } else { end }
+    pi_tui.terminal.jobj([
+        ("startX", "${out_start}"), ("startY", "${y}"),
+        ("endX", "${out_end}"), ("endY", "${y}"),
+        ("granularity", pi_tui.terminal.jquote(granularity)),
+        ("clickCount", "${count}"),
+        ("lastClickMs", "${now_ms}"),
+    ])
+}
+
+priv fn is_word_char(line: str, pos: u64) -> bool {
+    let b = line.byte(pos)
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return true }
+    for j in TERMINAL_WORD_SELECTION_JOINERS {
+        if !j.is_empty() && j.byte(0) == b { return true }
+    }
+    false
+}
+
+/// Upstream `osc133` prompt marker jump. Returns nearest marker row <= / >= current row.
+pub fn osc133_prompt_markers(lines_json: str) -> Vec<u64> {
+    let lines: Vec<str> = []
+    for v in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(lines_json)) {
+        if v.is_str() { lines.push(v.as_str() ?? "") }
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].starts_with(OSC133_ZONE_START) { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+pub fn osc133_jump(lines_json: str, current_row: u64, direction: i64) -> u64 {
+    let markers = osc133_prompt_markers(lines_json)
+    if markers.is_empty() { return current_row }
+    if direction < 0 {
+        let best: u64 = current_row
+        for m in markers { if m < current_row { best = m } }
+        best
+    } else {
+        for m in markers { if m > current_row { return m } }
+        current_row
+    }
+}
+
+/// Alt-screen enter/exit ANSI string (upstream `start()` / `stop()`), matching H7 P2 exact order.
+pub fn alt_enter(mouse_all_motion: bool) -> str {
+    let mouse = if mouse_all_motion { ENABLE_ALL_MOTION_MOUSE } else { ENABLE_BUTTON_MOTION_MOUSE }
+    "${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${mouse}"
+}
+
+pub fn alt_exit() -> str {
+    "${BEGIN_SYNCHRONIZED_OUTPUT}${DISABLE_MOUSE}${ENABLE_AUTOWRAP}${EXIT_ALT_SCREEN}${END_SYNCHRONIZED_OUTPUT}"
+}
+
+/// Focus event dispatch: clears active selection on focus loss, ignores orphan events.
+pub fn alt_focus(state_json: str, focused: bool, selection_active: bool) -> str {
+    if !focused && selection_active {
+        return with_fields(state_json, [
+            ("selectionActive", "false"), ("selection", "null"),
+        ])
+    }
+    state_json.clone()
+}
+
+priv fn with_fields(state_json: str, updates: Vec<(str, str)>) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pairs: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = std.text.concat(values[i].encode(), "")
+                let j: u64 = 0
+                while j < updates.len() {
+                    if updates[j].0 == k { val = updates[j].1.clone() }
+                    j += 1
+                }
+                pairs.push((k, val))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    let u: u64 = 0
+    while u < updates.len() {
+        let found = false
+        let q: u64 = 0
+        while q < pairs.len() {
+            if pairs[q].0 == updates[u].0 { found = true }
+            q += 1
+        }
+        if !found { pairs.push((updates[u].0.clone(), updates[u].1.clone())) }
+        u += 1
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+pub const CURSOR_MARKER: str = "\x1b_pi:c\x07"
+pub const FAKE_CURSOR_START: str = "\x1b_pi:fc\x07"
+pub const FAKE_CURSOR_END: str = "\x1b_pi:/fc\x07"
+
+/// Exact `AltScreenSearchComponent.render` with focused dim placeholder and fake cursor.
+pub fn render_transcript_search_exact(query: str, width: u64, result_index: i64,
+    result_count: u64, focused: bool) -> str {
+    let safe_width = if width < 1 { 1 } else { width }
+    let inner_width = if safe_width > 2 { safe_width - 2 } else { 0 }
+    let result = if query.is_empty() { "" }
+        else if result_count == 0 { "No matches" }
+        else { "${result_index + 1}/${result_count}" }
+    let result_space = if inner_width > 3 { inner_width - 3 } else { 0 }
+    let visible_result = pi_tui.terminal.truncate_to_width(result, result_space, "")
+    let result_text = if visible_result.is_empty() { "" } else { "\x1b[2m ${visible_result} \x1b[22m" }
+    let result_text_w = pi_tui.terminal.vis_width(result_text)
+    let input_width = if inner_width > result_text_w { inner_width - result_text_w } else { 0 }
+    let input_line = if !query.is_empty() {
+        pi_tui.terminal.truncate_to_width(query, input_width, "")
+    } else if focused {
+        "${CURSOR_MARKER}${FAKE_CURSOR_START}\x1b[2mF\x1b[22m${FAKE_CURSOR_END}\x1b[2mind in transcript\x1b[22m"
+    } else {
+        "\x1b[2mFind in transcript\x1b[22m"
+    }
+    let input_line = pi_tui.terminal.truncate_to_width(input_line, input_width, "")
+    let pad = if input_width > pi_tui.terminal.vis_width(input_line) {
+        pi_tui.terminal.repeat(" ", input_width - pi_tui.terminal.vis_width(input_line))
+    } else { "" }
+    let content = "${input_line}${pad}${result_text}"
+    let prev_button = "↑ Shift+Enter"
+    let next_button = "↓ Enter"
+    let separator = " · "
+    let outer_gap: u64 = 1
+    let available = if inner_width > outer_gap * 2 + 1 { inner_width - outer_gap * 2 - 1 } else { 0 }
+    let controls_w = pi_tui.terminal.vis_width(prev_button) + pi_tui.terminal.vis_width(separator) + pi_tui.terminal.vis_width(next_button)
+    let buttons = if controls_w <= available { "${prev_button}${separator}${next_button}" } else { "" }
+    let outer_gaps = if !buttons.is_empty() { outer_gap * 2 } else { 0 }
+    let right_rule = if !buttons.is_empty() && inner_width > controls_w + outer_gaps { 1 } else { 0 }
+    let left_rule = if inner_width > (if buttons.is_empty() { 0 } else { controls_w }) + outer_gaps + right_rule {
+        inner_width - (if buttons.is_empty() { 0 } else { controls_w }) - outer_gaps - right_rule
+    } else { 0 }
+    if safe_width == 1 { return std.text.join(["┌", "│", "└"], "\n") }
+    std.text.join([
+        "┌${pi_tui.terminal.repeat("─", inner_width)}┐",
+        "│${content}│",
+        "└${pi_tui.terminal.repeat("─", left_rule)}${if buttons.is_empty() { "" } else { " " }}${buttons}${if buttons.is_empty() { "" } else { " " }}${pi_tui.terminal.repeat("─", right_rule)}┘",
+    ], "\n")
+}
+
+// =============================================================================
+// OSC 133 zone emission (upstream tui-alt-screen.ts:74-75, 421, 1718)
+// =============================================================================
+
+pub const OSC133_ZONE_B: str = "\x1b]133;B\x07"
+pub const OSC133_ZONE_C: str = "\x1b]133;C\x07"
+pub const OSC133_ZONE_PREFIX_STB: str = "\x1b]133;"
+
+/// Upstream `OSC133_ZONE_PREFIX` stripping before fake-cursor resolution.
+pub fn strip_osc133_zones(line: str) -> str {
+    let out = line.clone()
+    while out.starts_with(OSC133_ZONE_PREFIX_STB) {
+        let bell = std.text.find(out.clone(), "\x07") ?? 0xFFFFFFFFFFFFFFFF
+        let st = std.text.find(out.clone(), "\x1b\\") ?? 0xFFFFFFFFFFFFFFFF
+        let end = if bell < st { bell } else { st }
+        if end == 0xFFFFFFFFFFFFFFFF { break }
+        let z = std.text.concat(out[end..], "")
+        if bell < st { out = std.text.concat(z[1..], "") }
+        else { out = std.text.concat(z[2..], "") }
+    }
+    out
+}
+
+/// Upstream OSC 133 semantic zone emission on a rendered transcript line:
+/// A on prompt start, B then C on completion (iTerm2 mode disables zones).
+pub fn emit_osc133_zones(lines_json: str, image_protocol: str, prefix: str, suffix: str) -> Vec<str> {
+    let lines = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(lines_json), "lines")
+    let text_lines = if !lines.is_empty() { lines } else { json_string_list(lines_json) }
+    if image_protocol == "iterm2" { return text_lines }
+    let out: Vec<str> = []
+    for line in text_lines {
+        out.push("${prefix}${strip_osc133_zones(line.clone())}${suffix}")
+    }
+    out
+}
+
+priv fn json_string_list(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(json)) {
+        if v.is_str() { out.push(v.as_str() ?? "") }
+    }
+    out
+}
+
+/// Upstream `OSC133_PROMPT_START` test on a single raw line.
+pub fn is_osc133_prompt_start(line: str) -> bool {
+    line.starts_with("\x1b]133;A\x07") || line.starts_with("\x1b]133;A\x1b\\")
+}
+
+// =============================================================================
+// Kitty offscreen image cache eviction/quota (tui-alt-screen.ts:455-503)
+// =============================================================================
+
+/// Upstream `deleteKittyImage(imageId)` exact APC sequence.
+pub fn delete_kitty_image(image_id: u64) -> str {
+    "\x1b_Ga=d,d=I,i=${image_id},q=2\x1b\\"
+}
+
+/// Upstream `deleteAllKittyPlacements()`.
+pub fn delete_all_kitty_placements() -> str {
+    "\x1b_Ga=d,d=a,q=2\x1b\\"
+}
+
+/// Upstream `deleteAllKittyImages()`.
+pub fn delete_all_kitty_images() -> str {
+    "\x1b_Ga=d,d=A,q=2\x1b\\"
+}
+
+/// Upstream `prepareKittyScreen(screen)`:
+/// returns `{lines, evictedImageDeletion, uploadedKittyImages}`.
+/// `cache_json` is an array of `{imageId, transmissionGeneration, transmissionBytes, estimatedDecodedBytes}`
+/// in insertion (LRU) order; `registry_json` is the Kitty metadata registry string.
+pub fn prepare_kitty_screen(screen_json: str, cache_json: str, registry_json: str) -> str {
+    let screen = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(screen_json))
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(cache_json))
+    let visible_ids: Vec<u64> = []
+    let lines: Vec<str> = []
+    let updated: Vec<std.json.Value> = []
+    for e in entries { updated.push(e.clone()) }
+    for v in screen {
+        let line = if v.is_str() { v.as_str() ?? "" } else { "" }
+        let placement_raw = pi_tui.terminal_image.get_kitty_image_placement(line.clone(), registry_json.clone())
+        if placement_raw == "null" {
+            lines.push(pi_tui.terminal.jquote(line))
+            continue
+        }
+        let p = pi_tui.terminal.jparse(placement_raw)
+        let image_id = pi_tui.terminal.ju64(p, "imageId")
+        if !visible_ids.contains(image_id) { visible_ids.push(image_id) }
+        let gen = pi_tui.terminal.ju64(p, "transmissionGeneration")
+        let tx_bytes = pi_tui.terminal.ju64(p, "transmissionBytes")
+        let decoded_bytes = pi_tui.terminal.ju64(p, "estimatedDecodedBytes")
+        let cached: std.json.Value = std.json.Value.Null
+        let ci: u64 = 0
+        while ci < updated.len() {
+            if pi_tui.terminal.ju64(updated[ci], "imageId") == image_id {
+                cached = updated[ci].clone()
+                let _ = try { updated.remove(ci)? } catch { _ => std.json.Value.Null }
+                break
+            }
+            ci += 1
+        }
+        updated.push(std.json.Value.parse(pi_tui.terminal.jobj([
+            ("imageId", "${image_id}"),
+            ("transmissionGeneration", "${gen}"),
+            ("transmissionBytes", "${tx_bytes}"),
+            ("estimatedDecodedBytes", "${decoded_bytes}"),
+        ])) ?? std.json.Value.Null)
+        if !cached.is_null() && pi_tui.terminal.ju64(cached, "transmissionGeneration") == gen {
+            lines.push(pi_tui.terminal.jquote(pi_tui.terminal.jstr(p, "replacementLine")))
+        } else {
+            lines.push(pi_tui.terminal.jquote(line))
+        }
+    }
+    let offscreen_count: u64 = 0
+    let offscreen_tx: u64 = 0
+    let offscreen_decoded: u64 = 0
+    for e in updated {
+        if !visible_ids.contains(pi_tui.terminal.ju64(e, "imageId")) {
+            offscreen_count += 1
+            offscreen_tx += pi_tui.terminal.ju64(e, "transmissionBytes")
+            offscreen_decoded += pi_tui.terminal.ju64(e, "estimatedDecodedBytes")
+        }
+    }
+    let evicted: str = ""
+    let i: u64 = 0
+    while i < updated.len() {
+        if offscreen_count <= MAX_CACHED_OFFSCREEN_KITTY_IMAGES &&
+            offscreen_tx <= MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES &&
+            offscreen_decoded <= MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES {
+            break
+        }
+        let e = updated[i].clone()
+        let id = pi_tui.terminal.ju64(e, "imageId")
+        if !visible_ids.contains(id) {
+            evicted.push(delete_kitty_image(id))
+            let _ = try { updated.remove(i)? } catch { _ => std.json.Value.Null }
+            offscreen_count -= 1
+            offscreen_tx -= pi_tui.terminal.ju64(e, "transmissionBytes")
+            offscreen_decoded -= pi_tui.terminal.ju64(e, "estimatedDecodedBytes")
+        } else { i += 1 }
+    }
+    let encoded: Vec<str> = []
+    for e in updated { encoded.push(e.encode()) }
+    pi_tui.terminal.jobj([
+        ("lines", "[${std.text.join(lines, ",")}]"),
+        pi_tui.terminal.jstr_field("evictedImageDeletion", evicted),
+        ("uploadedKittyImages", "[${std.text.join(encoded, ",")}]"),
+    ])
+}
+
+// =============================================================================
+// Mouse-aware component drag dispatch (tui-alt-screen.ts:830-990)
+// =============================================================================
+
+/// Upstream `createMouseEvent` / `retargetMouseEvent` for component-owned controls.
+pub fn component_mouse_event(event_type: str, button: str, x: u64, y: u64,
+    screen_x: u64, screen_y: u64, width: u64, height: u64,
+    shift: bool, alt: bool, ctrl: bool, click_count: u64) -> str {
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("type", event_type),
+        pi_tui.terminal.jstr_field("button", button),
+        ("x", "${x}"), ("y", "${y}"),
+        ("screenX", "${screen_x}"), ("screenY", "${screen_y}"),
+        ("width", "${if width > 0 { width } else { 1 }}"),
+        ("height", "${if height > 0 { height } else { 1 }}"),
+        pi_tui.terminal.jbool_field("shift", shift),
+        pi_tui.terminal.jbool_field("alt", alt),
+        pi_tui.terminal.jbool_field("ctrl", ctrl),
+        ("clickCount", "${click_count}"),
+    ])
+}
+
+/// Upstream `getComponentClickCount`: 1, 2, 3 cycling within 500 ms at same coordinates.
+pub fn component_click_count(state_json: str, target_id: str, x: u64, y: u64, now_ms: f64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let prev = pi_tui.terminal.jget(v, "lastComponentClick")
+    let prev_ms = pi_tui.terminal.jf64(prev, "timestamp")
+    let count = if !prev.is_null() && now_ms - prev_ms <= DOUBLE_CLICK_INTERVAL_MS.to_f64() &&
+        pi_tui.terminal.jstr(prev, "component") == target_id &&
+        pi_tui.terminal.ju64(prev, "x") == x && pi_tui.terminal.ju64(prev, "y") == y {
+        (pi_tui.terminal.ju64(prev, "count") % 3) + 1
+    } else { 1 }
+    with_fields(state_json, [("lastComponentClick", pi_tui.terminal.jobj([
+        ("timestamp", "${now_ms}"),
+        ("count", "${count}"),
+        pi_tui.terminal.jstr_field("component", target_id),
+        ("x", "${x}"), ("y", "${y}"),
+    ]))])
+}
+
+/// Upstream `dispatchMouseToLayout` + `applyMouseDispatchResult` + capture/drag gesture.
+/// `boxes_json` is an array of `{component, layoutNode, handlesMouse, x, y, width, height}` in hit order.
+/// `component_result` is the dispatch result `{handled, capture, focus, render}`.
+pub fn dispatch_component_mouse(state_json: str, boxes_json: str, event_json: str,
+    component_result_json: str, now_ms: f64) -> str {
+    let ev = pi_tui.terminal.jparse(event_json)
+    let etype = pi_tui.terminal.jstr(ev, "type")
+    let sx = pi_tui.terminal.ju64(ev, "screenX")
+    let sy = pi_tui.terminal.ju64(ev, "screenY")
+    let v = pi_tui.terminal.jparse(state_json)
+    let captured = pi_tui.terminal.jstr(v, "mouseCapture")
+    let press_target = pi_tui.terminal.jstr(v, "mousePressTarget")
+    let res = pi_tui.terminal.jparse(component_result_json)
+    let target = pi_tui.terminal.jstr(res, "target")
+    let active = if !captured.is_empty() { captured.clone() }
+        else if !press_target.is_empty() { press_target.clone() }
+        else { target.clone() }
+    let handled = pi_tui.terminal.jbool(res, "handled")
+    if !handled && active.is_empty() {
+        let boxes = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(boxes_json))
+        for b in boxes {
+            let is_layout_default = pi_tui.terminal.jbool(b, "layoutNode") &&
+                !pi_tui.terminal.jbool(b, "handlesMouse")
+            if is_layout_default { continue }
+            break
+        }
+        return with_fields(state_json, [("requestRender", "false")])
+    }
+    let focus_change = pi_tui.terminal.jbool(res, "focus") && pi_tui.terminal.jstr(v, "focusedComponent") != active
+    let capture = pi_tui.terminal.jbool(res, "capture")
+    let render = if !pi_tui.terminal.jget(res, "render").is_null() {
+        pi_tui.terminal.jbool(res, "render")
+    } else {
+        focus_change || etype == "press" || etype == "click" || etype == "drag" || etype == "wheel"
+    }
+    let s = state_json.clone()
+    if focus_change { s = with_fields(s, [pi_tui.terminal.jstr_field("focusedComponent", active.clone())]) }
+    if capture { s = with_fields(s, [pi_tui.terminal.jstr_field("mouseCapture", active.clone())]) }
+    if etype == "press" && !active.is_empty() {
+        s = with_fields(s, [
+            pi_tui.terminal.jstr_field("mousePressTarget", active.clone()),
+            ("mousePressPoint", pi_tui.terminal.jobj([("x", "${sx}"), ("y", "${sy}")])),
+            pi_tui.terminal.jbool_field("mousePressMoved", false),
+        ])
+    } else if etype == "drag" {
+        let point = pi_tui.terminal.jget(v, "mousePressPoint")
+        if !point.is_null() && (pi_tui.terminal.ju64(point, "x") != sx || pi_tui.terminal.ju64(point, "y") != sy) {
+            s = with_fields(s, [pi_tui.terminal.jbool_field("mousePressMoved", true), ("lastComponentClick", "null")])
+        }
+    } else if etype == "release" {
+        s = with_fields(s, [("mouseCapture", "null"), ("mousePressTarget", "null"),
+            ("mousePressPoint", "null"), pi_tui.terminal.jbool_field("mousePressMoved", false)])
+    }
+    with_fields(s, [pi_tui.terminal.jbool_field("requestRender", render)])
+}
+
+/// Upstream SGR mouse event type decoding (32 = motion bit, button 3 = no button).
+pub fn sgr_mouse_event_type(button: u64, release: bool) -> str {
+    if release { "release" }
+    else if (button & 32) != 0 {
+        if (button & 3) == 3 { "move" } else { "drag" }
+    } else { "press" }
+}

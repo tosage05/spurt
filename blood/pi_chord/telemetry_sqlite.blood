@@ -1,0 +1,792 @@
+namespace pi_chord.telemetry_sqlite
+
+// Port of packages/chord/src/telemetry-sqlite/* (index.ts, node.ts, schema.ts, store.ts)
+// at commit 145f6b3a as JSON-string seams over the database state.
+
+pub struct TelemetrySqliteError { pub message: str }
+
+pub const VERSION_TABLE: str = "telemetry_schema"
+pub const EXPECTED_VERSION: i64 = 2
+pub const DEFAULT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000
+pub const DEFAULT_MAX_QUEUED_SPANS: u64 = 10000
+pub const FLUSH_INTERVAL_MS: i64 = 1000
+
+priv fn js(s: str) -> std.json.Value { pi_chord.json.jstr(s) }
+priv fn sp(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+priv fn jb(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+
+pub fn version_table() -> str { VERSION_TABLE.clone() }
+pub fn expected_version() -> i64 { EXPECTED_VERSION }
+
+pub fn micros(ms: f64) -> i64 {
+    let v = ms * 1000.0
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+pub fn migrations() -> str {
+    let m1 = pi_chord.json.obj([
+        ("version", pi_chord.json.num(1)),
+        ("statements", pi_chord.json.arr([
+            js("CREATE TABLE telemetry_spans (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_id TEXT, name TEXT, started_ms REAL,\n\t\t\tended_ms REAL NOT NULL, attributes TEXT, events TEXT, links TEXT, status TEXT)"),
+            js("CREATE INDEX telemetry_spans_ended_ms ON telemetry_spans(ended_ms)"),
+            js("CREATE INDEX telemetry_spans_trace_started ON telemetry_spans(trace_id, started_ms)"),
+            js("CREATE INDEX telemetry_spans_started_ms ON telemetry_spans(started_ms)"),
+            js("CREATE TABLE telemetry_metrics (interval_ms INTEGER, series_key TEXT, name TEXT, kind TEXT,\n\t\t\tunit TEXT, attributes TEXT, count INTEGER, sum REAL, min REAL, max REAL, PRIMARY KEY(interval_ms, series_key))"),
+        ])),
+    ])
+    let m2 = pi_chord.json.obj([
+        ("version", pi_chord.json.num(2)),
+        ("statements", pi_chord.json.arr([
+            js("CREATE TABLE telemetry_spans_us (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_id TEXT, name TEXT,\n\t\t\tstarted_us INTEGER, ended_us INTEGER NOT NULL, attributes TEXT, events TEXT, links TEXT, status TEXT)"),
+            js("INSERT INTO telemetry_spans_us SELECT id, trace_id, parent_id, name, CAST(round(started_ms * 1000) AS INTEGER),\n\t\t\tCAST(round(ended_ms * 1000) AS INTEGER), attributes, events, links, status FROM telemetry_spans"),
+            js("DROP TABLE telemetry_spans"),
+            js("ALTER TABLE telemetry_spans_us RENAME TO telemetry_spans"),
+            js("CREATE INDEX telemetry_spans_ended_us ON telemetry_spans(ended_us)"),
+            js("CREATE INDEX telemetry_spans_trace_started ON telemetry_spans(trace_id, started_us)"),
+            js("CREATE INDEX telemetry_spans_started_us ON telemetry_spans(started_us)"),
+        ])),
+    ])
+    pi_chord.json.encode(pi_chord.json.arr([m1, m2]))
+}
+
+pub fn empty_database() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("schema_version", pi_chord.json.num(0)),
+        ("schema_present", jb(false)),
+        ("tables", pi_chord.json.obj([
+            ("telemetry_spans", pi_chord.json.empty_arr()),
+            ("telemetry_metrics", pi_chord.json.empty_arr()),
+        ])),
+        ("indexes", pi_chord.json.empty_arr()),
+        ("columns", pi_chord.json.empty_obj()),
+    ]))
+}
+
+/// Applies the migrations: absent store becomes version 2 with empty tables; version 1
+/// converts millisecond columns to microseconds keeping rows.
+pub fn migrate_telemetry_store(db_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let present = pi_chord.json.get_bool(db.clone(), "schema_present", false)
+    let version = pi_chord.json.get_i64(db.clone(), "schema_version", 0)
+    if present && version >= EXPECTED_VERSION {
+        let db = pi_chord.json.set(db.clone(), "schema_present", jb(true))
+        return pi_chord.json.encode(pi_chord.json.set(db, "schema_version", pi_chord.json.num(version)))
+    }
+    let tables = pi_chord.json.get(db.clone(), "tables")
+    let spans = pi_chord.json.get(tables.clone(), "telemetry_spans")
+    let metrics = pi_chord.json.get(tables.clone(), "telemetry_metrics")
+    let spans = if spans is .List { .. } { spans } else { pi_chord.json.empty_arr() }
+    let metrics = if metrics is .List { .. } { metrics } else { pi_chord.json.empty_arr() }
+    let converted = pi_chord.json.empty_arr()
+    if present && version == 1 {
+        for i in 0..pi_chord.json.arr_len(spans.clone()) {
+            let row = pi_chord.json.arr_get(spans.clone(), i)
+            let s_ms = pi_chord.json.get_f64(row.clone(), "started_ms", 0.0)
+            let e_ms = pi_chord.json.get_f64(row.clone(), "ended_ms", 0.0)
+            let next = pi_chord.json.obj([
+                ("id", pi_chord.json.get(row.clone(), "id")),
+                ("trace_id", pi_chord.json.get(row.clone(), "trace_id")),
+                ("parent_id", pi_chord.json.get(row.clone(), "parent_id")),
+                ("name", pi_chord.json.get(row.clone(), "name")),
+                ("started_us", pi_chord.json.num(micros(s_ms))),
+                ("ended_us", pi_chord.json.num(micros(e_ms))),
+                ("attributes", pi_chord.json.get(row.clone(), "attributes")),
+                ("events", pi_chord.json.get(row.clone(), "events")),
+                ("links", pi_chord.json.get(row.clone(), "links")),
+                ("status", pi_chord.json.get(row, "status")),
+            ])
+            converted = pi_chord.json.arr_push(converted, next)
+        }
+    } else {
+        converted = spans.clone()
+    }
+    let db = pi_chord.json.set(db, "tables", pi_chord.json.obj([
+        ("telemetry_spans", converted),
+        ("telemetry_metrics", metrics),
+    ]))
+    let db = pi_chord.json.set(db, "schema_present", jb(true))
+    let db = pi_chord.json.set(db, "schema_version", pi_chord.json.num(EXPECTED_VERSION))
+    pi_chord.json.encode(db)
+}
+
+/// Validates a reader's database state. Fails with the exact schema error message.
+pub fn assert_telemetry_store(db_json: str) -> bool fails { TelemetrySqliteError } {
+    let db = pi_chord.json.parse(db_json)
+    if !pi_chord.json.get_bool(db.clone(), "schema_present", false) {
+        fail TelemetrySqliteError { message: "not a telemetry store: no telemetry_schema table" }
+    }
+    let version = pi_chord.json.get_i64(db.clone(), "schema_version", 0)
+    if version > EXPECTED_VERSION {
+        fail TelemetrySqliteError { message: "telemetry store version ${version} is newer than this reader's ${EXPECTED_VERSION}" }
+    }
+    if version < EXPECTED_VERSION {
+        fail TelemetrySqliteError { message: "telemetry store version ${version}, not ${EXPECTED_VERSION}: a recorder (createSqliteTelemetry) migrates it" }
+    }
+    true
+}
+
+pub fn assert_telemetry_store_result(db_json: str) -> str {
+    try { assert_telemetry_store(db_json)? } catch { TelemetrySqliteError { message } => {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jb(false)), ("error", js(message))]))
+    } }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jb(true))]))
+}
+
+// ---------------------------------------------------------------------------
+// Reads (store.ts)
+// ---------------------------------------------------------------------------
+
+pub fn stored_span(row_json: str) -> str {
+    let row = pi_chord.json.parse(row_json)
+    let out = pi_chord.json.empty_obj()
+    out = pi_chord.json.set(out, "id", pi_chord.json.get(row.clone(), "id"))
+    out = pi_chord.json.set(out, "traceId", pi_chord.json.get(row.clone(), "trace_id"))
+    let parent = pi_chord.json.get(row.clone(), "parent_id")
+    if !pi_chord.json.is_null(parent.clone()) { out = pi_chord.json.set(out, "parentId", parent) }
+    out = pi_chord.json.set(out, "name", pi_chord.json.get(row.clone(), "name"))
+    let s_us = pi_chord.json.get_f64(row.clone(), "started_us", 0.0)
+    let e_us = pi_chord.json.get_f64(row.clone(), "ended_us", 0.0)
+    out = pi_chord.json.set(out, "startedMs", pi_chord.json.numf(s_us / 1000.0))
+    out = pi_chord.json.set(out, "endedMs", pi_chord.json.numf(e_us / 1000.0))
+    let attrs = pi_chord.json.get(row.clone(), "attributes")
+    let attrs = if pi_chord.json.is_str(attrs.clone()) { pi_chord.json.parse(pi_chord.json.as_str(attrs)) } else { attrs }
+    out = pi_chord.json.set(out, "attributes", attrs)
+    let evs = pi_chord.json.get(row.clone(), "events")
+    let evv = if pi_chord.json.is_str(evs.clone()) { pi_chord.json.parse(pi_chord.json.as_str(evs)) } else { evs }
+    let evout = pi_chord.json.empty_arr()
+    if evv is .List { .. } {
+        for i in 0..pi_chord.json.arr_len(evv.clone()) {
+            let e = pi_chord.json.arr_get(evv.clone(), i)
+            let tm = pi_chord.json.get(e.clone(), "time_ms")
+            if pi_chord.json.is_null(tm.clone()) { let _ = tm }
+            let attre = pi_chord.json.get(e.clone(), "attributes")
+            let attre = if pi_chord.json.is_str(attre.clone()) { pi_chord.json.parse(pi_chord.json.as_str(attre)) } else { attre }
+            evout = pi_chord.json.arr_push(evout, pi_chord.json.obj([
+                ("name", pi_chord.json.get(e.clone(), "name")),
+                ("timeMs", pi_chord.json.get(e, "time_ms")),
+                ("attributes", attre),
+            ]))
+        }
+    }
+    out = pi_chord.json.set(out, "events", evout)
+    let lks = pi_chord.json.get(row.clone(), "links")
+    let lkv = if pi_chord.json.is_str(lks.clone()) { pi_chord.json.parse(pi_chord.json.as_str(lks)) } else { lks }
+    let lkout = pi_chord.json.empty_arr()
+    if lkv is .List { .. } {
+        for i in 0..pi_chord.json.arr_len(lkv.clone()) {
+            let l = pi_chord.json.arr_get(lkv.clone(), i)
+            let node = pi_chord.json.obj([
+                ("traceId", pi_chord.json.get(l.clone(), "trace_id")),
+                ("spanId", pi_chord.json.get(l.clone(), "span_id")),
+            ])
+            if pi_chord.json.has(l.clone(), "attributes") && !pi_chord.json.is_null(pi_chord.json.get(l.clone(), "attributes")) {
+                let a = pi_chord.json.get(l.clone(), "attributes")
+                let a = if pi_chord.json.is_str(a.clone()) { pi_chord.json.parse(pi_chord.json.as_str(a)) } else { a }
+                node = pi_chord.json.set(node, "attributes", a)
+            }
+            lkout = pi_chord.json.arr_push(lkout, node)
+        }
+    }
+    out = pi_chord.json.set(out, "links", lkout)
+    let st = pi_chord.json.get(row, "status")
+    let stv = if pi_chord.json.is_str(st.clone()) { pi_chord.json.parse(pi_chord.json.as_str(st)) } else { st }
+    pi_chord.json.encode(pi_chord.json.set(out, "status", stv))
+}
+
+fn span_less(a: std.json.Value, b: std.json.Value) -> bool {
+    let sa = pi_chord.json.get_i64(a.clone(), "started_us", 0)
+    let sb = pi_chord.json.get_i64(b.clone(), "started_us", 0)
+    if sa != sb { return sa < sb }
+    let ida = pi_chord.json.get_str(a.clone(), "id")
+    let idb = pi_chord.json.get_str(b.clone(), "id")
+    if ida.len() != idb.len() { return ida.len() < idb.len() }
+    ida < idb
+}
+
+fn sorted_spans(rows: std.json.Value) -> std.json.Value {
+    let v = Vec.new<std.json.Value>()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) { v.push(pi_chord.json.arr_get(rows.clone(), i)) }
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            if span_less(v[j].clone(), v[j - 1].clone()) {
+                let tmp = v[j - 1].clone()
+                v[j - 1] = v[j].clone()
+                v[j] = tmp
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    let out = pi_chord.json.empty_arr()
+    for k in 0..n { out = pi_chord.json.arr_push(out, v[k].clone()) }
+    out
+}
+
+pub fn get_trace(db_json: str, trace_id: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let rows = pi_chord.json.get(pi_chord.json.get(db.clone(), "tables"), "telemetry_spans")
+    let matched = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        let r = pi_chord.json.arr_get(rows.clone(), i)
+        if pi_chord.json.get_str(r.clone(), "trace_id") == trace_id { matched = pi_chord.json.arr_push(matched, r) }
+    }
+    if pi_chord.json.arr_len(matched.clone()) == 0 { return "null" }
+    let sorted = sorted_spans(matched)
+    let spans = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(sorted.clone()) {
+        spans = pi_chord.json.arr_push(spans, pi_chord.json.parse(stored_span(pi_chord.json.encode(pi_chord.json.arr_get(sorted.clone(), i)))))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("traceId", js(trace_id)), ("spans", spans)]))
+}
+
+fn attr_value_equal(entry_value: std.json.Value, expected: std.json.Value) -> bool {
+    pi_chord.json.equal(entry_value, expected)
+}
+
+fn attr_type_matches(entry_type: str, expected: std.json.Value) -> bool {
+    if expected is .Number { .. } { return entry_type == "integer" || entry_type == "real" }
+    if expected is .Bool { .. } { return entry_type == (if pi_chord.json.as_bool(expected.clone()) { "true" } else { "false" }) }
+    if expected is .Str { .. } { return entry_type == "text" }
+    false
+}
+
+fn attrs_match(attributes_json: std.json.Value, expected_json: std.json.Value) -> bool {
+    if !(expected_json is .Object { .. }) { return true }
+    let ks = pi_chord.json.keys(expected_json.clone())
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        let expected = pi_chord.json.get(expected_json.clone(), k.clone())
+        if !pi_chord.json.has(attributes_json.clone(), k.clone()) { return false }
+        let actual = pi_chord.json.get(attributes_json.clone(), k.clone())
+        if !attr_value_equal(actual, expected.clone()) { return false }
+    }
+    true
+}
+
+pub fn attributes_sql(attributes_json: str) -> str {
+    let attrs = pi_chord.json.parse(attributes_json)
+    let params = pi_chord.json.empty_arr()
+    let parts = Vec.new<str>()
+    if attrs is .Object { .. } {
+        let ks = pi_chord.json.keys(attrs.clone())
+        for i in 0..ks.len() {
+            let k = ks[i].clone()
+            let v = pi_chord.json.get(attrs.clone(), k.clone())
+            let typ = if v is .Number { .. } { "entry.type IN ('integer', 'real')" }
+                else if v is .Bool { .. } { if pi_chord.json.as_bool(v.clone()) { "entry.type = 'true'" } else { "entry.type = 'false'" } }
+                else { "entry.type = 'text'" }
+            params = pi_chord.json.arr_push(params, js(k))
+            let pv = if v is .Bool { .. } { pi_chord.json.num(if pi_chord.json.as_bool(v.clone()) { 1 } else { 0 }) } else { v }
+            params = pi_chord.json.arr_push(params, pv)
+            parts.push("EXISTS (SELECT 1 FROM json_each(?column) entry WHERE entry.key = ? AND ${typ} AND entry.value = ?)")
+        }
+    }
+    let out = if parts.len() == 0 { "1" } else { std.text.join(parts, " AND ") }
+    pi_chord.json.encode(pi_chord.json.obj([("sql", js(out)), ("params", params)]))
+}
+
+pub fn find_traces(db_json: str, query_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let q = pi_chord.json.parse(query_json)
+    let rows = pi_chord.json.get(pi_chord.json.get(db, "tables"), "telemetry_spans")
+    let limit = pi_chord.json.get_u64(q.clone(), "limit", 20)
+    // Distinct trace ids in first appearance order.
+    let ids = Vec.new<str>()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        let id = pi_chord.json.get_str(pi_chord.json.arr_get(rows.clone(), i), "trace_id")
+        if !ids.contains(id.clone()) { ids.push(id) }
+    }
+    let heads = pi_chord.json.empty_arr()
+    for ti in 0..ids.len() {
+        let tid = ids[ti].clone()
+        let trace_rows = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(rows.clone()) {
+            let r = pi_chord.json.arr_get(rows.clone(), i)
+            if pi_chord.json.get_str(r.clone(), "trace_id") == tid { trace_rows = pi_chord.json.arr_push(trace_rows, r) }
+        }
+        let sorted = sorted_spans(trace_rows)
+        let first = pi_chord.json.arr_get(sorted.clone(), 0)
+        let min_start = pi_chord.json.get_i64(first.clone(), "started_us", 0)
+        let ok = true
+        if pi_chord.json.has(q.clone(), "name") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "name")) {
+            if pi_chord.json.get_str(first.clone(), "name") != pi_chord.json.get_str(q.clone(), "name") { ok = false }
+        }
+        if ok && pi_chord.json.has(q.clone(), "startMin") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "startMin")) {
+            if min_start.to_f64() < pi_chord.json.get_f64(q.clone(), "startMin", 0.0) * 1000.0 { ok = false }
+        }
+        if ok && pi_chord.json.has(q.clone(), "startMax") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "startMax")) {
+            if min_start.to_f64() > pi_chord.json.get_f64(q.clone(), "startMax", 0.0) * 1000.0 { ok = false }
+        }
+        if ok && pi_chord.json.get_bool(q.clone(), "errors", false) {
+            let found = false
+            for j in 0..pi_chord.json.arr_len(sorted.clone()) {
+                let r = pi_chord.json.arr_get(sorted.clone(), j)
+                let st = pi_chord.json.get(r, "status")
+                let stv = if pi_chord.json.is_str(st.clone()) { pi_chord.json.parse(pi_chord.json.as_str(st)) } else { st }
+                if pi_chord.json.get_str(stv, "status") == "error" { found = true }
+            }
+            if !found { ok = false }
+        }
+        if ok && pi_chord.json.has(q.clone(), "attributes") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "attributes")) {
+            let exp = pi_chord.json.parse(pi_chord.json.encode(pi_chord.json.get(q.clone(), "attributes")))
+            let found = false
+            for j in 0..pi_chord.json.arr_len(sorted.clone()) {
+                let r = pi_chord.json.arr_get(sorted.clone(), j)
+                let a = pi_chord.json.get(r, "attributes")
+                let av = if pi_chord.json.is_str(a.clone()) { pi_chord.json.parse(pi_chord.json.as_str(a)) } else { a }
+                if attrs_match(av, exp.clone()) { found = true }
+            }
+            if !found { ok = false }
+        }
+        if ok && pi_chord.json.has(q.clone(), "cursor") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "cursor")) {
+            let cur = pi_chord.json.parse(pi_chord.json.get_str(q.clone(), "cursor"))
+            let c0 = pi_chord.json.as_i64(pi_chord.json.arr_get(cur.clone(), 0))
+            let c1 = pi_chord.json.as_str(pi_chord.json.arr_get(cur.clone(), 1))
+            if !(min_start < c0 || (min_start == c0 && tid.clone() > c1)) { ok = false }
+        }
+        if ok {
+            heads = pi_chord.json.arr_push(heads, pi_chord.json.obj([
+                ("trace_id", js(tid)), ("started_us", pi_chord.json.num(min_start)),
+            ]))
+        }
+    }
+    // Sort heads by started_us DESC, trace_id ASC.
+    let hn = pi_chord.json.arr_len(heads.clone())
+    let hv = Vec.new<std.json.Value>()
+    for i in 0..hn { hv.push(pi_chord.json.arr_get(heads.clone(), i)) }
+    let i: u64 = 1
+    while i < hv.len() {
+        let j = i
+        while j > 0 {
+            let a = hv[j - 1].clone()
+            let b = hv[j].clone()
+            let sa = pi_chord.json.get_i64(a.clone(), "started_us", 0)
+            let sb = pi_chord.json.get_i64(b.clone(), "started_us", 0)
+            let ida = pi_chord.json.get_str(a.clone(), "trace_id")
+            let idb = pi_chord.json.get_str(b.clone(), "trace_id")
+            let a_before = sa > sb || (sa == sb && ida < idb)
+            if !a_before {
+                hv[j - 1] = b
+                hv[j] = a
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    let more = hv.len() > limit
+    let take = if more { limit } else { hv.len() }
+    let traces = pi_chord.json.empty_arr()
+    for hi in 0..take {
+        let head = hv[hi].clone()
+        let tid = pi_chord.json.get_str(head.clone(), "trace_id")
+        let trace_rows = pi_chord.json.empty_arr()
+        for ri in 0..pi_chord.json.arr_len(rows.clone()) {
+            let r = pi_chord.json.arr_get(rows.clone(), ri)
+            if pi_chord.json.get_str(r.clone(), "trace_id") == tid { trace_rows = pi_chord.json.arr_push(trace_rows, r) }
+        }
+        let sorted = sorted_spans(trace_rows)
+        let spans = pi_chord.json.empty_arr()
+        for si in 0..pi_chord.json.arr_len(sorted.clone()) {
+            spans = pi_chord.json.arr_push(spans, pi_chord.json.parse(stored_span(pi_chord.json.encode(pi_chord.json.arr_get(sorted.clone(), si)))))
+        }
+        traces = pi_chord.json.arr_push(traces, pi_chord.json.obj([("traceId", js(tid)), ("spans", spans)]))
+    }
+    let out = pi_chord.json.obj([("traces", traces)])
+    if more && take > 0 {
+        let last = hv[take - 1].clone()
+        let cursor = pi_chord.json.encode(pi_chord.json.arr([
+            pi_chord.json.get(last.clone(), "started_us"),
+            pi_chord.json.get(last, "trace_id"),
+        ]))
+        out = pi_chord.json.set(out, "cursor", js(cursor))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn find_metrics(db_json: str, query_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let q = pi_chord.json.parse(query_json)
+    let rows = pi_chord.json.get(pi_chord.json.get(db, "tables"), "telemetry_metrics")
+    let name = pi_chord.json.get_str(q.clone(), "name")
+    let matched = Vec.new<std.json.Value>()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        let row = pi_chord.json.arr_get(rows.clone(), i)
+        let ok = pi_chord.json.get_str(row.clone(), "name") == name
+        let mut_ok = ok
+        let interval = pi_chord.json.get_f64(row.clone(), "interval_ms", 0.0)
+        if mut_ok && pi_chord.json.has(q.clone(), "startMin") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "startMin")) {
+            if interval < pi_chord.json.get_f64(q.clone(), "startMin", 0.0) { mut_ok = false }
+        }
+        if mut_ok && pi_chord.json.has(q.clone(), "startMax") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "startMax")) {
+            if interval > pi_chord.json.get_f64(q.clone(), "startMax", 0.0) { mut_ok = false }
+        }
+        if mut_ok && pi_chord.json.has(q.clone(), "attributes") && !pi_chord.json.is_null(pi_chord.json.get(q.clone(), "attributes")) {
+            let a = pi_chord.json.get(row.clone(), "attributes")
+            let av = if pi_chord.json.is_str(a.clone()) { pi_chord.json.parse(pi_chord.json.as_str(a)) } else { a }
+            if !attrs_match(av, pi_chord.json.get(q.clone(), "attributes")) { mut_ok = false }
+        }
+        if mut_ok { matched.push(row) }
+    }
+    // sort interval_ms ASC, series_key ASC
+    let i: u64 = 1
+    while i < matched.len() {
+        let j = i
+        while j > 0 {
+            let a = matched[j - 1].clone()
+            let b = matched[j].clone()
+            let ia = pi_chord.json.get_i64(a.clone(), "interval_ms", 0)
+            let ib = pi_chord.json.get_i64(b.clone(), "interval_ms", 0)
+            let ka = pi_chord.json.get_str(a.clone(), "series_key")
+            let kb = pi_chord.json.get_str(b.clone(), "series_key")
+            let before = ia < ib || (ia == ib && ka < kb)
+            if !before {
+                matched[j - 1] = b
+                matched[j] = a
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    let out = pi_chord.json.empty_arr()
+    for idx in 0..matched.len() {
+        let row = matched[idx].clone()
+        let m = pi_chord.json.obj([
+            ("intervalMs", pi_chord.json.get(row.clone(), "interval_ms")),
+            ("name", pi_chord.json.get(row.clone(), "name")),
+            ("kind", pi_chord.json.get(row.clone(), "kind")),
+        ])
+        let unit = pi_chord.json.get(row.clone(), "unit")
+        if !pi_chord.json.is_null(unit.clone()) { m = pi_chord.json.set(m, "unit", unit) }
+        let a = pi_chord.json.get(row.clone(), "attributes")
+        let av = if pi_chord.json.is_str(a.clone()) { pi_chord.json.parse(pi_chord.json.as_str(a)) } else { a }
+        let m = pi_chord.json.set(m, "attributes", av)
+        let m = pi_chord.json.set(m, "count", pi_chord.json.get(row.clone(), "count"))
+        let m = pi_chord.json.set(m, "sum", pi_chord.json.get(row.clone(), "sum"))
+        let m = pi_chord.json.set(m, "min", pi_chord.json.get(row.clone(), "min"))
+        let m = pi_chord.json.set(m, "max", pi_chord.json.get(row, "max"))
+        out = pi_chord.json.arr_push(out, m)
+    }
+    pi_chord.json.encode(out)
+}
+
+// ---------------------------------------------------------------------------
+// Writes (index.ts)
+// ---------------------------------------------------------------------------
+
+pub fn write_span(db_json: str, span_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let span = pi_chord.json.parse(span_json)
+    let id = pi_chord.json.get_str(span.clone(), "id")
+    let tables = pi_chord.json.get(db.clone(), "tables")
+    let rows = pi_chord.json.get(tables.clone(), "telemetry_spans")
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        if pi_chord.json.get_str(pi_chord.json.arr_get(rows.clone(), i), "id") == id {
+            return db_json.clone()
+        }
+    }
+    let parent = pi_chord.json.get(span.clone(), "parentId")
+    let parent = if pi_chord.json.has(span.clone(), "parentId") { parent } else { pi_chord.json.null() }
+    let events = pi_chord.json.get(span.clone(), "events")
+    let evout = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(events.clone()) {
+        let e = pi_chord.json.arr_get(events.clone(), i)
+        evout = pi_chord.json.arr_push(evout, pi_chord.json.obj([
+            ("name", pi_chord.json.get(e.clone(), "name")),
+            ("time_ms", pi_chord.json.get(e.clone(), "timeMs")),
+            ("attributes", pi_chord.json.get(e, "attributes")),
+        ]))
+    }
+    let links = pi_chord.json.get(span.clone(), "links")
+    let lkout = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(links.clone()) {
+        let l = pi_chord.json.arr_get(links.clone(), i)
+        let node = pi_chord.json.obj([
+            ("trace_id", pi_chord.json.get(l.clone(), "traceId")),
+            ("span_id", pi_chord.json.get(l.clone(), "spanId")),
+        ])
+        if pi_chord.json.has(l.clone(), "attributes") { node = pi_chord.json.set(node, "attributes", pi_chord.json.get(l.clone(), "attributes")) }
+        lkout = pi_chord.json.arr_push(lkout, node)
+    }
+    let row = pi_chord.json.obj([
+        ("id", pi_chord.json.get(span.clone(), "id")),
+        ("trace_id", pi_chord.json.get(span.clone(), "traceId")),
+        ("parent_id", parent),
+        ("name", pi_chord.json.get(span.clone(), "name")),
+        ("started_us", pi_chord.json.num(micros(pi_chord.json.get_f64(span.clone(), "startedMs", 0.0)))),
+        ("ended_us", pi_chord.json.num(micros(pi_chord.json.get_f64(span.clone(), "endedMs", 0.0)))),
+        ("attributes", js(pi_chord.json.encode(pi_chord.json.get(span.clone(), "attributes")))),
+        ("events", js(pi_chord.json.encode(evout))),
+        ("links", js(pi_chord.json.encode(lkout))),
+        ("status", js(pi_chord.json.encode(pi_chord.json.get(span, "status")))),
+    ])
+    let rows = pi_chord.json.arr_push(rows, row)
+    let tables = pi_chord.json.set(tables, "telemetry_spans", rows)
+    pi_chord.json.encode(pi_chord.json.set(db, "tables", tables))
+}
+
+pub fn write_metric(db_json: str, metric_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let metric = pi_chord.json.parse(metric_json)
+    let interval = pi_chord.json.get_i64(metric.clone(), "intervalMs", 0)
+    let key = pi_chord.telemetry_ingest.series_key(metric_json)
+    let tables = pi_chord.json.get(db.clone(), "tables")
+    let rows = pi_chord.json.get(tables.clone(), "telemetry_metrics")
+    let found = false
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        let row = pi_chord.json.arr_get(rows.clone(), i)
+        if !found && pi_chord.json.get_i64(row.clone(), "interval_ms", 0) == interval && pi_chord.json.get_str(row.clone(), "series_key") == key {
+            found = true
+            let count = pi_chord.json.get_f64(row.clone(), "count", 0.0) + pi_chord.json.get_f64(metric.clone(), "count", 0.0)
+            let sum = pi_chord.json.get_f64(row.clone(), "sum", 0.0) + pi_chord.json.get_f64(metric.clone(), "sum", 0.0)
+            let mn = pi_chord.json.get_f64(row.clone(), "min", 0.0)
+            let mmn = pi_chord.json.get_f64(metric.clone(), "min", 0.0)
+            if mmn < mn { mn = mmn }
+            let mx = pi_chord.json.get_f64(row.clone(), "max", 0.0)
+            let mmx = pi_chord.json.get_f64(metric.clone(), "max", 0.0)
+            if mmx > mx { mx = mmx }
+            let nr = pi_chord.json.set(row.clone(), "count", pi_chord.json.numf(count))
+            let nr = pi_chord.json.set(nr, "sum", pi_chord.json.numf(sum))
+            let nr = pi_chord.json.set(nr, "min", pi_chord.json.numf(mn))
+            let nr = pi_chord.json.set(nr, "max", pi_chord.json.numf(mx))
+            out = pi_chord.json.arr_push(out, nr)
+        } else {
+            out = pi_chord.json.arr_push(out, row)
+        }
+    }
+    if !found {
+        let unit = pi_chord.json.get(metric.clone(), "unit")
+        let unit = if pi_chord.json.has(metric.clone(), "unit") { unit } else { pi_chord.json.null() }
+        let attrs = pi_chord.telemetry_ingest.sorted_attributes(pi_chord.json.encode(pi_chord.json.get(metric.clone(), "attributes")))
+        let row = pi_chord.json.obj([
+            ("interval_ms", pi_chord.json.num(interval)),
+            ("series_key", js(key)),
+            ("name", pi_chord.json.get(metric.clone(), "name")),
+            ("kind", pi_chord.json.get(metric.clone(), "kind")),
+            ("unit", unit),
+            ("attributes", js(attrs)),
+            ("count", pi_chord.json.get(metric.clone(), "count")),
+            ("sum", pi_chord.json.get(metric.clone(), "sum")),
+            ("min", pi_chord.json.get(metric.clone(), "min")),
+            ("max", pi_chord.json.get(metric, "max")),
+        ])
+        out = pi_chord.json.arr_push(out, row)
+    }
+    let tables = pi_chord.json.set(tables, "telemetry_metrics", out)
+    pi_chord.json.encode(pi_chord.json.set(db, "tables", tables))
+}
+
+fn db_prune(db_json: str, retention_ms: i64, now_ms: i64) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let cutoff = now_ms - retention_ms
+    let tables = pi_chord.json.get(db.clone(), "tables")
+    let spans = pi_chord.json.get(tables.clone(), "telemetry_spans")
+    let kept = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(spans.clone()) {
+        let r = pi_chord.json.arr_get(spans.clone(), i)
+        if pi_chord.json.get_i64(r.clone(), "ended_us", 0) >= cutoff * 1000 { kept = pi_chord.json.arr_push(kept, r) }
+    }
+    let metrics = pi_chord.json.get(tables.clone(), "telemetry_metrics")
+    let mkept = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(metrics.clone()) {
+        let r = pi_chord.json.arr_get(metrics.clone(), i)
+        if pi_chord.json.get_i64(r.clone(), "interval_ms", 0) >= cutoff { mkept = pi_chord.json.arr_push(mkept, r) }
+    }
+    let tables = pi_chord.json.set(tables, "telemetry_spans", kept)
+    let tables = pi_chord.json.set(tables, "telemetry_metrics", mkept)
+    pi_chord.json.encode(pi_chord.json.set(db, "tables", tables))
+}
+
+// ---------------------------------------------------------------------------
+// Recorder store (index.ts)
+// ---------------------------------------------------------------------------
+
+pub fn create_sqlite_telemetry(db_json: str, options_json: str) -> str {
+    let opts = pi_chord.json.parse(options_json)
+    let retention = if pi_chord.json.has(opts.clone(), "retentionMs") { pi_chord.json.get_i64(opts.clone(), "retentionMs", DEFAULT_RETENTION_MS) } else { DEFAULT_RETENTION_MS }
+    let capacity = pi_chord.json.get_u64(opts.clone(), "maxQueuedSpans", DEFAULT_MAX_QUEUED_SPANS)
+    let scope = pi_chord.json.get_str(opts.clone(), "scope")
+    if scope == "" { scope = "00000000-0000-7000-8000-000000000000" }
+    let migrated = migrate_telemetry_store(db_json)
+    let rec = pi_chord.telemetry_ingest.recorder_new(scope, capacity)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", js("sqlite-telemetry")),
+        ("db", pi_chord.json.parse(migrated)),
+        ("recorder", pi_chord.json.parse(rec)),
+        ("retentionMs", pi_chord.json.num(retention)),
+        ("capacity", pi_chord.json.numu(capacity)),
+        ("failed", jb(false)),
+        ("failure", pi_chord.json.null()),
+        ("stopKeep", jb(false)),
+        ("closing", jb(false)),
+        ("closed", jb(false)),
+        ("timerActive", jb(true)),
+    ]))
+}
+
+pub fn sqlite_telemetry_set_recorder(state_json: str, recorder_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    pi_chord.json.encode(pi_chord.json.set(s, "recorder", pi_chord.json.parse(recorder_json)))
+}
+
+pub fn sqlite_telemetry_recorder(state_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "recorder"))
+}
+
+pub fn sqlite_telemetry_db(state_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "db"))
+}
+
+pub fn sqlite_telemetry_start(state_json: str, options_json: str, parent_json: str, now_ms: i64, clock_ms: f64) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let started = pi_chord.json.parse(pi_chord.telemetry_ingest.recorder_start(r, options_json, parent_json, now_ms, clock_ms))
+    let s = pi_chord.json.set(s, "recorder", pi_chord.json.get(started.clone(), "recorder"))
+    pi_chord.json.encode(pi_chord.json.obj([("telemetry", s), ("span", pi_chord.json.get(started, "span"))]))
+}
+
+pub fn sqlite_telemetry_span_finish(state_json: str, span_json: str, now_ms: i64, clock_ms: f64, failed_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let done = pi_chord.json.parse(pi_chord.telemetry_ingest.recorder_span_finish(r, span_json, now_ms, clock_ms, failed_json))
+    pi_chord.json.encode(pi_chord.json.set(s, "recorder", pi_chord.json.get(done, "recorder")))
+}
+
+pub fn sqlite_telemetry_metric(state_json: str, kind: str, name: str, unit_json: str, value: f64, attributes_json: str, now_ms: i64) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let r2 = pi_chord.telemetry_ingest.recorder_metric(r, kind, name, unit_json, value, attributes_json, now_ms)
+    pi_chord.json.encode(pi_chord.json.set(s, "recorder", pi_chord.json.parse(r2)))
+}
+
+pub fn sqlite_telemetry_ingest(state_json: str, batch_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let res = pi_chord.json.parse(pi_chord.telemetry_ingest.recorder_ingest(r, batch_json))
+    let s = pi_chord.json.set(s, "recorder", pi_chord.json.get(res.clone(), "recorder"))
+    pi_chord.json.encode(pi_chord.json.obj([("telemetry", s), ("queued", pi_chord.json.get(res, "queued"))]))
+}
+
+pub fn sqlite_telemetry_dropped_spans(state_json: str) -> u64 {
+    pi_chord.telemetry_ingest.recorder_dropped_spans(pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "recorder")))
+}
+
+pub fn sqlite_telemetry_dropped_measurements(state_json: str) -> u64 {
+    pi_chord.telemetry_ingest.recorder_dropped_measurements(pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "recorder")))
+}
+
+fn drain_store(state_json: str, partial: bool, now_ms: i64) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "failed", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("telemetry", s.clone()), ("ok", jb(false)), ("error", pi_chord.json.get(s, "failure")),
+        ]))
+    }
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let taken = pi_chord.json.parse(pi_chord.telemetry_ingest.recorder_take_impl(r, partial, "null", now_ms))
+    let batch = pi_chord.json.get(taken.clone(), "batch")
+    let db = pi_chord.json.encode(pi_chord.json.get(s.clone(), "db"))
+    let spans = pi_chord.json.get(batch.clone(), "spans")
+    for i in 0..pi_chord.json.arr_len(spans.clone()) {
+        db = write_span(db, pi_chord.json.encode(pi_chord.json.arr_get(spans.clone(), i)))
+    }
+    let metrics = pi_chord.json.get(batch, "metrics")
+    for i in 0..pi_chord.json.arr_len(metrics.clone()) {
+        db = write_metric(db, pi_chord.json.encode(pi_chord.json.arr_get(metrics.clone(), i)))
+    }
+    let retention = pi_chord.json.get_i64(s.clone(), "retentionMs", DEFAULT_RETENTION_MS)
+    db = db_prune(db, retention, now_ms)
+    let rec = pi_chord.telemetry_ingest.recorder_release(pi_chord.json.encode(pi_chord.json.get(taken, "recorder")))
+    let s = pi_chord.json.set(s, "db", pi_chord.json.parse(db))
+    let s = pi_chord.json.set(s, "recorder", pi_chord.json.parse(rec))
+    pi_chord.json.encode(pi_chord.json.obj([("telemetry", s), ("ok", jb(true)), ("error", pi_chord.json.null())]))
+}
+
+pub fn sqlite_telemetry_flush(state_json: str, now_ms: i64) -> str {
+    drain_store(state_json, false, now_ms)
+}
+
+pub fn sqlite_telemetry_close(state_json: str, now_ms: i64) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "closing", false) {
+        let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+        let r2 = pi_chord.telemetry_ingest.recorder_stop(r, "keep")
+        let s = pi_chord.json.set(s, "recorder", pi_chord.json.parse(r2))
+        return drain_store(pi_chord.json.encode(s), true, now_ms)
+    }
+    let r = pi_chord.json.encode(pi_chord.json.get(s.clone(), "recorder"))
+    let r2 = pi_chord.telemetry_ingest.recorder_stop(r, "keep")
+    let s = pi_chord.json.set(s, "recorder", pi_chord.json.parse(r2))
+    let s = pi_chord.json.set(s, "closing", jb(true))
+    let s = pi_chord.json.set(s, "timerActive", jb(false))
+    let res = drain_store(pi_chord.json.encode(s), true, now_ms)
+    let t = pi_chord.json.get(pi_chord.json.parse(res), "telemetry")
+    let t = pi_chord.json.set(t, "closed", jb(true))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("telemetry", t), ("ok", pi_chord.json.get(pi_chord.json.parse(res), "ok")),
+        ("error", pi_chord.json.get(pi_chord.json.parse(res), "error")),
+    ]))
+}
+
+pub fn sqlite_telemetry_get_trace(state_json: str, trace_id: str) -> str {
+    get_trace(pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "db")), trace_id)
+}
+
+pub fn sqlite_telemetry_find_traces(state_json: str, query_json: str) -> str {
+    find_traces(pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "db")), query_json)
+}
+
+pub fn sqlite_telemetry_find_metrics(state_json: str, query_json: str) -> str {
+    find_metrics(pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(state_json), "db")), query_json)
+}
+
+// ---------------------------------------------------------------------------
+// Node read-only store (node.ts)
+// ---------------------------------------------------------------------------
+
+pub fn open_telemetry_store(db_json: str) -> str fails { TelemetrySqliteError } {
+    let _ = assert_telemetry_store(db_json)?
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", js("sqlite-telemetry-readonly")),
+        ("db", pi_chord.json.parse(db_json)),
+        ("closed", jb(false)),
+    ]))
+}
+
+pub fn open_telemetry_store_result(db_json: str) -> str {
+    try { open_telemetry_store(db_json)? } catch { TelemetrySqliteError { message } => {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jb(false)), ("error", js(message))]))
+    } }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jb(true))]))
+}
+
+fn check_open(store_json: str) -> std.json.Value fails { TelemetrySqliteError } {
+    let s = pi_chord.json.parse(store_json)
+    if pi_chord.json.get_bool(s.clone(), "closed", false) {
+        fail TelemetrySqliteError { message: "the telemetry store is closed" }
+    }
+    s
+}
+
+pub fn telemetry_store_get_trace(store_json: str, trace_id: str) -> str fails { TelemetrySqliteError } {
+    let s = check_open(store_json)?
+    get_trace(pi_chord.json.encode(pi_chord.json.get(s, "db")), trace_id)
+}
+
+pub fn telemetry_store_find_traces(store_json: str, query_json: str) -> str fails { TelemetrySqliteError } {
+    let s = check_open(store_json)?
+    find_traces(pi_chord.json.encode(pi_chord.json.get(s, "db")), query_json)
+}
+
+pub fn telemetry_store_find_metrics(store_json: str, query_json: str) -> str fails { TelemetrySqliteError } {
+    let s = check_open(store_json)?
+    find_metrics(pi_chord.json.encode(pi_chord.json.get(s, "db")), query_json)
+}
+
+pub fn telemetry_store_close(store_json: str) -> str {
+    let s = pi_chord.json.parse(store_json)
+    pi_chord.json.encode(pi_chord.json.set(s, "closed", jb(true)))
+}

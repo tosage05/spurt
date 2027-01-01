@@ -1,0 +1,428 @@
+/// Port of pi packages/evals/src/docker.ts (v1.12.0, commit 145f6b3a).
+namespace pi_evals.docker
+
+pub struct DockerError {
+    pub message: str,
+}
+
+extern service EvalDockerPosix {
+    fn getuid() -> u32 = "getuid"
+    fn getgid() -> u32 = "getgid"
+}
+
+fn jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn ju64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn jbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn jlist_str(items: Vec<str>) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() { arr.push(jstr(items[i].clone())) }
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..arr.len() { std.buf.push(mut b, arr[i].clone()) }
+    .List { items: b }
+}
+
+fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    .List { items: b }
+}
+
+fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is std.json.Value.Object { .. } {
+        match v.get_view(key) {
+            .Some(x) => return .Some(x.to_owned()),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+fn get_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match obj_get(v, key) {
+        .Some(x) => if x.as_str() is .Some(s) { s } else { fallback.clone() },
+        .None => fallback,
+    }
+}
+
+fn get_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match obj_get(v, key) {
+        .Some(x) => if x.as_u64() is .Some(n) { n } else { fallback },
+        .None => fallback,
+    }
+}
+
+fn current_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(p) => if p.is_empty() { ".".clone() } else { p },
+        .None => ".".clone(),
+    }
+}
+
+fn normalize_abs(path: str) -> str {
+    let parts = path.split("/")
+    let out: Vec<str> = Vec.new<str>()
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if out.len() > 0 { try { let _ = out.pop()? } catch { std.NotFound { .. } => {} } }
+            continue
+        }
+        out.push(p.clone())
+    }
+    let s = ""
+    for p in out {
+        s.push("/")
+        s.push(p)
+    }
+    if s.is_empty() { "/".clone() } else { s }
+}
+
+fn resolve_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return normalize_abs(path) }
+    normalize_abs(std.path.join(current_dir(), path))
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { "/root".clone() } else { h },
+        .None => "/root".clone(),
+    }
+}
+
+pub fn package_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PI_EVALS_PACKAGE_ROOT") {
+        .Some(p) => if p.is_empty() { current_dir() } else { resolve_path(p) },
+        .None => current_dir(),
+    }
+}
+
+fn repository_root_of(pkg_root: str) -> str {
+    let parent = normalize_abs(std.path.join(pkg_root.clone(), ".."))
+    normalize_abs(std.path.join(parent, ".."))
+}
+
+fn sha256_hex(s: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(digest)
+}
+
+struct ExecResult {
+    pub status: i64,
+    pub stdout: str,
+}
+
+fn exit_status_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        _ => 1,
+    }
+}
+
+fn execute(
+    command: str,
+    args: Vec<str>,
+    capture: bool,
+    package_root_dir: str,
+) -> ExecResult needs { std.sys.Process } fails { DockerError } {
+    let cmd = std.sys.command(command.clone())
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    if package_root_dir.len() > 0 {
+        std.sys.in_dir(mut cmd, package_root_dir)
+    }
+    if capture {
+        cmd.stderr = .Inherit
+    } else {
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail DockerError { message: "Failed to spawn ${command}." },
+    }
+    let status = exit_status_code(output.status)
+    let stdout = if capture { output.stdout } else { "" }
+    ExecResult { status: status, stdout: stdout }
+}
+
+fn require_success(
+    command: str,
+    args: Vec<str>,
+    package_root_dir: str,
+) -> () needs { std.sys.Process } fails { DockerError } {
+    let result = execute(command.clone(), args, false, package_root_dir)?
+    if result.status != 0 {
+        fail DockerError { message: "${command} exited with status ${result.status}." }
+    }
+}
+
+fn image_json(name: str, id: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("name", jstr(name))
+    b.push("id", jstr(id))
+    b.finish()
+}
+
+pub fn build_images() -> str needs { std.sys.Process, std.sys.Env } fails { DockerError } {
+    let pkg_root = package_root()
+    let repo_root = repository_root_of(pkg_root.clone())
+    let prefix = "pi-evals-${sha256_hex(repo_root.clone())[0..12].clone()}"
+    let without_name = "${prefix}-without-docs:local"
+    let with_name = "${prefix}-with-docs:local"
+    let names: [str; 2] = [without_name.clone(), with_name.clone()]
+    let variants: [str; 2] = ["without_docs", "with_docs"]
+    let ids: [str; 2] = ["".clone(), "".clone()]
+    let mut_without_id = ""
+    let mut_with_id = ""
+    for i in 0..2 {
+        let variant = variants[i].clone()
+        let tag = names[i].clone()
+        let args: Vec<str> = Vec.new<str>()
+        args.push("build".clone())
+        args.push("--target".clone())
+        args.push(variant)
+        args.push("--tag".clone())
+        args.push(tag.clone())
+        args.push("--file".clone())
+        args.push(std.path.join(std.path.join(pkg_root.clone(), "docker"), "Dockerfile"))
+        args.push(repo_root.clone())
+        require_success("docker".clone(), args, pkg_root.clone())?
+        let inspect_args: Vec<str> = Vec.new<str>()
+        inspect_args.push("image".clone())
+        inspect_args.push("inspect".clone())
+        inspect_args.push("--format".clone())
+        inspect_args.push("{{.Id}}".clone())
+        inspect_args.push(tag.clone())
+        let inspected = execute("docker".clone(), inspect_args, true, pkg_root.clone())?
+        let trimmed = inspected.stdout.trim()
+        if inspected.status != 0 || trimmed.is_empty() {
+            fail DockerError { message: "Cannot inspect ${tag}." }
+        }
+        if i == 0 { mut_without_id = trimmed.clone() } else { mut_with_id = trimmed.clone() }
+    }
+    let b = std.json.object()
+    b.push("without_docs", image_json(without_name, mut_without_id))
+    b.push("with_docs", image_json(with_name, mut_with_id))
+    std.json.encode(b.finish())
+}
+
+fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+pub fn require_eval_auth_file(provider: str) -> str needs { std.sys.Fs, std.sys.Env } fails { DockerError } {
+    let base = match std.sys.Env.var("PI_CODING_AGENT_DIR") {
+        .Some(d) => if d.is_empty() { std.path.join(home_dir(), ".pi/agent") } else { resolve_path(d) },
+        .None => std.path.join(home_dir(), ".pi/agent"),
+    }
+    let path = std.path.join(base, "auth.json")
+    if !is_regular_file(path.clone()) {
+        fail DockerError { message: "Eval authentication file does not exist: ${path}" }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail DockerError { message: "Eval authentication file does not exist: ${path}" },
+        std.Malformed { .. } => fail DockerError { message: "Eval authentication file is invalid: ${path}" },
+    }
+    let credentials = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail DockerError { message: "Eval authentication file is invalid: ${path}" },
+    }
+    let has_provider = if credentials is std.json.Value.Object { .. } {
+        credentials.get_view(provider) is .Some(_)
+    } else {
+        false
+    }
+    if !has_provider {
+        fail DockerError { message: "Eval authentication file has no credential for provider ${provider}." }
+    }
+    path
+}
+
+fn env_pair(name: str, value: str, mut args: Vec<str>) {
+    args.push("--env".clone())
+    args.push("${name}=${value}")
+}
+
+fn posix_uid() -> u32 needs { EvalDockerPosix } {
+    EvalDockerPosix.getuid()
+}
+
+fn posix_gid() -> u32 needs { EvalDockerPosix } {
+    EvalDockerPosix.getgid()
+}
+
+fn docker_args(
+    context: std.json.Value,
+    variant: str,
+    output_directory: str,
+    entrypoint_args: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs, EvalDockerPosix } fails { DockerError } {
+    try { std.sys.Fs.make_dir_all(output_directory.clone())? } catch { std.sys.IoError { .. } => fail DockerError { message: "Failed to create output directory: ${output_directory}" } }
+    let args: Vec<str> = Vec.new<str>()
+    args.push("run".clone())
+    args.push("--rm".clone())
+    args.push("--read-only".clone())
+    args.push("--tmpfs".clone())
+    args.push("/tmp:rw,exec,mode=1777".clone())
+    args.push("--tmpfs".clone())
+    args.push("/repo/node_modules/.vite-temp:rw,exec,mode=1777".clone())
+    args.push("--mount".clone())
+    args.push("type=bind,source=${output_directory},target=/artifacts")
+    env_pair("PI_EVAL_ARTIFACT_DIR", "/artifacts", mut args)
+    env_pair("PI_EVAL_RUNS_PER_VARIANT", "${get_u64(context.clone(), "runsPerVariant", 0)}", mut args)
+    env_pair("PI_EVAL_SANDBOX_UID", "65532", mut args)
+    env_pair("PI_EVAL_SANDBOX_GID", "65532", mut args)
+    env_pair("PI_PROVIDER", get_str(context.clone(), "provider", ""), mut args)
+    env_pair("PI_MODEL", get_str(context.clone(), "model", ""), mut args)
+    env_pair("PI_EVAL_ARTIFACT_UID", "${posix_uid()}", mut args)
+    env_pair("PI_EVAL_ARTIFACT_GID", "${posix_gid()}", mut args)
+    args.push("--mount".clone())
+    args.push("type=bind,source=${get_str(context.clone(), "authPath", "")},target=/run/pi-eval-secrets/auth.json,readonly")
+    let images = match obj_get(context, "images") { .Some(x) => x, .None => std.json.Value.Null }
+    let image = match obj_get(images, variant) { .Some(x) => x, .None => std.json.Value.Null }
+    args.push(get_str(image, "name", ""))
+    for i in 0..entrypoint_args.len() {
+        args.push(entrypoint_args[i].clone())
+    }
+    args
+}
+
+pub fn create_docker_context(
+    images_json: str,
+    artifact_directory: str,
+    auth_path: str,
+    provider: str,
+    model: str,
+    runs_per_variant: u64,
+) -> str {
+    let images = try { std.json.Value.parse(images_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let b = std.json.object()
+    b.push("images", images)
+    b.push("artifactDirectory", jstr(artifact_directory))
+    b.push("authPath", jstr(auth_path))
+    b.push("provider", jstr(provider))
+    b.push("model", jstr(model))
+    b.push("runsPerVariant", ju64(runs_per_variant))
+    std.json.encode(b.finish())
+}
+
+fn parse_str_array(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let v = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => return out }
+    if v is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(x) { out.push(x) }
+        }
+    }
+    out
+}
+
+pub fn discover_cases(
+    context_json: str,
+    variant: str,
+    files_json: str,
+    vitest_args_json: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, EvalDockerPosix } fails { DockerError } {
+    let context = try { std.json.Value.parse(context_json)? } catch { std.json.Bad { .. } => fail DockerError { message: "Invalid Docker context." } }
+    let artifact_dir = get_str(context.clone(), "artifactDirectory", "")
+    let output_directory = std.path.join(std.path.join(artifact_dir, "discovery"), variant.clone())
+    let entry: Vec<str> = Vec.new<str>()
+    entry.push("--discover".clone())
+    entry.push("--project".clone())
+    entry.push("docs".clone())
+    let files = parse_str_array(files_json)
+    for i in 0..files.len() { entry.push(files[i].clone()) }
+    let vitest_args = parse_str_array(vitest_args_json)
+    for i in 0..vitest_args.len() { entry.push(vitest_args[i].clone()) }
+    let args = docker_args(context, variant.clone(), output_directory.clone(), entry)?
+    let result = execute("docker".clone(), args, false, package_root())?
+    if result.status != 0 {
+        fail DockerError { message: "${variant} eval discovery failed." }
+    }
+    std.path.join(output_directory, "discovered-tests.json")
+}
+
+fn task_field(task: std.json.Value, key: str) -> str {
+    get_str(task, key, "")
+}
+
+fn task_directory_name(task: std.json.Value) -> str {
+    let b = std.text.with_capacity(128)
+    b.push("[")
+    b.push(std.json.encode(task_field(task.clone(), "evalSet")))
+    b.push(",")
+    b.push(std.json.encode(task_field(task.clone(), "caseId")))
+    b.push(",")
+    b.push(std.json.encode(task_field(task.clone(), "variant")))
+    b.push(",")
+    b.push(std.json.encode(task_field(task.clone(), "model")))
+    b.push(",")
+    b.push_u64(get_u64(task, "runNumber", 0))
+    b.push("]")
+    sha256_hex(b)
+}
+
+pub fn task_directory_name_json(task_json: str) -> str {
+    let task = try { std.json.Value.parse(task_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    task_directory_name(task)
+}
+
+fn escape_regex_literal(text: str) -> str {
+    let out = ""
+    let special = ".*+?^$${}()|[]\\"
+    for i in 0..text.len() {
+        let ch = text[i..i + 1].clone()
+        if special.contains(ch.clone()) { out.push("\\") }
+        out.push(ch)
+    }
+    out
+}
+
+pub fn run_task(
+    context_json: str,
+    task_json: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, EvalDockerPosix } fails { DockerError } {
+    let context = try { std.json.Value.parse(context_json)? } catch { std.json.Bad { .. } => fail DockerError { message: "Invalid Docker context." } }
+    let task = try { std.json.Value.parse(task_json)? } catch { std.json.Bad { .. } => fail DockerError { message: "Invalid eval task." } }
+    let artifact_dir = get_str(context.clone(), "artifactDirectory", "")
+    let output_directory = std.path.join(std.path.join(artifact_dir, "tasks"), task_directory_name(task.clone()))
+    let test_name = "${task_field(task.clone(), "evalSet")} ${task_field(task.clone(), "caseId")}"
+    let exact_name = "^${escape_regex_literal(test_name)}$$"
+    let entry: Vec<str> = Vec.new<str>()
+    entry.push("--project".clone())
+    entry.push("docs".clone())
+    entry.push(task_field(task.clone(), "file"))
+    entry.push("--testNamePattern".clone())
+    entry.push(exact_name)
+    let variant = task_field(task.clone(), "variant")
+    let args = docker_args(context, variant, output_directory.clone(), entry)?
+    let _ = execute("docker".clone(), args, false, package_root())?
+    let report_path = std.path.join(output_directory, "vitest.json")
+    let exists = try { std.sys.Fs.exists(report_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { Option.Some(report_path) } else { Option.None }
+}
+
+pub fn run_task_json(context_json: str, task_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, EvalDockerPosix } fails { DockerError } {
+    match run_task(context_json, task_json)? {
+        .Some(p) => std.json.encode(p),
+        .None => "null".clone(),
+    }
+}

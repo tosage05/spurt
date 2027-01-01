@@ -1,0 +1,3264 @@
+/// Spurt pi CLI entry point: pi_cli.main / `blood build pi_cli.main -o bin/pi`.
+/// Dispatches help/version/completion, print/json/rpc/interactive modes, export
+/// and all CLI subcommands. Runtime calls cross the JSON-string seam in
+/// `dispatch_json`, which the parent wires to pi_agent/pi_sessions/pi_tui.
+namespace pi_cli
+
+extern service EnvSetProc {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+priv fn apply_agent_dir_env(dir: str) needs { EnvSetProc, std.mem.Arena } {
+    let n = std.ffi.CStr.from_str("PI_CODING_AGENT_DIR") catch { std.Malformed { .. } => return }
+    let v = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => return }
+    let _ = EnvSetProc.setenv(n, v, 1)
+}
+
+priv fn set_env_var(name: str, value: str) needs { EnvSetProc, std.mem.Arena } {
+    let n = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return }
+    let v = std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => return }
+    let _ = EnvSetProc.setenv(n, v, 1)
+}
+
+pub const VERSION: str = "1.12.0"
+pub const APP_NAME: str = "pi"
+
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn elem_of(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    let r = try { std.json.Value.at(v, index)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if field_of(v, key) is .Some(x) { return x.as_bool() }
+    .None
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if field_of(v, key) is .Some(x) { return x.as_u64() }
+    .None
+}
+
+priv fn i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    if field_of(v, key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return .Some(n) }
+        if x.as_u64() is .Some(n) { return .Some(n.to_i64()) }
+    }
+    .None
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(s) ?? ()
+}
+
+priv fn argv_json(args: [str]) -> str {
+    pi_cli.args.json_string_array(args)
+}
+
+priv fn response_json(handled: bool, exit_code: u64, stdout: str, stderr: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(stdout.len() + stderr.len() + 80)
+    b.push_str("{\"handled\":")
+    b.push_str(if handled { "true" } else { "false" })
+    b.push_str(",\"exitCode\":")
+    b.push_u64(exit_code)
+    b.push_str(",\"stdout\":")
+    b.push_str(pi_cli.args.json_escape(stdout))
+    b.push_str(",\"stderr\":")
+    b.push_str(pi_cli.args.json_escape(stderr))
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+
+/// Parent integration seam. Request JSON is one of:
+///   {"kind":"parse_args","argv": str | [str]}
+///   {"kind":"agent_dir_arg","argv": str | [str]}
+///   {"kind":"help"} / {"kind":"version"} / {"kind":"completion","shell":str}
+///   {"kind":"mode_text","input": str|object}
+///   {"kind":"mode_json","input": str|object}
+///   {"kind":"command","command":str,"args":[str],"cwd":str}
+///   {"kind":"list_models","models":[<catalog model>],"pattern":str}
+///   {"kind":"process_files","files":[str]}
+///   {"kind":"export","session":str,"output":str}
+/// Response JSON: {"handled":bool,"exitCode":u64,"stdout":str,"stderr":str}.
+/// Runtime kinds ("print","json","rpc","interactive") dispatch to
+/// pi_agent / pi_sessions / pi_tui / pi_mcp through the seams in this module.
+pub fn dispatch_json(request_json: str) -> str needs { std.sys.Host, http.Client, std.os.Libc } {
+    let req = try { std.json.Value.parse(request_json)? } catch {
+        std.json.Bad { .. } => return response_json(true, 1, "", "Error: Invalid request JSON\n")
+    }
+    let kind = str_field(req, "kind") ?? ""
+    if kind == "utility" {
+        return response_json(true, 0, pi_cli.utility_dispatch.dispatch_utility_json(request_json), "")
+    }
+    if kind == "parse_args" {
+        let argv_input = if str_field(req, "argv") is .Some(s) {
+            s.clone()
+        } else if field_of(req, "argv") is .Some(av) {
+            std.json.Value.encode(av)
+        } else if field_of(req, "args") is .Some(av) {
+            std.json.Value.encode(av)
+        } else {
+            "[]"
+        }
+        let parsed = pi_cli.args.parse_args_json(argv_input)
+        let b = std.bytes.Bytes.with_capacity(parsed.len() + 80)
+        b.push_str("{\"handled\":true,\"exitCode\":0,\"stdout\":")
+        b.push_str(pi_cli.args.json_escape(parsed))
+        b.push_str(",\"stderr\":\"\"}")
+        return b.to_str() ?? ""
+    }
+    if kind == "agent_dir_arg" {
+        let argv_input = if str_field(req, "argv") is .Some(s) {
+            s.clone()
+        } else if field_of(req, "argv") is .Some(av) {
+            std.json.Value.encode(av)
+        } else if field_of(req, "args") is .Some(av) {
+            std.json.Value.encode(av)
+        } else {
+            "[]"
+        }
+        let res = pi_cli.args.apply_agent_dir_arg_json(argv_input)
+        let b = std.bytes.Bytes.with_capacity(res.len() + 80)
+        b.push_str("{\"handled\":true,\"exitCode\":0,\"stdout\":")
+        b.push_str(pi_cli.args.json_escape(res))
+        b.push_str(",\"stderr\":\"\"}")
+        return b.to_str() ?? ""
+    }
+    if kind == "help" {
+        return response_json(true, 0, pi_cli.args.help_text(), "")
+    }
+    if kind == "version" {
+        return response_json(true, 0, "${pi_cli.args.version_text()}\n", "")
+    }
+    if kind == "completion" {
+        let shell = str_field(req, "shell") ?? ""
+        return response_json(true, 0, pi_cli.args.completion(shell), "")
+    }
+    if kind == "mode_text" || kind == "mode_json" {
+        let input = mode_input_json(req)
+        let res_text = if kind == "mode_text" {
+            pi_cli.modes.mode_text_json(input)
+        } else {
+            pi_cli.modes.mode_json_event_json(input)
+        }
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return response_json(true, 1, "", "Error: mode failed\n") }
+        let out = str_field(res, "output") ?? ""
+        let err = str_field(res, "stderr") ?? ""
+        let code = u64_field(res, "exitCode") ?? 0
+        return response_json(true, code, out, err)
+    }
+    if kind == "command" {
+        return pi_cli.commands.run_command_json(request_json)
+    }
+    if kind == "process_files" {
+        let files = if field_of(req, "files") is .Some(fv) {
+            std.json.Value.encode(fv)
+        } else {
+            "[]"
+        }
+        let res = pi_cli.modes.process_file_args_json(files)
+        let b = std.bytes.Bytes.with_capacity(res.len() + 80)
+        b.push_str("{\"handled\":true,\"exitCode\":0,\"stdout\":")
+        b.push_str(pi_cli.args.json_escape(res))
+        b.push_str(",\"stderr\":\"\"}")
+        return b.to_str() ?? ""
+    }
+    if kind == "export" {
+        let session_req = str_field(req, "session") ?? ""
+        let session = if session_req.starts_with("/") || session_req.starts_with("~") {
+            pi_base.types.resolve_path(session_req)
+        } else {
+            let cwd_abs = cwd_string()
+            if cwd_abs.starts_with("/") {
+                pi_base.types.normalize_abs("${cwd_abs}/${session_req}")
+            } else {
+                pi_base.types.resolve_path(session_req)
+            }
+        }
+        let output = str_field(req, "output") ?? ""
+        let mut_input_is_dir = false
+        try {
+            let st = std.sys.Fs.stat(session.clone())?
+            if st.kind == .Dir { mut_input_is_dir = true }
+        } catch { _ => {} }
+        if mut_input_is_dir {
+            return response_json(true, 1, "", "Error: EISDIR: illegal operation on a directory, read\n")
+        }
+        let res_text = pi_sessions.export.export_html(session.clone(), output)
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return response_json(true, 1, "", "Error: Failed to export session\n") }
+        let ok = bool_field(res, "ok") ?? false
+        if ok {
+            let path = str_field(res, "path") ?? ""
+            return response_json(true, 0, "Exported to: $path\n", "")
+        }
+        let err = str_field(res, "error") ?? "Failed to export session"
+        if err == "file not found" {
+            return response_json(true, 1, "", "Error: File not found: ${session}\n")
+        }
+        return response_json(true, 1, "", "Error: $err\n")
+    }
+    if kind == "initial_message" {
+        let input = mode_input_json(req)
+        return response_json(true, 0, pi_cli.modes.build_initial_message_json(input), "")
+    }
+    if kind == "diagnostics_stderr" {
+        let input = if field_of(req, "input") is .Some(inp) {
+            if inp.as_str() is .Some(s) { s } else { std.json.Value.encode(inp) }
+        } else {
+            std.json.Value.encode(req)
+        }
+        return response_json(true, 0, pi_cli.modes.diagnostics_stderr_json(input), "")
+    }
+    if kind == "list_models" {
+        let pattern = str_field(req, "pattern") ?? ""
+        let workspace = str_field(req, "cwd") ?? "."
+        let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
+        let models_text = if field_of(req, "models") is .Some(models_val) {
+            std.json.Value.encode(models_val)
+        } else {
+            let catalog = pi_providers.catalog.catalog_json()
+            let models_cfg = read_text_or_empty(pi_base.config.models_path(ws.clone()))
+            let auth_text = read_text_or_empty(pi_base.config.auth_path(ws))
+            pi_cli.commands.available_models_json(catalog, models_cfg, auth_text)
+        }
+        let table = pi_cli.commands.format_models_table_json(models_text, pattern)
+        return response_json(true, 0, table, "")
+    }
+    if kind == "resolve_cli_model" {
+        let models = if field_of(req, "models") is .Some(mv) {
+            std.json.Value.encode(mv)
+        } else {
+            let workspace = str_field(req, "cwd") ?? "."
+            let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
+            let models_cfg = read_text_or_empty(pi_base.config.models_path(ws))
+            pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg)
+        }
+        let input_obj = if field_of(req, "input") is .Some(iv) {
+            std.json.Value.encode(iv)
+        } else {
+            std.json.Value.encode(req.clone())
+        }
+        return response_json(true, 0, pi_cli.model_resolver.resolve_cli_model_with_catalog_json(input_obj, models), "")
+    }
+    if kind == "resolve_model" {
+        let req_text = if field_of(req, "request") is .Some(rv) {
+            std.json.Value.encode(rv)
+        } else {
+            std.json.Value.encode(req.clone())
+        }
+        let models = if field_of(req, "models") is .Some(mv) {
+            std.json.Value.encode(mv)
+        } else {
+            pi_providers.catalog.catalog_json()
+        }
+        let usable = if field_of(req, "usableProviders") is .Some(uv) {
+            std.json.Value.encode(uv)
+        } else {
+            "[]"
+        }
+        return response_json(true, 0, pi_cli.model_resolver.resolve_model_reference_json(req_text, models, usable), "")
+    }
+    if kind == "resolve_model_scope" {
+        let patterns = if field_of(req, "patterns") is .Some(pv) {
+            std.json.Value.encode(pv)
+        } else {
+            "[]"
+        }
+        let models = if field_of(req, "models") is .Some(mv) {
+            std.json.Value.encode(mv)
+        } else {
+            pi_providers.catalog.catalog_json()
+        }
+        return response_json(true, 0, pi_cli.model_resolver.resolve_model_scope_json(patterns, models), "")
+    }
+    if kind == "pi_manifest" {
+        let path = str_field(req, "path") ?? ""
+        return response_json(true, 0, pi_cli.upstream_core.read_pi_manifest_json(path), "")
+    }
+    if kind == "bug_report_files" {
+        let bundle = if field_of(req, "bundle") is .Some(bv) { std.json.Value.encode(bv) } else { "{}" }
+        return response_json(true, 0, pi_cli.upstream_core.bug_report_files_json(bundle), "")
+    }
+    if kind == "bug_report_archive" {
+        let bundle = if field_of(req, "bundle") is .Some(bv) { std.json.Value.encode(bv) } else { "{}" }
+        let path = str_field(req, "path") ?? ""
+        return response_json(true, 0, pi_cli.bug_report_live.write_bug_report_archive_json(bundle, path), "")
+    }
+    if kind == "bug_report_upload" {
+        let bundle = if field_of(req, "bundle") is .Some(bv) { std.json.Value.encode(bv) } else { "{}" }
+        let opts = if field_of(req, "options") is .Some(ov) { std.json.Value.encode(ov) } else { "{}" }
+        return response_json(true, 0, pi_cli.bug_report_live.upload_bug_report_json(bundle, opts), "")
+    }
+    if kind == "bug_report_bundle" {
+        let input = if field_of(req, "input") is .Some(iv) { std.json.Value.encode(iv) } else { std.json.Value.encode(req.clone()) }
+        return response_json(true, 0, pi_cli.bug_report_live.build_bug_report_bundle_json(input), "")
+    }
+    if kind == "bug_report_report" {
+        return response_json(true, 0, pi_cli.bug_report_live.report_bug_finish_json(std.json.Value.encode(req)), "")
+    }
+    if kind == "share_session" {
+        return response_json(true, 0, pi_cli.bug_report_live.share_session_json(std.json.Value.encode(req)), "")
+    }
+    if kind == "radius_token" {
+        return response_json(true, 0, pi_cli.bug_report_live.radius_token_json(), "")
+    }
+    if kind == "runtime_flags" {
+        return response_json(true, 0, pi_cli.runtime_flags.runtime_env_flags_json(), "")
+    }
+    if kind == "auto_log_redraw" {
+        let reason = str_field(req, "reason") ?? "first render"
+        let prev = u64_field(req, "prev") ?? 0
+        let newn = u64_field(req, "new") ?? 0
+        let height = u64_field(req, "height") ?? 0
+        return response_json(true, 0, pi_cli.runtime_flags.auto_log_redraw(reason, prev, newn, height), "")
+    }
+    if kind == "auto_crash_dump" {
+        let ts = str_field(req, "timestamp") ?? ""
+        let width = u64_field(req, "width") ?? 80
+        let li = u64_field(req, "lineIndex") ?? 0
+        let lw = u64_field(req, "lineWidth") ?? 0
+        let lines = if field_of(req, "lines") is .Some(lv) { std.json.Value.encode(lv) } else { "[]" }
+        return response_json(true, 0, pi_cli.runtime_flags.auto_write_crash_dump(ts, width, li, lw, lines), "")
+    }
+    if kind == "auto_render_debug_dump" {
+        let fc = i64_field(req, "firstChanged") ?? 0
+        let vt = u64_field(req, "viewportTop") ?? 0
+        let cr = u64_field(req, "cursorRow") ?? 0
+        let h = u64_field(req, "height") ?? 0
+        let ld = i64_field(req, "lineDiff") ?? 0
+        let hcr = u64_field(req, "hardwareCursorRow") ?? 0
+        let re = i64_field(req, "renderEnd") ?? 0
+        let fcr = u64_field(req, "finalCursorRow") ?? 0
+        let cp = if field_of(req, "cursorPos") is .Some(cv) { std.json.Value.encode(cv) } else { "null" }
+        let nl = if field_of(req, "newLines") is .Some(nv) { std.json.Value.encode(nv) } else { "[]" }
+        let pl = if field_of(req, "previousLines") is .Some(pv) { std.json.Value.encode(pv) } else { "[]" }
+        let bc = u64_field(req, "bufferChars") ?? 0
+        return response_json(true, 0, pi_cli.runtime_flags.auto_write_render_debug_dump(fc, vt, cr, h, ld, hcr, re, fcr, cp, nl, pl, bc), "")
+    }
+    if kind == "record_crash" {
+        let kind_s = str_field(req, "crashKind") ?? str_field(req, "kindValue") ?? "fatal_error"
+        let msg = str_field(req, "message") ?? ""
+        let stack = str_field(req, "stack") ?? ""
+        let sf = str_field(req, "sessionFile") ?? ""
+        let cwd = str_field(req, "cwd") ?? "."
+        return response_json(true, 0, pi_cli.runtime_flags.record_crash_cli(kind_s, msg, stack, sf, cwd), "")
+    }
+    if kind == "take_crash" {
+        let now = u64_field(req, "nowMs") ?? (std.sys.Clock.now() / 1_000_000u64)
+        return response_json(true, 0, pi_cli.runtime_flags.take_unnotified_crash_cli(now), "")
+    }
+    if kind == "rpc" {
+        return runtime_rpc_response(req)
+    }
+    if kind == "interactive" {
+        return runtime_interactive_response(req)
+    }
+    if kind == "print" || kind == "json" || kind == "prompt" {
+        if field_of(req, "input") is .Some(_) {
+            let input = mode_input_json(req)
+            let res_text = if kind == "json" {
+                pi_cli.modes.mode_json_event_json(input)
+            } else {
+                pi_cli.modes.mode_text_json(input)
+            }
+            let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return response_json(true, 1, "", "Error: mode failed\n") }
+            return response_json(true, u64_field(res, "exitCode") ?? 0, str_field(res, "output") ?? "", str_field(res, "stderr") ?? "")
+        }
+        if kind == "prompt" { return response_json(false, 1, "", "") }
+        let runtime_args = runtime_args_value(req)
+        if kind == "print" && runtime_args_is_empty(runtime_args.clone()) && field_of(req, "stdin") is .None {
+            return response_json(false, 1, "", "")
+        }
+        let arg_mode_json = str_field(runtime_args.clone(), "mode") == .Some("json")
+        return runtime_turn_response(req, runtime_args, kind == "json" || arg_mode_json)
+    }
+    response_json(false, 0, "", "")
+}
+
+
+priv fn jv_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn jv_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn jv_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn jv_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs {
+        o.push(p.0, p.1)
+    }
+    o.finish()
+}
+
+priv fn jv_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(items[i].clone()) }
+    std.json.Value.List { items: b }
+}
+
+priv fn parse_or_null(s: str) -> std.json.Value {
+    try {
+        let v = std.json.Value.parse(s)?
+        v
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn runtime_args_value(req: std.json.Value) -> std.json.Value {
+    if field_of(req, "args") is .Some(a) {
+        if a.is_object() { return a.clone() }
+    }
+    if field_of(req, "input") is .Some(inp) {
+        if inp.is_object() { return inp.clone() }
+    }
+    jv_obj(Vec.new())
+}
+
+priv fn runtime_args_is_empty(v: std.json.Value) -> bool {
+    if !v.is_object() { return true }
+    match v {
+        .Object { keys, .. } => keys.len() == 0,
+        _ => true,
+    }
+}
+
+priv fn value_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn str_array_field(v: std.json.Value, key: str) -> Vec<str> {
+    if field_of(v, key) is .Some(x) { return value_strings(x) }
+    Vec.new()
+}
+
+priv fn contains_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv struct TurnModel {
+    pub provider: str = ""
+    pub model_id: str = ""
+    pub api: str = ""
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub thinking: str = "off"
+    pub max_tokens: u64 = 4096
+    pub context_window: u64 = 0
+    pub model_json: str = "null"
+    pub warning: str = ""
+    pub timeout_ms: u64 = 300000
+    pub max_retry_delay_ms: u64 = 60000
+}
+
+priv struct SessionCtx {
+    pub file: str = ""
+    pub session_id: str = ""
+    pub name: str = ""
+    pub messages: Vec<std.json.Value> = []
+    pub entries_count: u64 = 0
+    pub has_thinking_entry: bool = false
+    pub leaf_id: str = ""
+    pub header_json: str = "{}"
+    pub loaded_model_provider: str = ""
+    pub loaded_model_id: str = ""
+    pub error: str = ""
+}
+
+priv fn resolve_session_ref(workspace: str, ref: str) -> str needs { std.sys.Host } {
+    if ref.len() == 0 { return "" }
+    let exists = try { std.sys.Fs.exists(ref.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { return ref.clone() }
+    let list = parse_or_null(pi_sessions.sessions.session_list(workspace, 0))
+    if list is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i]
+            let path = str_field(it, "path") ?? ""
+            let id = str_field(it, "id") ?? ""
+            let name = str_field(it, "name") ?? ""
+            if path.len() > 0 {
+                if path == ref || id == ref || name == ref {
+                    return path
+                }
+                if id.starts_with(ref) { return path }
+                if path.ends_with(ref) { return path }
+            }
+        }
+    }
+    ""
+}
+
+priv fn iso_ms_text(iso: str) -> str {
+    if !iso.ends_with("Z") { return iso.clone() }
+    let dot_pos = try { iso.find(".")? } catch { std.NotFound { .. } => u64.MAX }
+    if dot_pos == u64.MAX {
+        if iso.len() >= 2 {
+            let b = std.bytes.Bytes.with_capacity(iso.len() + 4)
+            b.push_str(iso[0..iso.len() - 1].clone())
+            b.push_str(".000Z")
+            return b.to_str() ?? iso.clone()
+        }
+        return iso.clone()
+    }
+    let frac_len = if iso.len() >= dot_pos + 2 { iso.len() - dot_pos - 2 } else { 0u64 }
+    let b = std.bytes.Bytes.with_capacity(dot_pos + 7)
+    b.push_str(iso[0..dot_pos].clone())
+    b.push_byte('.')
+    let mut_i_u: u64 = 0
+    while mut_i_u < 3 {
+        if mut_i_u < frac_len {
+            b.push_byte(iso.byte(dot_pos + 1 + mut_i_u))
+        } else {
+            b.push_byte('0')
+        }
+        mut_i_u += 1
+    }
+    b.push_byte('Z')
+    b.to_str() ?? iso.clone()
+}
+
+priv fn now_iso_ms() -> str needs { std.sys.Clock } {
+    iso_ms_text(pi_sessions.sessions.now_iso())
+}
+
+priv fn rand_word_local() -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(8) ?? []
+    if raw.len() < 8 { return 0x9e3779b97f4a7c15 }
+    let w: u64 = 0
+    for i in 0..8 {
+        w = (w << 8) | raw[i].to_u64()
+    }
+    w
+}
+
+priv fn uuid_v7_local() -> str needs { std.sys.Clock, std.sys.Random } {
+    pi_providers.utils.uuidv7(0, false)
+}
+
+priv fn short_entry_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4) ?? []
+    if raw.len() < 4 { return "00000000".clone() }
+    let hex = std.enc.hex_str(raw)
+    hex[0..8].clone()
+}
+
+priv fn header_json_for(id: str, workspace: str) -> str needs { std.sys.Host } {
+    let h = jv_obj([
+        ("type", jv_str("session")),
+        ("version", jv_u64(3)),
+        ("id", jv_str(id)),
+        ("timestamp", jv_str(now_iso_ms())),
+        ("cwd", jv_str(workspace)),
+    ])
+    std.json.Value.encode(h)
+}
+
+priv fn looks_like_session_path(ref: str) -> bool {
+    ref.contains("/") || ref.contains("\\") || ref.ends_with(".jsonl")
+}
+
+priv fn resolve_session_arg_path(workspace: str, ref: str) -> str needs { std.sys.Env } {
+    if ref.starts_with("/") || ref.starts_with("~") {
+        return pi_base.types.resolve_path(ref)
+    }
+    let abs_ws = if workspace.starts_with("/") { workspace.clone() } else { pi_base.types.resolve_path(workspace.clone()) }
+    pi_base.types.normalize_abs("${abs_ws}/${ref}")
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let slash: Option<u64> = .None
+    let i = path.len()
+    let mut_j = i
+    while mut_j > 0 {
+        if path.byte(mut_j - 1) == '/' { mut_j = mut_j - 1; slash = .Some(mut_j); break }
+        mut_j -= 1
+    }
+    if slash is .Some(si) {
+        let dir = path[0..si].clone()
+        if dir.len() > 0 && dir != "." {
+            let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+priv fn write_new_session_exclusive(path: str, workspace: str) -> (bool, str, str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Host } {
+    // returns (ok, id, header_json, already_exists)
+    ensure_parent_dir(path.clone())
+    let id = uuid_v7_local()
+    let hdr = header_json_for(id.clone(), workspace)
+    let content = "${hdr}\n"
+    let fd = try { std.sys.Fs.open(path.clone(), .CreateNew)? } catch {
+        _ => {
+            let exists_now = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+            return (false, "", "", exists_now)
+        },
+    }
+    let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?; true } catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote { return (false, "", "", false) }
+    (true, id, hdr, false)
+}
+
+priv fn resolve_session(workspace: str, args: std.json.Value) -> SessionCtx needs { std.sys.Host } {
+    let ctx = SessionCtx {}
+    let no_sess = bool_field(args, "noSession") ?? false
+    if no_sess {
+        ctx.session_id = uuid_v7_local()
+        ctx.header_json = header_json_for(ctx.session_id.clone(), workspace)
+        return ctx
+    }
+    let fork_ref = str_field(args, "fork") ?? ""
+    let sess_ref = str_field(args, "session") ?? ""
+    let cont = bool_field(args, "continue") ?? false
+    let resume = bool_field(args, "resume") ?? false
+    let sid = str_field(args, "sessionId") ?? ""
+    let nm = str_field(args, "name") ?? ""
+    let mut_file = ""
+    if fork_ref.len() > 0 {
+        let source = resolve_session_ref(workspace.clone(), fork_ref.clone())
+        if source.len() == 0 {
+            ctx.error = "Session not found: ${fork_ref}"
+            return ctx
+        }
+        let r = parse_or_null(pi_sessions.sessions.session_fork(source, workspace.clone()))
+        if (bool_field(r, "ok") ?? false) {
+            mut_file = str_field(r, "file") ?? ""
+        } else {
+            let e = str_field(r, "error") ?? "failed to fork session"
+            ctx.error = e
+            return ctx
+        }
+    } else if sess_ref.len() > 0 {
+        if looks_like_session_path(sess_ref.clone()) {
+            let p = resolve_session_arg_path(workspace.clone(), sess_ref.clone())
+            let exists = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                let pre_err = pi_sessions.sessions.session_read_error(p.clone())
+                if pre_err.len() > 0 { ctx.error = pre_err; return ctx }
+                let bytes_opt = try { std.sys.Fs.read(p.clone())? } catch { e => {
+                    ctx.error = pi_sessions.sessions.io_error_message(e)
+                    return ctx
+                } }
+                if bytes_opt.len() == 0 {
+                    // Upstream SessionManager.open initializes an empty explicit file with a fresh header.
+                    let id = uuid_v7_local()
+                    let hdr = header_json_for(id.clone(), workspace.clone())
+                    let wrote = try { std.sys.Fs.write_atomic(p.clone(), std.bytes.of_str("${hdr}\n"))?; true } catch { _ => false }
+                    if !wrote { ctx.error = "failed to create session file"; return ctx }
+                    ctx.session_id = id
+                    ctx.header_json = hdr
+                    ctx.file = p
+                    ctx.name = nm.clone()
+                    return ctx
+                }
+                let loaded_chk = parse_or_null(pi_sessions.sessions.session_load(p.clone()))
+                let hdr_chk = field_of(loaded_chk.clone(), "header") ?? jv_obj(Vec.new())
+                if (str_field(hdr_chk.clone(), "id") ?? "").len() == 0 || (str_field(hdr_chk, "type") ?? "") != "session" {
+                    ctx.error = "Session file is not a valid pi session: ${p}"
+                    return ctx
+                }
+                mut_file = p
+            } else {
+                let (ok, id, hdr, already) = write_new_session_exclusive(p.clone(), workspace.clone())
+                if ok {
+                    ctx.session_id = id
+                    ctx.header_json = hdr
+                    ctx.file = p
+                    ctx.name = nm.clone()
+                    return ctx
+                }
+                if already {
+                    // Concurrent creator won the exclusive create; open the file it published.
+                    let exists2 = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+                    if exists2 {
+                        let loaded_chk = parse_or_null(pi_sessions.sessions.session_load(p.clone()))
+                        let hdr_chk = field_of(loaded_chk.clone(), "header") ?? jv_obj(Vec.new())
+                        if (str_field(hdr_chk, "id") ?? "").len() > 0 {
+                            mut_file = p
+                        } else {
+                            ctx.error = "failed to create session file"
+                            return ctx
+                        }
+                    } else {
+                        ctx.error = "failed to create session file"
+                        return ctx
+                    }
+                } else {
+                    ctx.error = "failed to create session file"
+                    return ctx
+                }
+            }
+        } else {
+            let p = resolve_session_ref(workspace.clone(), sess_ref.clone())
+            if p.len() == 0 {
+                ctx.error = "Session not found: ${sess_ref}"
+                return ctx
+            }
+            mut_file = p
+        }
+    } else if sid.len() > 0 {
+        let p = resolve_session_ref(workspace.clone(), sid.clone())
+        if p.len() > 0 { mut_file = p }
+    } else if cont || resume {
+        let list = parse_or_null(pi_sessions.sessions.session_list(workspace.clone(), 1))
+        if list is .List { items } {
+            if items.len() > 0 {
+                let p = str_field(items[0], "path") ?? ""
+                if p.len() > 0 { mut_file = p }
+            }
+        }
+    }
+    if mut_file.len() == 0 {
+        let dir = pi_sessions.sessions.session_dir_for_create(workspace.clone(), "")
+        let sid = uuid_v7_local()
+        let ts = now_iso_ms()
+        let file_ts = ts.replace(":", "-").replace(".", "-")
+        let new_file = std.path.join(dir, "${file_ts}_${sid}.jsonl")
+        let hdr = jv_obj([
+            ("type", jv_str("session")),
+            ("version", jv_u64(3)),
+            ("id", jv_str(sid.clone())),
+            ("timestamp", jv_str(ts.clone())),
+            ("cwd", jv_str(workspace.clone())),
+        ])
+        let content = "${std.json.Value.encode(hdr)}\n"
+        let wrote = try { std.sys.Fs.write(new_file.clone(), std.bytes.of_str(content))?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { ctx.error = "failed to create session file"; return ctx }
+        ctx.session_id = sid
+        ctx.name = nm.clone()
+        ctx.header_json = std.json.Value.encode(hdr)
+        ctx.file = new_file.clone()
+        return ctx
+    }
+    ctx.file = mut_file.clone()
+    let loaded = parse_or_null(pi_sessions.sessions.session_load(mut_file))
+    let hdr = field_of(loaded, "header") ?? jv_obj(Vec.new())
+    ctx.header_json = std.json.Value.encode(hdr)
+    ctx.session_id = str_field(hdr, "id") ?? ""
+    if ctx.session_id.len() == 0 { ctx.session_id = uuid_v7_local() }
+    ctx.name = str_field(loaded, "name") ?? nm
+    if field_of(loaded, "messages") is .Some(mv) {
+        if mv is .List { items } {
+            for i in 0..items.len() { ctx.messages.push(items[i].clone()) }
+        }
+    }
+    if field_of(loaded, "entries") is .Some(ev) {
+        if ev is .List { items } {
+            ctx.entries_count = items.len()
+            for ei in 0..items.len() {
+                if str_field(items[ei].clone(), "type") == .Some("thinking_level_change") {
+                    ctx.has_thinking_entry = true
+                }
+            }
+            if items.len() > 0 {
+                let last = items[items.len() - 1]
+                let lid = str_field(last, "id") ?? ""
+                if lid.len() > 0 { ctx.leaf_id = lid }
+            }
+        }
+    }
+    if field_of(loaded, "model") is .Some(mv) {
+        if mv.is_object() {
+            ctx.loaded_model_provider = str_field(mv, "provider") ?? ""
+            ctx.loaded_model_id = str_field(mv, "modelId") ?? ""
+        }
+    }
+    ctx
+}
+
+priv fn find_slash(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '/' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn resolve_catalog_model(prov: str, model: str) -> str {
+    let r = pi_providers.catalog.resolve_model(prov.clone(), model.clone())
+    let v = parse_or_null(r)
+    if !v.is_null() && field_of(v, "error") is .None {
+        return std.json.Value.encode(v)
+    }
+    if prov.len() == 0 {
+        if find_slash(model.clone()) is .Some(i) {
+            let p = model[0..i].clone()
+            let m = model[i + 1..].clone()
+            let r2 = pi_providers.catalog.resolve_model(p, m)
+            let v2 = parse_or_null(r2)
+            if !v2.is_null() && field_of(v2, "error") is .None {
+                return std.json.Value.encode(v2)
+            }
+        }
+    }
+    let list = parse_or_null(pi_providers.catalog.list_models(model.clone()))
+    if list is .List { items } {
+        let first = ""
+        let match_p = ""
+        for i in 0..items.len() {
+            let it = items[i]
+            let enc = std.json.Value.encode(it.clone())
+            if first.len() == 0 { first = enc.clone() }
+            if prov.len() > 0 {
+                if (str_field(it, "provider") ?? "") == prov && match_p.len() == 0 { match_p = enc }
+            }
+        }
+        if match_p.len() > 0 { return match_p }
+        if first.len() > 0 { return first }
+    }
+    ""
+}
+
+priv fn models_provider_api_key(workspace: str, provider: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if provider.len() == 0 { return "" }
+    let raw = read_text_or_empty(pi_base.config.models_path(workspace))
+    if raw.len() == 0 { return "" }
+    let cleaned = pi_base.util.strip_json_comments(pi_base.types.strip_bom(raw))
+    let parsed = parse_or_null(cleaned)
+    if !parsed.is_object() { return "" }
+    let provs = field_of(parsed, "providers") ?? std.json.Value.Null
+    if !provs.is_object() { return "" }
+    let pcfg = field_of(provs.clone(), provider.clone()) ?? std.json.Value.Null
+    if !pcfg.is_object() { return "" }
+    let akraw = str_field(pcfg, "apiKey") ?? ""
+    if akraw.len() == 0 { return "" }
+    pi_base.util.resolve_config_value(akraw, "{}")
+}
+
+priv fn resolve_turn_model(workspace: str, settings: std.json.Value, args: std.json.Value, loaded_provider: str, loaded_model: str) -> Result<TurnModel, str> needs { std.sys.Host, http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mut_provider = str_field(args, "provider") ?? ""
+    let mut_model = str_field(args, "model") ?? ""
+    if mut_model.len() == 0 {
+        if mut_provider.len() == 0 {
+            mut_provider = str_field(settings, "defaultProvider") ?? ""
+        }
+        mut_model = str_field(settings, "defaultModel") ?? ""
+    }
+    if mut_model.len() == 0 && loaded_model.len() > 0 {
+        mut_model = loaded_model.clone()
+        if mut_provider.len() == 0 { mut_provider = loaded_provider.clone() }
+    }
+    let models_cfg_rt = read_text_or_empty(pi_base.config.models_path(workspace))
+    if mut_model.len() == 0 {
+        let auth_text = read_text_or_empty(pi_base.config.auth_path(workspace))
+        let avail_catalog_rt = pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg_rt.clone())
+        let avail_text = pi_cli.commands.available_models_json(avail_catalog_rt, models_cfg_rt.clone(), auth_text)
+        let picked = parse_or_null(pi_cli.model_resolver.pick_default_model_json(avail_text))
+        if picked.is_object() {
+            mut_provider = str_field(picked.clone(), "provider") ?? ""
+            mut_model = str_field(picked.clone(), "id") ?? ""
+        }
+    }
+    if mut_model.len() == 0 {
+        return .Err("No model configured. Pass --model <id> or set defaultModel in settings.")
+    }
+    let explicit_thinking = str_field(args, "thinking") ?? ""
+    let ak = str_field(args, "apiKey") ?? ""
+    let req_pairs = Vec.with_capacity(5)
+    if mut_provider.len() > 0 { req_pairs.push(("cliProvider", jv_str(mut_provider.clone()))) }
+    req_pairs.push(("cliModel", jv_str(mut_model.clone())))
+    if explicit_thinking.len() > 0 { req_pairs.push(("cliThinking", jv_str(explicit_thinking.clone()))) }
+    if ak.len() > 0 { req_pairs.push(("inlineApiKey", jv_bool(true))) }
+    req_pairs.push(("usableProviders", jv_list(Vec.new())))
+    let req_json = std.json.Value.encode(jv_obj(req_pairs))
+    let models_json = pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg_rt.clone())
+    let res_text = pi_cli.model_resolver.resolve_cli_model_with_catalog_json(req_json, models_json)
+    let res = parse_or_null(res_text)
+    let err = str_field(res.clone(), "error") ?? ""
+    if err.len() > 0 {
+        return .Err(err)
+    }
+    let sel_v = field_of(res.clone(), "model") ?? jv_obj(Vec.new())
+    if sel_v.is_null() {
+        return .Err("Model \"${mut_model}\" not found. Use --list-models to see available models.")
+    }
+    let m = TurnModel {}
+    m.provider = str_field(sel_v.clone(), "provider") ?? mut_provider
+    if m.provider.len() == 0 { return .Err("Model \"${mut_model}\" not found. Use --list-models to see available models.") }
+    m.model_id = str_field(sel_v.clone(), "id") ?? mut_model
+    m.api = str_field(sel_v.clone(), "api") ?? ""
+    m.base_url = str_field(sel_v.clone(), "baseUrl") ?? ""
+    m.max_tokens = u64_field(sel_v.clone(), "maxTokens") ?? 0
+    if m.max_tokens == 0 { m.max_tokens = 4096 }
+    m.context_window = u64_field(sel_v.clone(), "contextWindow") ?? 0
+    m.model_json = std.json.Value.encode(sel_v)
+    m.warning = str_field(res.clone(), "warning") ?? ""
+    let think = explicit_thinking.clone()
+    if think.len() > 0 {
+        m.thinking = think
+    } else {
+        let from_model = str_field(res, "thinkingLevel") ?? ""
+        if from_model.len() > 0 {
+            m.thinking = from_model
+        } else {
+            let mut_t = ""
+            if field_of(settings, "modelThinkingLevels") is .Some(mtl) {
+                let key = "${m.provider}/${m.model_id}"
+                if str_field(mtl, key) is .Some(t) { mut_t = t.clone() }
+            }
+            if mut_t.len() == 0 { mut_t = str_field(settings, "defaultThinkingLevel") ?? "" }
+            if mut_t.len() == 0 { mut_t = pi_base.types.DEFAULT_THINKING_LEVEL }
+            m.thinking = mut_t
+        }
+    }
+    if ak.len() > 0 {
+        m.api_key = ak
+    } else {
+        let from_auth = pi_base.auth.api_key_for(m.provider.clone(), workspace.clone())
+        if from_auth.len() > 0 {
+            m.api_key = from_auth
+        } else {
+            let from_cfg = models_provider_api_key(workspace.clone(), m.provider.clone())
+            if from_cfg.len() > 0 {
+                m.api_key = from_cfg
+            } else {
+                m.api_key = pi_providers.auth.get_env_api_key(m.provider.clone())
+            }
+        }
+    }
+    // Upstream buildRequestOptions: timeoutMs = options.timeoutMs ?? retry.provider.timeoutMs
+    // ?? (httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs).
+    let http_idle = resolve_http_idle_timeout_ms(settings.clone())
+    let mut_timeout_ms = if http_idle == 0 { 2147483647u64 } else { http_idle }
+    let mut_max_retry_delay = 60000u64
+    if field_of(settings.clone(), "retry") is .Some(rv) {
+        if field_of(rv.clone(), "provider") is .Some(pv) {
+            if field_of(pv.clone(), "timeoutMs") is .Some(tv) {
+                if tv.as_f64() is .Some(f) {
+                    if f >= 0.0 { mut_timeout_ms = f.floor().to_u64() }
+                }
+            }
+            if field_of(pv, "maxRetryDelayMs") is .Some(dv) {
+                if dv.as_f64() is .Some(f) {
+                    if f >= 0.0 { mut_max_retry_delay = f.floor().to_u64() }
+                }
+            }
+        }
+    }
+    m.timeout_ms = mut_timeout_ms
+    m.max_retry_delay_ms = mut_max_retry_delay
+    .Ok(m)
+}
+
+priv fn resolve_http_idle_timeout_ms(settings: std.json.Value) -> u64 {
+    let default_ms = 300000u64
+    if field_of(settings, "httpIdleTimeoutMs") is .Some(v) {
+        let parsed = pi_cli.upstream_core.parse_http_idle_timeout_ms_json(std.json.Value.encode(v))
+        if parsed != "null" {
+            return std.num.parse_u64(parsed) catch { _ => default_ms }
+        }
+    }
+    default_ms
+}
+
+priv fn tool_meta_snippet(name: str) -> str {
+    if name == "read" { return "Read file contents".clone() }
+    if name == "bash" { return "Execute bash commands (ls, grep, find, etc.)".clone() }
+    if name == "edit" { return "Make precise file edits with exact text replacement, including multiple disjoint edits in one call".clone() }
+    if name == "write" { return "Create or overwrite files".clone() }
+    if name == "ls" { return "List directory contents".clone() }
+    if name == "find" { return "Find files by glob pattern (respects .gitignore)".clone() }
+    if name == "grep" { return "Search file contents for patterns (respects .gitignore)".clone() }
+    ""
+}
+
+priv fn tool_meta_guidelines(name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if name == "read" {
+        out.push("Use read to examine files instead of cat or sed.".clone())
+    } else if name == "bash" {
+        out.push("You can inspect PI_* environment variables for current model and session details.".clone())
+    } else if name == "edit" {
+        out.push("Use edit for targeted changes. Batch changes to one file in a single call.".clone())
+        out.push("Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.".clone())
+    } else if name == "write" {
+        out.push("Use write only for new files or complete rewrites.".clone())
+    }
+    out
+}
+
+priv fn tool_meta_strict(name: str) -> bool {
+    name == "read" || name == "bash" || name == "edit" || name == "write"
+}
+
+priv fn enrich_tool_def(base: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let nm = str_field(base.clone(), "name") ?? ""
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            o.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    o.push("label", jv_str(nm.clone()))
+    o.push("promptSnippet", jv_str(tool_meta_snippet(nm.clone())))
+    let gv = tool_meta_guidelines(nm.clone())
+    let gl: Vec<std.json.Value> = Vec.new()
+    for g in gv { gl.push(jv_str(g.clone())) }
+    o.push("promptGuidelines", jv_list(gl))
+    if tool_meta_strict(nm.clone()) {
+        let cs = std.json.object()
+        cs.push("type", jv_str("json_schema"))
+        cs.push("strict", jv_str("prefer"))
+        o.push("constrainedSampling", cs.finish())
+    }
+    o.finish()
+}
+
+priv fn enrich_defs(v: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(enrich_tool_def(items[i].clone())) }
+    }
+    jv_list(out)
+}
+
+priv fn strip_additional_props(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let o = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] == "additionalProperties" { continue }
+            o.push(keys[i].clone(), strip_additional_props(values[i].clone()))
+        }
+        return o.finish()
+    }
+    if v is .List { items } {
+        let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { b.push(strip_additional_props(items[i].clone())) }
+        return .List { items: b }
+    }
+    v.clone()
+}
+
+priv fn order_props_map(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let o = std.json.object()
+        for i in 0..keys.len() {
+            o.push(keys[i].clone(), order_schema(values[i].clone()))
+        }
+        return o.finish()
+    }
+    v.clone()
+}
+
+priv fn order_schema(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let has_properties = field_of(v.clone(), "properties") is .Some(_)
+        let has_required = field_of(v.clone(), "required") is .Some(_)
+        let is_object_type = str_field(v.clone(), "type") == .Some("object".clone())
+        if has_properties || (is_object_type && has_required) {
+            let o = std.json.object()
+            if field_of(v.clone(), "type") is .Some(tv) { o.push("type", tv) }
+            if field_of(v.clone(), "required") is .Some(rv) { o.push("required", rv) }
+            if field_of(v.clone(), "properties") is .Some(pv) {
+                o.push("properties", order_props_map(pv))
+            }
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if k != "type" && k != "required" && k != "properties" {
+                    o.push(k, order_schema(values[i].clone()))
+                }
+            }
+            return o.finish()
+        }
+        let o = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "properties" {
+                o.push(k, order_props_map(values[i].clone()))
+            } else {
+                o.push(k, order_schema(values[i].clone()))
+            }
+        }
+        return o.finish()
+    }
+    if v is .List { items } {
+        let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { b.push(order_schema(items[i].clone())) }
+        return .List { items: b }
+    }
+    v.clone()
+}
+
+priv fn clean_tool_def(def: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let nm = str_field(def.clone(), "name") ?? ""
+    let desc = str_field(def.clone(), "description") ?? ""
+    o.push("name", jv_str(nm.clone()))
+    o.push("description", jv_str(desc))
+    let params = field_of(def.clone(), "parameters") ?? jv_obj(Vec.new())
+    let cleaned_params = order_schema(strip_additional_props(params))
+    o.push("parameters", cleaned_params)
+    if field_of(def.clone(), "constrainedSampling") is .Some(cs) {
+        o.push("constrainedSampling", cs)
+    }
+    o.finish()
+}
+
+priv fn resolve_tools(args: std.json.Value, settings: std.json.Value) -> (Vec<str>, std.json.Value) needs { std.sys.Host } {
+    let allowed: Vec<str> = Vec.new()
+    let no_tools = (bool_field(args, "noTools") ?? false) || (bool_field(args, "noBuiltinTools") ?? false)
+    if !no_tools {
+        let entries: Vec<str> = Vec.new()
+        if field_of(args, "tools") is .Some(tv) {
+            for x in value_strings(tv) { entries.push(x.clone()) }
+        } else if field_of(settings, "defaultTools") is .Some(sv) {
+            for x in value_strings(sv) { entries.push(x.clone()) }
+        } else {
+            for x in pi_base.config.default_tool_names() { entries.push(x.clone()) }
+        }
+        let resolved = pi_base.config.resolve_default_tools(entries)
+        let excl = str_array_field(args, "excludeTools")
+        for x in resolved {
+            if !contains_str(excl, x.clone()) && !contains_str(allowed, x.clone()) {
+                allowed.push(x.clone())
+            }
+        }
+    }
+    let filtered: Vec<std.json.Value> = Vec.new()
+    let defs = enrich_defs(parse_or_null(pi_agent.tool_definitions_json()))
+    if defs is .List { items } {
+        for i in 0..items.len() {
+            let d = items[i]
+            let nm = str_field(d, "name") ?? ""
+            if contains_str(allowed, nm) {
+                filtered.push(clean_tool_def(d.clone()))
+            }
+        }
+    }
+    (allowed, jv_list(filtered))
+}
+
+priv fn cli_package_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PI_PACKAGE_DIR") is .Some(d) {
+        if d.len() > 0 { return pi_base.types.resolve_path(d) }
+    }
+    if std.sys.Env.var("PI_MANAGED_INSTALL_ROOT") is .Some(root) {
+        if root.len() > 0 {
+            if root.ends_with("/install") {
+                return std.path.join(root, "releases/1.12.0/node_modules/@earendil-works/pi-coding-agent")
+            }
+            return std.path.join(root, "install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let pkg = ""
+    pkg.push(home)
+    pkg.push("/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent")
+    pkg
+}
+
+priv fn provider_login_help_text() -> str needs { std.sys.Env } {
+    let docs = std.path.join(cli_package_dir(), "docs")
+    "Use /login to log into a provider via OAuth or API key. See:\n  ${docs}/providers.md\n  ${docs}/models.md"
+}
+
+priv fn no_models_warning_line() -> str needs { std.sys.Env } {
+    "Warning: No models available. ${provider_login_help_text()}\n"
+}
+
+priv fn no_api_key_selected_text() -> str needs { std.sys.Env } {
+    "No API key found for the selected model.\n\n${provider_login_help_text()}\n"
+}
+
+priv fn workspace_chat_model_count(workspace: str) -> u64 needs { std.sys.Host, http.Client } {
+    let models_cfg = read_text_or_empty(pi_base.config.models_path(workspace.clone()))
+    let auth_text = read_text_or_empty(pi_base.config.auth_path(workspace))
+    let catalog = pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg.clone())
+    let avail = parse_or_null(pi_cli.commands.available_models_json(catalog, models_cfg, auth_text))
+    if avail.is_array() { return avail.len() }
+    0u64
+}
+
+priv fn rpc_known_type(kind: str) -> bool {
+    kind == "abort" || kind == "abort_bash" || kind == "abort_retry" || kind == "bash" ||
+    kind == "clear_queue" || kind == "clone" || kind == "compact" || kind == "cycle_model" ||
+    kind == "cycle_thinking_level" || kind == "export_html" || kind == "extension_ui_response" ||
+    kind == "follow_up" || kind == "fork" || kind == "get_available_models" ||
+    kind == "get_available_thinking_levels" || kind == "get_commands" || kind == "get_entries" ||
+    kind == "get_fork_messages" || kind == "get_last_assistant_text" || kind == "get_messages" ||
+    kind == "get_session_stats" || kind == "get_state" || kind == "get_tree" || kind == "new_session" ||
+    kind == "prompt" || kind == "set_auto_compaction" || kind == "set_auto_retry" ||
+    kind == "set_follow_up_mode" || kind == "set_model" || kind == "set_session_name" ||
+    kind == "set_steering_mode" || kind == "set_thinking_level" || kind == "steer" ||
+    kind == "switch_session"
+}
+
+priv fn tools_added_json(tools_defs: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    if tools_defs is .List { items } {
+        for i in 0..items.len() {
+            let d = items[i]
+            let o = std.json.object()
+            o.push("name", jv_str(str_field(d.clone(), "name") ?? ""))
+            o.push("description", jv_str(str_field(d.clone(), "description") ?? ""))
+            o.push("parameters", field_of(d.clone(), "parameters") ?? jv_obj(Vec.new()))
+            if field_of(d.clone(), "constrainedSampling") is .Some(cs) {
+                o.push("constrainedSampling", cs)
+            }
+            out.push(o.finish())
+        }
+    }
+    jv_list(out)
+}
+
+priv fn build_system_prompt_bundle(workspace: str, args: std.json.Value, sel: TurnModel, allowed_tools: Vec<str>, tools_defs: std.json.Value) -> (str, str) needs { std.sys.Host, std.sys.Env } {
+    let skills_json = if bool_field(args, "noSkills") ?? false {
+        "[]"
+    } else {
+        pi_sessions.skills.skills_load(workspace.clone())
+    }
+    let context_json = if bool_field(args, "noContextFiles") ?? false {
+        "[]"
+    } else {
+        pi_sessions.skills.agents_files_json(workspace.clone())
+    }
+    let base_sections = parse_or_null(pi_agent.system_prompt_sections_json(workspace.clone(), skills_json, context_json))
+    let raw_defs = enrich_defs(parse_or_null(pi_agent.tool_definitions_json()))
+    let mut_sections: Vec<(str, std.json.Value)> = Vec.new()
+
+    let override_prompt = str_field(args, "systemPrompt") ?? ""
+    let preamble = if override_prompt.len() > 0 {
+        override_prompt.clone()
+    } else {
+        "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.".clone()
+    }
+    mut_sections.push(("preamble", jv_str(preamble)))
+
+    if override_prompt.len() == 0 {
+        let snippet_lines: Vec<str> = Vec.new()
+        if raw_defs is .List { items } {
+            for i in 0..items.len() {
+                let d = items[i]
+                let nm = str_field(d.clone(), "name") ?? ""
+                if !contains_str(allowed_tools.clone(), nm.clone()) { continue }
+                if field_of(d.clone(), "promptSnippet") is .None { continue }
+                let l = "- ${nm}: ${str_field(d, "promptSnippet") ?? ""}"
+                snippet_lines.push(l)
+            }
+        }
+        let tools_body = if snippet_lines.len() > 0 {
+            let sb = std.text.join(snippet_lines.clone(), "\n")
+            "${sb}\n\nAdditional tools may be available."
+        } else {
+            "(none)\n\nAdditional tools may be available."
+        }
+        mut_sections.push(("tools", jv_str("<tools>\n${tools_body}\n</tools>")))
+
+        let rules: Vec<str> = Vec.new()
+        let has_bash = contains_str(allowed_tools.clone(), "bash")
+        let has_ps = contains_str(allowed_tools.clone(), "powershell")
+        let has_grep = contains_str(allowed_tools.clone(), "grep")
+        let has_find = contains_str(allowed_tools.clone(), "find")
+        let has_ls = contains_str(allowed_tools.clone(), "ls")
+        if (has_bash || has_ps) && !has_grep && !has_find && !has_ls {
+            if has_bash && has_ps {
+                rules.push("Use bash or PowerShell for file operations like listing, searching, and finding files".clone())
+            } else if has_ps {
+                rules.push("Use PowerShell for file operations like listing, searching, and finding files".clone())
+            } else {
+                rules.push("Use bash for file operations like ls, rg, find".clone())
+            }
+        }
+        if raw_defs is .List { items } {
+            for nm in allowed_tools.clone() {
+                for i in 0..items.len() {
+                    let d = items[i]
+                    if str_field(d.clone(), "name") == .Some(nm.clone()) {
+                        if field_of(d.clone(), "promptGuidelines") is .Some(gl) {
+                            if gl is .List { items: glitems } {
+                                for j in 0..glitems.len() {
+                                    if glitems[j].as_str() is .Some(gs) {
+                                        let g = gs.trim()
+                                        let mut_seen = false
+                                        for r in rules.clone() { if r == g { mut_seen = true } }
+                                        if !mut_seen && g.len() > 0 { rules.push(g.clone()) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for g in ["Be concise in your responses", "Show file paths clearly when working with files"] {
+            let mut_seen = false
+            for r in rules.clone() { if r == g { mut_seen = true } }
+            if !mut_seen { rules.push(g.clone()) }
+        }
+        let mut_rules_body = ""
+        for i in 0..rules.len() {
+            if i > 0 { mut_rules_body.push("\n") }
+            mut_rules_body.push("- ")
+            mut_rules_body.push(rules[i].clone())
+        }
+        mut_sections.push(("rules", jv_str("<rules>\n${mut_rules_body}\n</rules>")))
+
+        let pkg = cli_package_dir()
+        let docs_body = "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: ${pkg}/README.md\n- Additional docs: ${pkg}/docs\n- Examples: ${pkg}/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
+        mut_sections.push(("docs", jv_str("<docs>\n${docs_body}\n</docs>")))
+
+        if field_of(args, "appendSystemPrompt") is .Some(av) {
+            let joined = ""
+            for s in value_strings(av) {
+                if joined.len() > 0 { joined.push("\n\n") }
+                joined.push(s.clone())
+            }
+            if joined.len() > 0 { mut_sections.push(("addendum", jv_str("<addendum>\n${joined}\n</addendum>"))) }
+        }
+        if field_of(base_sections.clone(), "project_context") is .Some(pc) {
+            mut_sections.push(("project_context", pc))
+        }
+        if field_of(base_sections.clone(), "skills") is .Some(sk) {
+            mut_sections.push(("skills", sk))
+        }
+    }
+    if override_prompt.len() == 0 {
+        let model_name = str_field(parse_or_null(sel.model_json.clone()), "name") ?? sel.model_id.clone()
+        let model_content = "You are powered by the model ${model_name} (id: ${sel.model_id}, provider: ${sel.provider})."
+        mut_sections.push(("model", jv_str("<model>\n${model_content}\n</model>")))
+        let mut_cwd = workspace.replace("\\", "/")
+        mut_sections.push(("cwd", jv_str("<cwd>\n${mut_cwd}\n</cwd>")))
+    }
+
+    let sec_obj = jv_obj(mut_sections.clone())
+    let mut_text = ""
+    for i in 0..mut_sections.len() {
+        if i > 0 { mut_text.push("\n\n") }
+        if mut_sections[i].1.as_str() is .Some(t) { mut_text.push(t.clone()) }
+    }
+    (std.json.Value.encode(sec_obj), mut_text)
+}
+
+priv fn append_result_error(res: str) -> str {
+    let v = parse_or_null(res)
+    if bool_field(v.clone(), "ok") ?? false { return "" }
+    let e = str_field(v, "error") ?? ""
+    if e.len() > 0 { return e }
+    "append failed".clone()
+}
+
+priv fn append_session_message(file: str, msg: std.json.Value, idx: u64, parent_id: str) -> (str, str) needs { std.sys.Host } {
+    if file.len() == 0 { return ("", "") }
+    let id = short_entry_id()
+    let parent_val = if parent_id.len() == 0 { std.json.Value.Null } else { jv_str(parent_id) }
+    let entry = jv_obj([
+        ("type", jv_str("message")),
+        ("id", jv_str(id.clone())),
+        ("parentId", parent_val),
+        ("timestamp", jv_str(now_iso_ms())),
+        ("message", msg.clone()),
+    ])
+    let err = append_result_error(pi_sessions.sessions.session_append(file, std.json.Value.encode(entry)))
+    if err.len() > 0 { return ("", err) }
+    (id, "")
+}
+
+priv fn event_line(kind: str, data: std.json.Value) -> str needs { std.sys.Host } {
+    let ev = jv_obj([
+        ("type", jv_str(kind)),
+        ("timestamp", jv_u64(pi_base.util.now_ms())),
+        ("data", data.clone()),
+    ])
+    std.json.Value.encode(ev)
+}
+
+pub fn build_turn_request(sel: TurnModel, system_text: str, convo: Vec<std.json.Value>, tools_defs: std.json.Value, session_id: str) -> str {
+    let provider_msgs: Vec<std.json.Value> = Vec.new()
+    if system_text.len() > 0 {
+        let sys_msg = jv_obj([
+            ("role", jv_str("system")),
+            ("content", jv_list(vec_one(jv_obj([
+                ("type", jv_str("text")),
+                ("text", jv_str(system_text)),
+            ])))),
+        ])
+        provider_msgs.push(sys_msg)
+    }
+    for i in 0..convo.len() {
+        provider_msgs.push(convo[i].clone())
+    }
+    let mi_v = parse_or_null(sel.model_json.clone())
+    // Upstream SDK x-stainless-timeout header = ceil(timeoutMs / 1000); only the
+    // Stainless-based APIs send it (Anthropic, OpenAI Chat/Responses/Codex, Azure).
+    let pairs: Vec<(str, std.json.Value)> = Vec.new()
+    pairs.push(("provider", jv_str(sel.provider)))
+    pairs.push(("model", jv_str(sel.model_id)))
+    pairs.push(("apiKey", jv_str(sel.api_key)))
+    pairs.push(("api", jv_str(sel.api)))
+    pairs.push(("baseUrl", jv_str(sel.base_url)))
+    pairs.push(("thinking", jv_str(sel.thinking)))
+    pairs.push(("maxTokens", jv_u64(sel.max_tokens)))
+    pairs.push(("stream", jv_bool(true)))
+    pairs.push(("maxRetries", jv_u64(0)))
+    pairs.push(("timeoutMs", jv_u64(sel.timeout_ms)))
+    pairs.push(("maxRetryDelayMs", jv_u64(sel.max_retry_delay_ms)))
+    pairs.push(("sessionId", jv_str(session_id)))
+    pairs.push(("identity", parse_or_null(pi_cli.model_features.get_client_identity_json())))
+    pairs.push(("modelInfo", mi_v))
+    pairs.push(("messages", jv_list(provider_msgs)))
+    pairs.push(("tools", tools_defs.clone()))
+    let stainless = sel.api == "anthropic-messages" || sel.api == "openai-completions" ||
+        sel.api == "openai-responses" || sel.api == "openai-codex-responses" ||
+        sel.api == "azure-openai-responses"
+    if stainless {
+        let timeout_secs = (sel.timeout_ms + 999u64) / 1000u64
+        let hdr_pairs: Vec<(str, std.json.Value)> = Vec.new()
+        hdr_pairs.push(("x-stainless-timeout", jv_str("${timeout_secs}")))
+        pairs.push(("headers", jv_obj(hdr_pairs)))
+    }
+    let req = jv_obj(pairs)
+    std.json.Value.encode(req)
+}
+
+/// JSON seam wrapper over build_turn_request for a JSON-described turn request
+/// (workspace/settings timeout + identity/headers), used by runtime callers/tests.
+pub fn build_turn_request_json(input_json: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let inp = parse_or_null(input_json)
+    let ws = str_field(inp.clone(), "workspace") ?? "."
+    let settings = parse_or_null(pi_base.config.load_settings(if ws.len() == 0 { ".".clone() } else { ws }))
+    let sel = TurnModel {}
+    sel.provider = str_field(inp.clone(), "provider") ?? ""
+    sel.model_id = str_field(inp.clone(), "model") ?? ""
+    sel.api = str_field(inp.clone(), "api") ?? ""
+    sel.base_url = str_field(inp.clone(), "baseUrl") ?? ""
+    sel.api_key = str_field(inp.clone(), "apiKey") ?? ""
+    sel.thinking = str_field(inp.clone(), "thinking") ?? "off"
+    sel.max_tokens = u64_field(inp.clone(), "maxTokens") ?? 4096
+    sel.context_window = u64_field(inp.clone(), "contextWindow") ?? 0
+    sel.model_json = if field_of(inp.clone(), "modelInfo") is .Some(mi) { std.json.Value.encode(mi) } else { "null" }
+    let http_idle = resolve_http_idle_timeout_ms(settings.clone())
+    let mut_timeout = if http_idle == 0 { 2147483647u64 } else { http_idle }
+    let mut_delay = 60000u64
+    if field_of(settings.clone(), "retry") is .Some(rv) {
+        if field_of(rv.clone(), "provider") is .Some(pv) {
+            if field_of(pv.clone(), "timeoutMs") is .Some(tv) {
+                if tv.as_f64() is .Some(f) { if f >= 0.0 { mut_timeout = f.floor().to_u64() } }
+            }
+            if field_of(pv, "maxRetryDelayMs") is .Some(dv) {
+                if dv.as_f64() is .Some(f) { if f >= 0.0 { mut_delay = f.floor().to_u64() } }
+            }
+        }
+    }
+    sel.timeout_ms = mut_timeout
+    sel.max_retry_delay_ms = mut_delay
+    let system_text = str_field(inp.clone(), "system") ?? ""
+    let convo: Vec<std.json.Value> = Vec.new()
+    if field_of(inp.clone(), "messages") is .Some(mv) {
+        if mv is .List { items } {
+            for i in 0..items.len() { convo.push(items[i].clone()) }
+        }
+    }
+    let tools_defs = field_of(inp.clone(), "tools") ?? jv_list(Vec.new())
+    let sid = str_field(inp, "sessionId") ?? ""
+    build_turn_request(sel, system_text, convo, tools_defs, sid)
+}
+
+priv fn vec_one(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    out.push(v.clone())
+    out
+}
+
+priv fn value_is_error_field(resp: std.json.Value) -> bool {
+    field_of(resp, "error") is .Some(_)
+}
+
+priv fn runtime_fail(code: u64, msg: str) -> str {
+    response_json(true, code, "", "Error: ${msg}\n")
+}
+
+priv fn now_ms_u64() -> u64 needs { std.sys.Host } {
+    pi_base.util.now_ms()
+}
+
+priv fn raw_pretty_num(v: std.json.Value) -> std.json.Value {
+    v.clone()
+}
+
+priv fn usage_zero_value() -> std.json.Value {
+    let cost = std.json.object()
+    cost.push("input", jv_u64(0))
+    cost.push("output", jv_u64(0))
+    cost.push("cacheRead", jv_u64(0))
+    cost.push("cacheWrite", jv_u64(0))
+    cost.push("total", jv_u64(0))
+    let o = std.json.object()
+    o.push("input", jv_u64(0))
+    o.push("output", jv_u64(0))
+    o.push("cacheRead", jv_u64(0))
+    o.push("cacheWrite", jv_u64(0))
+    o.push("totalTokens", jv_u64(0))
+    o.push("cost", cost.finish())
+    o.finish()
+}
+
+priv fn cost_with_provider(cost_v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("input", field_of(cost_v.clone(), "input") ?? jv_u64(0))
+    o.push("output", field_of(cost_v.clone(), "output") ?? jv_u64(0))
+    o.push("cacheRead", field_of(cost_v.clone(), "cacheRead") ?? jv_u64(0))
+    o.push("cacheWrite", field_of(cost_v.clone(), "cacheWrite") ?? jv_u64(0))
+    o.push("total", field_of(cost_v.clone(), "total") ?? jv_u64(0))
+    o.push("totalFromProvider", jv_bool(false))
+    o.finish()
+}
+
+priv fn usage_from_provider_usage(u: std.json.Value, api: str) -> std.json.Value {
+    let cost_in = field_of(u.clone(), "cost") ?? jv_obj(Vec.new())
+    let o = std.json.object()
+    o.push("input", field_of(u.clone(), "input") ?? jv_u64(0))
+    o.push("output", field_of(u.clone(), "output") ?? jv_u64(0))
+    o.push("cacheRead", field_of(u.clone(), "cacheRead") ?? jv_u64(0))
+    o.push("cacheWrite", field_of(u.clone(), "cacheWrite") ?? jv_u64(0))
+    if api != "anthropic-messages" {
+        o.push("reasoning", field_of(u.clone(), "reasoning") ?? jv_u64(0))
+    }
+    o.push("totalTokens", field_of(u.clone(), "totalTokens") ?? jv_u64(0))
+    o.push("cost", cost_with_provider(cost_in))
+    if api == "anthropic-messages" {
+        o.push("cacheWrite1h", field_of(u.clone(), "cacheWrite1h") ?? jv_u64(0))
+    }
+    o.finish()
+}
+
+priv fn usage_for_resp(resp: std.json.Value, api: str, use_initial: bool, zero: bool) -> std.json.Value {
+    if zero { return usage_zero_value() }
+    let key = if use_initial { "initialUsage" } else { "usage" }
+    if field_of(resp.clone(), key) is .Some(u) {
+        if u.is_object() { return usage_from_provider_usage(u, api) }
+    }
+    usage_zero_value()
+}
+
+priv fn build_content_from_resp(resp: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    let text_sig = str_field(resp.clone(), "textSignature") ?? ""
+    let think_sig = str_field(resp.clone(), "thinkingSignature") ?? ""
+    if field_of(resp.clone(), "streamEvents") is .Some(evs) {
+        if evs is .List { items } {
+            for i in 0..items.len() {
+                let ev = items[i]
+                let t = str_field(ev.clone(), "type") ?? ""
+                if t == "text_end" {
+                    let o = std.json.object()
+                    o.push("type", jv_str("text"))
+                    o.push("text", jv_str(str_field(ev.clone(), "content") ?? ""))
+                    if text_sig.len() > 0 { o.push("textSignature", jv_str(text_sig.clone())) }
+                    out.push(o.finish())
+                } else if t == "thinking_end" {
+                    let o = std.json.object()
+                    o.push("type", jv_str("thinking"))
+                    o.push("thinking", jv_str(str_field(ev.clone(), "content") ?? ""))
+                    if think_sig.len() > 0 { o.push("thinkingSignature", jv_str(think_sig.clone())) }
+                    out.push(o.finish())
+                } else if t == "toolcall_end" {
+                    if field_of(ev.clone(), "toolCall") is .Some(tc) {
+                        out.push(tc)
+                    }
+                }
+            }
+        }
+    }
+    if out.len() == 0 {
+        let think = str_field(resp.clone(), "thinking") ?? ""
+        let text = str_field(resp.clone(), "content") ?? ""
+        if think.len() > 0 {
+            let o = std.json.object()
+            o.push("type", jv_str("thinking"))
+            o.push("thinking", jv_str(think))
+            if think_sig.len() > 0 { o.push("thinkingSignature", jv_str(think_sig.clone())) }
+            out.push(o.finish())
+        }
+        if text.len() > 0 {
+            let o = std.json.object()
+            o.push("type", jv_str("text"))
+            o.push("text", jv_str(text))
+            if text_sig.len() > 0 { o.push("textSignature", jv_str(text_sig.clone())) }
+            out.push(o.finish())
+        }
+        if field_of(resp.clone(), "toolCalls") is .Some(tcs) {
+            if tcs is .List { items } {
+                for i in 0..items.len() {
+                    let c = items[i]
+                    let o = std.json.object()
+                    o.push("type", jv_str("toolCall"))
+                    o.push("id", jv_str(str_field(c.clone(), "id") ?? ""))
+                    o.push("name", jv_str(str_field(c.clone(), "name") ?? ""))
+                    o.push("arguments", field_of(c.clone(), "arguments") ?? jv_obj(Vec.new()))
+                    out.push(o.finish())
+                }
+            }
+        }
+    }
+    jv_list(out)
+}
+
+priv fn build_assistant_message(sel: TurnModel, content: std.json.Value, usage: std.json.Value, stop: str, ts: u64, duration_ms: u64, error_msg: str, response_id: str, raw_stop: str, include_ts_only: bool, include_duration: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", jv_str("assistant"))
+    o.push("content", content)
+    o.push("api", jv_str(sel.api.clone()))
+    o.push("provider", jv_str(sel.provider.clone()))
+    o.push("model", jv_str(sel.model_id.clone()))
+    o.push("usage", usage)
+    o.push("stopReason", jv_str(stop))
+    o.push("timestamp", jv_u64(ts))
+    if response_id.len() > 0 && sel.api != "google-generative-ai" && sel.api != "google-vertex" {
+        o.push("responseId", jv_str(response_id))
+    }
+    if raw_stop.len() > 0 && error_msg.len() == 0 {
+        o.push("rawStopReason", jv_str(raw_stop))
+    }
+    if error_msg.len() > 0 {
+        o.push("errorMessage", jv_str(error_msg))
+    }
+    if !include_ts_only {
+        if include_duration {
+            o.push("durationMs", jv_u64(duration_ms))
+            o.push("thinkingLevel", jv_str(sel.thinking.clone()))
+        }
+    }
+    o.finish()
+}
+
+priv fn build_start_message(resp: std.json.Value, sel: TurnModel, ts: u64, is_error_no_events: bool, final_msg: std.json.Value) -> std.json.Value {
+    if is_error_no_events { return final_msg.clone() }
+    let o = std.json.object()
+    o.push("role", jv_str("assistant"))
+    if bool_field(resp.clone(), "startGeneric") ?? false {
+        o.push("content", jv_list(Vec.new()))
+        o.push("api", jv_str(sel.api.clone()))
+        o.push("provider", jv_str(sel.provider.clone()))
+        o.push("model", jv_str(sel.model_id.clone()))
+        o.push("usage", usage_zero_value())
+        o.push("stopReason", jv_str("pending"))
+        o.push("timestamp", jv_u64(ts))
+        return o.finish()
+    }
+    if sel.api == "google-generative-ai" || sel.api == "google-vertex" {
+        let sc = field_of(resp.clone(), "startContent") ?? jv_list(Vec.new())
+        o.push("content", sc)
+        o.push("api", jv_str(sel.api.clone()))
+        o.push("provider", jv_str(sel.provider.clone()))
+        o.push("model", jv_str(sel.model_id.clone()))
+        o.push("usage", usage_for_resp(resp.clone(), sel.api.clone(), true, false))
+        let sr = str_field(resp.clone(), "startStopReason") ?? "pending"
+        o.push("stopReason", jv_str(sr))
+        o.push("timestamp", jv_u64(ts))
+        let raw = str_field(resp.clone(), "startRawStopReason") ?? ""
+        if raw.len() > 0 { o.push("rawStopReason", jv_str(raw)) }
+    } else if sel.api == "anthropic-messages" {
+        o.push("content", jv_list(Vec.new()))
+        o.push("api", jv_str(sel.api.clone()))
+        o.push("provider", jv_str(sel.provider.clone()))
+        o.push("model", jv_str(sel.model_id.clone()))
+        o.push("usage", usage_for_resp(resp.clone(), sel.api.clone(), true, false))
+        o.push("stopReason", jv_str("pending"))
+        o.push("timestamp", jv_u64(ts))
+        let rid = str_field(resp.clone(), "responseId") ?? ""
+        if rid.len() > 0 { o.push("responseId", jv_str(rid)) }
+    } else {
+        o.push("content", jv_list(Vec.new()))
+        o.push("api", jv_str(sel.api.clone()))
+        o.push("provider", jv_str(sel.provider.clone()))
+        o.push("model", jv_str(sel.model_id.clone()))
+        o.push("usage", usage_zero_value())
+        o.push("stopReason", jv_str("pending"))
+        o.push("timestamp", jv_u64(ts))
+    }
+    o.finish()
+}
+
+priv fn append_session_entry_typed(file: str, kind: str, extras: Vec<(str, std.json.Value)>, leaf: str) -> (str, str) needs { std.sys.Host } {
+    let id = short_entry_id()
+    if file.len() == 0 { return (id, "") }
+    let obj = std.json.object()
+    obj.push("type", jv_str(kind))
+    obj.push("id", jv_str(id.clone()))
+    let parent_v = if leaf.len() == 0 { std.json.Value.Null } else { jv_str(leaf.clone()) }
+    obj.push("parentId", parent_v)
+    obj.push("timestamp", jv_str(now_iso_ms()))
+    for p in extras { obj.push(p.0.clone(), p.1.clone()) }
+    let err = append_result_error(pi_sessions.sessions.session_append(file.clone(), std.json.Value.encode(obj.finish())))
+    if err.len() > 0 { return ("", err) }
+    (id, "")
+}
+
+priv fn append_msg_entry_typed(file: str, msg: std.json.Value, leaf: str) -> (str, str) needs { std.sys.Host } {
+    let pairs: Vec<(str, std.json.Value)> = Vec.with_capacity(1)
+    pairs.push(("message", msg.clone()))
+    append_session_entry_typed(file, "message", pairs, leaf)
+}
+
+priv fn json_events_text(header_json: str, events: Vec<str>) -> str {
+    let hdr_v = parse_or_null(header_json)
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str(std.json.Value.encode(hdr_v))
+    for ev in events {
+        b.push_byte('\n')
+        b.push_str(ev)
+    }
+    b.push_byte('\n')
+    b.to_str() ?? ""
+}
+
+priv fn build_failure_assistant_message(sel: TurnModel, ts: u64, err: str) -> std.json.Value {
+    let content_items: Vec<std.json.Value> = Vec.new()
+    content_items.push(jv_obj([
+        ("type", jv_str("text")),
+        ("text", jv_str("")),
+    ]))
+    jv_obj([
+        ("role", jv_str("assistant")),
+        ("content", jv_list(content_items)),
+        ("api", jv_str(sel.api.clone())),
+        ("provider", jv_str(sel.provider.clone())),
+        ("model", jv_str(sel.model_id.clone())),
+        ("usage", usage_zero_value()),
+        ("stopReason", jv_str("error")),
+        ("errorMessage", jv_str(err)),
+        ("timestamp", jv_u64(ts)),
+    ])
+}
+
+priv fn runtime_append_fail_with_events(json_mode: bool, header_json: str, mut events: Vec<str>, sel: TurnModel, err: str) -> str needs { std.sys.Host, std.sys.Signals } {
+    let fail_msg = build_failure_assistant_message(sel.clone(), now_ms_u64(), err.clone())
+    events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", fail_msg.clone())])))
+    events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", fail_msg.clone())])))
+    events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_settled")), ("aborted", jv_bool(false))])))
+    if json_mode {
+        return response_json(true, 1, json_events_text(header_json, events), "${err}\n")
+    }
+    response_json(true, 1, "", "${err}\n")
+}
+
+priv fn runtime_append_fail_early(json_mode: bool, header_json: str, err: str) -> str {
+    let evs: Vec<str> = Vec.new()
+    if json_mode {
+        return response_json(true, 1, json_events_text(header_json, evs), "${err}\n")
+    }
+    response_json(true, 1, "", "${err}\n")
+}
+
+priv fn ev_json_str(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+priv fn message_update_line(usage_json: str, ev: std.json.Value) -> str {
+    let b = std.bytes.Bytes.with_capacity(usage_json.len() + 128)
+    b.push_str("{\"type\":\"message_update\",\"usage\":")
+    b.push_str(usage_json)
+    b.push_str(",\"assistantMessageEvent\":")
+    b.push_str(ev_json_str(ev))
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+priv fn normalize_structured_content(sc: std.json.Value) -> std.json.Value {
+    if !sc.is_object() { return sc.clone() }
+    let o = std.json.object()
+    if sc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let v = values[i].clone()
+            if k == "wall_time_seconds" {
+                if v.as_f64() is .Some(f) {
+                    o.push(k, jv_u64(f.to_u64()))
+                    continue
+                }
+            }
+            o.push(k, v)
+        }
+    }
+    o.finish()
+}
+
+priv fn execute_tool_event_parts(res_raw: std.json.Value) -> (std.json.Value, bool) {
+    let content = field_of(res_raw.clone(), "content") ?? jv_list(Vec.new())
+    let is_err = bool_field(res_raw.clone(), "isError") ?? false
+    let result = std.json.object()
+    result.push("content", content.clone())
+    if field_of(res_raw.clone(), "structuredContent") is .Some(sc) {
+        result.push("structuredContent", normalize_structured_content(sc))
+    }
+    (result.finish(), is_err)
+}
+
+priv fn json_obj_diff_sections(prev: std.json.Value, cur: std.json.Value) -> (std.json.Value, bool) {
+    let o = std.json.object()
+    let mut_n: u64 = 0
+    if cur is .Object { keys: ck, values: cv } {
+        for i in 0..ck.len() {
+            let k = ck[i].clone()
+            let mut_same = false
+            if prev is .Object { keys: pk, values: pv } {
+                for j in 0..pk.len() {
+                    if pk[j] == k {
+                        if pv[j].as_str() == cv[i].as_str() { mut_same = true }
+                    }
+                }
+            }
+            if !mut_same { o.push(k, cv[i].clone()); mut_n += 1 }
+        }
+    }
+    if prev is .Object { keys: pk, .. } {
+        for i in 0..pk.len() {
+            let k = pk[i].clone()
+            let mut_in_cur = false
+            if cur is .Object { keys: ck, .. } {
+                for j in 0..ck.len() { if ck[j] == k { mut_in_cur = true } }
+            }
+            if !mut_in_cur { o.push(k, std.json.Value.Null); mut_n += 1 }
+        }
+    }
+    (o.finish(), mut_n > 0)
+}
+
+priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, json_mode: bool) -> str needs { std.sys.Host, std.sys.Clock, http.Client } {
+    let workspace = str_field(req, "cwd") ?? "."
+    let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
+    let settings = parse_or_null(pi_base.config.load_settings(ws.clone()))
+    if field_of(args, "unknownFlags") is .Some(uf) {
+        if uf is .Object { keys, .. } {
+            if keys.len() > 0 {
+                return runtime_fail(1, "Unknown option: --${keys[0].clone()}")
+            }
+        }
+    }
+    let fa_json = if field_of(args, "fileArgs") is .Some(fav) {
+        std.json.Value.encode(fav)
+    } else {
+        "[]"
+    }
+    let proc = parse_or_null(pi_cli.modes.process_file_args_json(fa_json))
+    if !(bool_field(proc, "ok") ?? true) {
+        let err = str_field(proc, "stderr") ?? "Error: Could not process file arguments"
+        let et = err.trim()
+        if et.starts_with("Error: ") {
+            return response_json(true, 1, "", "${et}\n")
+        }
+        return runtime_fail(1, et)
+    }
+    let file_text = str_field(proc, "text") ?? ""
+    let file_images = field_of(proc, "images") ?? jv_list(Vec.new())
+    let stdin_text = str_field(req, "stdin") ?? ""
+    let messages_arr = field_of(args, "messages") ?? jv_list(Vec.new())
+    let init_req = jv_obj([
+        ("stdinContent", jv_str(stdin_text)),
+        ("fileText", jv_str(file_text)),
+        ("messages", messages_arr),
+    ])
+    let init_res = parse_or_null(pi_cli.modes.build_initial_message_json(std.json.Value.encode(init_req)))
+    let initial = str_field(init_res, "initialMessage") ?? ""
+    let rest = str_array_field(init_res, "messages")
+    let mut_prompts: Vec<str> = Vec.new()
+    if initial.len() > 0 { mut_prompts.push(initial.clone()) }
+    for r in rest { if r.len() > 0 { mut_prompts.push(r.clone()) } }
+    let sctx = resolve_session(ws.clone(), args.clone())
+    if sctx.error.len() > 0 {
+        return runtime_fail(1, sctx.error.clone())
+    }
+    if mut_prompts.len() == 0 {
+        let explicit_model = str_field(args, "model") ?? ""
+        let explicit_provider = str_field(args, "provider") ?? ""
+        if explicit_model.len() > 0 || explicit_provider.len() > 0 {
+            match resolve_turn_model(ws.clone(), settings.clone(), args.clone(), sctx.loaded_model_provider.clone(), sctx.loaded_model_id.clone()) {
+                .Ok(_) => {},
+                .Err(e) => return runtime_fail(1, e),
+            }
+        }
+        if json_mode {
+            let hdr_v = parse_or_null(sctx.header_json.clone())
+            let input_json = "{\"header\":${std.json.Value.encode(hdr_v)},\"events\":[]}"
+            let res_text = pi_cli.modes.mode_json_event_json(input_json)
+            let res = parse_or_null(res_text)
+            return response_json(true, u64_field(res, "exitCode") ?? 0, str_field(res, "output") ?? "", str_field(res, "stderr") ?? "")
+        }
+        return response_json(true, 0, "", "")
+    }
+    let explicit_model_arg = (str_field(args.clone(), "model") ?? "").len() > 0 || (str_field(args.clone(), "provider") ?? "").len() > 0
+    if !explicit_model_arg && workspace_chat_model_count(ws.clone()) == 0 {
+        let out = if json_mode { "${sctx.header_json}\n" } else { "" }
+        return response_json(true, 1, out, "${no_models_warning_line()}${no_api_key_selected_text()}")
+    }
+    let tools_info = resolve_tools(args.clone(), settings.clone())
+    let allowed_tools = tools_info.0
+    let tools_defs = tools_info.1
+    let sel_res = resolve_turn_model(ws.clone(), settings.clone(), args.clone(), sctx.loaded_model_provider.clone(), sctx.loaded_model_id.clone())
+    let sel = match sel_res {
+        .Ok(m) => m,
+        .Err(e) => return runtime_fail(1, e),
+    }
+    let sys_bundle = build_system_prompt_bundle(ws.clone(), args.clone(), sel.clone(), allowed_tools.clone(), tools_defs.clone())
+    let system_sections_json = sys_bundle.0
+    let system_text = sys_bundle.1
+
+    let convo: Vec<std.json.Value> = Vec.new()
+    for i in 0..sctx.messages.len() {
+        convo.push(sctx.messages[i].clone())
+    }
+    let mut_file = sctx.file.clone()
+    let mut_session_id = sctx.session_id.clone()
+    let mut_entries_count = sctx.entries_count
+    let mut_leaf = sctx.leaf_id.clone()
+    let events: Vec<str> = Vec.new()
+    let mut_last_assistant = std.json.Value.Null
+    let mut_turn_error = ""
+    let mut_final_error = ""
+    let mut_header_json = sctx.header_json.clone()
+    if mut_header_json.len() == 0 { mut_header_json = "{}" }
+
+    // Append model/thinking session entries and create/update system message.
+    let mut_agent_messages: Vec<std.json.Value> = Vec.new()
+    let mut_new_session = sctx.messages.len() == 0
+    let mut_prev_sections = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for mi in 0..sctx.messages.len() {
+        let mm = sctx.messages[mi].clone()
+        if str_field(mm.clone(), "role") == .Some("system") {
+            mut_prev_sections = field_of(mm, "sections") ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        }
+    }
+    let (system_patch_sections, has_system_update) = json_obj_diff_sections(mut_prev_sections, parse_or_null(system_sections_json.clone()))
+    let sys_ts = now_ms_u64()
+    let system_msg = jv_obj([
+        ("role", jv_str("system")),
+        ("content", jv_str("")),
+        ("sections", system_patch_sections),
+        ("timestamp", jv_u64(sys_ts)),
+    ])
+    let tools_added_v = tools_added_json(tools_defs.clone())
+    let mut_system_msg = system_msg.clone()
+    if tools_added_v.len() > 0 {
+        if tools_added_v is .List { items } {
+            if items.len() > 0 {
+                pi_base.types.obj_put(mut mut_system_msg, "toolsAdded", tools_added_v.clone())
+            }
+        }
+    }
+    if mut_file.len() > 0 {
+        if mut_new_session {
+            mut_entries_count += 1
+            let mc_pair = append_session_entry_typed(mut_file.clone(), "model_change", [("provider", jv_str(sel.provider.clone())), ("modelId", jv_str(sel.model_id.clone()))].to_vec(), mut_leaf.clone())
+            if mc_pair.1.len() > 0 { return runtime_append_fail_early(json_mode, mut_header_json.clone(), mc_pair.1) }
+            let mc = mc_pair.0
+            if mc.len() > 0 { mut_leaf = mc }
+            mut_entries_count += 1
+            let tc_pair = append_session_entry_typed(mut_file.clone(), "thinking_level_change", [("thinkingLevel", jv_str(sel.thinking.clone()))].to_vec(), mut_leaf.clone())
+            if tc_pair.1.len() > 0 { return runtime_append_fail_early(json_mode, mut_header_json.clone(), tc_pair.1) }
+            let tc_id = tc_pair.0
+            if tc_id.len() > 0 { mut_leaf = tc_id }
+        } else if !sctx.has_thinking_entry {
+            mut_entries_count += 1
+            let tc_pair = append_session_entry_typed(mut_file.clone(), "thinking_level_change", [("thinkingLevel", jv_str(sel.thinking.clone()))].to_vec(), mut_leaf.clone())
+            if tc_pair.1.len() > 0 { return runtime_append_fail_early(json_mode, mut_header_json.clone(), tc_pair.1) }
+            let tc_id = tc_pair.0
+            if tc_id.len() > 0 { mut_leaf = tc_id }
+        }
+        if has_system_update {
+            mut_entries_count += 1
+            let sm_pair = append_msg_entry_typed(mut_file.clone(), mut_system_msg.clone(), mut_leaf.clone())
+            if sm_pair.1.len() > 0 { return runtime_append_fail_early(json_mode, mut_header_json.clone(), sm_pair.1) }
+            let sm_id = sm_pair.0
+            if sm_id.len() > 0 { mut_leaf = sm_id }
+        }
+    }
+
+    for pi in 0..mut_prompts.len() {
+        let prompt = mut_prompts[pi].clone()
+        let content_items: Vec<std.json.Value> = Vec.new()
+        content_items.push(jv_obj([
+            ("type", jv_str("text")),
+            ("text", jv_str(prompt.clone())),
+        ]))
+        if pi == 0 {
+            if file_images is .List { items } {
+                for j in 0..items.len() { content_items.push(items[j].clone()) }
+            }
+        }
+        let user_ts = now_ms_u64()
+        let user_msg = jv_obj([
+            ("role", jv_str("user")),
+            ("content", jv_list(content_items)),
+            ("timestamp", jv_u64(user_ts)),
+        ])
+        // For first prompt, mirror system/user into convo + emitter.
+        if pi == 0 && has_system_update {
+            mut_agent_messages.push(mut_system_msg.clone())
+        }
+        convo.push(user_msg.clone())
+        mut_agent_messages.push(user_msg.clone())
+        events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_start"))])))
+        events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_start"))])))
+        if pi == 0 && has_system_update {
+            events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", mut_system_msg.clone())])))
+            events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", mut_system_msg.clone())])))
+        }
+        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", user_msg.clone())])))
+        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", user_msg.clone())])))
+        if mut_file.len() > 0 {
+            mut_entries_count += 1
+            let uid_pair = append_msg_entry_typed(mut_file.clone(), user_msg.clone(), mut_leaf.clone())
+            if uid_pair.1.len() > 0 { return runtime_append_fail_with_events(json_mode, mut_header_json.clone(), mut events, sel.clone(), uid_pair.1) }
+            let uid = uid_pair.0
+            if uid.len() > 0 { mut_leaf = uid }
+        }
+
+        let mut_turns: u64 = 0
+        let mut_done = false
+        let mut_attempt: u64 = 0
+        let mut_retried_any = false
+        let mut_retry_success_attempt: u64 = 0
+        let mut_cur_retry_attempt: u64 = 0
+        while mut_turns < 100 && !mut_done {
+            // Auto-retry loop for retryable provider errors.
+            let mut_got_assistant = false
+            let mut_retry_loop = true
+            mut_cur_retry_attempt = 0
+            let mut_assistant_msg = std.json.Value.Null
+            let mut_tool_results: Vec<std.json.Value> = Vec.new()
+            while mut_retry_loop {
+                let req_json = build_turn_request(sel.clone(), system_text.clone(), convo.clone(), tools_defs.clone(), mut_session_id.clone())
+                let start_ts = now_ms_u64()
+                let resp_text = pi_providers.providers.request_stream_json(req_json)
+                let resp = parse_or_null(resp_text)
+                let duration_ms = if now_ms_u64() >= start_ts { now_ms_u64() - start_ts } else { 1 }
+                let ok = bool_field(resp.clone(), "ok") ?? false
+                let api = sel.api.clone()
+                let response_id = str_field(resp.clone(), "responseId") ?? ""
+                let raw_stop = str_field(resp.clone(), "rawStopReason") ?? ""
+                let mut_has_stream_events = false
+                if field_of(resp.clone(), "streamEvents") is .Some(se) {
+                    if se is .List { items: se_items } {
+                        if se_items.len() > 0 { mut_has_stream_events = true }
+                    }
+                }
+                let has_stream_events = mut_has_stream_events
+                if !ok {
+                    let err = str_field(resp.clone(), "error") ?? "Request failed"
+                    let status = u64_field(resp.clone(), "status") ?? 0
+                    let final_err_usage = usage_zero_value()
+                    let err_content = build_content_from_resp(resp.clone())
+                    let err_msg = build_assistant_message(sel.clone(), err_content.clone(), final_err_usage.clone(), "error", start_ts, duration_ms, err.clone(), response_id.clone(), "", false, true)
+                    if !has_stream_events {
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", err_msg.clone())])))
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", err_msg.clone())])))
+                    } else {
+                        let start_msg = build_start_message(resp.clone(), sel.clone(), start_ts, false, err_msg.clone())
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", start_msg)])))
+                        emit_stream_updates(mut events, resp.clone(), usage_zero_value())
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", err_msg.clone())])))
+                    }
+                    if mut_file.len() > 0 {
+                        mut_entries_count += 1
+                        let aid_pair = append_msg_entry_typed(mut_file.clone(), err_msg.clone(), mut_leaf.clone())
+                        if aid_pair.1.len() > 0 { return runtime_append_fail_with_events(json_mode, mut_header_json.clone(), mut events, sel.clone(), aid_pair.1) }
+                        let aid = aid_pair.0
+                        if aid.len() > 0 { mut_leaf = aid }
+                    }
+                    mut_last_assistant = err_msg.clone()
+                    mut_assistant_msg = err_msg.clone()
+                    mut_agent_messages.push(err_msg.clone())
+                    events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_end")), ("message", err_msg.clone()), ("toolResults", jv_list(Vec.new()))])))
+                    let retryable_this = pi_providers.l5_core_utils.is_retryable_assistant_error(std.json.Value.encode(err_msg.clone()))
+                    if retryable_this && mut_cur_retry_attempt < 3 {
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_end")), ("messages", jv_list(mut_agent_messages.clone())), ("willRetry", jv_bool(true))])))
+                        mut_agent_messages = Vec.new()
+                        mut_cur_retry_attempt += 1
+                        mut_retried_any = true
+                        let mut_delay_ms: u64 = 2000
+                        let mut_dk: u64 = 1
+                        while mut_dk < mut_cur_retry_attempt {
+                            mut_delay_ms = mut_delay_ms * 2
+                            mut_dk += 1
+                        }
+                        let delay_ms: u64 = mut_delay_ms
+                        events.push(std.json.Value.encode(jv_obj([
+                            ("type", jv_str("auto_retry_start")),
+                            ("attempt", jv_u64(mut_cur_retry_attempt)),
+                            ("maxAttempts", jv_u64(3)),
+                            ("delayMs", jv_u64(delay_ms)),
+                            ("errorMessage", jv_str(err.clone())),
+                        ])))
+                        let ce_id = short_entry_id()
+                        let ce_parent = if mut_leaf.len() > 0 { mut_leaf.clone() } else { short_entry_id() }
+                        let ce_ts = now_iso_ms()
+                        let ce_obj = jv_obj([
+                            ("type", jv_str("context_edit")),
+                            ("id", jv_str(ce_id.clone())),
+                            ("parentId", jv_str(ce_parent.clone())),
+                            ("timestamp", jv_str(ce_ts)),
+                            ("targetId", jv_str(ce_parent.clone())),
+                            ("replacement", std.json.Value.Null),
+                        ])
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("entry_appended")), ("entry", ce_obj.clone())])))
+                        if mut_file.len() > 0 {
+                            mut_entries_count += 1
+                            let ce_err = append_result_error(pi_sessions.sessions.session_append(mut_file.clone(), std.json.Value.encode(ce_obj)))
+                            if ce_err.len() > 0 { return runtime_append_fail_with_events(json_mode, mut_header_json.clone(), mut events, sel.clone(), ce_err) }
+                        }
+                        mut_leaf = ce_id
+                        std.time.sleep(std.time.millis(delay_ms.to_i64()))
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_start"))])))
+                        events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_start"))])))
+                        continue
+                    }
+                    mut_final_error = err.clone()
+                    mut_retry_loop = false
+                    mut_got_assistant = true
+                    mut_done = true
+                    break
+                }
+                // Successful provider response
+                let final_usage = usage_for_resp(resp.clone(), api.clone(), false, false)
+                let content_v = build_content_from_resp(resp.clone())
+                let stop = str_field(resp.clone(), "stopReason") ?? "stop"
+                let final_msg = build_assistant_message(sel.clone(), content_v.clone(), final_usage.clone(), stop.clone(), start_ts, duration_ms, "", response_id.clone(), raw_stop.clone(), false, true)
+                let start_msg = build_start_message(resp.clone(), sel.clone(), start_ts, false, final_msg.clone())
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", start_msg)])))
+                emit_stream_updates(mut events, resp.clone(), final_usage.clone())
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", final_msg.clone())])))
+                mut_last_assistant = final_msg.clone()
+                mut_assistant_msg = final_msg.clone()
+                if mut_cur_retry_attempt > 0 {
+                    events.push(std.json.Value.encode(jv_obj([("type", jv_str("auto_retry_end")), ("success", jv_bool(true)), ("attempt", jv_u64(mut_cur_retry_attempt))])))
+                    mut_retry_success_attempt = mut_cur_retry_attempt
+                }
+                mut_retry_loop = false
+                mut_got_assistant = true
+                break
+            }
+            if !mut_done {
+                let stop = str_field(mut_assistant_msg.clone(), "stopReason") ?? "stop"
+                let calls_v = field_of(mut_assistant_msg.clone(), "content") ?? jv_list(Vec.new())
+                let calls: Vec<std.json.Value> = Vec.new()
+                if calls_v is .List { items } {
+                    for i in 0..items.len() {
+                        if str_field(items[i].clone(), "type") == .Some("toolCall") { calls.push(items[i].clone()) }
+                    }
+                }
+                convo.push(mut_assistant_msg.clone())
+                if mut_file.len() > 0 {
+                    mut_entries_count += 1
+                    let aid_pair = append_msg_entry_typed(mut_file.clone(), mut_assistant_msg.clone(), mut_leaf.clone())
+                    if aid_pair.1.len() > 0 { return runtime_fail(1, aid_pair.1) }
+                    let aid = aid_pair.0
+                    if aid.len() > 0 { mut_leaf = aid }
+                }
+                if mut_retried_any {
+                    mut_agent_messages = Vec.new()
+                }
+                mut_agent_messages.push(mut_assistant_msg.clone())
+                if calls.len() == 0 {
+                    let tr_list: Vec<std.json.Value> = Vec.new()
+                    events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_end")), ("message", mut_assistant_msg.clone()), ("toolResults", jv_list(tr_list))])))
+                    mut_done = true
+                    break
+                }
+                // execute tool calls
+                for ci in 0..calls.len() {
+                    let c = calls[ci]
+                    let cid = str_field(c.clone(), "id") ?? ""
+                    let cname = str_field(c.clone(), "name") ?? ""
+                    let cargs = field_of(c.clone(), "arguments") ?? jv_obj(Vec.new())
+                    events.push(std.json.Value.encode(jv_obj([
+                        ("type", jv_str("tool_execution_start")),
+                        ("toolCallId", jv_str(cid.clone())),
+                        ("toolName", jv_str(cname.clone())),
+                        ("args", cargs.clone()),
+                    ])))
+                    let t_start = now_ms_u64()
+                    let res_json = if contains_str(allowed_tools.clone(), cname.clone()) {
+                        pi_agent.execute_tool(cname.clone(), std.json.Value.encode(cargs.clone()), ws.clone())
+                    } else {
+                        "{\"content\":[{\"type\":\"text\",\"text\":\"Tool not available\"}],\"isError\":true}"
+                    }
+                    let res_val = parse_or_null(res_json)
+                    let dur = if now_ms_u64() >= t_start { now_ms_u64() - t_start } else { 1 }
+                    let parts = execute_tool_event_parts(res_val.clone())
+                    let result_obj = parts.0
+                    let is_err = parts.1
+                    let content_val = field_of(result_obj.clone(), "content") ?? jv_list(Vec.new())
+                    // Stream partial updates (upstream pi bash/yield streams empty then final content).
+                    let pr1 = std.json.object()
+                    pr1.push("content", jv_list(Vec.new()))
+                    events.push(std.json.Value.encode(jv_obj([
+                        ("type", jv_str("tool_execution_update")),
+                        ("toolCallId", jv_str(cid.clone())),
+                        ("toolName", jv_str(cname.clone())),
+                        ("args", cargs.clone()),
+                        ("partialResult", pr1.finish()),
+                    ])))
+                    let pr2 = std.json.object()
+                    pr2.push("content", content_val.clone())
+                    pr2.push("details", jv_obj(Vec.new()))
+                    events.push(std.json.Value.encode(jv_obj([
+                        ("type", jv_str("tool_execution_update")),
+                        ("toolCallId", jv_str(cid.clone())),
+                        ("toolName", jv_str(cname.clone())),
+                        ("args", cargs.clone()),
+                        ("partialResult", pr2.finish()),
+                    ])))
+                    events.push(std.json.Value.encode(jv_obj([
+                        ("type", jv_str("tool_execution_end")),
+                        ("toolCallId", jv_str(cid.clone())),
+                        ("toolName", jv_str(cname.clone())),
+                        ("result", result_obj.clone()),
+                        ("isError", jv_bool(is_err)),
+                        ("durationMs", jv_u64(dur)),
+                    ])))
+                    let tool_msg = jv_obj([
+                        ("role", jv_str("toolResult")),
+                        ("toolCallId", jv_str(cid.clone())),
+                        ("toolName", jv_str(cname.clone())),
+                        ("content", content_val.clone()),
+                        ("isError", jv_bool(is_err)),
+                        ("durationMs", jv_u64(dur)),
+                        ("timestamp", jv_u64(now_ms_u64())),
+                    ])
+                    convo.push(tool_msg.clone())
+                    if mut_file.len() > 0 {
+                        mut_entries_count += 1
+                        let tid_pair = append_msg_entry_typed(mut_file.clone(), tool_msg.clone(), mut_leaf.clone())
+                        if tid_pair.1.len() > 0 { return runtime_fail(1, tid_pair.1) }
+                        let tid = tid_pair.0
+                        if tid.len() > 0 { mut_leaf = tid }
+                    }
+                    events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", tool_msg.clone())])))
+                    events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", tool_msg.clone())])))
+                    mut_tool_results.push(tool_msg.clone())
+                    mut_agent_messages.push(tool_msg.clone());
+                }
+                let tr_vals: Vec<std.json.Value> = mut_tool_results.clone()
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_end")), ("message", mut_assistant_msg.clone()), ("toolResults", jv_list(tr_vals))])))
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_start"))])))
+                mut_turns += 1
+                continue
+            } else {
+                // error path ends prompt
+                break
+            }
+        }
+        if !mut_done && mut_turns >= 100 {
+            mut_turn_error = "Maximum tool turns exceeded"
+        }
+        // agent_end for this prompt is emitted after the while loop (error path handled inside retry only for mid retry)
+        if mut_turn_error.len() == 0 {
+            let mut_final_msgs: Vec<std.json.Value> = mut_agent_messages.clone()
+            if mut_retried_any {
+                // Upstream final retry agent_end lists just the successful assistant message.
+                let mut_single: Vec<std.json.Value> = Vec.new()
+                mut_single.push(mut_last_assistant.clone())
+                mut_final_msgs = mut_single
+            }
+            events.push(std.json.Value.encode(jv_obj([
+                ("type", jv_str("agent_end")),
+                ("messages", jv_list(mut_final_msgs.clone())),
+                ("willRetry", jv_bool(false)),
+            ])))
+            if mut_cur_retry_attempt > 0 && mut_done && str_field(mut_last_assistant.clone(), "stopReason") == .Some("error") {
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("auto_retry_end")), ("success", jv_bool(false)), ("attempt", jv_u64(mut_cur_retry_attempt)), ("finalError", jv_str(mut_final_error.clone()))])))
+                mut_retry_success_attempt = 0
+            }
+            // length truncation context edit event after agent_end
+            let last_stop = str_field(mut_last_assistant.clone(), "stopReason") ?? ""
+            if last_stop == "length" {
+                let ce_id = short_entry_id()
+                let ce_parent = if mut_leaf.len() > 0 { mut_leaf.clone() } else { short_entry_id() }
+                let ce_obj = jv_obj([
+                    ("type", jv_str("context_edit")),
+                    ("id", jv_str(ce_id)),
+                    ("parentId", jv_str(ce_parent.clone())),
+                    ("timestamp", jv_str(now_iso_ms())),
+                    ("targetId", jv_str(ce_parent)),
+                    ("replacement", std.json.Value.Null),
+                ])
+                events.push(std.json.Value.encode(jv_obj([("type", jv_str("entry_appended")), ("entry", ce_obj)])))
+            }
+        }
+        events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_settled")), ("aborted", jv_bool(false))])))
+    }
+
+    if json_mode {
+        let hdr_v = parse_or_null(mut_header_json.clone())
+        let b = std.bytes.Bytes.with_capacity(4096)
+        b.push_str(std.json.Value.encode(hdr_v))
+        for ev in events {
+            b.push_byte('\n')
+            b.push_str(ev)
+        }
+        b.push_byte('\n')
+        let mut_err = ""
+        if mut_turn_error.len() > 0 { mut_err = "${mut_turn_error}\n" }
+        if sel.warning.len() > 0 { mut_err = "Warning: ${sel.warning}\n${mut_err}" }
+        return response_json(true, 0, b.to_str() ?? "", mut_err)
+    }
+    let input_obj = jv_obj([("assistant", mut_last_assistant)])
+    let res_text = pi_cli.modes.mode_text_json(std.json.Value.encode(input_obj))
+    let res = parse_or_null(res_text)
+    let out = str_field(res, "output") ?? ""
+    let err = str_field(res, "stderr") ?? ""
+    let code = u64_field(res, "exitCode") ?? 0
+    let mut_err = err
+    if sel.warning.len() > 0 { mut_err = "Warning: ${sel.warning}\n${mut_err}" }
+    response_json(true, code, out, mut_err)
+}
+
+priv fn emit_stream_updates(mut events: Vec<str>, resp: std.json.Value, usage: std.json.Value) {
+    if field_of(resp.clone(), "streamEvents") is .Some(evs) {
+        if evs is .List { items } {
+            let usage_json = std.json.Value.encode(usage)
+            let per_event: Vec<std.json.Value> = Vec.new()
+            if field_of(resp.clone(), "streamEventUsage") is .Some(uv) {
+                if uv is .List { items: uitems } {
+                    for ui in 0..uitems.len() { per_event.push(uitems[ui].clone()) }
+                }
+            }
+            for i in 0..items.len() {
+                let uj = if i < per_event.len() {
+                    std.json.Value.encode(per_event[i].clone())
+                } else {
+                    usage_json.clone()
+                }
+                events.push(message_update_line(uj, items[i].clone()))
+            }
+        }
+    }
+}
+
+priv fn read_stdin_live() -> str needs { std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return "" }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    text.clone()
+}
+
+priv fn build_rpc_state(workspace: str, args: std.json.Value) -> (str, str, bool) needs { std.sys.Host, http.Client } {
+    let settings = parse_or_null(pi_base.config.load_settings(workspace.clone()))
+    let sctx = resolve_session(workspace.clone(), args.clone())
+    if sctx.error.len() > 0 { return ("{}".clone(), sctx.error.clone(), false) }
+    let models_cfg_rpc = read_text_or_empty(pi_base.config.models_path(workspace.clone()))
+    let auth_text_rpc = read_text_or_empty(pi_base.config.auth_path(workspace.clone()))
+    let catalog_rpc = pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg_rpc.clone())
+    let avail_json_rpc = pi_cli.commands.available_models_json(catalog_rpc, models_cfg_rpc.clone(), auth_text_rpc)
+    let models_raw_v = parse_or_null(avail_json_rpc)
+    let mut_custom_providers: Map<str, bool> = Map.new()
+    let cfg_providers_v = parse_or_null(models_cfg_rpc.clone())
+    if field_of(cfg_providers_v, "providers") is .Some(pv) {
+        if pv is .Object { keys, .. } {
+            for i in 0..keys.len() { mut_custom_providers.insert(keys[i].clone(), true) }
+        }
+    }
+    let models_v = if models_raw_v is .List { items } {
+        let fixed: Vec<std.json.Value> = Vec.new()
+        for i in 0..items.len() {
+            let m = items[i].clone()
+            let prov = str_field(m.clone(), "provider") ?? ""
+            let mut_custom = mut_custom_providers.contains(prov.clone())
+            let mut_m = m.clone()
+            if !mut_custom && field_of(m.clone(), "type") is .None {
+                pi_base.types.obj_put(mut mut_m, "type", jv_str("chat"))
+            }
+            fixed.push(mut_m)
+        }
+        jv_list(fixed)
+    } else { models_raw_v }
+    let sel_res = resolve_turn_model(workspace.clone(), settings, args.clone(), sctx.loaded_model_provider.clone(), sctx.loaded_model_id.clone())
+    let mut_sel_err = false
+    let mut_model_v = jv_obj([
+        ("id", jv_str("unknown")),
+        ("name", jv_str("unknown")),
+        ("api", jv_str("unknown")),
+        ("provider", jv_str("unknown")),
+        ("baseUrl", jv_str("")),
+        ("reasoning", jv_bool(false)),
+        ("input", jv_list(Vec.new())),
+        ("cost", jv_obj([("input", jv_u64(0)), ("output", jv_u64(0)), ("cacheRead", jv_u64(0)), ("cacheWrite", jv_u64(0))])),
+        ("contextWindow", jv_u64(0)),
+        ("maxTokens", jv_u64(0)),
+    ])
+    let mut_thinking = "off".clone()
+    match sel_res {
+        .Ok(m) => {
+            mut_thinking = m.thinking.clone()
+            let mv = parse_or_null(m.model_json)
+            if !mv.is_null() {
+                let mut_mv = mv.clone()
+                let mprov = str_field(mut_mv.clone(), "provider") ?? m.provider.clone()
+                if !mut_custom_providers.contains(mprov) && field_of(mut_mv.clone(), "type") is .None {
+                    pi_base.types.obj_put(mut mut_mv, "type", jv_str("chat"))
+                }
+                mut_model_v = mut_mv
+            } else {
+                mut_model_v = jv_obj([
+                    ("provider", jv_str(m.provider.clone())),
+                    ("id", jv_str(m.model_id.clone())),
+                    ("name", jv_str(m.model_id.clone())),
+                    ("api", jv_str(m.api.clone())),
+                    ("baseUrl", jv_str(m.base_url.clone())),
+                    ("contextWindow", jv_u64(m.context_window)),
+                    ("maxTokens", jv_u64(m.max_tokens)),
+                ])
+            }
+        },
+        .Err(_) => { mut_sel_err = true },
+    }
+    let mut_entries_v = jv_list(Vec.new())
+    if sctx.file.len() > 0 {
+        let ent = parse_or_null(pi_sessions.sessions.load_entries(sctx.file.clone()))
+        if ent.is_array() { mut_entries_v = ent }
+    }
+    let mut_msgs = jv_list(sctx.messages.clone())
+    let state_pairs = Vec.with_capacity(16)
+    state_pairs.push(("sessionId", jv_str(sctx.session_id.clone())))
+    if sctx.file.len() > 0 { state_pairs.push(("sessionFile", jv_str(sctx.file.clone()))) }
+    if sctx.name.len() > 0 { state_pairs.push(("sessionName", jv_str(sctx.name.clone()))) }
+    state_pairs.push(("model", mut_model_v))
+    state_pairs.push(("thinkingLevel", jv_str(mut_thinking)))
+    state_pairs.push(("messages", mut_msgs))
+    state_pairs.push(("entries", mut_entries_v))
+    state_pairs.push(("leafId", if sctx.leaf_id.len() > 0 { jv_str(sctx.leaf_id.clone()) } else { std.json.Value.Null }))
+    state_pairs.push(("models", models_v))
+    state_pairs.push(("isStreaming", jv_bool(false)))
+    state_pairs.push(("isCompacting", jv_bool(false)))
+    let state = jv_obj(state_pairs)
+    let chat_model_count = if models_raw_v.is_array() { models_raw_v.len() } else { 0u64 }
+    (std.json.Value.encode(state), "".clone(), mut_sel_err && chat_model_count == 0)
+}
+
+priv fn rpc_utf8_width(b: u8) -> u64 {
+    if b < 0x80 { return 1 }
+    if (b & 0xE0) == 0xC0 { return 2 }
+    if (b & 0xF0) == 0xE0 { return 3 }
+    if (b & 0xF8) == 0xF0 { return 4 }
+    1
+}
+
+priv fn rpc_u16_len(s: str) -> u64 {
+    let i: u64 = 0
+    let u: u64 = 0
+    while i < s.len() {
+        let w = rpc_utf8_width(s.byte(i))
+        if w == 4 { u += 2 } else { u += 1 }
+        i += w
+    }
+    u
+}
+
+priv fn rpc_slice_u16(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    let u: u64 = 0
+    while i < s.len() {
+        let w = rpc_utf8_width(s.byte(i))
+        let du: u64 = if w == 4 { 2 } else { 1 }
+        if u >= end { break }
+        if w == 4 {
+            let inside_a = u >= start && u < end
+            let inside_b = (u + 1) >= start && (u + 1) < end
+            if inside_a && inside_b {
+                out.push_str(s[i..i + w].clone())
+            } else if inside_a || inside_b {
+                out.push_str("\u{fffd}")
+            }
+        } else if u >= start {
+            out.push_str(s[i..i + w].clone())
+        }
+        i += w
+        u += du
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rpc_json_error(raw: str) -> str {
+    if raw.starts_with("\u{feff}") {
+        let total = rpc_u16_len(raw.clone())
+        if total <= 20 {
+            return "Unexpected token '\u{feff}', \"${raw}\" is not valid JSON"
+        }
+        let end = 10u64
+        if end < total {
+            return "Unexpected token '\u{feff}', \"${rpc_slice_u16(raw.clone(), 0u64, end)}\"... is not valid JSON"
+        }
+        return "Unexpected token '\u{feff}', \"${raw}\" is not valid JSON"
+    }
+    pi_base.config.json_error_v8(raw)
+}
+
+priv fn rpc_deep_valid_json(raw: str) -> bool {
+    let s = pi_base.types.strip_bom(raw.clone())
+    let len = s.len()
+    if len == 0 { return false }
+    let stack: Vec<u8> = Vec.new()
+    let mut_pos: u64 = 0
+    let mut_mode: u8 = 0u8
+    let mut_ok = true
+    let mut_done = false
+    while !mut_done && mut_ok {
+        while mut_pos < len {
+            let c = s.byte(mut_pos)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { mut_pos += 1 } else { break }
+        }
+        if mut_mode == 0u8 {
+            if mut_pos >= len { mut_ok = false; break }
+            let c = s.byte(mut_pos)
+            if c == 91u8 || c == 123u8 {
+                mut_pos += 1
+                stack.push(if c == 91u8 { 1u8 } else { 2u8 })
+                mut_mode = if c == 91u8 { 1u8 } else { 2u8 }
+            } else if c == 34u8 {
+                mut_pos += 1
+                let mut_closed = false
+                while mut_pos < len {
+                    let d = s.byte(mut_pos)
+                    if d == 92u8 { mut_pos += 2; continue }
+                    if d == 34u8 { mut_pos += 1; mut_closed = true; break }
+                    mut_pos += 1
+                }
+                if !mut_closed { mut_ok = false; break }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+                let st = mut_pos
+                while mut_pos < len {
+                    let d = s.byte(mut_pos)
+                    if (d >= 48u8 && d <= 57u8) || d == 45u8 || d == 43u8 || d == 46u8 || d == 101u8 || d == 69u8 { mut_pos += 1 } else { break }
+                }
+                if mut_pos == st { mut_ok = false; break }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if c == 116u8 && mut_pos + 4 <= len && s[mut_pos..mut_pos + 4].clone() == "true" {
+                mut_pos += 4
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if c == 102u8 && mut_pos + 5 <= len && s[mut_pos..mut_pos + 5].clone() == "false" {
+                mut_pos += 5
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if c == 110u8 && mut_pos + 4 <= len && s[mut_pos..mut_pos + 4].clone() == "null" {
+                mut_pos += 4
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else { mut_ok = false; break }
+        } else if mut_mode == 1u8 {
+            if mut_pos >= len { mut_ok = false; break }
+            if s.byte(mut_pos) == 93u8 {
+                mut_pos += 1
+                if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else {
+                mut_mode = 0u8
+            }
+        } else if mut_mode == 2u8 || mut_mode == 3u8 {
+            if mut_pos >= len { mut_ok = false; break }
+            let c = s.byte(mut_pos)
+            if mut_mode == 2u8 && c == 125u8 {
+                mut_pos += 1
+                if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if c == 34u8 {
+                mut_pos += 1
+                let mut_closed = false
+                while mut_pos < len {
+                    let d = s.byte(mut_pos)
+                    if d == 92u8 { mut_pos += 2; continue }
+                    if d == 34u8 { mut_pos += 1; mut_closed = true; break }
+                    mut_pos += 1
+                }
+                if !mut_closed { mut_ok = false; break }
+                mut_mode = 4u8
+            } else { mut_ok = false; break }
+        } else if mut_mode == 4u8 {
+            if mut_pos >= len || s.byte(mut_pos) != 58u8 { mut_ok = false; break }
+            mut_pos += 1
+            mut_mode = 0u8
+        } else if mut_mode == 6u8 {
+            if mut_pos >= len { mut_ok = false; break }
+            if stack.len() == 0 { mut_mode = 7u8; mut_done = true; break }
+            let top = stack[stack.len() - 1]
+            let c = s.byte(mut_pos)
+            if c == 44u8 {
+                mut_pos += 1
+                mut_mode = if top == 1u8 { 0u8 } else { 3u8 }
+            } else if top == 1u8 && c == 93u8 {
+                mut_pos += 1
+                if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else if top == 2u8 && c == 125u8 {
+                mut_pos += 1
+                if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+                if stack.len() == 0 { mut_done = true } else { mut_mode = 6u8 }
+            } else { mut_ok = false; break }
+        } else { mut_ok = false; break }
+    }
+    if !mut_ok || !mut_done { return false }
+    while mut_pos < len {
+        let c = s.byte(mut_pos)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { mut_pos += 1 } else { break }
+    }
+    mut_pos == len
+}
+
+priv fn rpc_split_lines(input: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if input.len() == 0 { return out }
+    let parts = input.split("\n")
+    let n = parts.len()
+    let mut_limit = n
+    if input.byte(input.len() - 1) == 10 { mut_limit = n - 1 }
+    let i: u64 = 0
+    while i < mut_limit {
+        let line = parts[i].clone()
+        let line2 = if line.len() > 0 && line.byte(line.len() - 1) == 13 {
+            line[0..line.len() - 1].clone()
+        } else {
+            line
+        }
+        out.push(line2)
+        i += 1
+    }
+    out
+}
+
+priv fn runtime_rpc_response(req: std.json.Value) -> str needs { std.sys.Host, http.Client } {
+    let workspace = str_field(req, "cwd") ?? "."
+    let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
+    let args = runtime_args_value(req.clone())
+    let rpc_info = build_rpc_state(ws.clone(), args.clone())
+    let mut_state = rpc_info.0
+    let rpc_state_err = rpc_info.1
+    let rpc_no_models = rpc_info.2
+    if rpc_state_err.len() > 0 {
+        return response_json(true, 1, "", "Error: ${rpc_state_err}\n")
+    }
+    let req_stdin = str_field(req, "stdin") ?? ""
+    let input_text = if req_stdin.len() > 0 { req_stdin.clone() } else { read_stdin_live() }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let cached_get_state_data = ""
+    let mut_pos: u64 = 0
+    let input_len = input_text.len()
+    let pending = ""
+    while mut_pos < input_len || pending.len() > 0 {
+        let chunk_lines: Vec<str> = Vec.new()
+        let mut_took_chunk = false
+        if mut_pos < input_len {
+            mut_took_chunk = true
+            let mut_end = mut_pos + 65536u64
+            if mut_end > input_len { mut_end = input_len }
+            if mut_end < input_len {
+                while mut_end > mut_pos && (input_text.byte(mut_end) & 0xC0u8) == 0x80u8 {
+                    mut_end -= 1
+                }
+                if mut_end == mut_pos {
+                    mut_end = mut_pos + 65536u64
+                    if mut_end > input_len { mut_end = input_len }
+                }
+            }
+            let chunk = input_text[mut_pos..mut_end].clone()
+            mut_pos = mut_end
+            let chunk_len = chunk.len()
+            let mut_start: u64 = 0
+            let mut_scan: u64 = 0
+            while mut_scan < chunk_len {
+                if chunk.byte(mut_scan) == 10u8 {
+                    let combined = pending.clone()
+                    combined.push(chunk[mut_start..mut_scan].clone())
+                    pending = ""
+                    let line2 = if combined.len() > 0 && combined.byte(combined.len() - 1) == 13u8 {
+                        combined[0..combined.len() - 1].clone()
+                    } else {
+                        combined
+                    }
+                    chunk_lines.push(line2)
+                    mut_start = mut_scan + 1
+                }
+                mut_scan += 1
+            }
+            if mut_start < chunk_len {
+                pending.push(chunk[mut_start..chunk_len].clone())
+            }
+        }
+        if !mut_took_chunk && mut_pos >= input_len && pending.len() > 0 {
+            let combined = pending
+            pending = ""
+            let line2 = if combined.len() > 0 && combined.byte(combined.len() - 1) == 13u8 {
+                combined[0..combined.len() - 1].clone()
+            } else {
+                combined
+            }
+            chunk_lines.push(line2)
+        }
+        let valid_raw: Vec<str> = Vec.new()
+        let valid_cmds: Vec<std.json.Value> = Vec.new()
+        for li in 0..chunk_lines.len() {
+            let raw = chunk_lines[li].clone()
+            let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw.clone())?) } catch { std.json.Bad { .. } => .None }
+            if parsed_opt is .None {
+                if rpc_deep_valid_json(raw.clone()) {
+                    valid_raw.push(raw)
+                    valid_cmds.push(std.json.Value.Null)
+                    continue
+                }
+                out.push_str("{\"type\":\"response\",\"command\":\"parse\",\"success\":false,\"error\":")
+                out.push_str(pi_cli.args.json_escape("Failed to parse command: ${rpc_json_error(raw.clone())}"))
+                out.push_str("}\n")
+                continue
+            }
+            valid_raw.push(raw)
+            valid_cmds.push(match parsed_opt { .Some(v) => v.clone(), .None => std.json.Value.Null })
+        }
+    for vi in 0..valid_cmds.len() {
+        let t = valid_raw[vi].clone()
+        // Built-in extensions (when not disabled) register llama and mcp slash commands.
+        let parsed_cmd = valid_cmds[vi].clone()
+        if str_field(parsed_cmd.clone(), "type") == .Some("get_commands") && !(bool_field(args.clone(), "noExtensions") ?? false) {
+            let cmd_id_opt = field_of(parsed_cmd.clone(), "id")
+            let cmds = r#"[{"name":"llama","description":"Manage llama.cpp router models","source":"extension","sourceInfo":{"path":"builtin:llama.cpp","source":"builtin","scope":"temporary","origin":"top-level"}},{"name":"mcp","description":"Manage MCP servers: sign in, reconnect, enable or disable, and change exposure","source":"extension","sourceInfo":{"path":"builtin:mcp","source":"builtin","scope":"temporary","origin":"top-level"}}]"#
+            let resp_obj = std.json.object()
+            if cmd_id_opt is .Some(idv) { resp_obj.push("id", idv) }
+            resp_obj.push("type", jv_str("response"))
+            resp_obj.push("command", jv_str("get_commands"))
+            resp_obj.push("success", jv_bool(true))
+            resp_obj.push("data", parse_or_null("{\"commands\":${cmds}}"))
+            out.push_str(std.json.Value.encode(resp_obj.finish()))
+            out.push_byte('\n')
+            continue
+        }
+        if str_field(parsed_cmd.clone(), "type") == .Some("get_state") {
+            if cached_get_state_data.len() == 0 {
+                let res0 = pi_mcp.rpc.rpc_handle_json("{\"type\":\"get_state\"}".clone(), mut_state.clone())
+                let r0 = parse_or_null(res0)
+                let resp0 = field_of(r0.clone(), "response") ?? std.json.Value.Null
+                let mut_d0 = field_of(resp0, "data") ?? std.json.Value.Null
+                if mut_d0.is_object() {
+                    if field_of(mut_d0.clone(), "sessionFile") is .Some(sf) && sf.is_null() {
+                        mut_d0 = pi_base.types.obj_remove(mut_d0, "sessionFile")
+                    }
+                    if field_of(mut_d0.clone(), "sessionName") is .Some(sn) && sn.is_null() {
+                        mut_d0 = pi_base.types.obj_remove(mut_d0, "sessionName")
+                    }
+                }
+                cached_get_state_data = std.json.Value.encode(mut_d0)
+            }
+            out.push_byte('{')
+            if field_of(parsed_cmd.clone(), "id") is .Some(idv) {
+                out.push_str("\"id\":")
+                out.push_str(std.json.Value.encode(idv.clone()))
+                out.push_byte(',')
+            }
+            out.push_str("\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":")
+            out.push_str(cached_get_state_data.clone())
+            out.push_str("}\n")
+            continue
+        }
+        let type_opt: Option<str> = if parsed_cmd.is_object() { str_field(parsed_cmd.clone(), "type") } else { .None }
+        let type_defined = type_opt is .Some(_)
+        let rpc_cmd_type = match type_opt { .Some(x) => x, .None => "undefined".clone() }
+        if !type_defined || !rpc_known_type(rpc_cmd_type.clone()) {
+            out.push_byte('{')
+            if parsed_cmd.is_object() {
+                if field_of(parsed_cmd.clone(), "id") is .Some(idv) {
+                    let id_ok = idv.as_str() is .Some(_) || idv is .Number { .. }
+                    if id_ok {
+                        out.push_str("\"id\":")
+                        out.push_str(std.json.Value.encode(idv))
+                        out.push_byte(',')
+                    }
+                }
+            }
+            out.push_str("\"type\":\"response\",")
+            if type_defined {
+                out.push_str("\"command\":")
+                out.push_str(pi_cli.args.json_escape(rpc_cmd_type.clone()))
+                out.push_byte(',')
+            }
+            out.push_str("\"success\":false,\"error\":")
+            out.push_str(pi_cli.args.json_escape("Unknown command: ${rpc_cmd_type}"))
+            out.push_str("}\n")
+            continue
+        }
+        let res_text = pi_mcp.rpc.rpc_handle_json(t.clone(), mut_state.clone())
+        let res = parse_or_null(res_text)
+        if field_of(res, "response") is .Some(resp_v) {
+            if !resp_v.is_null() {
+                let mut_resp_v = resp_v.clone()
+                if str_field(resp_v.clone(), "command") == .Some("get_state") {
+                    if field_of(resp_v.clone(), "data") is .Some(dv) {
+                        if dv.is_object() {
+                            let mut_dv = dv.clone()
+                            if field_of(dv.clone(), "sessionFile") is .Some(sf) && sf.is_null() {
+                                mut_dv = pi_base.types.obj_remove(mut_dv, "sessionFile")
+                            }
+                            if field_of(dv.clone(), "sessionName") is .Some(sn) && sn.is_null() {
+                                mut_dv = pi_base.types.obj_remove(mut_dv, "sessionName")
+                            }
+                            mut_resp_v = pi_base.types.obj_set(mut_resp_v, "data", mut_dv)
+                        }
+                    }
+                }
+                out.push_str(std.json.Value.encode(mut_resp_v))
+                out.push_byte('\n')
+            }
+        }
+        if field_of(res, "events") is .Some(evs) {
+            if evs is .List { items } {
+                for i in 0..items.len() {
+                    out.push_str(std.json.Value.encode(items[i].clone()))
+                    out.push_byte('\n')
+                }
+            }
+        }
+        if field_of(res, "state") is .Some(sv) {
+            if !sv.is_null() {
+                mut_state = std.json.Value.encode(sv)
+                cached_get_state_data = ""
+            }
+        }
+    }
+    }
+    let mut_rpc_err = ""
+    if rpc_no_models { mut_rpc_err = no_models_warning_line() }
+    response_json(true, 0, out.to_str() ?? "", mut_rpc_err)
+}
+
+priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.sys.Host, http.Client, std.os.Libc } {
+    let workspace = str_field(req, "cwd") ?? "."
+    let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
+    let args = runtime_args_value(req.clone())
+    let settings = parse_or_null(pi_base.config.load_settings(ws.clone()))
+    let mut_provider = ""
+    let mut_model = ""
+    let mut_thinking = str_field(args, "thinking") ?? ""
+    if mut_thinking.len() == 0 { mut_thinking = str_field(settings, "defaultThinkingLevel") ?? pi_base.types.DEFAULT_THINKING_LEVEL }
+    let mut_ctx_win = 0u64
+    match resolve_turn_model(ws.clone(), settings.clone(), args.clone(), "", "") {
+        .Ok(m) => {
+            mut_provider = m.provider.clone()
+            mut_model = m.model_id.clone()
+            if mut_thinking.len() == 0 { mut_thinking = m.thinking.clone() }
+            mut_ctx_win = m.context_window
+        },
+        .Err(_) => {},
+    }
+    let theme = if str_field(args, "useTheme") is .Some(t) {
+        t.clone()
+    } else if str_field(settings, "theme") is .Some(t) {
+        t.clone()
+    } else {
+        "dark".clone()
+    }
+    let sctx_live = resolve_session(ws.clone(), args.clone())
+    let live_session_file = if sctx_live.error.is_empty() { sctx_live.file.clone() } else { "".clone() }
+    let live_session_id = if sctx_live.error.is_empty() { sctx_live.session_id.clone() } else { "".clone() }
+    let live_session_name = if sctx_live.error.is_empty() { sctx_live.name.clone() } else { "".clone() }
+    let cfg = jv_obj([
+        ("workspace", jv_str(ws.clone())),
+        ("cwd", jv_str(ws.clone())),
+        ("theme", jv_str(theme)),
+        ("model", jv_str(mut_model)),
+        ("provider", jv_str(mut_provider)),
+        ("thinkingLevel", jv_str(mut_thinking)),
+        ("contextWindow", jv_u64(mut_ctx_win)),
+        ("cols", jv_u64(80)),
+        ("rows", jv_u64(24)),
+        ("initialText", jv_str("")),
+        ("logDirectory", jv_str(pi_cli.runtime_flags.agent_dir())),
+        ("debugRedraw", jv_bool(pi_cli.runtime_flags.debug_redraw_enabled())),
+        ("tuiDebug", jv_bool(pi_cli.runtime_flags.tui_debug_enabled())),
+        ("crashLogPath", jv_str(pi_cli.runtime_flags.crash_log_path())),
+        ("sessionFile", jv_str(live_session_file)),
+        ("sessionId", jv_str(live_session_id)),
+        ("sessionName", jv_str(live_session_name)),
+    ])
+    let config_json = std.json.Value.encode(cfg)
+    if pi_cli.runtime_flags.debug_redraw_enabled() {
+        let _ = pi_cli.runtime_flags.auto_log_redraw("first render", 0, 0, 24)
+    }
+    if field_of(req, "transport") is .Some(tv) {
+        let result = pi_cli.interactive_live.transport_loop_json(config_json, std.json.Value.encode(tv))
+        return response_json(true, 0, result, "")
+    }
+    let r = pi_cli.interactive_live.run_tty(config_json)
+    let rv = parse_or_null(r)
+    if bool_field(rv, "ok") ?? false {
+        response_json(true, 0, "", "")
+    } else {
+        let _ = pi_cli.runtime_flags.record_crash_cli("fatal_error", "Failed to start interactive mode", "", "", ws.clone())
+        runtime_fail(1, "Failed to start interactive mode")
+    }
+}
+
+priv fn mode_input_json(req: std.json.Value) -> str {
+    if field_of(req, "input") is .Some(inp) {
+        if inp.as_str() is .Some(s) {
+            return s
+        }
+        return std.json.Value.encode(inp)
+    }
+    std.json.Value.encode(req)
+}
+
+priv fn is_subcommand(cmd: str) -> bool {
+    cmd == "auth" || cmd == "config" || cmd == "skills" || cmd == "themes" || cmd == "doctor" || cmd == "export" || cmd == "install" || cmd == "remove" || cmd == "uninstall" || cmd == "update" || cmd == "list"
+}
+
+priv fn cwd_string() -> str needs { std.sys.Env, std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "" }
+    if resolved.len() > 0 { return resolved }
+    if std.sys.Env.var("PWD") is .Some(p) {
+        if p.len() > 0 { return p }
+    }
+    "."
+}
+
+priv fn request_command(args: [str], cwd: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_str("{\"args\":")
+    b.push_str(argv_json(args))
+    b.push_str(",\"cwd\":")
+    b.push_str(pi_cli.args.json_escape(cwd))
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return "" }
+    let text = std.text.from_utf8_lossy(raw.view_of()).trim()
+    text.clone()
+}
+
+priv fn validate_session_id(id: str) -> bool {
+    if id.len() == 0 { return false }
+    let first = id.byte(0)
+    let last = id.byte(id.len() - 1)
+    if !std.text.is_ascii_alnum(first) || !std.text.is_ascii_alnum(last) { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.mem.Arena,
+        EnvSetProc,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+    } {
+        run_main()
+    }
+}
+
+fn startup_settings_diag_text(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    pi_cli.model_features.startup_diagnostics_text(cwd)
+}
+
+priv fn run_main() -> u8 needs { std.sys.Host, std.os.Libc, http.Client, EnvSetProc, std.mem.Arena } {
+    let all = std.os.args()
+    let raw_args: Vec<str> = all
+    let raw_json = argv_json(raw_args)
+    // --agent-dir is taken before anything else; the remaining arguments are parsed.
+    let ad_json = pi_cli.args.apply_agent_dir_arg_json(raw_json)
+    let ad = try { std.json.Value.parse(ad_json)? } catch { std.json.Bad { .. } => return 1 }
+    let ad_kind = str_field(ad, "kind") ?? ""
+    if ad_kind == "error" {
+        let msg = str_field(ad, "message") ?? "--agent-dir requires a directory"
+        write_err("Error: $msg\n")
+        return 1
+    }
+    if str_field(ad, "agentDir") is .Some(ad_dir) {
+        let resolved_ad = pi_base.types.resolve_path(ad_dir)
+        apply_agent_dir_env(resolved_ad)
+    }
+    let agent_args: Vec<str> = if field_of(ad, "args") is .Some(av) {
+        let out: Vec<str> = Vec.new()
+        let n = av.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(av, i) is .Some(x) {
+                if x.as_str() is .Some(s) { out.push(s) }
+            }
+            i += 1
+        }
+        out
+    } else {
+        Vec.new()
+    }
+    let args_json = argv_json(agent_args)
+    let cwd = cwd_string()
+
+    // main.ts applies --offline / PI_OFFLINE before dispatch: both disable startup network work.
+    let mut_offline = pi_cli.upstream_core.is_offline_mode_enabled()
+    if !mut_offline {
+        for a in agent_args.clone() {
+            if a == "--offline" { mut_offline = true }
+        }
+    }
+    if mut_offline {
+        set_env_var("PI_OFFLINE", "1")
+        set_env_var("PI_SKIP_VERSION_CHECK", "1")
+    }
+
+    // Auth login/logout need interactive stdio prompts and write directly to the terminal.
+    if agent_args.len() >= 2 && agent_args[0] == "auth" && (agent_args[1] == "login" || agent_args[1] == "logout") {
+        let mut_help = false
+        for i in 2..agent_args.len() {
+            let a = agent_args[i].clone()
+            if a == "--help" || a == "-h" || a == "help" { mut_help = true }
+        }
+        if !mut_help {
+            let sub: Vec<str> = Vec.new()
+            let i: u64 = 2
+            while i < agent_args.len() { sub.push(agent_args[i].clone()); i += 1 }
+            let res_text = if agent_args[1] == "login" {
+                pi_cli.auth_live.run_auth_login_stdio(sub, cwd.clone(), true)
+            } else {
+                pi_cli.auth_live.run_auth_logout_stdio(sub)
+            }
+            let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+            return (u64_field(res, "exitCode") ?? 1).to_u8()
+        }
+    }
+
+    // Subcommands run before generic argument parsing (auth/config/packages).
+    if agent_args.len() > 0 && is_subcommand(agent_args[0]) {
+        let req = request_command(agent_args, cwd)
+        let res_text = pi_cli.commands.run_command_live_json(req)
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+        if bool_field(res, "handled") ?? false {
+            let code = u64_field(res, "exitCode") ?? 0
+            write_out(str_field(res, "stdout") ?? "")
+            write_err(str_field(res, "stderr") ?? "")
+            return code.to_u8()
+        }
+    }
+
+    if agent_args.len() > 0 && agent_args[0] == "mcp" {
+        let res_text = pi_cli.mcp_cli.run_mcp_vec_live(agent_args)
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+        let code = u64_field(res, "exitCode") ?? 0
+        write_out(str_field(res, "stdout") ?? "")
+        write_err(str_field(res, "stderr") ?? "")
+        return code.to_u8()
+    }
+
+    let parsed_json = pi_cli.args.parse_args_json(args_json)
+    let parsed = try { std.json.Value.parse(parsed_json)? } catch { std.json.Bad { .. } => return 1 }
+
+    // Diagnostics printed as Error:/Warning:; any error aborts.
+    let mut_has_error = false
+    if field_of(parsed, "diagnostics") is .Some(diags) {
+        let n = diags.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(diags, i) is .Some(d) {
+                let k = str_field(d, "type") ?? ""
+                let msg = str_field(d, "message") ?? ""
+                if k == "error" {
+                    mut_has_error = true
+                    write_err("Error: $msg\n")
+                } else {
+                    write_err("Warning: $msg\n")
+                }
+            }
+            i += 1
+        }
+    }
+    if mut_has_error { return 1 }
+
+    if bool_field(parsed, "version") ?? false {
+        write_out("${pi_cli.args.version_text()}\n")
+        return 0
+    }
+    if bool_field(parsed, "help") ?? false {
+        let diag = startup_settings_diag_text(cwd.clone())
+        if diag.len() > 0 { write_err(diag) }
+        let help_mode = str_field(parsed.clone(), "mode") ?? ""
+        let help_print = bool_field(parsed.clone(), "print") ?? false
+        if help_mode == "json" || help_mode == "rpc" || help_print {
+            write_err(pi_cli.args.help_text())
+        } else {
+            write_out(pi_cli.args.help_text())
+        }
+        return 0
+    }
+    if str_field(parsed, "export") is .Some(export_file) {
+        let mut_out = ""
+        if field_of(parsed, "messages") is .Some(msgs) {
+            if msgs.len() > 0 {
+                if elem_of(msgs, 0) is .Some(m) {
+                    if m.as_str() is .Some(s) { mut_out = s.clone() }
+                }
+            }
+        }
+        let req = std.bytes.Bytes.with_capacity(128)
+        req.push_str("{\"session\":")
+        req.push_str(pi_cli.args.json_escape(export_file))
+        req.push_str(",\"output\":")
+        req.push_str(pi_cli.args.json_escape(mut_out))
+        req.push_str(",\"kind\":\"export\"}")
+        let res_text = dispatch_json(req.to_str() ?? "{}")
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+        write_out(str_field(res, "stdout") ?? "")
+        write_err(str_field(res, "stderr") ?? "")
+        return (u64_field(res, "exitCode") ?? 1).to_u8()
+    }
+
+    // Validate mutually exclusive session flags (mirrors validateForkFlags / validateSessionIdFlags).
+    let has_fork = field_of(parsed, "fork") is .Some(_)
+    let has_session = field_of(parsed, "session") is .Some(_)
+    let has_continue = bool_field(parsed, "continue") ?? false
+    let has_resume = bool_field(parsed, "resume") ?? false
+    let has_no_session = bool_field(parsed, "noSession") ?? false
+    if has_fork {
+        let mut_conflicts = ""
+        if has_session { mut_conflicts.push("--session") }
+        if has_continue {
+            if mut_conflicts.len() > 0 { mut_conflicts.push(", ") }
+            mut_conflicts.push("--continue")
+        }
+        if has_resume {
+            if mut_conflicts.len() > 0 { mut_conflicts.push(", ") }
+            mut_conflicts.push("--resume")
+        }
+        if has_no_session {
+            if mut_conflicts.len() > 0 { mut_conflicts.push(", ") }
+            mut_conflicts.push("--no-session")
+        }
+        if mut_conflicts.len() > 0 {
+            write_err("Error: --fork cannot be combined with $mut_conflicts\n")
+            return 1
+        }
+    }
+    if str_field(parsed, "sessionId") is .Some(sid) {
+        let mut_conflicts = ""
+        if has_session { mut_conflicts.push("--session") }
+        if has_continue {
+            if mut_conflicts.len() > 0 { mut_conflicts.push(", ") }
+            mut_conflicts.push("--continue")
+        }
+        if has_resume {
+            if mut_conflicts.len() > 0 { mut_conflicts.push(", ") }
+            mut_conflicts.push("--resume")
+        }
+        if mut_conflicts.len() > 0 {
+            write_err("Error: --session-id cannot be combined with $mut_conflicts\n")
+            return 1
+        }
+        if !validate_session_id(sid) {
+            write_err("Error: Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character\n")
+            return 1
+        }
+    }
+
+    if str_field(parsed, "name") is .Some(nm) {
+        if pi_cli.args.normalize_session_name(nm) is .None {
+            write_err("Error: --name requires a non-empty value\n")
+            return 1
+        }
+    }
+    let mode = str_field(parsed, "mode") ?? ""
+    if mode == "rpc" && field_of(parsed, "fileArgs") is .Some(fa) && fa.len() > 0 {
+        write_err("Error: @file arguments are not supported in RPC mode\n")
+        return 1
+    }
+    if field_of(parsed, "provider") is .Some(_) && field_of(parsed, "model") is .None {
+        let p = str_field(parsed, "provider") ?? ""
+        write_err("Error: --provider requires --model (for example: --provider $p --model <pattern>)\n")
+        return 1
+    }
+
+    if field_of(parsed, "listModels") is .Some(_) {
+        let diag = startup_settings_diag_text(cwd.clone())
+        if diag.len() > 0 { write_err(diag) }
+        let pattern = if str_field(parsed, "listModels") is .Some(s) { s.clone() } else { "" }
+        let req = std.bytes.Bytes.with_capacity(160)
+        req.push_str("{\"kind\":\"list_models\",\"pattern\":")
+        req.push_str(pi_cli.args.json_escape(pattern))
+        req.push_str(",\"cwd\":")
+        req.push_str(pi_cli.args.json_escape(cwd))
+        req.push_byte('}')
+        let res_text = dispatch_json(req.to_str() ?? "{}")
+        let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+        write_out(str_field(res, "stdout") ?? "")
+        write_err(str_field(res, "stderr") ?? "")
+        return (u64_field(res, "exitCode") ?? 1).to_u8()
+    }
+
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let is_print = bool_field(parsed, "print") ?? false
+    let app_mode = if mode == "rpc" {
+        "rpc"
+    } else if mode == "json" {
+        "json"
+    } else if is_print || !stdin_tty || !stdout_tty {
+        "print"
+    } else {
+        "interactive"
+    }
+
+    if app_mode != "interactive" {
+        let diag = startup_settings_diag_text(cwd.clone())
+        if diag.len() > 0 { write_err(diag) }
+    }
+
+    let stdin_text = if app_mode != "rpc" && app_mode != "interactive" {
+        read_stdin_text()
+    } else {
+        ""
+    }
+
+    // Runtime seam request through dispatch_json kinds "print"/"json"/"rpc"/"interactive".
+    let req = std.bytes.Bytes.with_capacity(parsed_json.len() + 128)
+    let dispatch_kind = if app_mode == "print" { "print" } else { app_mode.clone() }
+    req.push_str("{\"kind\":")
+    req.push_str(pi_cli.args.json_escape(dispatch_kind))
+    req.push_str(",\"args\":")
+    req.push_str(parsed_json)
+    req.push_str(",\"cwd\":")
+    req.push_str(pi_cli.args.json_escape(cwd))
+    req.push_str(",\"stdin\":")
+    req.push_str(pi_cli.args.json_escape(stdin_text))
+    req.push_str("}")
+    let res_text = dispatch_json(req.to_str() ?? "{}")
+    let res = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return 1 }
+    write_out(str_field(res, "stdout") ?? "")
+    write_err(str_field(res, "stderr") ?? "")
+    (u64_field(res, "exitCode") ?? 1).to_u8()
+}

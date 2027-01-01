@@ -1,0 +1,294 @@
+/// Canonical Blood port of packages/tui/src/terminal.ts (upstream commit 145f6b3a).
+/// Keyboard protocol negotiation parsing, Apple Terminal / native shift-enter
+/// normalization, escape timeout resolution, and the ProcessTerminal state machine.
+namespace pi_tui.tui_canonical_terminal
+
+pub const TERMINAL_PROGRESS_KEEPALIVE_MS: u64 = 1000
+pub const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: str = "\x1b]9;4;3\x07"
+pub const TERMINAL_PROGRESS_CLEAR_SEQUENCE: str = "\x1b]9;4;0\x07"
+pub const NATIVE_SHIFT_ENTER_SEQUENCE: str = "\x1b[13;2u"
+pub const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS: u64 = 7
+pub const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS: u64 = 150
+pub const KITTY_KEYBOARD_PROTOCOL_QUERY: str = "\x1b[>7u\x1b[?u"
+pub const DEVICE_ATTRIBUTES_QUERY: str = "\x1b[c"
+pub const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10
+pub const DEFAULT_SSH_ESCAPE_TIMEOUT_MS: u64 = 100
+
+/// Upstream `parseKeyboardProtocolNegotiationSequence(sequence)` -> JSON or `null`.
+pub fn parse_keyboard_protocol_negotiation_sequence(sequence: str) -> str {
+    let kitty = try { regex.Matcher.compile("^\\x1b\\[\\?(\\d+)u$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return "null" }
+    match regex.Matcher.captures(kitty, sequence) {
+        .Some(c) => match regex.Captures.text(c, sequence, 1) {
+            .Some(flags) => "{\"type\":\"kitty-flags\",\"flags\":${flags}}",
+            .None => "null",
+        },
+        .None => {
+            let da = try { regex.Matcher.compile("^\\x1b\\[\\?[\\d;]*c$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return "null" }
+            if regex.is_match(da, sequence) { "{\"type\":\"device-attributes\"}" } else { "null" }
+        },
+    }
+}
+
+/// Upstream `isKeyboardProtocolNegotiationSequencePrefix(sequence)`.
+pub fn is_keyboard_protocol_negotiation_sequence_prefix(sequence: str) -> bool {
+    if sequence == "\x1b[" { return true }
+    let m = try { regex.Matcher.compile("^\\x1b\\[\\?[\\d;]*$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return false }
+    regex.is_match(m, sequence)
+}
+
+/// Upstream `isAppleTerminalSession()`.
+pub fn is_apple_terminal_session(platform: str, env_json: str) -> bool {
+    let e = pi_tui.terminal.jparse(env_json)
+    platform == "darwin" && pi_tui.terminal.jstr(e, "TERM_PROGRAM") == "Apple_Terminal"
+}
+
+/// Upstream `refreshTerminalDimensions()` — best-effort SIGWINCH to self.
+/// Returns true when the signal was delivered (or skipped on Windows / invalid pid).
+pub fn refresh_terminal_dimensions(platform: str, pid: u64) -> bool needs { std.sys.Process } {
+    if platform == "win32" || pid == 0 { return true }
+    let sig: i32 = if platform == "darwin" { 30 } else { 28 }
+    let _ = try { std.sys.Process.kill(pid, sig)? } catch { std.os.Errno { .. } => return false }
+    true
+}
+
+/// Upstream `normalizeNativeShiftEnterInput(data, shouldDetect, isShiftPressed)`.
+pub fn normalize_native_shift_enter_input(data: str, should_detect: bool, is_shift_pressed: bool) -> str {
+    if should_detect && is_shift_pressed && (data == "\r" || data == "\x1b\r") {
+        return NATIVE_SHIFT_ENTER_SEQUENCE
+    }
+    data.clone()
+}
+
+/// Upstream `normalizeAppleTerminalInput(data, isAppleTerminal, isShiftPressed)`.
+pub fn normalize_apple_terminal_input(data: str, is_apple_terminal: bool, is_shift_pressed: bool) -> str {
+    normalize_native_shift_enter_input(data, is_apple_terminal, is_shift_pressed)
+}
+
+/// Upstream `resolveEscapeTimeoutMs(env)`.
+pub fn resolve_escape_timeout_ms(env_json: str) -> u64 {
+    let e = pi_tui.terminal.jparse(env_json)
+    let configured = pi_tui.tui_canonical_utils.json_num(pi_tui.terminal.jget(e.clone(), "PI_TUI_ESC_TIMEOUT"))
+    if std.f64.is_finite(configured) && configured > 0.0 { return configured.to_u64() }
+    let ssh_conn = pi_tui.terminal.jstr(e.clone(), "SSH_CONNECTION")
+    let ssh_tty = pi_tui.terminal.jstr(e, "SSH_TTY")
+    if !ssh_conn.is_empty() || !ssh_tty.is_empty() { DEFAULT_SSH_ESCAPE_TIMEOUT_MS } else { DEFAULT_ESCAPE_TIMEOUT_MS }
+}
+
+/// Upstream `ProcessTerminal` state machine.
+/// `output_json` accumulates escape sequences written by operations; `input_json`
+/// accumulates sequences fed to `process_input` that are forwarded to the input handler.
+pub struct ProcessTerminal {
+    pub was_raw: bool = false,
+    pub kitty_protocol_active: bool = false,
+    pub modify_other_keys_active: bool = false,
+    pub keyboard_protocol_pushed: bool = false,
+    pub pending_device_attributes: i64 = 0,
+    pub negotiation_buffer: str = "",
+    pub program_status_supported: bool = false,
+    pub program_status_query_pending: bool = false,
+    pub program_status_json: str = "null",
+    pub progress_active: bool = false,
+    pub bracketed_paste_active: bool = false,
+    pub columns: u64 = 80,
+    pub rows: u64 = 24,
+    pub output_json: str = "[]",
+    pub forwarded_json: str = "[]",
+}
+
+pub fn ProcessTerminal.new() -> ProcessTerminal {
+    ProcessTerminal {}
+}
+
+priv fn append_out(move t: ProcessTerminal, s: str) -> ProcessTerminal {
+    let items = pi_tui.tui_canonical_utils.json_str_arr(t.output_json.clone())
+    let buf = std.buf.new<std.json.Value>()
+    for v in items { std.buf.push(mut buf, std.json.Value.Str { value: v.clone() }) }
+    std.buf.push(mut buf, std.json.Value.Str { value: s.clone() })
+    t.output_json = std.json.encode(std.json.Value.List { items: buf })
+    t
+}
+
+priv fn append_fwd(move t: ProcessTerminal, s: str) -> ProcessTerminal {
+    let items = pi_tui.tui_canonical_utils.json_str_arr(t.forwarded_json.clone())
+    let buf = std.buf.new<std.json.Value>()
+    for v in items { std.buf.push(mut buf, std.json.Value.Str { value: v.clone() }) }
+    std.buf.push(mut buf, std.json.Value.Str { value: s.clone() })
+    t.forwarded_json = std.json.encode(std.json.Value.List { items: buf })
+    t
+}
+
+/// Upstream `ProcessTerminal.start()` — enables raw/bracketed paste, queries Kitty protocol.
+pub fn ProcessTerminal.start(move t: ProcessTerminal, env_json: str) -> ProcessTerminal {
+    let e = pi_tui.terminal.jparse(env_json)
+    t.was_raw = false
+    t = append_out(move t, "\x1b[?2004h")
+    t.bracketed_paste_active = true
+    t.keyboard_protocol_pushed = true
+    t.pending_device_attributes += 1
+    t.negotiation_buffer = ""
+    let override_val = pi_tui.terminal.jstr(e.clone(), "PI_PROGRAM_STATUS")
+    t.program_status_supported = override_val == "1"
+    t.program_status_query_pending = override_val != "1" && override_val != "0"
+    let query = if t.program_status_query_pending { pi_tui.terminal.PROGRAM_STATUS_QUERY } else { "" }
+    t = append_out(move t, "${KITTY_KEYBOARD_PROTOCOL_QUERY}${query}${DEVICE_ATTRIBUTES_QUERY}")
+    t
+}
+
+/// Feed one stdin sequence through the negotiation state machine.
+pub fn ProcessTerminal.process_input(move t: ProcessTerminal, sequence: str, env_json: str, move kitty_state: pi_tui.tui_canonical_keys.KittyProtocolState) -> (ProcessTerminal, pi_tui.tui_canonical_keys.KittyProtocolState) {
+    if !t.negotiation_buffer.is_empty() {
+        let combined = "${t.negotiation_buffer}${sequence}"
+        let neg = parse_keyboard_protocol_negotiation_sequence(combined)
+        if neg != "null" {
+            t.negotiation_buffer = ""
+            return handle_negotiation(move t, neg, move kitty_state.clone())
+        }
+        if is_keyboard_protocol_negotiation_sequence_prefix(combined) {
+            t.negotiation_buffer = combined
+            return (t, kitty_state)
+        }
+        let buffered = t.negotiation_buffer.clone()
+        t = append_fwd(move t, buffered)
+        t.negotiation_buffer = ""
+    }
+    let neg = parse_keyboard_protocol_negotiation_sequence(sequence.clone())
+    if neg != "null" {
+        return handle_negotiation(move t, neg, move kitty_state)
+    }
+    if is_keyboard_protocol_negotiation_sequence_prefix(sequence.clone()) {
+        t.negotiation_buffer = sequence.clone()
+        return (t, kitty_state)
+    }
+    let should_detect = (sequence == "\r" || sequence == "\x1b\r") &&
+        (is_apple_terminal_session("darwin", env_json.clone()) || true)
+    let normalized = normalize_native_shift_enter_input(sequence, should_detect, false)
+    t = append_fwd(move t, normalized)
+    (t, kitty_state)
+}
+
+priv fn handle_negotiation(move t: ProcessTerminal, neg_json: str, move kitty_state: pi_tui.tui_canonical_keys.KittyProtocolState) -> (ProcessTerminal, pi_tui.tui_canonical_keys.KittyProtocolState) {
+    let neg = pi_tui.terminal.jparse(neg_json)
+    let kind = pi_tui.terminal.jstr(neg.clone(), "type")
+    t.negotiation_buffer = ""
+    if kind == "device-attributes" {
+        if t.pending_device_attributes > 0 {
+            t.pending_device_attributes -= 1
+            if t.pending_device_attributes == 0 { t.program_status_query_pending = false }
+        }
+        if !t.kitty_protocol_active {
+            if !t.modify_other_keys_active {
+                t = append_out(move t, "\x1b[>4;2m")
+                t.modify_other_keys_active = true
+            }
+        }
+        return (t, kitty_state)
+    }
+    if kind == "kitty-flags" {
+        let flags = pi_tui.terminal.jf64(neg, "flags").to_i64()
+        if flags != 0 {
+            if t.modify_other_keys_active {
+                t = append_out(move t, "\x1b[>4;0m")
+                t.modify_other_keys_active = false
+            }
+            if !t.kitty_protocol_active {
+                t.kitty_protocol_active = true
+            }
+            return (t, pi_tui.tui_canonical_keys.set_kitty_protocol_active(move kitty_state, true))
+        }
+        if !t.modify_other_keys_active {
+            t = append_out(move t, "\x1b[>4;2m")
+            t.modify_other_keys_active = true
+        }
+        return (t, kitty_state)
+    }
+    (t, kitty_state)
+}
+
+/// Upstream `ProcessTerminal.enableModifyOtherKeys()` / `disableModifyOtherKeys()`.
+pub fn ProcessTerminal.enable_modify_other_keys(move t: ProcessTerminal) -> ProcessTerminal {
+    if t.kitty_protocol_active || t.modify_other_keys_active { return t }
+    t = append_out(move t, "\x1b[>4;2m")
+    t.modify_other_keys_active = true
+    t
+}
+
+pub fn ProcessTerminal.disable_modify_other_keys(move t: ProcessTerminal) -> ProcessTerminal {
+    if !t.modify_other_keys_active { return t }
+    t = append_out(move t, "\x1b[>4;0m")
+    t.modify_other_keys_active = false
+    t
+}
+
+/// Upstream `ProcessTerminal.stop()`.
+pub fn ProcessTerminal.stop(move t: ProcessTerminal, move kitty_state: pi_tui.tui_canonical_keys.KittyProtocolState) -> (ProcessTerminal, pi_tui.tui_canonical_keys.KittyProtocolState) {
+    if t.progress_active { t = append_out(move t, TERMINAL_PROGRESS_CLEAR_SEQUENCE); t.progress_active = false }
+    if t.program_status_supported && t.program_status_json != "null" {
+        t = append_out(move t, format_program_status_clear())
+    }
+    t.program_status_supported = false
+    t.program_status_query_pending = false
+    t = append_out(move t, "\x1b[?2004l")
+    t.bracketed_paste_active = false
+    let should_disable = t.keyboard_protocol_pushed || t.kitty_protocol_active
+    t.negotiation_buffer = ""
+    if should_disable {
+        t = append_out(move t, "\x1b[<u")
+        t.keyboard_protocol_pushed = false
+        t.kitty_protocol_active = false
+    }
+    if t.modify_other_keys_active {
+        t = append_out(move t, "\x1b[>4;0m")
+        t.modify_other_keys_active = false
+    }
+    (t, pi_tui.tui_canonical_keys.set_kitty_protocol_active(move kitty_state, false))
+}
+
+/// Upstream `ProcessTerminal.restoreOnExit(before, after)`.
+pub fn ProcessTerminal.restore_on_exit(t: ProcessTerminal, before: str, after: str) -> str {
+    let seq = before.clone()
+    if t.progress_active { seq.push(TERMINAL_PROGRESS_CLEAR_SEQUENCE) }
+    seq.push("\x1b[?2004l")
+    if t.keyboard_protocol_pushed || t.kitty_protocol_active { seq.push("\x1b[<u") }
+    if t.modify_other_keys_active { seq.push("\x1b[>4;0m") }
+    seq.push(after)
+    seq
+}
+
+/// Upstream `ProcessTerminal.write(data)`.
+pub fn ProcessTerminal.write(move t: ProcessTerminal, data: str) -> ProcessTerminal {
+    append_out(move t, data)
+}
+
+/// Upstream cursor/mode escape sequences.
+pub fn ProcessTerminal.move_by(move t: ProcessTerminal, lines: i64) -> ProcessTerminal {
+    if lines > 0 { append_out(move t, "\x1b[${lines}B") }
+    else if lines < 0 { append_out(move t, "\x1b[${-lines}A") }
+    else { t }
+}
+pub fn ProcessTerminal.hide_cursor(move t: ProcessTerminal) -> ProcessTerminal { append_out(move t, "\x1b[?25l") }
+pub fn ProcessTerminal.show_cursor(move t: ProcessTerminal) -> ProcessTerminal { append_out(move t, "\x1b[?25h") }
+pub fn ProcessTerminal.clear_line(move t: ProcessTerminal) -> ProcessTerminal { append_out(move t, "\x1b[K") }
+pub fn ProcessTerminal.clear_from_cursor(move t: ProcessTerminal) -> ProcessTerminal { append_out(move t, "\x1b[J") }
+pub fn ProcessTerminal.clear_screen(move t: ProcessTerminal) -> ProcessTerminal { append_out(move t, "\x1b[2J\x1b[H") }
+pub fn ProcessTerminal.set_title(move t: ProcessTerminal, title: str) -> ProcessTerminal {
+    let clean = pi_tui.upstream_features.replace_control_chars(title)
+    append_out(move t, "\x1b]0;${clean}\x07")
+}
+pub fn ProcessTerminal.set_progress(move t: ProcessTerminal, active: bool) -> ProcessTerminal {
+    if active {
+        t.progress_active = true
+        append_out(move t, TERMINAL_PROGRESS_ACTIVE_SEQUENCE)
+    } else {
+        t.progress_active = false
+        append_out(move t, TERMINAL_PROGRESS_CLEAR_SEQUENCE)
+    }
+}
+pub fn ProcessTerminal.set_program_status(move t: ProcessTerminal, status: str) -> ProcessTerminal {
+    let s = pi_tui.terminal.jparse(status)
+    let state = pi_tui.terminal.jstr(s.clone(), "state")
+    if state == "clear" { t.program_status_json = "null" } else { t.program_status_json = status.clone() }
+    if t.program_status_supported { append_out(move t, pi_tui.upstream_features.format_program_status(status)) }
+    else { t }
+}
+
+priv fn format_program_status_clear() -> str { pi_tui.upstream_features.format_program_status("{\"state\":\"clear\"}") }

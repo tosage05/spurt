@@ -1,0 +1,344 @@
+/// Port of packages/codemode/src/{runtime/protocol,wasm,portable,cloudflare}.ts host-side surface:
+/// deterministic VM helpers, message validation, bridge payload validation, remote sandbox limits,
+/// batching and Cloudflare Durable Object defaults.
+namespace pi_mcp.codemode_portable
+
+pub const DEFAULT_INTERRUPT_BUDGET: u64 = 100_000
+pub const MAX_OUTPUT_CHARS: u64 = 16 * 1024 * 1024
+pub const MAX_OUTPUT_ITEMS: u64 = 100_000
+pub const MAX_STORE_TOTAL_CHARS: u64 = 1024 * 1024
+pub const MAX_STORE_VALUE_CHARS: u64 = 256 * 1024
+pub const DEFAULT_REMOTE_MEMORY_LIMIT_BYTES: u64 = 32 * 1024 * 1024
+pub const FLUSH_ITEMS: u64 = 1_000
+pub const FLUSH_CHARS: u64 = 1 << 20
+pub const DEFAULT_TIMEOUT_MS: u64 = 300_000
+pub const IDENTIFIER_RESERVED: [str; 10] = ["tools", "ALL_TOOLS", "console", "text", "image", "exit", "globalThis", "store", "load", "self"]
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+fn vnum_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_u64(value.text.clone()) catch { _ => return .None }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+fn chars_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        n += 1
+        i += d.len
+    }
+    n
+}
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+fn vec_has(v: Vec<str>, s: str) -> bool { for i in 0..v.len() { if v[i] == s { return true } }; false }
+
+// ---------------------------------------------------------------------------
+// runtime/protocol.ts
+// ---------------------------------------------------------------------------
+
+pub fn is_worker_to_host_message_json(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    if !is_obj(v.clone()) { return false }
+    match vstr(v.clone(), "type") {
+        .Some(t) => {
+            if t == "call" {
+                return vstr(v.clone(), "target") is .Some("tool") || vstr(v.clone(), "target") is .Some("global")
+            }
+            if t == "output" { return is_obj(vget(v, "item") ?? .Null) }
+            if t == "done" {
+                if !pi_base.types.obj_has(v.clone(), "ok") { return false }
+                if vbool(v.clone(), "ok") is .Some(true) {
+                    return (vget(v.clone(), "writes") ?? .Null) is .Str { .. } || (vget(v, "writes") ?? .Null) is .List { .. }
+                }
+                return vstr(v.clone(), "error") is .Some(_)
+            }
+            if t == "crash" { return vstr(v, "message") is .Some(_) }
+            if t == "started" { return vstr(v, "fingerprint") is .Some(_) }
+            if t == "idle" { return vnum_u64(v.clone(), "seq") is .Some(_) && vnum_u64(v, "issued") is .Some(_) }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn is_host_to_worker_message_json(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    is_obj(v.clone()) && vstr(v, "type") is .Some("result")
+}
+
+// ---------------------------------------------------------------------------
+// runtime/execution.ts bridge validation
+// ---------------------------------------------------------------------------
+
+/// `parseStoreWrites(json)` -> `{ok, writes:{set:{...},delete:[...]}}` or error message.
+pub fn parse_bridge_store_writes_json(json: str) -> str {
+    let v = parse_opt(json)
+    if v is .None { return "{\"ok\":false,\"message\":\"store writes is not valid JSON\"}" }
+    let parsed = v ?? .Null
+    if !(parsed is .List { .. }) { return "{\"ok\":false,\"message\":\"store writes are not an array\"}" }
+    let items = match parsed { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let set_parts: Vec<str> = Vec.new()
+    let del_parts: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        if !(entry is .List { .. }) { return "{\"ok\":false,\"message\":\"store writes contain a malformed entry\"}" }
+        let arr = match entry { .List { items: its } => its, _ => std.buf.new<std.json.Value>() }
+        if arr.len() < 1 || arr.len() > 2 { return "{\"ok\":false,\"message\":\"store writes contain a malformed entry\"}" }
+        let key_v = arr[0].clone()
+        if !(key_v is .Str { .. }) { return "{\"ok\":false,\"message\":\"store writes contain a malformed entry\"}" }
+        let key = match key_v { .Str { value } => value, _ => "" }
+        if arr.len() == 2 {
+            let val_v = arr[1].clone()
+            if !(val_v is .Str { .. }) { return "{\"ok\":false,\"message\":\"store writes contain a malformed entry\"}" }
+            let raw = match val_v { .Str { value } => value, _ => "" }
+            if parse_opt(raw) is .None {
+                return "{\"ok\":false,\"message\":${jstr("store value for ${jstr(key)} is not valid JSON")}}"
+            }
+            set_parts.push("${jstr(key)}:${raw}")
+        } else {
+            del_parts.push(jstr(key))
+        }
+    }
+    "{\"ok\":true,\"writes\":{\"set\":{${std.text.join(set_parts, ",")}},\"delete\":[${std.text.join(del_parts, ",")}]}}"
+}
+
+/// `parseScriptError(json)` -> `{ok,error:{name?,message,stack?}}` or error message.
+pub fn parse_bridge_script_error_json(json: str) -> str {
+    let v = parse_opt(json)
+    if v is .None { return "{\"ok\":false,\"message\":\"script error is not valid JSON\"}" }
+    let parsed = v ?? .Null
+    if !is_obj(parsed.clone()) { return "{\"ok\":false,\"message\":\"script error is not an object\"}" }
+    match vget(parsed.clone(), "message") {
+        .Some(.Str { .. }) => (),
+        _ => return "{\"ok\":false,\"message\":\"script error is malformed\"}",
+    }
+    if pi_base.types.obj_has(parsed.clone(), "name") && !(vget(parsed.clone(), "name") is .Some(.Str { .. })) {
+        return "{\"ok\":false,\"message\":\"script error is malformed\"}"
+    }
+    if pi_base.types.obj_has(parsed.clone(), "stack") && !(vget(parsed.clone(), "stack") is .Some(.Str { .. })) {
+        return "{\"ok\":false,\"message\":\"script error is malformed\"}"
+    }
+    "{\"ok\":true,\"error\":${compact(parsed)}}"
+}
+
+// ---------------------------------------------------------------------------
+// runtime/vm.ts deterministic helpers
+// ---------------------------------------------------------------------------
+
+/// mulberry32: one 32-bit draw; returns `{state, value}` with unsigned 32-bit state/value.
+pub fn prng_next_json(state_json: str) -> str {
+    let v = parse_opt(state_json)
+    let mut_s: u64 = match v { .Some(.Number { value }) => std.num.parse_u64(value.text.clone()) catch { _ => 0 }, _ => 0 }
+    mut_s = (mut_s + 0x6d2b79f5) & 0xffffffff
+    let mut_t: u64 = mut_s
+    let mut_v = (mut_t ^ (mut_t >> 15)) & 0xffffffff
+    mut_v = (mut_v * (1 | mut_t)) & 0xffffffff
+    mut_t = (mut_t + ((mut_v ^ (mut_v >> 7)) & 0xffffffff) * (61 | mut_v)) & 0xffffffff
+    mut_v = (mut_v ^ mut_t) & 0xffffffff
+    let out_v = ((mut_v ^ (mut_v >> 14)) & 0xffffffff)
+    "{\"state\":${mut_s},\"value\":${out_v}}"
+}
+
+/// FNV-1a 32-bit over UTF-16 code units (as vm.ts `fnv1a`), 8 lowercase hex digits.
+pub fn fnv1a_text(text: str) -> str {
+    let hash: u64 = 0x811c9dc5
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let cp = d.c.to_u64()
+        if cp <= 0xffff {
+            hash = hash ^ cp
+            hash = (hash * 0x01000193) & 0xffffffff
+        } else {
+            let v = cp - 0x10000
+            let hi = 0xd800 + (v >> 10)
+            let lo = 0xdc00 + (v & 0x3ff)
+            hash = hash ^ hi
+            hash = (hash * 0x01000193) & 0xffffffff
+            hash = hash ^ lo
+            hash = (hash * 0x01000193) & 0xffffffff
+        }
+        i += d.len
+    }
+    let digits = "0123456789abcdef"
+    let res = std.text.with_capacity(8)
+    let k: u64 = 0
+    while k < 8 {
+        let shift = (7 - k) * 4
+        let nib = (hash >> shift) & 15
+        res.push(digits[nib..nib + 1].clone())
+        k += 1
+    }
+    res
+}
+
+/// Deterministic WASI clock: state `{creating,startedAtMs,nowMs,seed,clockId}` -> nanoseconds.
+pub fn deterministic_clock_get_ns(creating: bool, started_at_ms: f64, now_ms: f64, seed: u64, clock_id: u64) -> i64 {
+    if creating {
+        if clock_id == 0u64 { return ((seed + 1) * 1000).to_i64() }
+        return 0
+    }
+    if clock_id == 0u64 {
+        let v = now_ms * 1_000_000.0
+        return v.to_i64()
+    }
+    let v = (now_ms - started_at_ms) * 1_000_000.0
+    v.to_i64()
+}
+
+/// Deterministic fingerprint line format shared with vm.ts.
+pub fn fingerprint_text(wasm_version: str, quickjs_version: str, prelude_hash: str, max_stack: u64, heap_json: str, budget_json: str) -> str {
+    "quickjs-wasi ${wasm_version}, quickjs ${quickjs_version}, prelude ${prelude_hash}, deterministic 1, stack ${max_stack}, heap ${heap_json}, budget ${budget_json}"
+}
+
+// ---------------------------------------------------------------------------
+// runtime/remote.ts limits and batching
+// ---------------------------------------------------------------------------
+
+fn min_u64(a: Option<u64>, b: Option<u64>) -> u64 {
+    match a {
+        .None => match b { .None => 0u64, .Some(v) => v },
+        .Some(x) => match b { .None => x, .Some(y) => if x < y { x } else { y } },
+    }
+}
+
+/// Effective `{interruptBudget,memoryLimitBytes}` for one remote request. Absent fields are omitted in output.
+pub fn remote_effective_limits_json(request_json: str, max_budget_json: str, max_memory_json: str) -> str {
+    let req = parse_opt(request_json) ?? .Null
+    let max_b_opt = parse_opt(max_budget_json.clone())
+    let max_b: Option<u64> = match max_b_opt {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_u64(value.text.clone()) catch { _ => DEFAULT_INTERRUPT_BUDGET }
+            .Some(n)
+        },
+        _ => .None,
+    }
+    let max_m_opt = parse_opt(max_memory_json.clone())
+    let max_m: Option<u64> = match max_m_opt {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_u64(value.text.clone()) catch { _ => 0u64 }
+            .Some(n)
+        },
+        _ => .None,
+    }
+    let req_b = vnum_u64(req.clone(), "interruptBudget")
+    let budget = if req_b is .None && max_b is .None { DEFAULT_INTERRUPT_BUDGET } else { min_u64(req_b, max_b) }
+    let req_mem: Option<u64> = match vget(req.clone(), "data") {
+        .Some(data) => vnum_u64(data, "memoryLimitBytes"),
+        .None => .None,
+    }
+    let memory: Option<u64> = if req_mem is .None && max_m is .None { Option.None } else { Option.Some(min_u64(req_mem, max_m)) }
+    let mut_parts: Vec<str> = Vec.new()
+    mut_parts.push("\"interruptBudget\":${budget}")
+    match memory {
+        .Some(m) => mut_parts.push("\"memoryLimitBytes\":${m}"),
+        .None => (),
+    }
+    "{${std.text.join(mut_parts, ",")}}"
+}
+
+/// Whether buffered output flushes before a call/terminal (`>= FLUSH_ITEMS` or `>= FLUSH_CHARS`).
+pub fn remote_should_flush_json(count: u64, chars: u64) -> bool {
+    count >= FLUSH_ITEMS || chars >= FLUSH_CHARS
+}
+
+/// Count characters of an output item (`text.length` or `image.data.length`); returns 0 for unknown.
+pub fn output_item_chars_json(item_json: str) -> u64 {
+    let v = parse_opt(item_json) ?? .Null
+    let typ = vstr(v.clone(), "type") ?? ""
+    if typ == "text" {
+        let t = vstr(v, "text") ?? ""
+        return chars_count(t)
+    }
+    if typ == "image" {
+        let d = vstr(v, "data") ?? ""
+        return chars_count(d)
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// portable.ts + cloudflare.ts + wasm.ts host helpers
+// ---------------------------------------------------------------------------
+
+/// Cloudflare Durable Object defaults and client caps intersection:
+/// `{interruptBudget,memoryLimitBytes}` with requested values reduced to server limits.
+pub fn durable_object_limits_json(requested_budget_json: str, requested_memory_json: str, class_budget: u64, class_memory: u64) -> str {
+    let rb_opt = parse_opt(requested_budget_json.clone())
+    let rb = match rb_opt { .Some(.Number { value }) => std.num.parse_u64(value.text.clone()) catch { _ => class_budget }, _ => class_budget }
+    let rm_opt = parse_opt(requested_memory_json.clone())
+    let rm = match rm_opt { .Some(.Number { value }) => std.num.parse_u64(value.text.clone()) catch { _ => class_memory }, _ => class_memory }
+    let budget = if rb < class_budget { rb } else { class_budget }
+    let memory = if rm < class_memory { rm } else { class_memory }
+    "{\"interruptBudget\":${budget},\"memoryLimitBytes\":${memory}}"
+}
+
+/// `DEFAULT_REMOTE_MEMORY_LIMIT_BYTES` wrapper for callers reading the cloudflare module constant as JSON.
+pub fn cloudflare_defaults_json() -> str {
+    "{\"maxInterruptBudget\":${DEFAULT_INTERRUPT_BUDGET},\"maxMemoryLimitBytes\":${DEFAULT_REMOTE_MEMORY_LIMIT_BYTES}}"
+}
+
+/// `loadQuickJSWasm` cache model: path key -> status. Returns new cache JSON and whether load should run.
+pub fn wasm_cache_claim_json(cache_json: str, resolved_path: str) -> str {
+    let cache = parse_opt(cache_json) ?? pi_base.types.empty_object()
+    if pi_base.types.obj_has(cache.clone(), resolved_path.clone()) {
+        return "{\"load\":false,\"cache\":${compact(cache)}}"
+    }
+    let next = pi_base.types.obj_set(cache, resolved_path, .Str { value: "loading" })
+    "{\"load\":true,\"cache\":${compact(next)}}"
+}
+
+pub fn wasm_cache_failed_json(cache_json: str, resolved_path: str) -> str {
+    let cache = parse_opt(cache_json) ?? pi_base.types.empty_object()
+    let next = pi_base.types.obj_remove(cache, resolved_path)
+    compact(next)
+}
+
+pub fn wasm_cache_loaded_json(cache_json: str, resolved_path: str) -> str {
+    let cache = parse_opt(cache_json) ?? pi_base.types.empty_object()
+    let next = pi_base.types.obj_set(cache, resolved_path, .Str { value: "ready" })
+    compact(next)
+}
+
+/// Portable sandbox names re-exported from names.ts (exact parity check helper).
+pub fn codemode_identifier(name: str) -> str { pi_mcp.codemode_extra.to_codemode_identifier(name) }

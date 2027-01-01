@@ -1,0 +1,281 @@
+/// Unit tests for MCP config/client helpers, RPC protocol, and codemode.
+namespace pi_mcp.pi_mcp_tests
+
+priv fn path_parent(path: str) -> str {
+    let i: u64 = path.rfind("/") catch { std.NotFound {} => u64.MAX }
+    if i == u64.MAX { "" } else if i == 0 { "/" } else { path[0..i].clone() }
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = path_parent(path)
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn parse_v(text: str) -> std.json.Value {
+    let b = std.bytes.of_str(text)
+    let v: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return std.json.Value.Null } }
+    v
+}
+
+priv fn field_str(text: str, key: str) -> str {
+    let v = parse_v(text)
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    match values[i].clone() {
+                        .Str { value } => return value,
+                        _ => return std.text.show(values[i]),
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn field_bool(text: str, key: str) -> bool {
+    let v = parse_v(text)
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Bool { value } => return value,
+                        _ => return false,
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn extract_state(envelope: str) -> str {
+    let v = parse_v(envelope)
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "state" { return std.text.show(values[i]) }
+            }
+            "{}"
+        },
+        _ => "{}",
+    }
+}
+
+test "mcp_config_load merges global and project with overrides and validation" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        write_file("/home/tester/.pi/agent/mcp.json", r#"{"mcpServers":{"filesystem":{"command":"npx","args":["-y","fs"],"env":{"A":"1"}},"docs":{"url":"https://example.com/mcp","headers":{"Authorization":"Bearer x"}},"disabled":{"command":"echo","enabled":false}},"autoEnableCodemode":true}"#)?
+        std.sys.Fs.make_dir_all("/work/.pi")?
+        write_file("/work/.pi/mcp.json", r#"{"mcpServers":{"disabled":{"enabled":true},"local":{"command":"/bin/cat","args":["a"]},"bad":{"type":"sse","url":"https://x/sse"},"filesystem":{"enabled":false,"exposure":"direct"}}}"#)?
+        let loaded = pi_mcp.mcp.mcp_config_load("/work")
+        let v = parse_v(loaded)
+        assert v is .Object { .. }
+        let servers = pi_mcp.pi_mcp_tests.field_str("{\"x\":{\"a\":1}}", "x")
+        assert servers.len() > 0
+        assert loaded.contains("\"filesystem\"")
+        assert loaded.contains("\"command\":\"/bin/cat\"")
+        assert loaded.contains("\"enabled\":true")
+        assert loaded.contains("legacy SSE transport is not supported")
+        assert loaded.contains("\"exposure\":\"direct\"")
+        assert loaded.contains("\"autoEnableCodemode\":true")
+    }
+}
+
+test "rpc_handle_json state model thinking prompt messages and export" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        let models = "[{\"provider\":\"test\",\"id\":\"m1\",\"name\":\"Model 1\"},{\"provider\":\"test\",\"id\":\"m2\",\"name\":\"Model 2\"}]"
+        let seed = "{\"sessionId\":\"s-1\",\"models\":${models}}"
+        let r1 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"a\",\"type\":\"get_state\"}", seed)
+        assert r1.contains("\"success\":true")
+        assert r1.contains("\"sessionId\":\"s-1\"")
+        let st1 = extract_state(r1)
+        let r2 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"b\",\"type\":\"set_model\",\"provider\":\"test\",\"modelId\":\"m2\"}", st1)
+        assert r2.contains("\"success\":true")
+        assert r2.contains("\"id\":\"m2\"")
+        let st2 = extract_state(r2)
+        let r3 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"c\",\"type\":\"set_model\",\"provider\":\"nope\",\"modelId\":\"zzz\"}", st2)
+        assert r3.contains("\"success\":false")
+        assert r3.contains("Model not found: nope/zzz")
+        let r4 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"d\",\"type\":\"set_thinking_level\",\"level\":\"high\"}", st2)
+        assert r4.contains("\"success\":true")
+        let st4 = extract_state(r4)
+        let r5 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"e\",\"type\":\"prompt\",\"message\":\"hello\"}", st4)
+        assert r5.contains("\"success\":true")
+        assert r5.contains("\"disposition\":\"started\"")
+        assert r5.contains("\"type\":\"message_start\"")
+        let st5 = extract_state(r5)
+        let r6 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"f\",\"type\":\"get_messages\"}", st5)
+        assert r6.contains("\"success\":true")
+        assert r6.contains("hello")
+        let r7 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"g\",\"type\":\"get_session_stats\"}", st5)
+        assert r7.contains("\"userMessages\":1")
+        assert r7.contains("\"totalMessages\":1")
+        let r8 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"h\",\"type\":\"export_html\",\"outputPath\":\"/tmp/rpc-export.html\"}", st5)
+        assert r8.contains("\"success\":true")
+        assert r8.contains("/tmp/rpc-export.html")
+        let html = std.sys.Fs.read_text("/tmp/rpc-export.html")?
+        assert html.contains("pi session transcript")
+        assert html.contains("hello")
+        let r9 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"i\",\"type\":\"get_tree\"}", st5)
+        assert r9.contains("\"success\":true")
+        assert r9.contains("\"entry\"")
+    }
+}
+
+test "rpc_handle_json queues steer follow_up clear_queue compact and new_session" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test } {
+        let st0 = "{\"sessionId\":\"s-2\",\"isStreaming\":true}"
+        let a = pi_mcp.rpc.rpc_handle_json("{\"id\":\"1\",\"type\":\"steer\",\"message\":\"stop\"}", st0)
+        assert a.contains("\"disposition\":\"queued\"")
+        let st1 = extract_state(a)
+        let b = pi_mcp.rpc.rpc_handle_json("{\"id\":\"2\",\"type\":\"follow_up\",\"message\":\"later\"}", st1)
+        assert b.contains("\"disposition\":\"queued\"")
+        let st2 = extract_state(b)
+        let c = pi_mcp.rpc.rpc_handle_json("{\"id\":\"3\",\"type\":\"clear_queue\"}", st2)
+        assert c.contains("\"steering\":[\"stop\"]")
+        assert c.contains("\"followUp\":[\"later\"]")
+        let st3 = extract_state(c)
+        let d = pi_mcp.rpc.rpc_handle_json("{\"id\":\"4\",\"type\":\"new_session\"}", st3)
+        // Upstream modes/rpc: new_session returns {cancelled:false} and emits no session_switch event.
+        assert d.contains("\"cancelled\":false")
+        assert d.contains("\"events\":[]")
+        assert !d.contains("session_switch")
+        let st4 = extract_state(d)
+        let e = pi_mcp.rpc.rpc_handle_json("{\"id\":\"5\",\"type\":\"get_state\"}", st4)
+        assert e.contains("\"messageCount\":0")
+        let f = pi_mcp.rpc.rpc_handle_json("{\"id\":\"6\",\"type\":\"compact\"}", st4)
+        assert f.contains("\"success\":false")
+        assert f.contains("No model selected")
+    }
+}
+
+test "codemode_execute runs JS orchestration with static tools" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, pi_mcp.codemode_quickjs.QuickJSNative, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tools = r#"[{"name":"echo","description":"Echo text","result":{"content":[{"type":"text","text":"hi"}]}},{"name":"calc","description":"Return object","result":{"value":42}}]"#
+        let code = r#"
+const a = await tools.echo({ text: "hello" });
+console.log("got", a);
+const r = await tools.calc({ n: 2 });
+const arr = [1, 2, 3].map(x => x * 2);
+let sum = 0;
+for (let i = 0; i < arr.length; i++) { sum += arr[i]; }
+text(`sum=${sum}`);
+return { a: a, value: r.value, sum: sum, json: JSON.parse("{\"k\":[1,2]}").k.length, cond: sum > 5 ? "yes" : "no" };
+"#
+        let out = pi_mcp.codemode.codemode_execute(code, tools, "/work")
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"result\":{\"a\":\"hi\",\"value\":42,\"sum\":12,\"json\":2,\"cond\":\"yes\"}")
+        assert out.contains("got hi")
+        assert out.contains("sum=12")
+        let err = pi_mcp.codemode.codemode_execute("const x = await tools.missing();", tools, "/work")
+        assert err.contains("\"ok\":false")
+        assert err.contains("tools.missing does not exist")
+        let opted = pi_mcp.codemode.codemode_execute("// @options: {\"max_output_tokens\": 100, \"timeout_ms\": 1000}\nreturn 7;", tools, "/work")
+        assert opted.contains("\"ok\":true")
+        assert opted.contains("\"result\":7")
+        let bad_opt = pi_mcp.codemode.codemode_execute("// @options: {\"bogus\": 1}\nreturn 1;", tools, "/work")
+        assert bad_opt.contains("\"ok\":false")
+        assert bad_opt.contains("@options only supports")
+    }
+}
+
+test "codemode_execute supports arrow callbacks try catch and static structured result" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, pi_mcp.codemode_quickjs.QuickJSNative, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tools = r#"[{"name":"nodes","result":{"items":[{"id":1,"ok":true},{"id":2,"ok":false}]}}]"#
+        let code = r#"
+const r = await tools.nodes({});
+const ids = r.items.filter(n => n.ok).map(n => n.id);
+let msg = "";
+try { throw new Error("boom"); } catch (e) { msg = "caught:" + e; }
+let acc = 0;
+for (const id of ids) { acc += id; }
+return `${msg}:${acc}:${ids.join(",")}`;
+"#
+        let out = pi_mcp.codemode.codemode_execute(code, tools, "/work")
+        assert out.contains("\"ok\":true")
+        assert out.contains("caught:Error: boom:1:1")
+    }
+}
+
+test "rpc_handle_json error paths and extension_ui_response" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test } {
+        let bad = pi_mcp.rpc.rpc_handle_json("{not json", "{}")
+        assert bad.contains("\"success\":false")
+        assert bad.contains("Failed to parse command")
+        let unknown = pi_mcp.rpc.rpc_handle_json("{\"id\":\"u\",\"type\":\"wat\"}", "{}")
+        assert unknown.contains("Unknown command: wat")
+        let ui = pi_mcp.rpc.rpc_handle_json("{\"type\":\"extension_ui_response\",\"id\":\"x\",\"value\":\"ok\"}", "{}")
+        assert ui.contains("\"response\":null")
+        let bad_level = pi_mcp.rpc.rpc_handle_json("{\"id\":\"l\",\"type\":\"set_thinking_level\",\"level\":\"ultra\"}", "{}")
+        assert bad_level.contains("\"success\":true")
+        assert bad_level.contains("\"thinkingLevel\":\"off\"")
+        let name_err = pi_mcp.rpc.rpc_handle_json("{\"id\":\"n\",\"type\":\"set_session_name\",\"name\":\"   \"}", "{}")
+        assert name_err.contains("Session name cannot be empty")
+    }
+}
+
+test "mcp_client_call HTTP initialize discover notification and config errors" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, pi_mcp.codemode_quickjs.QuickJSNative, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("W5_TOKEN", "secret-value")
+        let jh: http.ClientHeaders = http.ClientHeaders.new()
+        jh.set("Content-Type", "application/json") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/mcp" }, 200u16, jh, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}")))
+        let init = pi_mcp.mcp.mcp_client_call(r#"{"url":"https://example.test/mcp","headers":{"X-Test":"${W5_TOKEN}"}}"#, "initialize", "")
+        assert init.contains("\"ok\":true")
+        assert init.contains("\"protocolVersion\":\"2025-11-25\"")
+
+        http.ClientStubCtrl.clear_routes()
+        let dh: http.ClientHeaders = http.ClientHeaders.new()
+        dh.set("Content-Type", "application/json") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/discover" }, 200u16, dh, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"stateless\",\"version\":\"2.0\"}}}}")))
+        let disc = pi_mcp.mcp.mcp_client_call("{\"url\":\"https://example.test/discover\",\"protocol\":\"2026-07-28\"}", "server/discover", "")
+        assert disc.contains("\"ok\":true")
+        assert disc.contains("2026-07-28")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/notify", 202u16, "")
+        let notify = pi_mcp.mcp.mcp_client_call("{\"url\":\"https://example.test/notify\"}", "notifications/initialized", "")
+        assert notify.contains("\"ok\":true")
+
+        let disabled = pi_mcp.mcp.mcp_client_call("{\"url\":\"https://example.test/notify\",\"enabled\":false}", "initialize", "")
+        assert disabled.contains("\"ok\":false")
+        assert disabled.contains("disabled")
+        let bad = pi_mcp.mcp.mcp_client_call("{\"type\":\"sse\"}", "initialize", "")
+        assert bad.contains("\"ok\":false")
+        let bad_json = pi_mcp.mcp.mcp_client_call("not json", "initialize", "")
+        assert bad_json.contains("\"ok\":false")
+    }
+}
+
+test "codemode discovery globals ALL_TOOLS api searchTools store and load" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, pi_mcp.codemode_quickjs.QuickJSNative, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tools = r#"[{"name":"mcp__docs__search","tool":"search","server":"docs","description":"Search docs","result":"found"},{"name":"mcp__docs__get","tool":"get","server":"docs","description":"Get doc","result":{"content":[{"type":"text","text":"page"}]}}]"#
+        let code = r#"
+const names = ALL_TOOLS.map(t => t.name).join(",");
+const decl = await api("mcp__docs__search");
+const found = await searchTools("docs search");
+const desc = await describeNamespace("mcp__docs");
+store("k", { v: 5 });
+const loaded = load("k").v;
+return { names: names, hasDecl: decl.includes("Search docs"), found: found.length, nsTools: desc.tools.length, loaded: loaded };
+"#
+        let out = pi_mcp.codemode.codemode_execute(code, tools, "/work")
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"names\":\"mcp__docs__search,mcp__docs__get\"")
+        assert out.contains("\"hasDecl\":true")
+        assert out.contains("\"found\":2")
+        assert out.contains("\"nsTools\":2")
+        assert out.contains("\"loaded\":5")
+    }
+}

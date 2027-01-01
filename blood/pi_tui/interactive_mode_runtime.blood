@@ -1,0 +1,488 @@
+/// pi_tui.interactive_mode_runtime — exact runtime-coupled port of the
+/// Container/component-tree and event/animation loop in
+/// packages/coding-agent/src/modes/interactive/interactive-mode.ts (pi v1.12.0, 145f6b3a):
+/// key dispatch priority, double-escape 500 ms tree/fork rule, Ctrl+C 500 ms double-exit,
+/// bash-mode border, status coalescing, streaming/working indicator, approval/permission dialogs,
+/// model/thinking cycle, compaction queue, overlay focus stack and resize/redraw.
+namespace pi_tui.interactive_mode_runtime
+
+pub const DEFAULT_WORKING_MESSAGE: str = "Working"
+pub const DEFAULT_HIDDEN_THINKING_LABEL: str = "Thinking..."
+pub const DOUBLE_ESCAPE_WINDOW_MS: u64 = 500
+pub const DOUBLE_CTRLC_WINDOW_MS: u64 = 500
+pub const BUSY_TREE_MESSAGE: str = "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+pub const ALREADY_AT_POINT: str = "Already at this point"
+pub const ONLY_ONE_MODEL_IN_SCOPE: str = "Only one model in scope"
+pub const ONLY_ONE_MODEL_AVAILABLE: str = "Only one model available"
+pub const NO_THINKING_SUPPORT: str = "Current model does not support thinking"
+pub const SUSPEND_WINDOWS_ERROR: str = "Suspend to background is not supported on Windows"
+pub const CLONED_TO_NEW_SESSION: str = "Cloned to new session"
+pub const NOTHING_TO_CLONE: str = "Nothing to clone yet"
+pub const COMPACTED_NOTICE: str = "[earlier messages compacted]"
+pub const LOADER_FRAMES: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// Runtime state JSON:
+/// `{editor,bashMode,focusStack,overlays,dialog,approval,streaming,bashRunning,busy,
+///   compacting,compactionQueue,statusLines,lastStatusSpacer,lastStatusText,status,error,
+///   workingMessage,workingVisible,hiddenThinkingLabel,thinkingLevel,model,modelCount,
+///   scopedModelCount,lastEscapeMs,lastSigintMs,tick,cols,rows,actions,frames}`.
+pub fn runtime_new(config_json: str) -> str {
+    let cfg = pi_tui.terminal.jparse(config_json)
+    pi_tui.terminal.jobj([
+        ("editor", pi_tui.editor.editor_new(pi_tui.terminal.jstr(cfg, "initialText"))),
+        pi_tui.terminal.jbool_field("bashMode", false),
+        ("focusStack", "[\"editor\"]"),
+        ("overlays", "[]"),
+        ("dialog", "null"),
+        ("approval", "null"),
+        pi_tui.terminal.jbool_field("streaming", false),
+        pi_tui.terminal.jbool_field("bashRunning", false),
+        pi_tui.terminal.jbool_field("busy", false),
+        pi_tui.terminal.jbool_field("compacting", false),
+        ("compactionQueue", "[]"),
+        ("statusLines", "[]"),
+        pi_tui.terminal.jbool_field("lastStatusSpacer", false),
+        pi_tui.terminal.jbool_field("lastStatusText", false),
+        ("status", "{\"text\":\"\"}"),
+        ("error", "\"\""),
+        ("workingMessage", pi_tui.terminal.jquote(DEFAULT_WORKING_MESSAGE)),
+        pi_tui.terminal.jbool_field("workingVisible", true),
+        ("hiddenThinkingLabel", pi_tui.terminal.jquote(DEFAULT_HIDDEN_THINKING_LABEL)),
+        ("thinkingLevel", pi_tui.terminal.jget(cfg, "thinkingLevel").encode()),
+        ("model", pi_tui.terminal.jget(cfg, "model").encode()),
+        ("modelCount", "${pi_tui.terminal.ju64(cfg, "modelCount")}"),
+        ("scopedModelCount", "${pi_tui.terminal.ju64(cfg, "scopedModelCount")}"),
+        ("lastEscapeMs", "-1"),
+        ("lastSigintMs", "-1"),
+        ("tick", "0"),
+        ("cols", "80"),
+        ("rows", "24"),
+        ("actions", "[]"),
+        ("frames", "[]"),
+    ])
+}
+
+pub fn with_fields(state_json: str, updates: Vec<(str, str)>) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pairs: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = values[i].encode()
+                for u in updates { if u.0 == k { val = u.1.clone() } }
+                pairs.push((k, val))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    for u in updates {
+        let found = false
+        for p in pairs { if p.0 == u.0 { found = true } }
+        if !found { pairs.push((u.0.clone(), u.1.clone())) }
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+priv fn append_action(state_json: str, action: str) -> str {
+    let acts = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions")
+    acts.push(action.clone())
+    with_fields(state_json, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+}
+
+/// Upstream `showStatus(message)` with consecutive status-line coalescing:
+/// if the last chat child is status text preceded by its spacer, replace the text in place.
+pub fn show_status(state_json: str, message: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let coalesce = pi_tui.terminal.jbool(v, "lastStatusSpacer") && pi_tui.terminal.jbool(v, "lastStatusText")
+    let lines = pi_tui.terminal.jstr_arr(v, "statusLines")
+    if coalesce && !lines.is_empty() {
+        lines[lines.len() - 1] = message.clone()
+        return with_fields(state_json, [("statusLines", pi_tui.terminal.jstr_arr_encode(lines)),
+            ("status", pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("text", message)]))])
+    }
+    lines.push(message.clone())
+    with_fields(state_json, [
+        ("statusLines", pi_tui.terminal.jstr_arr_encode(lines)),
+        pi_tui.terminal.jbool_field("lastStatusSpacer", true),
+        pi_tui.terminal.jbool_field("lastStatusText", true),
+        ("status", pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("text", message)])),
+    ])
+}
+
+/// Upstream `showManagedToolStatus(status)` — `Warning: <message>` for warning, plain otherwise.
+/// Upstream `showWarning(message)` — appends a ThemedText directly (no status coalescing).
+pub fn show_warning(state_json: str, message: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let lines = pi_tui.terminal.jstr_arr(v, "statusLines")
+    lines.push(message.clone())
+    with_fields(state_json, [
+        ("statusLines", pi_tui.terminal.jstr_arr_encode(lines)),
+        pi_tui.terminal.jbool_field("lastStatusSpacer", false),
+        pi_tui.terminal.jbool_field("lastStatusText", false),
+    ])
+}
+
+pub fn show_managed_tool_status(state_json: str, status_type: str, message: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let lines = pi_tui.terminal.jstr_arr(v, "statusLines")
+    let text = if status_type == "warning" { "Warning: ${message}" } else { message }
+    lines.push(text.clone())
+    with_fields(state_json, [
+        ("statusLines", pi_tui.terminal.jstr_arr_encode(lines)),
+        pi_tui.terminal.jbool_field("lastStatusSpacer", false),
+        pi_tui.terminal.jbool_field("lastStatusText", false),
+        ("status", pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("text", text)])),
+    ])
+}
+
+pub fn show_error(state_json: str, message: str) -> str {
+    with_fields(state_json, [("error", pi_tui.terminal.jquote(message))])
+}
+
+/// Upstream `showStatusIndicator` / `clearStatusIndicator` / `setWorkingVisible`.
+pub fn set_working_visible(state_json: str, visible: bool) -> str {
+    with_fields(state_json, [pi_tui.terminal.jbool_field("workingVisible", visible)])
+}
+
+pub fn set_hidden_thinking_label(state_json: str, label: str) -> str {
+    let value = if label.is_empty() { DEFAULT_HIDDEN_THINKING_LABEL.clone() } else { label }
+    with_fields(state_json, [("hiddenThinkingLabel", pi_tui.terminal.jquote(value))])
+}
+
+/// Upstream `updateEditorBorderColor()`: bash mode uses bash border, else thinking border.
+pub fn editor_border_color(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    if pi_tui.terminal.jbool(v, "bashMode") { return "bashMode" }
+    let level = pi_tui.terminal.jstr(v, "thinkingLevel")
+    if level.is_empty() { "off" } else { level }
+}
+
+/// Upstream `defaultEditor.onChange` bash-mode toggle (`text.trimStart().startsWith("!")`).
+pub fn editor_on_change(state_json: str, text: str) -> str {
+    let trimmed = text.trim_start()
+    let bash = trimmed.starts_with("!")
+    with_fields(state_json, [pi_tui.terminal.jbool_field("bashMode", bash)])
+}
+
+/// Upstream `handleCtrlC()`: double Ctrl+C within 500 ms exits, otherwise clears the editor.
+pub fn handle_ctrl_c(state_json: str, now_ms: f64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let last = pi_tui.terminal.jf64(v, "lastSigintMs")
+    if last >= 0.0 && now_ms - last < DOUBLE_CTRLC_WINDOW_MS.to_f64() {
+        return append_action(with_fields(state_json, [pi_tui.terminal.jbool_field("running", false)]), "shutdown")
+    }
+    let cleared = pi_tui.editor.editor_new("")
+    append_action(with_fields(state_json, [
+        ("editor", cleared),
+        pi_tui.terminal.jbool_field("bashMode", false),
+        ("lastSigintMs", "${now_ms}"),
+    ]), "clear_editor")
+}
+
+/// Upstream `defaultEditor.onEscape` double-escape rule (empty editor + 500 ms window).
+pub fn handle_escape(state_json: str, now_ms: f64, double_escape_action: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let editor_text = pi_tui.editor.editor_text(pi_tui.terminal.jstr(v, "editor"))
+    if pi_tui.terminal.jbool(v, "streaming") {
+        return append_action(state_json, "abort_and_restore_queue")
+    }
+    if pi_tui.terminal.jbool(v, "bashRunning") { return append_action(state_json, "abort_bash") }
+    if pi_tui.terminal.jbool(v, "bashMode") {
+        return append_action(with_fields(state_json, [
+            ("editor", pi_tui.editor.editor_new("")),
+            pi_tui.terminal.jbool_field("bashMode", false),
+        ]), "exit_bash_mode")
+    }
+    if !editor_text.trim().is_empty() || double_escape_action == "none" { return state_json.clone() }
+    let last = pi_tui.terminal.jf64(v, "lastEscapeMs")
+    if last >= 0.0 && now_ms - last < DOUBLE_ESCAPE_WINDOW_MS.to_f64() {
+        let action = if double_escape_action == "tree" { "show_tree_selector" } else { "show_user_message_selector" }
+        append_action(with_fields(state_json, [("lastEscapeMs", "-1")]), action)
+    } else {
+        with_fields(state_json, [("lastEscapeMs", "${now_ms}")])
+    }
+}
+
+/// Upstream `cycleThinkingLevel()` / `cycleModel(direction)` status strings.
+pub fn cycle_thinking_level(state_json: str, next: str, supported: bool) -> str {
+    if !supported { return show_status(state_json, NO_THINKING_SUPPORT) }
+    show_status(with_fields(state_json, [("thinkingLevel", pi_tui.terminal.jquote(next))]), "Thinking level: ${next}")
+}
+
+pub fn cycle_model(state_json: str, model_name: str, model_id: str, reasoning: bool,
+    thinking_level: str, available: bool) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    if !available {
+        let scoped = pi_tui.terminal.ju64(v, "scopedModelCount")
+        let msg = if scoped > 0 { ONLY_ONE_MODEL_IN_SCOPE } else { ONLY_ONE_MODEL_AVAILABLE }
+        return show_status(state_json, msg)
+    }
+    let thinking_str = if reasoning && thinking_level != "off" { " (thinking: ${thinking_level})" } else { "" }
+    let status = "Switched to ${model_name}${thinking_str}"
+    show_status(with_fields(state_json, [("model", pi_tui.terminal.jquote(model_id))]), status)
+}
+
+/// Upstream `showSelector` / `disposeActiveSelector`: overlay/dialog focus stack transitions.
+pub fn push_dialog(state_json: str, dialog_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let stack = pi_tui.terminal.jstr_arr(v, "overlays")
+    stack.push(dialog_json.clone())
+    with_fields(state_json, [
+        ("overlays", pi_tui.terminal.jstr_arr_encode(stack)),
+        ("dialog", dialog_json.clone()),
+        ("focusStack", "[\"dialog\"]"),
+    ])
+}
+
+pub fn pop_dialog(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let stack = pi_tui.terminal.jstr_arr(v, "overlays")
+    if !stack.is_empty() { let _ = try { (stack.pop()?) } catch { std.NotFound { .. } => "" } }
+    let top = if stack.is_empty() { "null" } else { stack[stack.len() - 1].clone() }
+    with_fields(state_json, [
+        ("overlays", pi_tui.terminal.jstr_arr_encode(stack)),
+        ("dialog", top.clone()),
+        ("focusStack", if top == "null" { "[\"editor\"]" } else { "[\"dialog\"]" }),
+    ])
+}
+
+/// Upstream `handleEvent` transitions for streaming, tools, compaction and status lines.
+pub fn runtime_event(state_json: str, event_json: str) -> str {
+    let ev = pi_tui.terminal.jparse(event_json)
+    let kind = pi_tui.terminal.jstr(ev, "type")
+    let data = pi_tui.terminal.jget(ev, "data")
+    let s = state_json.clone()
+    match kind {
+        "agent_start" => {
+            let s = with_fields(s, [pi_tui.terminal.jbool_field("streaming", true),
+                pi_tui.terminal.jbool_field("busy", true)])
+            show_managed_tool_status(s, "info", DEFAULT_WORKING_MESSAGE)
+        },
+        "agent_end" => with_fields(s, [pi_tui.terminal.jbool_field("streaming", false),
+            pi_tui.terminal.jbool_field("busy", false), ("status", "{\"text\":\"\"}"),
+            ("error", "\"\"")]),
+        "turn_start" => with_fields(s, [pi_tui.terminal.jbool_field("streaming", true)]),
+        "turn_end" => with_fields(s, [pi_tui.terminal.jbool_field("streaming", false)]),
+        "message_update" => with_fields(s, [pi_tui.terminal.jbool_field("streaming", true)]),
+        "message_end" => with_fields(s, [("status", "{\"text\":\"\"}")]),
+        "tool_execution_start" => {
+            let name = pi_tui.terminal.jstr(data, "name")
+            show_managed_tool_status(s, "info", "running ${name}")
+        },
+        "tool_execution_end" => with_fields(s, [("status", "{\"text\":\"\"}")]),
+        "compaction_start" => with_fields(s, [pi_tui.terminal.jbool_field("compacting", true)]),
+        "compaction_end" => with_fields(s, [pi_tui.terminal.jbool_field("compacting", false)]),
+        "bash_execution_start" => with_fields(s, [pi_tui.terminal.jbool_field("bashRunning", true)]),
+        "bash_execution_end" => with_fields(s, [pi_tui.terminal.jbool_field("bashRunning", false)]),
+        "tool_status" => {
+            let st = pi_tui.terminal.jstr(data, "type")
+            let msg = pi_tui.terminal.jstr(data, "message")
+            show_managed_tool_status(s, st, msg)
+        },
+        "error" => show_error(s, pi_tui.terminal.jstr(data, "message")),
+        _ => s,
+    }
+}
+
+/// Upstream `queueCompactionMessage(text, mode)` / `getAllQueuedMessages`.
+pub fn queue_compaction_message(state_json: str, text: str, mode: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let key = if mode == "steer" { "steering" } else { "followUp" }
+    let queue = pi_tui.terminal.jstr_arr(v, "compactionQueue")
+    queue.push("${mode}:${pi_tui.terminal.jquote(text)}")
+    with_fields(state_json, [("compactionQueue", pi_tui.terminal.jstr_arr_encode(queue))])
+}
+
+/// Upstream `renderKeptEntriesBelowNotice` notice string.
+pub fn compaction_notice() -> str { COMPACTED_NOTICE.clone() }
+
+/// Upstream `handleDebugCommand` / `handleArminSaysHi` / `playRadius` gating.
+pub fn handle_debug_command(state_json: str) -> str {
+    append_action(state_json, "debug")
+}
+
+/// Streaming render loop tick: returns `{state,frame,line}` with working spinner frame.
+pub fn streaming_tick(state_json: str, now_ms: f64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let tick = pi_tui.terminal.ju64(v, "tick") + 1
+    let frame = LOADER_FRAMES[(tick - 1) % LOADER_FRAMES.len()].clone()
+    let line = if pi_tui.terminal.jbool(v, "streaming") && pi_tui.terminal.jbool(v, "workingVisible") {
+        "${frame} ${pi_tui.terminal.jstr(v, "workingMessage")}"
+    } else { "" }
+    let frames = pi_tui.terminal.jstr_arr(v, "frames")
+    frames.push(line.clone())
+    let s = with_fields(state_json, [("tick", "${tick}"), ("frames", pi_tui.terminal.jstr_arr_encode(frames))])
+    pi_tui.terminal.jobj([("state", s), ("frame", pi_tui.terminal.jquote(frame)), ("line", pi_tui.terminal.jquote(line))])
+}
+
+/// Upstream `showTreeSelector` availability guard (busy compaction/tree navigation).
+pub fn tree_navigation(state_json: str, double_escape_action: str, now_ms: f64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    if pi_tui.terminal.jbool(v, "compacting") || pi_tui.terminal.jbool(v, "busy") {
+        return show_error(state_json, BUSY_TREE_MESSAGE)
+    }
+    handle_escape(state_json, now_ms, double_escape_action)
+}
+
+/// Upstream `handleCloneCommand` status strings.
+pub fn clone_command(state_json: str, has_leaf: bool) -> str {
+    if has_leaf { show_status(state_json, CLONED_TO_NEW_SESSION) }
+    else { show_error(state_json, NOTHING_TO_CLONE) }
+}
+
+/// Upstream `handleCtrlZ` Windows guard.
+pub fn suspend_command(state_json: str, is_windows: bool) -> str {
+    if is_windows { show_error(state_json, SUSPEND_WINDOWS_ERROR) }
+    else { append_action(state_json, "suspend") }
+}
+
+/// Resize/redraw: updates dimensions, clears frame cache and requests full repaint.
+pub fn runtime_resize(state_json: str, cols: u64, rows: u64) -> str {
+    with_fields(state_json, [
+        ("cols", "${cols}"), ("rows", "${rows}"),
+        ("frames", "[]"),
+    ])
+}
+
+/// Container/component-tree layout tree (upstream `loadedResourcesContainer`, `chatContainer`,
+/// `documentContainer`, `pendingMessagesContainer`, `statusContainer`, `editorContainer`, `footerContainer`).
+pub fn container_tree(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let overlays = pi_tui.terminal.jstr_arr(v, "overlays")
+    let status_lines = pi_tui.terminal.jstr_arr(v, "statusLines")
+    let parts: Vec<str> = []
+    parts.push("{\"kind\":\"Container\",\"name\":\"loadedResourcesContainer\",\"children\":[]}")
+    let chat_children: Vec<str> = []
+    for l in status_lines {
+        chat_children.push("{\"kind\":\"ThemedText\",\"text\":${pi_tui.terminal.jquote(l)}}")
+    }
+    parts.push("{\"kind\":\"Container\",\"name\":\"chatContainer\",\"children\":[${std.text.join(chat_children, ",")}]}")
+    parts.push("{\"kind\":\"Container\",\"name\":\"documentContainer\",\"children\":[]}")
+    parts.push("{\"kind\":\"Container\",\"name\":\"pendingMessagesContainer\",\"children\":[]}")
+    parts.push("{\"kind\":\"Container\",\"name\":\"statusContainer\",\"children\":[]}")
+    parts.push("{\"kind\":\"Container\",\"name\":\"editorContainer\",\"children\":[{\"kind\":\"CustomEditor\",\"bashMode\":${if pi_tui.terminal.jbool(v, "bashMode") { "true" } else { "false" }}}]}")
+    parts.push("{\"kind\":\"Container\",\"name\":\"footerContainer\",\"children\":[]}")
+    for o in overlays { parts.push(o.clone()) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Full key dispatch through Container focus stack + app keybindings + editor.
+/// Returns `{state,actions}` like `pi_tui.interactive.interactive_handle_key`.
+pub fn runtime_key(move state_json: str, key_json: str, now_ms: f64, double_escape_action: str) -> str {
+    let actions_before = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions").len()
+    let v = pi_tui.terminal.jparse(state_json)
+    let key = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "key")
+    let s = state_json
+    let emitted: Vec<str> = []
+
+    // Focused overlay/dialog receives keys first.
+    if !pi_tui.terminal.jstr_arr(v, "overlays").is_empty() {
+        if pi_tui.terminal.key_matches(key_json, "escape|ctrl+c") {
+            s = pop_dialog(s)
+            emitted.push("dialog:cancel")
+        } else if pi_tui.terminal.key_matches(key_json, "enter") {
+            s = pop_dialog(s)
+            emitted.push("dialog:confirm")
+        } else if pi_tui.terminal.key_matches(key_json, "up|down") {
+            s = append_action(s, "dialog:move:${key}")
+        }
+        return finish_key(s, actions_before)
+    }
+
+    // Approval / permission dialog takes precedence over editor actions.
+    let approval = pi_tui.terminal.jstr(v, "approval")
+    if approval != "null" && !approval.is_empty() {
+        if pi_tui.terminal.key_matches(key_json, "y|enter") {
+            s = append_action(with_fields(s, [("approval", "null")]), "permission:allow")
+        } else if pi_tui.terminal.key_matches(key_json, "a") {
+            s = append_action(with_fields(s, [("approval", "null")]), "permission:allow_session")
+        } else if pi_tui.terminal.key_matches(key_json, "n|escape|ctrl+c") {
+            s = append_action(with_fields(s, [("approval", "null")]), "permission:deny")
+        }
+        return finish_key(s, actions_before)
+    }
+
+    if pi_tui.terminal.key_matches(key_json, "escape") {
+        let next = handle_escape(s.clone(), now_ms, double_escape_action.clone())
+        s = next
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+c") {
+        s = handle_ctrl_c(s, now_ms)
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+d") {
+        if pi_tui.editor.editor_text(pi_tui.terminal.jstr(pi_tui.terminal.jparse(s), "editor")).is_empty() {
+            s = append_action(with_fields(s, [pi_tui.terminal.jbool_field("running", false)]), "shutdown")
+        } else {
+            s = append_action(s, "editor:delete_forward")
+        }
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+z") {
+        s = suspend_command(s, false)
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "shift+tab") {
+        let order: Vec<str> = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        let cur = pi_tui.terminal.jstr(pi_tui.terminal.jparse(s), "thinkingLevel")
+        let idx: u64 = 0
+        while idx < order.len() { if order[idx] == cur { idx += 1; break }; idx += 1 }
+        if idx >= order.len() { idx = 0 }
+        s = cycle_thinking_level(s, order[idx].clone(), true)
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+p|shift+ctrl+p") {
+        s = append_action(s, if key == "ctrl+p" { "model:cycle_forward" } else { "model:cycle_backward" })
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+l") {
+        s = push_dialog(s, "{\"type\":\"model\",\"selected\":0,\"query\":\"\"}")
+        return finish_key(s, actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+o|ctrl+t|ctrl+g|ctrl+x|ctrl+r|ctrl+n") {
+        s = append_action(s, "app:${key}")
+        return finish_key(s, actions_before)
+    }
+
+    // Editor dispatch with bash-mode tracking.
+    let editor = pi_tui.terminal.jstr(pi_tui.terminal.jparse(s), "editor")
+    let new_editor = if pi_tui.terminal.key_matches(key_json, "enter") {
+        let text = pi_tui.editor.editor_text(editor)
+        s = editor_on_change(s.clone(), text.clone())
+        if text.starts_with("!") { s = append_action(s, "bash:${text}") }
+        else { s = append_action(s, "submit:${text}") }
+        pi_tui.editor.editor_new("")
+    } else if pi_tui.terminal.key_matches(key_json, "backspace") {
+        pi_tui.editor.editor_backspace(editor)
+    } else if pi_tui.terminal.key_matches(key_json, "left|right|home|end|alt+left|alt+right") {
+        let dir = if key.contains("left") { "left" } else if key.contains("right") { "right" }
+            else if key == "home" { "lineStart" } else { "lineEnd" }
+        pi_tui.editor.editor_move(editor, dir)
+    } else {
+        let parsed = pi_tui.terminal.jparse(key_json)
+        let seq = pi_tui.terminal.jstr(parsed, "seq")
+        let is_mod = pi_tui.terminal.jbool(parsed, "ctrl") || pi_tui.terminal.jbool(parsed, "alt")
+        if !is_mod && !seq.is_empty() && !seq.contains("\x1b") && (key == seq || key == "space") {
+            pi_tui.editor.editor_insert(editor, seq)
+        } else { editor }
+    }
+    let new_text = pi_tui.editor.editor_text(new_editor.clone())
+    s = editor_on_change(with_fields(s, [("editor", new_editor)]), new_text)
+    finish_key(s, actions_before)
+}
+
+priv fn finish_key(state_json: str, actions_before: u64) -> str {
+    let acts = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions")
+    let new_acts: Vec<str> = []
+    let i = actions_before
+    while i < acts.len() { new_acts.push(acts[i].clone()); i += 1 }
+    let clean = with_fields(state_json, [("actions", "[]")])
+    pi_tui.terminal.jobj([
+        ("state", clean),
+        ("actions", pi_tui.terminal.jstr_arr_encode(new_acts)),
+    ])
+}

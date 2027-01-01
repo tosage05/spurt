@@ -1,0 +1,938 @@
+namespace pi_chord.node_tui
+
+// Port of packages/chord/src/node/tui/* at 145f6b3a.
+
+priv fn jstr(v: str) -> std.json.Value { pi_chord.json.jstr(v) }
+priv fn jnum(v: i64) -> std.json.Value { pi_chord.json.num(v) }
+priv fn jbool(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+priv fn jparse(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+
+pub const MAX_FRAME: u64 = 65536u64
+pub const MAX_ATTACHMENT: u64 = 16777216u64
+pub const MAX_BUNDLE: u64 = 8388608u64
+pub const MAX_PIPE_FRAME: u64 = 17825792u64
+pub const MAX_HEADER: u64 = 1048576u64
+pub const MAX_HELD: u64 = 1048576u64
+pub const MAX_SOCKETS: u64 = 4u64
+pub const MAX_SOCKET_BUFFER: u64 = 16777216u64
+pub const MAX_REQUESTS: u64 = 8u64
+pub const PROMPT_GUARD_MS: u64 = 300u64
+pub const INTERRUPTS_TO_END: u64 = 3u64
+pub const INTERRUPT_WINDOW_MS: u64 = 1000u64
+pub const SHOWN_ROWS: u64 = 5u64
+pub const BOOTSTRAP_FILE: str = "bootstrap.cjs"
+pub const TUI_PREFIX: str = "/_chord/tui/"
+pub const RESET_MODES: str = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b7\x1b[r\x1b8\x1b[?7h\x1b[?1049l\x1b[0m"
+
+pub const SANDBOX_BUILTINS: [str; 21] = [
+    "assert", "assert/strict", "buffer", "crypto", "events", "path", "path/posix", "path/win32",
+    "punycode", "querystring", "stream", "stream/consumers", "stream/promises", "stream/web",
+    "string_decoder", "timers", "timers/promises", "url", "util", "util/types", "zlib",
+]
+
+pub const SANDBOX_PROCESS: [str; 30] = [
+    "addListener", "arch", "argv", "argv0", "cwd", "emit", "emitWarning", "env", "execArgv",
+    "execPath", "exit", "getBuiltinModule", "hrtime", "listenerCount", "listeners", "nextTick",
+    "off", "on", "once", "permission", "platform", "release", "removeAllListeners",
+    "removeListener", "stderr", "stdout", "title", "uptime", "version", "versions",
+]
+
+// ---------------------------------------------------------------------------
+// filter.ts
+// ---------------------------------------------------------------------------
+
+pub fn filter_output(output: str) -> str {
+    if output.len() > MAX_FRAME { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: a frame over 64 KiB"))])) }
+    let out = ""
+    let i: u64 = 0
+    while i < output.len() {
+        let b = output.byte(i)
+        // C1 controls U+0080..U+009F in UTF-8: C2 80..9F
+        if b == 0xC2 && i + 1 < output.len() && output.byte(i+1) >= 0x80 && output.byte(i+1) <= 0x9F {
+            let esc = escape_at(output.clone(), i)
+            let next = esc.0
+            let seq = esc.1
+            out = "${out}${seq}"
+            i = next + 1
+            continue
+        }
+        if b == 0x1B {
+            let esc = escape_at(output.clone(), i)
+            let next = esc.0
+            let seq = esc.1
+            out = "${out}${seq}"
+            i = next + 1
+            continue
+        }
+        if b == 9 || b == 10 || b == 13 || (b >= 0x20 && b != 0x7F) {
+            // Preserve UTF-8 scalar bytes; skip DEL and other C0 controls.
+            if b < 0x80 { out = "${out}${output[i..i+1].clone()}" }
+            else {
+                let uc = utf8_char(output.clone(), i)
+                out = "${out}${uc.1}"
+                i = uc.0
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn utf8_char(text: str, start: u64) -> (u64, str) {
+    let b = text.byte(start)
+    let width: u64 = if b < 0xC0 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+    let end = if start + width <= text.len() { start + width } else { text.len() }
+    (end - 1, text[start..end].clone())
+}
+
+/// escapeAt returns (last_index, keptSequence).
+pub fn escape_at(output: str, start: u64) -> (u64, str) {
+    let index = start
+    let code = output.byte(index)
+    let mut_introducer = ""
+    if code == 27 {
+        index += 1
+        if index < output.len() { mut_introducer = output[index..index+1].clone() } else { mut_introducer = "".clone() }
+    } else {
+        mut_introducer = output[index..index+1].clone()
+    }
+    if mut_introducer == "[" || code == 0x9B {
+        let body = index + 1
+        let mut_scan = body
+        while mut_scan < output.len() {
+            let b = output.byte(mut_scan)
+            if b >= 0x20 && b <= 0x3F { mut_scan += 1 } else { break }
+        }
+        if mut_scan >= output.len() {
+            return (output.len() - 1, "".clone())
+        }
+        let final_ch = output[mut_scan..mut_scan+1].clone()
+        let text = output[body..mut_scan].clone()
+        let allowed = code == 27 && final_ch != "" && allowed_csi(text.clone(), final_ch.clone())
+        return (mut_scan, if allowed { "\x1b[${text}${final_ch}" } else { "".clone() })
+    }
+    if mut_introducer == "]" || mut_introducer == "P" || mut_introducer == "X" || mut_introducer == "^" || mut_introducer == "_" || code == 0x90 || code == 0x98 || code == 0x9D || code == 0x9E || code == 0x9F {
+        index += 1
+        while index < output.len() {
+            let b = output.byte(index)
+            if b == 0x9C || b == 7 { break }
+            if b == 27 && index + 1 < output.len() && output.byte(index + 1) == 92 { return (index + 1, "".clone()) }
+            index += 1
+        }
+        if index >= output.len() { index = output.len() - 1 }
+        return (index, "".clone())
+    }
+    while index < output.len() {
+        let b = output.byte(index)
+        if b >= 0x20 && b <= 0x2F { index += 1 } else { break }
+    }
+    if index >= output.len() { index = output.len() - 1 }
+    (index, "".clone())
+}
+
+pub fn allowed_csi(body: str, final_ch: str) -> bool {
+    if body.len() > 128 { return false }
+    if final_ch == "h" || final_ch == "l" {
+        if !body.starts_with("?") { return false }
+        let mode = body[1..].clone()
+        for m in ["25", "2004", "2026", "1049", "7", "1000", "1002", "1006", "1004"] {
+            if mode == m { return true }
+        }
+        return false
+    }
+    if final_ch == "m" {
+        if !csi_digits(body.clone(), true) { return false }
+        return !contains_5digits(body)
+    }
+    if !csi_digits(body.clone(), false) { return false }
+    if contains_5digits(body.clone()) { return false }
+    if "ABCDEFGHfd".contains(final_ch.clone()) {
+        let parts = body.split(";").len()
+        let limit = if final_ch == "H" || final_ch == "f" { 2u64 } else { 1u64 }
+        return parts <= limit
+    }
+    if final_ch == "J" || final_ch == "K" {
+        return body == "" || body == "0" || body == "1" || body == "2"
+    }
+    if final_ch == "r" {
+        if body == "" { return true }
+        let parts = body.split(";")
+        if parts.len() != 2 { return false }
+        return part_1to4_digits(parts[0].clone()) && part_1to4_digits(parts[1].clone())
+    }
+    (final_ch == "s" || final_ch == "u") && body == ""
+}
+
+priv fn csi_digits(body: str, allow_colon: bool) -> bool {
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        let ok = (b >= 48 && b <= 57) || b == 59 || (allow_colon && b == 58)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn contains_5digits(body: str) -> bool {
+    let run = 0u64
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b >= 48 && b <= 57 { run += 1; if run >= 5 { return true } } else { run = 0 }
+    }
+    false
+}
+
+priv fn part_1to4_digits(s: str) -> bool {
+    if s.len() < 1 || s.len() > 4 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < 48 || b > 57 { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// actions.ts
+// ---------------------------------------------------------------------------
+
+pub fn prompt_lines(lines_json: str, columns: i64) -> str {
+    let lines = pi_chord.node_plugins.jarr_str_public(lines_json)
+    let out = Vec.new<str>()
+    let width = if columns - 2 > 10 { columns - 2 } else { 10 }
+    for line in lines {
+        for row in wrap(line.clone(), width) { out.push(row.clone()) }
+    }
+    pi_chord.json.encode(pi_chord.node_plugins.strs_to_json(out))
+}
+
+pub fn wrap(line: str, width: i64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let mut_row = ""
+    let mut_used = 0i64
+    let visible_text = visible(line.clone())
+    let chars = visible_text.chars()
+    for c in chars {
+        let code = c.to_u64()
+        let is_ascii = code >= 0x20 && code <= 0x7E
+        let cells = if is_ascii { 1i64 } else { 2i64 }
+        if mut_used + cells > width {
+            rows.push(mut_row.clone())
+            mut_row = ""
+            mut_used = 0
+        }
+        let mut_bytes = std.bytes.Bytes.new()
+        push_utf8(mut mut_bytes, code)
+        let text = mut_bytes.to_str() catch { _ => "".clone() }
+        mut_row = "${mut_row}${text}"
+        mut_used += cells
+    }
+    rows.push(mut_row)
+    rows
+}
+
+priv fn char_text(c: u8) -> str { "".clone() }
+
+priv fn push_utf8(mut b: std.bytes.Bytes, code: u64) {
+    if code < 0x80 { b.push_byte(code.to_u8()) }
+    else if code < 0x800 {
+        b.push_byte((0xC0 | (code >> 6u64)).to_u8())
+        b.push_byte((0x80 | (code & 63u64)).to_u8())
+    } else if code < 0x10000 {
+        b.push_byte((0xE0 | (code >> 12u64)).to_u8())
+        b.push_byte((0x80 | ((code >> 6u64) & 63u64)).to_u8())
+        b.push_byte((0x80 | (code & 63u64)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (code >> 18u64)).to_u8())
+        b.push_byte((0x80 | ((code >> 12u64) & 63u64)).to_u8())
+        b.push_byte((0x80 | ((code >> 6u64) & 63u64)).to_u8())
+        b.push_byte((0x80 | (code & 63u64)).to_u8())
+    }
+}
+
+/// `visible`: remove Cc and Cf (unicode categories) from text.
+pub fn visible(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let width: u64 = if b < 0x80 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+        let end = if i + width <= text.len() { i + width } else { text.len() }
+        let ch = text[i..end].clone()
+        let code = decode_utf8(ch.clone())
+        let drop = is_control_or_format(code)
+        if !drop { out = "${out}${ch}" }
+        i = end
+    }
+    out
+}
+
+priv fn decode_utf8(ch: str) -> u64 {
+    if ch.len() == 0 { return 0 }
+    let b = ch.byte(0)
+    if b < 0x80 { return b.to_u64() }
+    if ch.len() >= 2 && b < 0xE0 { return ((b & 0x1F).to_u64() << 6u64) | (ch.byte(1) & 0x3F).to_u64() }
+    if ch.len() >= 3 && b < 0xF0 { return ((b & 0x0F).to_u64() << 12u64) | ((ch.byte(1) & 0x3F).to_u64() << 6u64) | (ch.byte(2) & 0x3F).to_u64() }
+    ((b & 0x07).to_u64() << 18u64) | ((ch.byte(1) & 0x3F).to_u64() << 12u64) | ((ch.byte(2) & 0x3F).to_u64() << 6u64) | (ch.byte(3) & 0x3F).to_u64()
+}
+
+priv fn is_control_or_format(code: u64) -> bool {
+    if code <= 0x1F || (code >= 0x7F && code <= 0x9F) { return true }
+    if code == 0x061C || code == 0x200B || code == 0x200E || code == 0x200F || code == 0x2028 || code == 0x2029 || code == 0xFEFF { return true }
+    if code >= 0x202A && code <= 0x202E { return true }
+    if code >= 0x2066 && code <= 0x2069 { return true }
+    false
+}
+
+pub fn act_copy_text_check(text: str) -> bool {
+    // Refuse C0 controls except \n and \t, DEL..C1, bidi controls.
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10 || b == 9 { i += 1; continue }
+        if b < 0x20 || b == 0x7F { return false }
+        if b == 0xC2 && i + 1 < text.len() && text.byte(i+1) >= 0x80 && text.byte(i+1) <= 0x9F { return false }
+        if b >= 0xE2 && i + 2 < text.len() {
+            let code = decode_utf8(text[i..i+3].clone())
+            if code == 0x202A || code == 0x202B || code == 0x202C || code == 0x202D || code == 0x202E || code >= 0x2066 && code <= 0x2069 { return false }
+        }
+        let width: u64 = if b < 0x80 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+        i += width
+    }
+    true
+}
+
+pub fn openable_url(url: str) -> str {
+    // returns normalized href or ""
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let rest = if url.starts_with("https://") { url[8..].clone() } else { url[7..].clone() }
+        let authority = rest.split("/")[0].clone()
+        let authority = authority.split("?")[0].clone()
+        let authority = authority.split("#")[0].clone()
+        if authority.contains("@") || authority == "" { return "".clone() }
+        if url.contains(" ") { return "".clone() }
+        return url.clone()
+    }
+    "".clone()
+}
+
+pub fn opener_command(url: str, platform: str) -> str {
+    if platform == "win32" { return pi_chord.json.encode(pi_chord.json.arr([jstr("rundll32"), pi_chord.json.arr([jstr("url.dll,FileProtocolHandler"), jstr(url)])])) }
+    pi_chord.json.encode(pi_chord.json.arr([jstr(if platform == "darwin" { "open" } else { "xdg-open" }), pi_chord.json.arr([jstr(url)])]))
+}
+
+pub fn attachable(path: str, platform: str) -> bool {
+    if path == "" { return false }
+    if path.starts_with(" ") || path.ends_with(" ") || path.contains("  ") { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7F { return false }
+        if b == 0xC2 && i + 1 < path.len() && path.byte(i+1) >= 0x80 && path.byte(i+1) <= 0x9F { return false }
+        if b == 0xE2 && i + 2 < path.len() {
+            let code = decode_utf8(path[i..i+3].clone())
+            if code == 0x2028 || code == 0x2029 || code == 0x202A || code == 0x202B || code == 0x202C || code == 0x202D || code == 0x202E || (code >= 0x2066 && code <= 0x2069) || code == 0x200B || code == 0x200E || code == 0x200F { return false }
+        }
+        if b == 0xE2 && i + 2 < path.len() { let code2 = decode_utf8(path[i..i+3].clone()); if code2 == 0x00A0 || code2 == 0x3000 { return false } }
+        let width: u64 = if b < 0x80 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+        i += width
+    }
+    if platform != "win32" { return true }
+    if path.starts_with("\\\\") || path.starts_with("//") { return false }
+    let mut_norm = ""
+    for i in 0..path.len() {
+        let c = path[i..i+1].clone()
+        if c == "\\" { mut_norm = "${mut_norm}/" } else { mut_norm = "${mut_norm}${c}" }
+    }
+    for seg in mut_norm.split("/") {
+        let lower = std.text.ascii_lower_str(seg.clone())
+        let base = lower.split(".")[0].clone()
+        if base == "con" || base == "prn" || base == "aux" || base == "nul" || base == "conin$" || base == "conout$" { return false }
+        if base.starts_with("com") && base.len() == 4 && base.byte(3) >= 48 && base.byte(3) <= 57 { return false }
+        if base.starts_with("lpt") && base.len() == 4 && base.byte(3) >= 48 && base.byte(3) <= 57 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// credentials.ts
+// ---------------------------------------------------------------------------
+
+pub fn terminal_credentials_kind(credentials_json: str) -> str {
+    pi_chord.json.get_str(jparse(credentials_json), "kind")
+}
+
+pub fn token_of_file(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return "".clone() }
+    text.trim().clone()
+}
+
+pub fn save_token(path: str, token: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let dir = pi_chord.node_surfaces.parent_dir(path.clone())
+    let rnd = std.sys.Random.bytes(9u64) catch { _ => Vec.filled(9u64, 0u8) }
+    let name = std.enc.base64_str(rnd.view_of(), std.enc.Base64.UrlNoPad)
+    let temporary = "${dir}/.${name}.tmp"
+    let ok = try { std.sys.Fs.write(temporary.clone(), std.bytes.of_str("${token}\n"))?; true } catch { _ => false }
+    if !ok { return false }
+    // link temp -> path; if exists keep existing
+    let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(temporary.clone()), std.path.OsPath.from_str(path.clone()))?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.remove(temporary)?; true } catch { _ => false }
+    if !linked {
+        if !(try { std.sys.Fs.exists(path.clone())? } catch { _ => false }) { return false }
+    }
+    pi_chord.node_files.flush_dir(dir)
+}
+
+// ---------------------------------------------------------------------------
+// sandbox.ts
+// ---------------------------------------------------------------------------
+
+pub fn sandbox_flags(script: str) -> str {
+    pi_chord.json.encode(pi_chord.json.arr([
+        jstr("--permission"),
+        jstr("--allow-fs-read=${script}"),
+        jstr("--no-experimental-sqlite"),
+        jstr("--max-old-space-size=96"),
+        jstr(script),
+    ]))
+}
+
+pub fn require_sandbox_node(version: str) -> str {
+    let parts = version.split(".")
+    let major = std.num.parse_i64(parts[0].clone()) catch { _ => 0i64 }
+    let minor = if parts.len() > 1 { std.num.parse_i64(parts[1].clone()) catch { _ => 0i64 } } else { 0 }
+    let patch = if parts.len() > 2 { std.num.parse_i64(parts[2].clone()) catch { _ => 0i64 } } else { 0 }
+    if major > 26 || (major == 26 && (minor > 5 || (minor == 5 && patch >= 1))) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(false)),
+        ("error", jstr("the terminal client needs Node 26.5.1 or later for its sandbox (this is Node ${version})")),
+    ]))
+}
+
+pub fn sandbox_environment(ld_library_path: str) -> str {
+    if ld_library_path == "" { return "{}".clone() }
+    pi_chord.json.encode(pi_chord.json.obj([("LD_LIBRARY_PATH", jstr(ld_library_path))]))
+}
+
+// ---------------------------------------------------------------------------
+// pipe.ts
+// ---------------------------------------------------------------------------
+
+pub fn launcher_frame(message_json: str) -> str {
+    let msg = jparse(message_json)
+    let kind = pi_chord.json.get_str(msg.clone(), "kind")
+    if kind == "input" {
+        let data = pi_chord.json.get_str(msg, "data")
+        return frame_encode(pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("input"))])), std.bytes.of_str(data))
+    }
+    if kind == "socket_message" {
+        let bytes = std.enc.hex_decode_vec(pi_chord.json.get_str(msg.clone(), "bytesHex")) catch { _ => Vec.new<u8>() }
+        return frame_encode(pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("socket_message")), ("socket", pi_chord.json.get(msg.clone(), "socket"))])), bytes)
+    }
+    if kind == "attached" {
+        let bytes = std.enc.hex_decode_vec(pi_chord.json.get_str(msg.clone(), "bytesHex")) catch { _ => Vec.new<u8>() }
+        return frame_encode(pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("attached")), ("id", pi_chord.json.get(msg.clone(), "id")), ("name", pi_chord.json.get(msg, "name"))])), bytes)
+    }
+    frame_encode(pi_chord.json.encode(msg), std.bytes.of_str(""))
+}
+
+pub fn start_frame(start_json: str, source: str) -> str {
+    let header = pi_chord.json.obj([("kind", jstr("start")), ("start", jparse(start_json))])
+    frame_encode(pi_chord.json.encode(header), std.bytes.of_str(source))
+}
+
+pub fn frame_encode(header_json: str, body_bytes: Vec<u8>) -> str {
+    let header = header_json
+    let hlen = header.len()
+    let total = 4u64 + hlen + body_bytes.len()
+    let out = std.bytes.Bytes.with_capacity(8u64 + hlen + body_bytes.len())
+    out.push_u32_be(total.to_u32())
+    out.push_u32_be(hlen.to_u32())
+    out.push_str(header)
+    out.push_bytes(body_bytes.view_of())
+    std.enc.hex_str(out.view_of())
+}
+
+pub fn frame_reader_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("bufferHex", jstr("")),
+        ("start", jnum(0)),
+        ("end", jnum(0)),
+    ]))
+}
+
+/// FrameReader.push(chunkHex): returns {reader, messages} or {ok:false,error}.
+pub fn frame_reader_push(reader_json: str, chunk_hex: str) -> str {
+    let r = jparse(reader_json)
+    let buf_hex = pi_chord.json.get_str(r.clone(), "bufferHex")
+    let combined_hex = "${buf_hex}${chunk_hex}"
+    let buf = std.enc.hex_decode_vec(combined_hex.clone()) catch { _ => Vec.new<u8>() }
+    let messages = pi_chord.json.empty_arr()
+    let mut_start = 0u64
+    while buf.len() - mut_start >= 4 {
+        let length = read_u32_be(buf, mut_start)
+        if length < 4 || length > MAX_PIPE_FRAME {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: the sandbox sent a malformed frame"))]))
+        }
+        if buf.len() - mut_start < 4 + length { break }
+        let payload = slice_vec(buf, mut_start + 4, mut_start + 4 + length)
+        let parsed = sandbox_message(payload)
+        let pj = jparse(parsed)
+        if !pi_chord.json.get_bool(pj.clone(), "ok", false) {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", pi_chord.json.get(pj, "error"))]))
+        }
+        messages = pi_chord.json.arr_push(messages, pi_chord.json.get(pj, "message"))
+        mut_start += 4 + length
+    }
+    let rest = if mut_start >= buf.len() { Vec.new<u8>() } else { slice_vec(buf, mut_start, buf.len()) }
+    let out = pi_chord.json.set(r, "bufferHex", jstr(std.enc.hex_str(rest.view_of())))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("reader", out),
+        ("messages", messages),
+    ]))
+}
+
+priv fn read_u32_be(buf: Vec<u8>, at: u64) -> u64 {
+    (buf[at].to_u64() << 24u64) | (buf[at+1].to_u64() << 16u64) | (buf[at+2].to_u64() << 8u64) | buf[at+3].to_u64()
+}
+
+priv fn slice_vec(buf: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let mut_i = from
+    while mut_i < to { out.push(buf[mut_i]); mut_i += 1 }
+    out
+}
+
+pub fn sandbox_message(payload: Vec<u8>) -> str {
+    if payload.len() < 4 { return malformed() }
+    let header_length = read_u32_be(payload.clone(), 0)
+    if header_length > MAX_HEADER || 4 + header_length > payload.len() { return malformed() }
+    let header_bytes = slice_vec(payload.clone(), 4, 4 + header_length)
+    let header_text = std.text.from_utf8(header_bytes) catch { _ => return malformed() }
+    let header = jparse(header_text)
+    if !pi_chord.json.is_obj(header.clone()) { return malformed() }
+    let body = slice_vec(payload.clone(), 4 + header_length, payload.len())
+    let kind = pi_chord.json.get_str(header.clone(), "kind")
+    let socket_val = pi_chord.json.get(header.clone(), "socket")
+    if kind == "write" {
+        let data = std.text.from_utf8(body) catch { _ => "".clone() }
+        return ok_message(pi_chord.json.obj([("kind", jstr("write")), ("data", jstr(data))]))
+    }
+    if kind == "socket_send" {
+        if !pi_chord.json.is_num(socket_val.clone()) { return malformed() }
+        return ok_message(pi_chord.json.obj([("kind", jstr("socket_send")), ("socket", socket_val), ("bytesHex", jstr(std.enc.hex_str(body.view_of())))]))
+    }
+    if kind == "socket_open" || kind == "socket_close" {
+        if !pi_chord.json.is_num(socket_val.clone()) { return malformed() }
+        return ok_message(pi_chord.json.obj([("kind", jstr(kind)), ("socket", socket_val)]))
+    }
+    if kind == "request" {
+        let id = pi_chord.json.get(header.clone(), "id")
+        if !pi_chord.json.is_num(id.clone()) { return malformed() }
+        let req = bridge_request(pi_chord.json.encode(pi_chord.json.get(header, "request")))
+        if req == "null" { return malformed() }
+        return ok_message(pi_chord.json.obj([("kind", jstr("request")), ("id", id), ("request", jparse(req))]))
+    }
+    if kind == "outdated" { return ok_message(pi_chord.json.obj([("kind", jstr("outdated"))])) }
+    if kind == "failed" {
+        let msg = pi_chord.json.get(header, "message")
+        let msg_str = if pi_chord.json.is_null(msg.clone()) { "null".clone() } else { pi_chord.json.encode(msg) }
+        return ok_message(pi_chord.json.obj([("kind", jstr("failed")), ("message", jstr(msg_str))]))
+    }
+    if kind == "exit" {
+        let code = pi_chord.json.get_i64(header.clone(), "code", 1)
+        return ok_message(pi_chord.json.obj([("kind", jstr("exit")), ("code", jnum(code))]))
+    }
+    malformed()
+}
+
+priv fn ok_message(m: std.json.Value) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("message", m.clone())]))
+}
+
+priv fn malformed() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: the sandbox sent a malformed message"))]))
+}
+
+pub fn bridge_request(value_json: str) -> str {
+    let req = jparse(value_json)
+    if !pi_chord.json.is_obj(req.clone()) { return "null".clone() }
+    let kind = pi_chord.json.get_str(req.clone(), "kind")
+    if kind == "base" { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("base"))])) }
+    if kind == "fetch" && pi_chord.json.is_str(pi_chord.json.get(req.clone(), "path")) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("fetch")), ("path", pi_chord.json.get(req, "path"))]))
+    }
+    if kind == "copy" && pi_chord.json.is_str(pi_chord.json.get(req.clone(), "text")) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("copy")), ("text", pi_chord.json.get(req, "text"))]))
+    }
+    if kind == "open" && pi_chord.json.is_str(pi_chord.json.get(req.clone(), "url")) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("open")), ("url", pi_chord.json.get(req, "url"))]))
+    }
+    if kind == "attach" && pi_chord.json.is_str(pi_chord.json.get(req.clone(), "path")) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("attach")), ("path", pi_chord.json.get(req, "path"))]))
+    }
+    "null".clone()
+}
+
+// ---------------------------------------------------------------------------
+// launcher.ts
+// ---------------------------------------------------------------------------
+
+pub fn terminal_file(path_json: str, server_url: str) -> str {
+    let path = jparse(path_json)
+    if !pi_chord.json.is_str(path.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: no terminal file"))]))
+    }
+    let p = pi_chord.json.as_str(path)
+    // resolve relative to server origin
+    if p.contains("?") || p.contains("#") || p.contains("..") { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: no terminal file"))])) }
+    let origin = server_origin(server_url.clone())
+    let full = if p.starts_with("/") { "${origin}${p}" } else { "${origin}/${p}" }
+    // Normalize dot segments manually
+    let norm = normalize_url_path(path_of_url(full.clone()))
+    let valid = norm.starts_with("/_chord/tui/") && valid_terminal_segment(norm.clone())
+    if !valid { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: no terminal file"))])) }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("pathname", jstr(norm))]))
+}
+
+priv fn server_origin(url: str) -> str {
+    let i = url.find("://") catch { _ => return url.clone() }
+    let slash = url.find_from("/", i + 3) catch { _ => url.len() }
+    url[0..slash].clone()
+}
+
+priv fn path_of_url(url: str) -> str {
+    let i = url.find("://") catch { _ => return url.clone() }
+    let slash = url.find_from("/", i + 3) catch { _ => return "/".clone() }
+    url[slash..].clone()
+}
+
+priv fn normalize_url_path(path: str) -> str {
+    let parts = path.split("/")
+    let stack = Vec.new<str>()
+    for p in parts {
+        if p == "" || p == "." { continue }
+        if p == ".." { let _ = try { stack.pop()? } catch { _ => "" }; continue }
+        // percent-decode dot segments like URL parser
+        let dec = pi_chord.node_http.decode_component(p.clone())
+        if dec == "." { continue }
+        if dec == ".." { let _ = try { stack.pop()? } catch { _ => "" }; continue }
+        stack.push(dec)
+    }
+    let out = ""
+    for p in stack { out = "${out}/${p}" }
+    if out == "" { "/".clone() } else { out }
+}
+
+priv fn valid_terminal_segment(path: str) -> bool {
+    let rest = path["/_chord/tui/".len()..].clone()
+    let mut_body = rest.clone()
+    if rest.starts_with("plugin/") { mut_body = rest["plugin/".len()..].clone() }
+    if mut_body == "" || mut_body.contains("/") { return false }
+    for i in 0..mut_body.len() {
+        let ch = mut_body[i..i+1].clone()
+        let ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "." || ch == "~" || ch == "@" || ch == "-" || ch == "_"
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn system_locales(language: str, lc_all: str, lc_messages: str, lang: str) -> str {
+    let out = pi_chord.json.empty_arr()
+    let mut_sources = Vec.new<str>()
+    if language != "" { for p in language.split(":") { if p != "" { mut_sources.push(p.clone()) } } }
+    for v in [lc_all.clone(), lc_messages.clone(), lang.clone()] { if v != "" { mut_sources.push(v.clone()) } }
+    for v in mut_sources {
+        let mut_tag = v.clone()
+        // strip at first . or @
+        let dot = try { mut_tag.find(".")? } catch { std.NotFound { .. } => mut_tag.len() }
+        let at = try { mut_tag.find("@")? } catch { std.NotFound { .. } => mut_tag.len() }
+        let cut = if dot < at { dot } else { at }
+        mut_tag = mut_tag[0..cut].clone()
+        let tag = mut_tag.replace("_", "-")
+        if tag == "" || tag == "C" || tag == "POSIX" { continue }
+        let mut_present = false
+        for j in 0..pi_chord.json.arr_len(out.clone()) { if pi_chord.json.as_str(pi_chord.json.arr_get(out.clone(), j)) == tag { mut_present = true } }
+        if !mut_present { out = pi_chord.json.arr_push(out, jstr(tag)) }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn terminal_options_descriptor(url: str, colors: str, mode: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("url", jstr(url)),
+        ("colors", jstr(if colors == "" { "256" } else { colors })),
+        ("mode", jstr(if mode == "" { "dark" } else { mode })),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// launcher/sandbox state seams
+// ---------------------------------------------------------------------------
+
+pub fn token_of_credentials(credentials_json: str) -> str needs { std.sys.Fs } {
+    let creds = jparse(credentials_json)
+    let kind = pi_chord.json.get_str(creds.clone(), "kind")
+    if kind == "token" {
+        let token = pi_chord.json.get_str(creds, "token")
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("token", jstr(token))]))
+    }
+    if kind == "file" {
+        let path = pi_chord.json.get_str(creds, "path")
+        let token = token_of_file(path.clone())
+        if token == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: cannot read token file ${path}"))])) }
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("token", jstr(token))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("pairing", jbool(true)),
+        ("label", pi_chord.json.get(creds.clone(), "label")),
+        ("poll", jbool(true)),
+    ]))
+}
+
+pub fn pairing_validate_answer(code: str, poll: bool) -> str {
+    let ok_code = code.len() >= 4 && code.len() <= 32 && {
+        let mut_ok = true
+        for i in 0..code.len() {
+            let b = code.byte(i)
+            let valid = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+            if !valid { mut_ok = false; break }
+        }
+        mut_ok
+    }
+    if !ok_code || !poll {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: the server's pairing answer is malformed"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("message", jstr("Pairing code ${code}: approve it at /_chord/pair/${code} (signed in as the owner).")),
+    ]))
+}
+
+pub fn sandbox_state_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ended", jbool(true)),
+        ("running", jbool(false)),
+        ("directory", jstr("")),
+        ("messages", pi_chord.json.empty_arr()),
+        ("reader", jparse(frame_reader_new())),
+    ]))
+}
+
+pub fn sandbox_start_validate(source: str, reply_json: str) -> str {
+    if source.len() > MAX_BUNDLE {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: the base bundle exceeds 8 MiB"))]))
+    }
+    let check = jparse(require_sandbox_node("26.5.1"))
+    if !pi_chord.json.get_bool(check, "ok", false) { return pi_chord.json.encode(check) }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("state", jparse(sandbox_state_new())),
+        ("startFrame", jstr(start_frame(reply_json, source))),
+    ]))
+}
+
+pub fn sandbox_post(hex_frame: str) -> str {
+    if hex_frame.len()/2 > MAX_PIPE_FRAME + MAX_UNREAD_{
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("the terminal client stopped reading"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("bytes", jnum((hex_frame.len() / 2).to_i64()))]))
+}
+
+pub const MAX_UNREAD_: u64 = 67108864u64
+
+pub fn launcher_state_new(url: str, token: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("url", jstr(url)),
+        ("token", jstr(token)),
+        ("sockets", pi_chord.json.empty_arr()),
+        ("base", jstr("")),
+        ("confirming", jbool(false)),
+        ("requests", jnum(0)),
+        ("heldBytes", jnum(0)),
+        ("interrupts", pi_chord.json.empty_arr()),
+        ("finished", jbool(false)),
+        ("exited", jbool(false)),
+    ]))
+}
+
+pub fn launcher_interrupted(state_json: str, text: str, now_ms: i64) -> str {
+    let s = jparse(state_json)
+    let mut_list = pi_chord.json.empty_arr()
+    let prev = pi_chord.json.get(s.clone(), "interrupts")
+    for i in 0..pi_chord.json.arr_len(prev.clone()) {
+        let at = pi_chord.json.as_i64(pi_chord.json.arr_get(prev.clone(), i))
+        if now_ms - at < INTERRUPT_WINDOW_MS.to_i64() { mut_list = pi_chord.json.arr_push(mut_list, jnum(at)) }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == 3 { mut_list = pi_chord.json.arr_push(mut_list, jnum(now_ms)) }
+    }
+    let ends = pi_chord.json.arr_len(mut_list.clone()) >= INTERRUPTS_TO_END
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", pi_chord.json.set(s, "interrupts", mut_list)),
+        ("interrupted", jbool(ends)),
+    ]))
+}
+
+pub fn launcher_handle_write(state_json: str, data: str) -> str {
+    let s = jparse(state_json)
+    let confirming = pi_chord.json.get_bool(s.clone(), "confirming", false)
+    if confirming {
+        let held = pi_chord.json.get_i64(s.clone(), "heldBytes", 0) + data.len().to_i64()
+        if held <= MAX_HELD.to_i64() {
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("state", pi_chord.json.set(s, "heldBytes", jnum(held))),
+                ("written", jstr("")),
+                ("held", jbool(true)),
+            ]))
+        }
+        return pi_chord.json.encode(pi_chord.json.obj([("state", s), ("written", jstr("")), ("held", jbool(true))]))
+    }
+    let filtered = filter_output(data.clone())
+    if filtered.starts_with("{\"ok\":false") {
+        return pi_chord.json.encode(pi_chord.json.obj([("state", s), ("written", jstr("")), ("dropped", jbool(true))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", s),
+        ("written", jstr(filtered)),
+        ("dropped", jbool(false)),
+    ]))
+}
+
+pub fn launcher_confirm_end(state_json: str) -> str {
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "confirming", jbool(false))
+    let out = pi_chord.json.set(out, "heldBytes", jnum(0))
+    pi_chord.json.encode(out)
+}
+
+pub fn launcher_finish(state_json: str, code: i64) -> str {
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "finished", jbool(true))
+    let out = pi_chord.json.set(out, "exited", jbool(true))
+    let out = pi_chord.json.set(out, "exitCode", jnum(code))
+    let out = pi_chord.json.set(out, "sockets", pi_chord.json.empty_arr())
+    pi_chord.json.encode(out)
+}
+
+// ---------------------------------------------------------------------------
+// actions.ts act / attach seams
+// ---------------------------------------------------------------------------
+
+pub fn act_action(request_json: str, columns: i64, answers_json: str) -> str needs { std.sys.Process } {
+    let req = jparse(request_json)
+    let answers = jparse(answers_json)
+    let kind = pi_chord.json.get_str(req.clone(), "kind")
+    if kind == "copy" {
+        let text = pi_chord.json.get_str(req.clone(), "text")
+        if !act_copy_text_check(text.clone()) {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("copy: the text holds control characters"))]))
+        }
+        let lines = text.split("\n")
+        let rows = Vec.new<str>()
+        let width = if columns - 2 > 10 { columns - 2 } else { 10 }
+        for line in lines.clone() { for r in wrap(line.clone(), width - 2) { rows.push(r.clone()) } }
+        let mut_hidden = 0i64
+        for i in SHOWN_ROWS..rows.len() { mut_hidden += rows[i].len().to_i64() }
+        let question = "Copy these ${text.len()} characters (${lines.len()} line${if lines.len() == 1 { "" } else { "s" }})? [y/N]"
+        let shown = pi_chord.json.empty_arr()
+        let limit = if rows.len() < SHOWN_ROWS { rows.len() } else { SHOWN_ROWS }
+        for i in 0..limit { shown = pi_chord.json.arr_push(shown, jstr("  ${rows[i]}")) }
+        if mut_hidden > 0 { shown = pi_chord.json.arr_push(shown, jstr("  … and ${mut_hidden} more characters")) }
+        shown = pi_chord.json.arr_push(shown, jstr(question.clone()))
+        let yes = pi_chord.json.get_bool(answers.clone(), "first", false)
+        if !yes {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("done", jbool(false)), ("prompt", shown)]))
+        }
+        let b64 = std.enc.base64_str(std.bytes.of_str(text.clone()).view_of(), std.enc.Base64.Standard)
+        pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", jbool(true)),
+            ("done", jbool(true)),
+            ("prompt", shown),
+            ("write", jstr("\x1b]52;c;${b64}\x07")),
+        ]))
+    } else if kind == "open" {
+        let href = openable_url(pi_chord.json.get_str(req.clone(), "url"))
+        if href == "" {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("open: only http and https URLs without user info open"))]))
+        }
+        let host = href.split("://")[1].split("/")[0].clone()
+        let shown = pi_chord.json.arr([jstr("  ${href}"), jstr("Open ${host} in the browser? [y/N]")])
+        let yes = pi_chord.json.get_bool(answers.clone(), "first", false)
+        if !yes { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("done", jbool(false)), ("prompt", shown)])) }
+        pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", jbool(true)),
+            ("done", jbool(true)),
+            ("prompt", shown),
+            ("opened", jstr(href)),
+            ("command", jparse(opener_command(href, pi_chord.json.get_str(answers, "platform")))),
+        ]))
+    } else {
+        pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("terminal: unknown action"))]))
+    }
+}
+
+pub fn attach_file(path: str, platform: str, answers_json: str) -> str needs { std.sys.Fs } {
+    if !attachable(path.clone(), platform.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("attach: that file cannot be attached"))]))
+    }
+    let answers = jparse(answers_json)
+    if !pi_chord.json.get_bool(answers.clone(), "first", false) { return "null".clone() }
+    let real = try { std.sys.Fs.resolve(path.clone())? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("attach: that file cannot be attached"))])) }
+    if real != path && !pi_chord.json.get_bool(answers.clone(), "second", false) { return "null".clone() }
+    let st = try { std.sys.Fs.stat(real.clone())? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("attach: that file cannot be attached"))])) }
+    if !(st.kind is .File) || st.len > MAX_ATTACHMENT {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("attach: that file cannot be attached"))]))
+    }
+    let bytes = try { std.sys.Fs.read(real.clone())? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("attach: that file cannot be attached"))])) }
+    let name = file_name_of(real.clone())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("name", jstr(name)),
+        ("bytesHex", jstr(std.enc.hex_str(bytes.view_of()))),
+    ]))
+}
+
+priv fn file_name_of(path: str) -> str {
+    let i = try { path.rfind("/")? } catch { std.NotFound { .. } => return path.clone() }
+    path[i+1..].clone()
+}
+
+pub fn start_terminal(options_json: str) -> str {
+    let opts = jparse(options_json)
+    let url = pi_chord.json.get_str(opts.clone(), "url")
+    let creds = pi_chord.json.get(opts.clone(), "credentials")
+    let check = jparse(require_sandbox_node("26.5.1"))
+    if !pi_chord.json.get_bool(check, "ok", false) { return pi_chord.json.encode(check) }
+    let colors = pi_chord.json.get_str(opts.clone(), "colors")
+    let mode = pi_chord.json.get_str(opts.clone(), "mode")
+    let st = launcher_state_new(url.clone(), "")
+    let stj = jparse(st)
+    let stj = pi_chord.json.set(stj, "credentials", creds)
+    let stj = pi_chord.json.set(stj, "colors", jstr(if colors == "" { "256" } else { colors }))
+    let stj = pi_chord.json.set(stj, "mode", jstr(if mode == "" { "dark" } else { mode }))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("launcher", stj),
+        ("exited", jbool(false)),
+    ]))
+}
+
+pub fn sandbox_start(source: str, start_json: str) -> str {
+    sandbox_start_validate(source, start_json)
+}
+
+pub fn sandbox_terminate(state_json: str) -> str {
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "ended", jbool(true))
+    let out = pi_chord.json.set(out, "running", jbool(false))
+    pi_chord.json.encode(out)
+}
+
+// Upstream export-name aliases (JSON seams).
+pub fn act(request_json: str, columns: i64, answers_json: str) -> str needs { std.sys.Process } {
+    act_action(request_json, columns, answers_json)
+}
+pub fn attach(path: str, platform: str, answers_json: str) -> str needs { std.sys.Fs } { attach_file(path, platform, answers_json) }
+pub fn token_of(credentials_json: str) -> str needs { std.sys.Fs } { token_of_credentials(credentials_json) }
+pub fn frame_reader() -> str { frame_reader_new() }
+pub fn sandbox() -> str { sandbox_state_new() }

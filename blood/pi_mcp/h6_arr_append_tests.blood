@@ -1,0 +1,181 @@
+namespace pi_mcp.h6_staged_arr_append
+
+// H6: Blood 0.0.28 exploitation on pi_mcp RPC queue state machine.
+// Pure Model (explore/liveness/linearizable/breaks) + effect-injected
+// rpc_handle_json simulation against MemFs/Env.Test/Clock.Fixed/Process.Test.
+
+@derive(Copy, Eq)
+pub enum QAct { Steer, FollowUp, ClearQueue, GetState }
+
+@derive(Copy, Eq)
+pub enum QProp { QueuesEmpty }
+
+@derive(Copy, Eq)
+pub enum QLaw { Clear }
+
+@derive(Eq, std.Hash)
+pub struct QState { pub steering: Vec<str>, pub follow_up: Vec<str> }
+
+@derive(Copy)
+pub struct QModel { pub cap: u64, pub broken_clear: bool }
+
+impl verify.Named<QAct> for QModel {
+    fn action_name(m: Self, a: QAct) -> str {
+        match (a) {
+            QAct.Steer => "steer",
+            QAct.FollowUp => "follow_up",
+            QAct.ClearQueue => "clear_queue",
+            QAct.GetState => "get_state",
+        }
+    }
+}
+
+impl verify.Model<QState, QAct> for QModel {
+    fn init(m: Self, mut out: Vec<QState>) {
+        out.push(QState { steering: Vec.new(), follow_up: Vec.new() })
+    }
+    fn actions(m: Self, s: QState, mut out: Vec<QAct>) {
+        out.push(QAct.ClearQueue)
+        out.push(QAct.GetState)
+        if s.steering.len() < m.cap { out.push(QAct.Steer) }
+        if s.follow_up.len() < m.cap { out.push(QAct.FollowUp) }
+    }
+    fn step(m: Self, s: QState, a: QAct) -> Option<QState> {
+        match (a) {
+            QAct.Steer => {
+                if s.steering.len() >= m.cap { return Option.None }
+                let next = s.steering.clone()
+                next.push("s")
+                Option.Some(QState { steering: next, follow_up: s.follow_up.clone() })
+            }
+            QAct.FollowUp => {
+                if s.follow_up.len() >= m.cap { return Option.None }
+                let next = s.follow_up.clone()
+                next.push("f")
+                Option.Some(QState { steering: s.steering.clone(), follow_up: next })
+            }
+            QAct.ClearQueue => {
+                if m.broken_clear { return Option.Some(s.clone()) }
+                Option.Some(QState { steering: Vec.new(), follow_up: Vec.new() })
+            }
+            QAct.GetState => Option.Some(s.clone()),
+        }
+    }
+    fn check(m: Self, s: QState, mut broken: Vec<verify.FailureId>) {
+        if s.steering.len() > m.cap || s.follow_up.len() > m.cap {
+            broken.push(verify.FailureId.invariant("queue", .Custom("over_cap")))
+        }
+    }
+}
+
+impl verify.Temporal<QState, QAct, QProp, QLaw> for QModel {
+    fn holds(m: Self, p: QProp, s: QState) -> bool {
+        match (p) { QProp.QueuesEmpty => s.steering.len() == 0u64 && s.follow_up.len() == 0u64 }
+    }
+    fn law(m: Self, a: QAct) -> Option<QLaw> {
+        if a == QAct.ClearQueue { Option.Some(QLaw.Clear) } else { Option.None }
+    }
+    fn law_bit(m: Self, _l: QLaw) -> u8 { 0u8 }
+    fn properties(m: Self, mut props: Vec<verify.Property<QProp>>, mut fair: Vec<verify.Fairness<QLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: QProp.QueuesEmpty })
+        fair.push(verify.Fairness.Weak { law: QLaw.Clear })
+    }
+}
+
+test "H6 pi_mcp RPC queue Model explore liveness linearizable and breaks" {
+    let sp = verify.spec<QModel, QState, QAct>(QModel { cap: 2u64, broken_clear: false })
+    let space = sp.explore(.{ name: "h6_rpc_queue", deadlock: false })
+    sp.liveness(space, .{ name: "h6_rpc_queue" })
+    let calls: Vec<verify.Call<QAct>> = [
+        verify.Call.completed(0u16, 0u64, 2u64, 1u64, QAct.Steer),
+        verify.Call.completed(1u16, 1u64, 3u64, 1u64, QAct.FollowUp),
+        verify.Call.completed(0u16, 4u64, 6u64, 1u64, QAct.ClearQueue),
+        verify.Call.completed(1u16, 5u64, 7u64, 1u64, QAct.GetState),
+    ]
+    sp.linearizable(calls, .{ name: "h6_rpc_linear" })
+
+    let mutant = verify.spec<QModel, QState, QAct>(QModel { cap: 2u64, broken_clear: true })
+        .try_explore(.{ name: "h6_rpc_queue", deadlock: false })
+    let ms = mutant.space
+    let mp = verify.spec<QModel, QState, QAct>(QModel { cap: 2u64, broken_clear: true })
+        .try_liveness(ms, .{ name: "h6_rpc_queue" })
+    verify.breaks("clear_queue_noop", mp, .{}).assert_caught()
+}
+
+priv fn field_json(v: std.json.Value, k: str) -> std.json.Value {
+    if v.get_view(k) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+priv fn field_arr_len(v: std.json.Value, k: str) -> u64 {
+    match field_json(v, k) {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+test "H6 pi_mcp effect-injected rpc_handle_json queue simulation with ReachTracker" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/h6m")
+        let reach = verify.ReachTracker.new()
+        reach.expect(.Sometimes, "steer")
+        reach.expect(.Sometimes, "follow_up")
+        reach.expect(.Sometimes, "clear_queue")
+        reach.expect(.Sometimes, "new_session")
+        reach.expect(.Always, "queues_match_model")
+        let proof = verify.simulate_with("h6_rpc_queues", .{ seed: 909u64, trials: 48u64 }, mut reach) { mut t: std.Tape, mut rt: verify.ReachTracker =>
+            let state = "{\"sessionId\":\"s-h6\",\"isStreaming\":true}"
+            let steering: u64 = 0u64
+            let follow_up: u64 = 0u64
+            let steps: u64 = t.uint_span(1u64, 8u64)
+            for i in 0..steps {
+                let choice = t.pick(4u64)
+                let cmd = if choice == 0u64 { "{\"id\":\"${i}\",\"type\":\"steer\",\"message\":\"s\"}" }
+                    else if choice == 1u64 { "{\"id\":\"${i}\",\"type\":\"follow_up\",\"message\":\"f\"}" }
+                    else if choice == 2u64 { "{\"id\":\"${i}\",\"type\":\"clear_queue\"}" }
+                    else { "{\"id\":\"${i}\",\"type\":\"new_session\"}" }
+                let res = pi_mcp.rpc.rpc_handle_json(cmd, state)
+                let env = try { std.json.Value.parse(res)? } catch {
+                    std.json.Bad { .. } => return verify.Check.fail("rpc", .Custom("bad_json"), "invalid JSON for cmd=${cmd}: ${res}"),
+                }
+                let next_state = field_json(env, "state")
+                let got_s = field_arr_len(next_state.clone(), "pendingSteering")
+                let got_f = field_arr_len(next_state, "pendingFollowUp")
+                if choice == 0u64 {
+                    steering += 1u64
+                    rt.sometimes("steer", true)
+                } else if choice == 1u64 {
+                    follow_up += 1u64
+                    rt.sometimes("follow_up", true)
+                } else if choice == 2u64 {
+                    steering = 0u64
+                    follow_up = 0u64
+                    rt.sometimes("clear_queue", true)
+                } else {
+                    steering = 0u64
+                    follow_up = 0u64
+                    rt.sometimes("new_session", true)
+                }
+                let ok = got_s == steering && got_f == follow_up
+                rt.always("queues_match_model", ok)
+                if !ok { return verify.Check.fail("rpc", .Custom("queue_drift"), "want s=${steering} f=${follow_up} got s=${got_s} f=${got_f}") }
+                state = field_json(env, "state").encode()
+            }
+            verify.Check.Pass
+        }
+        proof.assert_ok()
+    }
+}
+
+test "H6 STAGED pi_mcp double follow_up corrupts RPC state JSON" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/h6m")
+        let s0 = "{\"sessionId\":\"s-h6\",\"isStreaming\":true}"
+        let r1 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"1\",\"type\":\"follow_up\",\"message\":\"f\"}", s0)
+        let v1 = std.json.Value.parse(r1)?
+        let st1 = match (v1.get_view("state")) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+        let r2 = pi_mcp.rpc.rpc_handle_json("{\"id\":\"2\",\"type\":\"follow_up\",\"message\":\"f\"}", st1.encode())
+        let v2 = std.json.Value.parse(r2)?
+        assert v2.is_object()
+        assert field_arr_len(field_json(v2, "state"), "pendingFollowUp") == 2u64
+    }
+}

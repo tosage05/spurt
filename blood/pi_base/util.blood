@@ -1,0 +1,2725 @@
+namespace pi_base.util
+
+pub struct WriteFailed { pub message: str }
+pub struct ResolveError { pub message: str }
+
+pub fn atomic_write_raw(path: str, content: str) -> () needs { std.sys.Fs } fails { WriteFailed } {
+    let dir = pi_base.types.dirname(path)
+    if dir != "." && dir != "/" {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail WriteFailed { message: "failed to create parent directory" },
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { .. } => fail WriteFailed { message: "failed to write file" },
+    }
+}
+
+pub fn atomic_write(path: str, content: str) -> str needs { std.sys.Fs } {
+    let ok = try {
+        atomic_write_raw(path, content)?
+        true
+    } catch {
+        WriteFailed { message } => false,
+    }
+    let err = if ok { "" } else { "failed to write file" }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(ok)),
+        ("error", pi_base.types.jstr(err)),
+    ]))
+}
+
+pub fn read_text_or(path: str, default: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => default.clone(),
+        std.Malformed { .. } => default.clone(),
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+fn utf16_len_units(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c.to_u64() > 0xFFFF { count += 2 } else { count += 1 }
+        i += d.len
+    }
+    count
+}
+
+fn utf16_head(s: str, max_units: u64) -> str {
+    if max_units == 0 { return "" }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let units = if d.c.to_u64() > 0xFFFF { 2u64 } else { 1u64 }
+        if count + units > max_units { break }
+        count += units
+        at += d.len
+    }
+    if at >= s.len() { s.clone() } else { s[0..at].clone() }
+}
+
+fn utf16_tail(s: str, max_units: u64) -> str {
+    if max_units == 0 { return "" }
+    let total = utf16_len_units(s)
+    let target = if total > max_units { total - max_units } else { 0 }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let units = if d.c.to_u64() > 0xFFFF { 2u64 } else { 1u64 }
+        if count >= target { break }
+        if count + units > target { break }
+        count += units
+        at += d.len
+    }
+    if at >= s.len() { "" } else { s[at..].clone() }
+}
+
+pub fn mask_secret(s: str) -> str {
+    // Mirrors JS maskSecret: lengths and slices count UTF-16 code units.
+    let n = utf16_len_units(s)
+    if n == 0 { return "" }
+    if n <= 4 { return "****" }
+    if n <= 8 {
+        return std.text.concat(utf16_head(s, 2), "****")
+    }
+    let head = utf16_head(s, 3)
+    let tail = utf16_tail(s, 3)
+    "$head****$tail"
+}
+
+fn parse_env_json(env_json: str) -> std.json.Value {
+    let v = pi_base.types.parse_or_null(env_json)
+    if v is .Object { .. } { v } else { pi_base.types.empty_object() }
+}
+
+fn env_lookup(name: str, env: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    if pi_base.types.obj_get(env, name.clone()) is .Some(v) {
+        if v is .Str { value } {
+            if !value.is_empty() { return .Some(value) }
+        }
+    }
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() { return .Some(v) }
+    }
+    .None
+}
+
+fn is_env_name_start(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+fn is_env_name_char(c: u8) -> bool {
+    is_env_name_start(c) || (c >= '0' && c <= '9')
+}
+
+fn resolve_template(config: str, env: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    let out = ""
+    let i = 0
+    let seg = 0
+    let n = config.len()
+    while i < n {
+        let c = config.byte(i)
+        if c != '$' {
+            i += 1
+            continue
+        }
+        if i > seg { out.push(config[seg..i].clone()) }
+        if i + 1 >= n {
+            out.push("$")
+            i += 1
+            seg = i
+            continue
+        }
+        let nc = config.byte(i + 1)
+        if nc == '$' || nc == '!' {
+            out.push(config[i + 1..i + 2].clone())
+            i += 2
+            seg = i
+            continue
+        }
+        if nc == '{' {
+            let close: Option<u64> = .None
+            let j = i + 2
+            while j < n {
+                if config.byte(j) == '}' {
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            if close is .Some(e) {
+                let name = config[i + 2..e].clone()
+                let valid = !name.is_empty()
+                let vok = valid
+                if vok {
+                    for k in 0..name.len() {
+                        let b = name.byte(k)
+                        if k == 0 {
+                            if !is_env_name_start(b) { vok = false }
+                        } else if !is_env_name_char(b) { vok = false }
+                    }
+                }
+                if vok {
+                    let val = env_lookup(name, env)
+                    if val is .None { return .None }
+                    if val is .Some(sv) { out.push(sv) }
+                    i = e + 1
+                    seg = i
+                    continue
+                }
+                out.push(config[i..e + 1].clone())
+                i = e + 1
+                seg = i
+                continue
+            }
+            out.push("$")
+            i += 1
+            seg = i
+            continue
+        }
+        if is_env_name_start(nc) {
+            let j = i + 1
+            while j < n && is_env_name_char(config.byte(j)) { j += 1 }
+            let name = config[i + 1..j].clone()
+            let val = env_lookup(name, env)
+            if val is .None { return .None }
+            if val is .Some(sv) { out.push(sv) }
+            i = j
+            seg = i
+            continue
+        }
+        out.push("$")
+        i += 1
+        seg = i
+    }
+    if seg < n { out.push(config[seg..n].clone()) }
+    .Some(out)
+}
+
+pub fn is_command_config_value(config: str) -> bool {
+    config.starts_with("!")
+}
+
+fn run_config_command(command_config: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let script = command_config[1..].clone()
+    try {
+        let cmd = std.sys.shell_command(script)
+        let out = std.sys.Process.run(cmd)?
+        let t = out.stdout.trim()
+        if t.is_empty() { .None } else { .Some(t.clone()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+pub fn resolve_config_value_opt(config: str, env_json: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if config.starts_with("!") {
+        run_config_command(config)
+    } else {
+        resolve_template(config, parse_env_json(env_json))
+    }
+}
+
+pub fn resolve_config_value(config: str, env_json: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if config.starts_with("!") {
+        return run_config_command(config) ?? ""
+    }
+    let r = resolve_template(config, parse_env_json(env_json))
+    r ?? ""
+}
+
+fn is_valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if !is_env_name_start(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !is_env_name_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn get_config_value_env_var_name(config: str) -> str {
+    if config.starts_with("!") { return "" }
+    let env_name = ""
+    let env_count: u64 = 0
+    let has_literal = false
+    let i: u64 = 0
+    let n = config.len()
+    while i < n {
+        let c = config.byte(i)
+        if c != '$' {
+            has_literal = true
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            has_literal = true
+            i += 1
+            continue
+        }
+        let nc = config.byte(i + 1)
+        if nc == '$' || nc == '!' {
+            has_literal = true
+            i += 2
+            continue
+        }
+        if nc == '{' {
+            let close: Option<u64> = .None
+            let j = i + 2
+            while j < n {
+                if config.byte(j) == '}' { close = .Some(j); break }
+                j += 1
+            }
+            if close is .None {
+                has_literal = true
+                i += 1
+                continue
+            }
+            let close_at = close ?? 0
+            let name = config[i + 2..close_at].clone()
+            if is_valid_env_name(name.clone()) {
+                env_count += 1
+                env_name = name
+            } else {
+                has_literal = true
+            }
+            i = close_at + 1
+            continue
+        }
+        if is_env_name_start(nc) {
+            let j = i + 1
+            while j < n && is_env_name_char(config.byte(j)) { j += 1 }
+            env_count += 1
+            env_name = config[i + 1..j].clone()
+            i = j
+            continue
+        }
+        has_literal = true
+        i += 1
+    }
+    if !has_literal && env_count == 1 { env_name } else { "" }
+}
+
+pub fn strip_json_comments(input: str) -> str {
+    let out = ""
+    let i = 0
+    let seg = 0
+    let n = input.len()
+    let in_string = false
+    while i < n {
+        let c = input.byte(i)
+        if in_string {
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_string = true
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && input.byte(i + 1) == '/' {
+            if i > seg { out.push(input[seg..i].clone()) }
+            let j = i + 2
+            while j < n && input.byte(j) != '\n' {
+                j += 1
+            }
+            i = j
+            seg = j
+            continue
+        }
+        if c == ',' {
+            let j = i + 1
+            while j < n {
+                let b = input.byte(j)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { j += 1 } else { break }
+            }
+            if j < n && (input.byte(j) == '}' || input.byte(j) == ']') {
+                if i > seg { out.push(input[seg..i].clone()) }
+                i += 1
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg < n { out.push(input[seg..n].clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Frontmatter (yaml)
+// ---------------------------------------------------------------------------
+
+fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> std.json.Value {
+    if depth > 64 { return std.json.Value.Null }
+    match doc.kind(id) {
+        .Scalar => {
+            if doc.is_null(id) { return std.json.Value.Null }
+            if doc.as_bool(id) is .Some(b) { return pi_base.types.jbool(b) }
+            if doc.as_u64(id) is .Some(u) { return pi_base.types.ju64(u) }
+            if doc.as_i64(id) is .Some(i) { return pi_base.types.ji64(i) }
+            if doc.as_f64(id) is .Some(f) { return pi_base.types.jf64(f) }
+            if doc.as_str(id) is .Some(s) { return pi_base.types.jstr(s) }
+            std.json.Value.Null
+        }
+        .Seq => {
+            let items = std.buf.new<std.json.Value>()
+            let cnt = doc.child_count(id)
+            for i in 0..cnt {
+                if doc.at(id, i) is .Some(child) {
+                    std.buf.push(mut items, yaml_node_to_json(doc, child, depth + 1))
+                }
+            }
+            .List { items: items }
+        }
+        .Map => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let val_id = doc.next_sibling(kid)
+                if val_id is .Some(vid) {
+                    let kstr = doc.as_str(kid) ?? ""
+                    if !kstr.is_empty() {
+                        std.buf.push(mut keys, kstr.clone())
+                        std.buf.push(mut values, yaml_node_to_json(doc, vid, depth + 1))
+                    }
+                    cur = doc.next_sibling(vid)
+                } else {
+                    break
+                }
+            }
+            .Object { keys: keys, values: values }
+        }
+        .Alias => {
+            if doc.resolve(id) is .Some(resolved) {
+                if resolved != id {
+                    return yaml_node_to_json(doc, resolved, depth + 1)
+                }
+            }
+            std.json.Value.Null
+        }
+        .Doc => {
+            if doc.root_id() is .Some(root) {
+                yaml_node_to_json(doc, root, depth + 1)
+            } else {
+                std.json.Value.Null
+            }
+        }
+    }
+}
+
+pub fn parse_frontmatter(content: str) -> str {
+    let bom = pi_base.types.strip_bom(content)
+    let normalized = bom.replace("\r\n", "\n").replace("\r", "\n")
+    let fm = pi_base.types.empty_object()
+    let body = normalized.clone()
+    if normalized.starts_with("---") {
+        let end = normalized.find_from("\n---", 3) catch { _ => 0xFFFFFFFFFFFFFFFF }
+        if end != 0xFFFFFFFFFFFFFFFF {
+            let yaml_string = if end >= 4 { normalized[4..end].clone() } else { "" }
+            let rest_start = end + 4
+            body = if rest_start >= normalized.len() { "" } else { normalized[rest_start..].trim() }
+            if !yaml_string.trim().is_empty() {
+                try {
+                    let doc = yaml.Doc.parse(yaml_string)?
+                    if doc.root_id() is .Some(root) {
+                        let parsed = yaml_node_to_json(doc, root, 0)
+                        if parsed is .Null {
+                            fm = pi_base.types.empty_object()
+                        } else {
+                            fm = parsed
+                        }
+                    }
+                } catch {
+                    yaml.Error { .. } => { fm = pi_base.types.empty_object() },
+                }
+            }
+        }
+    }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("frontmatter", fm),
+        ("body", pi_base.types.jstr(body)),
+    ]))
+}
+
+pub fn strip_frontmatter(content: str) -> str {
+    let parsed = pi_base.types.parse_or_null(parse_frontmatter(content))
+    match pi_base.types.obj_get(parsed, "body") {
+        .Some(.Str { value }) => value,
+        _ => content.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ANSI
+// ---------------------------------------------------------------------------
+
+pub fn strip_ansi(value: str) -> str {
+    let has_esc = value.contains("\u{1b}") || value.contains("\u{9b}")
+    if !has_esc {
+        return value.clone()
+    }
+    let src = std.bytes.of_str(value)
+    let out = std.bytes.Bytes.new()
+    let pending: ansi.Pending = .None
+    ansi.strip_into(src, mut pending, .All, mut out)
+    out.to_str() ?? ""
+}
+
+fn ansi_params_end(w: str, start: u64) -> bool {
+    let i = start
+    if i == w.len() { return true }
+    let b = w.byte(i)
+    if b < '0' || b > '9' { return false }
+    let digits: u64 = 0
+    while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' && digits < 4 {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 { return false }
+    while i < w.len() {
+        let sep = w.byte(i)
+        if sep != ';' && sep != ':' { return false }
+        i += 1
+        let dcount: u64 = 0
+        while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' && dcount < 4 {
+            i += 1
+            dcount += 1
+        }
+    }
+    true
+}
+
+fn ansi_match_osc(w: str, start: u64) -> bool {
+    if start + 1 >= w.len() { return false }
+    if w.byte(start) != 0x1B || w.byte(start + 1) != 0x5D { return false }
+    let i = start + 2
+    while i < w.len() {
+        let d = std.text.decode_char(w, i)
+        let cp = d.c.to_u64()
+        if cp == 0x07 || cp == 0x9C { return false }
+        if cp == 0x1B {
+            let next = i + d.len
+            if next < w.len() {
+                let nd = std.text.decode_char(w, next)
+                if nd.c.to_u64() == 0x5C { return false }
+            }
+        }
+        i += d.len
+    }
+    true
+}
+
+fn ansi_match_csi(w: str, start: u64) -> bool {
+    let first = std.text.decode_char(w, start)
+    let cp = first.c.to_u64()
+    if cp != 0x1B && cp != 0x9B { return false }
+    let after_intro = start + first.len
+    if cp == 0x1B && after_intro < w.len() && w.byte(after_intro) == 0x5B {
+        if after_intro + 1 < w.len() {
+            let p = w.byte(after_intro + 1)
+            if p == 0x3C || p == 0x3D || p == 0x3E {
+                return ansi_params_end(w, after_intro + 2)
+            }
+        }
+    }
+    if cp == 0x9B && after_intro < w.len() {
+        let p = w.byte(after_intro)
+        if p == 0x3C || p == 0x3D || p == 0x3E {
+            return ansi_params_end(w, after_intro + 1)
+        }
+    }
+    let j = after_intro
+    while j < w.len() {
+        let b = w.byte(j)
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == '#' || b == ';' || b == '?' {
+            j += 1
+        } else {
+            break
+        }
+    }
+    ansi_params_end(w, j)
+}
+
+fn ansi_match_at(w: str, start: u64) -> bool {
+    ansi_match_osc(w, start) || ansi_match_csi(w, start)
+}
+
+pub fn split_incomplete_ansi_suffix(value: str) -> str {
+    let has_intro = false
+    let probe: u64 = 0
+    while probe < value.len() {
+        let d = std.text.decode_char(value, probe)
+        let cp = d.c.to_u64()
+        if cp == 0x1B || cp == 0x9B {
+            has_intro = true
+            break
+        }
+        probe += d.len
+    }
+    let complete = value.clone()
+    let pending = ""
+    if has_intro {
+        let total = utf16_len_units(value)
+        let target = if total > 256 { total - 256 } else { 0 }
+        let wb: u64 = 0
+        let units: u64 = 0
+        while wb < value.len() && units < target {
+            let d = std.text.decode_char(value, wb)
+            let u = if d.c.to_u64() > 0xFFFF { 2u64 } else { 1u64 }
+            if units + u > target { break }
+            units += u
+            wb += d.len
+        }
+        let w = value[wb..].clone()
+        let match_off: Option<u64> = .None
+        let j: u64 = 0
+        while j < w.len() {
+            let d = std.text.decode_char(w, j)
+            let cp = d.c.to_u64()
+            if (cp == 0x1B || cp == 0x9B) && ansi_match_at(w, j) {
+                match_off = .Some(j)
+                break
+            }
+            j += d.len
+        }
+        if match_off is .Some(mo) {
+            let split_at = wb + mo
+            complete = if split_at == 0 { "" } else { value[0..split_at].clone() }
+            pending = value[split_at..].clone()
+        }
+    }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("complete", pi_base.types.jstr(complete)),
+        ("pending", pi_base.types.jstr(pending)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// HTML
+// ---------------------------------------------------------------------------
+
+pub fn decode_html_entities(s: str) -> str {
+    html.decode_entities(s)
+}
+
+pub fn escape_html_text(s: str) -> str {
+    html.escape_text(s)
+}
+
+pub fn decode_html_entity(entity: str) -> str {
+    if entity == "amp" { return "&" }
+    if entity == "lt" { return "<" }
+    if entity == "gt" { return ">" }
+    if entity == "quot" { return "\"" }
+    if entity == "apos" { return "'" }
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let hex = entity[2..].clone()
+        if hex.is_empty() { return "" }
+        let n = parse_hex_u64(hex) ?? 0x110000
+        if n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { return "" }
+        return std.text.from_scalar(n.to_u32())
+    }
+    if entity.starts_with("#") {
+        let dec = entity[1..].clone()
+        if dec.is_empty() { return "" }
+        let n = std.text.parse_u64(dec) ?? 0x110000
+        if n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { return "" }
+        return std.text.from_scalar(n.to_u32())
+    }
+    ""
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { return .None }
+        if v > (0x10FFFF - d) / 16 { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// MIME image sniffing
+// ---------------------------------------------------------------------------
+
+fn bytes_start_with(buf: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > buf.len() { return false }
+    for i in 0..pat.len() {
+        if buf[off + i] != pat[i] { return false }
+    }
+    true
+}
+
+fn ascii_at(buf: [u8], off: u64, text: str) -> bool {
+    if off + text.len() > buf.len() { return false }
+    for i in 0..text.len() {
+        if buf[off + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+fn rd_u16_le(buf: [u8], off: u64) -> u64 {
+    if off + 2 > buf.len() { return 0 }
+    buf[off].to_u64() + (buf[off + 1].to_u64() * 256)
+}
+
+fn rd_u32_be(buf: [u8], off: u64) -> u64 {
+    if off + 4 > buf.len() { return 0 }
+    buf[off].to_u64() * 0x1000000 + buf[off + 1].to_u64() * 65536 + buf[off + 2].to_u64() * 256 + buf[off + 3].to_u64()
+}
+
+fn rd_u32_le(buf: [u8], off: u64) -> u64 {
+    if off + 4 > buf.len() { return 0 }
+    buf[off].to_u64() + buf[off + 1].to_u64() * 256 + buf[off + 2].to_u64() * 65536 + buf[off + 3].to_u64() * 0x1000000
+}
+
+fn is_animated_png(buf: [u8]) -> bool {
+    let off: u64 = 8
+    while off + 8 <= buf.len() {
+        let len = rd_u32_be(buf, off)
+        if ascii_at(buf, off + 4, "acTL") { return true }
+        if ascii_at(buf, off + 4, "IDAT") { return false }
+        let next = off + 8 + len + 4
+        if next <= off || next > buf.len() { return false }
+        off = next
+    }
+    false
+}
+
+fn is_bmp(buf: [u8]) -> bool {
+    if buf.len() < 26 { return false }
+    let declared = rd_u32_le(buf, 2)
+    let pix_off = rd_u32_le(buf, 10)
+    let dib = rd_u32_le(buf, 14)
+    if declared != 0 && declared < 26 { return false }
+    if pix_off < 14 + dib { return false }
+    if declared != 0 && pix_off >= declared { return false }
+    let planes = 0
+    let bpp = 0
+    if dib == 12 {
+        planes = rd_u16_le(buf, 22)
+        bpp = rd_u16_le(buf, 24)
+    } else if dib >= 40 && dib <= 124 {
+        if buf.len() < 30 { return false }
+        planes = rd_u16_le(buf, 26)
+        bpp = rd_u16_le(buf, 28)
+    } else {
+        return false
+    }
+    planes == 1 && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)
+}
+
+pub fn detect_supported_image_mime_type(buffer: [u8]) -> str {
+    if buffer.len() >= 3 && buffer[0] == 0xFF && buffer[1] == 0xD8 && buffer[2] == 0xFF {
+        if buffer.len() >= 4 && buffer[3] == 0xF7 { return "" }
+        return "image/jpeg"
+    }
+    if bytes_start_with(buffer, 0, b"\x89PNG\r\n\x1a\n") {
+        if buffer.len() >= 16 && rd_u32_be(buffer, 8) == 13 && ascii_at(buffer, 12, "IHDR") && !is_animated_png(buffer) {
+            return "image/png"
+        }
+        return ""
+    }
+    if ascii_at(buffer, 0, "GIF87a") || ascii_at(buffer, 0, "GIF89a") { return "image/gif" }
+    if ascii_at(buffer, 0, "RIFF") && ascii_at(buffer, 8, "WEBP") { return "image/webp" }
+    if ascii_at(buffer, 0, "BM") && is_bmp(buffer) { return "image/bmp" }
+    ""
+}
+
+pub fn detect_supported_image_mime_type_from_file(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let b = std.sys.Fs.read_regular_bounded(path, 4100)?
+        detect_supported_image_mime_type(b.view_of())
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git URL parsing
+// ---------------------------------------------------------------------------
+
+fn str_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+fn str_find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+struct GitUrlParts {
+    scheme: str,
+    authority: str,
+    host: str,
+    path: str,
+    suffix: str,
+}
+
+struct GitHostInfo {
+    domain: str,
+    user: str,
+    project: str,
+    committish: str,
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { ((b - 'a').to_u64() + 10).to_u8() }
+    else if b >= 'A' && b <= 'F' { ((b - 'A').to_u64() + 10).to_u8() }
+    else { 255u8 }
+}
+
+fn percent_decode_strict(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    let n = value.len()
+    while i < n {
+        let b = value.byte(i)
+        if b == '%' {
+            if i + 2 >= n { return .None }
+            let hi = hex_nibble(value.byte(i + 1))
+            let lo = hex_nibble(value.byte(i + 2))
+            if hi == 255 || lo == 255 { return .None }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn path_has_dotdot(p: str) -> bool {
+    for seg in p.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+fn git_candidate_unsafe(c: str, allow_slash: bool) -> bool {
+    if c.contains("\u{0}") || c.contains("\\") || c.starts_with("/") { return true }
+    if !allow_slash && c.contains("/") { return true }
+    path_has_dotdot(c)
+}
+
+fn git_unsafe_part(value: str, allow_slash: bool) -> bool {
+    let dec_opt = percent_decode_strict(value)
+    if dec_opt is .None { return true }
+    let decoded = dec_opt ?? ""
+    if git_candidate_unsafe(value, allow_slash) { return true }
+    if git_candidate_unsafe(decoded, allow_slash) { return true }
+    false
+}
+
+fn pct_dot_kind(seg: str) -> u64 {
+    let low = std.text.lower(seg.clone())
+    if low == "." || low == "%2e" { return 1 }
+    if low == ".." || low == ".%2e" || low == "%2e." || low == "%2e%2e" { return 2 }
+    0
+}
+
+fn url_normalize_path(p: str) -> str {
+    let out = Vec.new<str>()
+    for seg in p.split("/") {
+        if seg.is_empty() { continue }
+        let kind = pct_dot_kind(seg.clone())
+        if kind == 1 { continue }
+        if kind == 2 {
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push(seg.clone())
+    }
+    let joined = std.text.join(out, "/")
+    if joined.is_empty() { return "/" }
+    let trailing = p.ends_with("/")
+    if trailing { "/$joined/" } else { "/$joined" }
+}
+
+fn url_parse_absolute(url: str) -> Option<GitUrlParts> {
+    let sep = url.find("://") catch { _ => 0xFFFFFFFFFFFFFFFF }
+    if sep == 0xFFFFFFFFFFFFFFFF { return .None }
+    let scheme = url[0..sep].clone()
+    if scheme.is_empty() { return .None }
+    let rest = url[sep + 3..].clone()
+    let auth_end0 = rest.len()
+    let auth_end: u64 = auth_end0
+    let ai: u64 = 0
+    while ai < rest.len() {
+        let b = rest.byte(ai)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = ai
+            break
+        }
+        ai += 1
+    }
+    let authority = rest[0..auth_end].clone()
+    if authority.is_empty() { return .None }
+    let after = rest[auth_end..].clone()
+    let path_end0 = after.len()
+    let path_end: u64 = path_end0
+    let pi: u64 = 0
+    while pi < after.len() {
+        let b = after.byte(pi)
+        if b == '?' || b == '#' {
+            path_end = pi
+            break
+        }
+        pi += 1
+    }
+    let path_raw = after[0..path_end].clone()
+    let suffix = after[path_end..].clone()
+    let path = if path_raw.is_empty() { "/" } else { url_normalize_path(path_raw.clone()) }
+    let hostport = if str_find_opt(authority.clone(), "@") is .Some(at) {
+        authority[at + 1..].clone()
+    } else {
+        authority.clone()
+    }
+    let host_raw = if hostport.starts_with("[") {
+        let close = hostport.find("]") catch { _ => 0xFFFFFFFFFFFFFFFF }
+        if close == 0xFFFFFFFFFFFFFFFF { hostport.clone() } else { hostport[0..close + 1].clone() }
+    } else if str_find_opt(hostport.clone(), ":") is .Some(ci) {
+        hostport[0..ci].clone()
+    } else {
+        hostport.clone()
+    }
+    let host = std.text.lower(host_raw)
+    .Some(GitUrlParts {
+        scheme: scheme,
+        authority: authority,
+        host: host,
+        path: path,
+        suffix: suffix,
+    })
+}
+
+fn normalize_url_authority(authority: str, scheme_lower: str) -> str {
+    let userinfo = ""
+    let hostport = authority.clone()
+    if str_find_opt(authority.clone(), "@") is .Some(at) {
+        userinfo = authority[0..at + 1].clone()
+        hostport = authority[at + 1..].clone()
+    }
+    let host_raw = hostport.clone()
+    let port = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") catch { _ => 0xFFFFFFFFFFFFFFFF }
+        if close != 0xFFFFFFFFFFFFFFFF {
+            host_raw = hostport[0..close + 1].clone()
+            if close + 1 < hostport.len() && hostport.byte(close + 1) == ':' {
+                port = hostport[close + 2..].clone()
+            }
+        }
+    } else if str_find_opt(hostport.clone(), ":") is .Some(ci) {
+        host_raw = hostport[0..ci].clone()
+        port = hostport[ci + 1..].clone()
+    }
+    let host_low = std.text.lower(host_raw)
+    let keep_port = !port.is_empty() &&
+        !((scheme_lower == "http" && port == "80") || (scheme_lower == "https" && port == "443"))
+    if keep_port { "$userinfo$host_low:$port" } else { "$userinfo$host_low" }
+}
+
+fn git_split_ref(url: str) -> (str, str) {
+    if url.starts_with("git@") {
+        if str_find_opt(url.clone(), ":") is .Some(colon) {
+            let host = url[4..colon].clone()
+            if !host.is_empty() && colon + 1 < url.len() {
+                let p = url[colon + 1..].clone()
+                if str_find_opt(p.clone(), "@") is .Some(at) {
+                    let repo_path = p[0..at].clone()
+                    let ref = p[at + 1..].clone()
+                    if !repo_path.is_empty() && !ref.is_empty() {
+                        return ("git@$host:$repo_path", ref)
+                    }
+                }
+            }
+        }
+        return (url.clone(), "")
+    }
+    if url.contains("://") {
+        let parts_opt = url_parse_absolute(url)
+        if parts_opt is .None { return (url.clone(), "") }
+        let parts = parts_opt ?? GitUrlParts {
+            scheme: "", authority: "", host: "", path: "/", suffix: "",
+        }
+        let path_no = git_strip_leading_slashes(parts.path.clone())
+        if str_find_opt(path_no.clone(), "@") is .Some(at) {
+            let repo_path = path_no[0..at].clone()
+            let ref = path_no[at + 1..].clone()
+            if !repo_path.is_empty() && !ref.is_empty() {
+                let scheme_low = std.text.lower(parts.scheme.clone())
+                let auth = normalize_url_authority(parts.authority.clone(), scheme_low.clone())
+                let repo0 = "$scheme_low://$auth/$repo_path${parts.suffix}"
+                let repo = if repo0.ends_with("/") && repo0.len() > 0 {
+                    repo0[0..repo0.len() - 1].clone()
+                } else {
+                    repo0
+                }
+                return (repo, ref)
+            }
+        }
+        return (url.clone(), "")
+    }
+    let slash = url.find("/") catch { _ => 0xFFFFFFFFFFFFFFFF }
+    if slash == 0xFFFFFFFFFFFFFFFF { return (url.clone(), "") }
+    let host = url[0..slash].clone()
+    let p = url[slash + 1..].clone()
+    if str_find_opt(p.clone(), "@") is .Some(at) {
+        let repo_path = p[0..at].clone()
+        let ref = p[at + 1..].clone()
+        if !repo_path.is_empty() && !ref.is_empty() {
+            return ("$host/$repo_path", ref)
+        }
+    }
+    (url.clone(), "")
+}
+
+fn git_strip_git_suffix(p: str) -> str {
+    if p.ends_with(".git") && p.len() >= 4 {
+        p[0..p.len() - 4].clone()
+    } else {
+        p.clone()
+    }
+}
+
+fn git_strip_leading_slashes(p: str) -> str {
+    let s = p.clone()
+    while s.starts_with("/") { s = s[1..].clone() }
+    s
+}
+
+fn build_git_source(repo: str, host: str, path: str, ref: str) -> Option<std.json.Value> {
+    if path.starts_with("/") { return .None }
+    let no_git = git_strip_git_suffix(path)
+    let normalized = git_strip_leading_slashes(no_git)
+    if host.is_empty() || normalized.is_empty() || normalized.split("/").len() < 2 { return .None }
+    if git_unsafe_part(host.clone(), false) || git_unsafe_part(normalized.clone(), true) { return .None }
+    .Some(git_json(repo, host, normalized, ref))
+}
+
+fn git_json(repo: str, host: str, path: str, ref: str) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = if ref.is_empty() {
+        [
+            ("type", pi_base.types.jstr("git")),
+            ("repo", pi_base.types.jstr(repo)),
+            ("host", pi_base.types.jstr(host)),
+            ("path", pi_base.types.jstr(path)),
+            ("pinned", pi_base.types.jbool(false)),
+        ]
+    } else {
+        [
+            ("type", pi_base.types.jstr("git")),
+            ("repo", pi_base.types.jstr(repo)),
+            ("host", pi_base.types.jstr(host)),
+            ("path", pi_base.types.jstr(path)),
+            ("ref", pi_base.types.jstr(ref)),
+            ("pinned", pi_base.types.jbool(true)),
+        ]
+    }
+    pi_base.types.obj_of(pairs)
+}
+
+fn git_last_slash(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+fn hgi_host_type(host: str) -> str {
+    if host == "github.com" { return "github" }
+    if host == "bitbucket.org" { return "bitbucket" }
+    if host == "gitlab.com" { return "gitlab" }
+    if host == "gist.github.com" { return "gist" }
+    if host == "git.sr.ht" { return "sourcehut" }
+    ""
+}
+
+fn hgi_protocol_allowed(kind: str, protocol: str) -> bool {
+    if kind == "github" {
+        return protocol == "git:" || protocol == "http:" || protocol == "git+ssh:" ||
+            protocol == "git+https:" || protocol == "ssh:" || protocol == "https:"
+    }
+    if kind == "bitbucket" || kind == "gitlab" {
+        return protocol == "git+ssh:" || protocol == "git+https:" ||
+            protocol == "ssh:" || protocol == "https:"
+    }
+    if kind == "gist" {
+        return protocol == "git:" || protocol == "git+ssh:" || protocol == "git+https:" ||
+            protocol == "ssh:" || protocol == "https:"
+    }
+    if kind == "sourcehut" {
+        return protocol == "git+ssh:" || protocol == "https:"
+    }
+    false
+}
+
+fn hgi_domain(kind: str) -> str {
+    if kind == "github" { "github.com" }
+    else if kind == "bitbucket" { "bitbucket.org" }
+    else if kind == "gitlab" { "gitlab.com" }
+    else if kind == "gist" { "gist.github.com" }
+    else if kind == "sourcehut" { "git.sr.ht" }
+    else { "" }
+}
+
+fn hgi_strip_www(host: str) -> str {
+    if host.starts_with("www.") { host[4..].clone() } else { host.clone() }
+}
+
+fn hgi_decode_opt(s: str) -> Option<str> {
+    percent_decode_strict(s)
+}
+
+fn hgi_shortcut(raw: str, kind: str) -> Option<GitHostInfo> {
+    let main = raw.clone()
+    let hash = ""
+    if str_find_opt(main.clone(), "#") is .Some(hi) {
+        hash = main[hi + 1..].clone()
+        main = main[0..hi].clone()
+    }
+    let path = if main.starts_with("/") { main[1..].clone() } else { main.clone() }
+    let path2 = if str_find_opt(path.clone(), "@") is .Some(ai) { path[ai + 1..].clone() } else { path.clone() }
+    let user_raw = ""
+    let project_raw = path2.clone()
+    if git_last_slash(path2.clone()) is .Some(li) {
+        user_raw = path2[0..li].clone()
+        project_raw = path2[li + 1..].clone()
+    }
+    let user_dec_opt = hgi_decode_opt(user_raw.clone())
+    if user_dec_opt is .None { return .None }
+    let user_dec = user_dec_opt ?? ""
+    let proj_dec_opt = hgi_decode_opt(project_raw.clone())
+    if proj_dec_opt is .None { return .None }
+    let proj_dec = proj_dec_opt ?? ""
+    let project = git_strip_git_suffix(proj_dec)
+    let comm_dec_opt = hgi_decode_opt(hash.clone())
+    if comm_dec_opt is .None { return .None }
+    let committish = comm_dec_opt ?? ""
+    .Some(GitHostInfo {
+        domain: hgi_domain(kind),
+        user: if user_raw.is_empty() { "null".clone() } else { user_dec },
+        project: project,
+        committish: committish,
+    })
+}
+
+fn hgi_extract(kind: str, path: str, hash: str) -> Option<GitHostInfo> {
+    let domain = hgi_domain(kind)
+    let path_no = git_strip_leading_slashes(path.clone())
+    let segs = path_no.split("/")
+    let user_raw = ""
+    let project_raw = ""
+    let comm_raw = ""
+    if kind == "github" {
+        if segs.len() < 2 { return .None }
+        user_raw = segs[0].clone()
+        project_raw = git_strip_git_suffix(segs[1].clone())
+        if segs.len() > 2 && !segs[2].is_empty() {
+            if segs[2] != "tree" { return .None }
+            comm_raw = if segs.len() > 3 { segs[3].clone() } else { "" }
+        } else {
+            comm_raw = hash.clone()
+        }
+    } else if kind == "gitlab" {
+        if path.clone().contains("/-/") || path.clone().contains("/archive.tar.gz") { return .None }
+        if segs.len() < 2 { return .None }
+        project_raw = git_strip_git_suffix(segs[segs.len() - 1].clone())
+        let uvec = Vec.new<str>()
+        for i in 0..segs.len() - 1 {
+            if !segs[i].is_empty() { uvec.push(segs[i].clone()) }
+        }
+        user_raw = std.text.join(uvec, "/")
+        comm_raw = hash.clone()
+    } else if kind == "bitbucket" {
+        if segs.len() < 2 { return .None }
+        let aux = if segs.len() > 2 { segs[2].clone() } else { "" }
+        if aux == "get" { return .None }
+        user_raw = segs[0].clone()
+        project_raw = git_strip_git_suffix(segs[1].clone())
+        comm_raw = hash.clone()
+    } else if kind == "gist" {
+        if segs.len() > 2 && segs[2] == "raw" { return .None }
+        if segs.len() < 1 { return .None }
+        if segs.len() < 2 || segs[1].is_empty() {
+            if segs[0].is_empty() { return .None }
+            user_raw = "null"
+            project_raw = git_strip_git_suffix(segs[0].clone())
+        } else {
+            user_raw = segs[0].clone()
+            project_raw = git_strip_git_suffix(segs[1].clone())
+        }
+        comm_raw = hash.clone()
+    } else if kind == "sourcehut" {
+        if segs.len() < 2 { return .None }
+        let aux = if segs.len() > 2 { segs[2].clone() } else { "" }
+        if aux == "archive" { return .None }
+        user_raw = segs[0].clone()
+        project_raw = git_strip_git_suffix(segs[1].clone())
+        comm_raw = hash.clone()
+    } else {
+        return .None
+    }
+    if user_raw.is_empty() || project_raw.is_empty() { return .None }
+    let user_opt = hgi_decode_opt(user_raw)
+    if user_opt is .None { return .None }
+    let project_opt = hgi_decode_opt(project_raw)
+    if project_opt is .None { return .None }
+    let comm_opt = hgi_decode_opt(comm_raw)
+    if comm_opt is .None { return .None }
+    .Some(GitHostInfo {
+        domain: domain,
+        user: user_opt ?? "",
+        project: project_opt ?? "",
+        committish: comm_opt ?? "",
+    })
+}
+
+fn hgi_github_shorthand(candidate: str) -> Option<GitHostInfo> {
+    if candidate.is_empty() { return .None }
+    if candidate.starts_with(".") || candidate.starts_with("/") { return .None }
+    if candidate.contains(":") { return .None }
+    if candidate.contains("@") { return .None }
+    if candidate.contains(" ") || candidate.contains("\t") || candidate.contains("\n") { return .None }
+    let s1_opt = str_find_opt(candidate.clone(), "/")
+    if s1_opt is .None { return .None }
+    let s1 = s1_opt ?? 0
+    if s1 == 0 { return .None }
+    if str_find_from_opt(candidate.clone(), "/", s1 + 1) is .Some(_) { return .None }
+    if candidate.ends_with("/") { return .None }
+    hgi_shortcut(candidate, "github")
+}
+
+fn hgi_from_url(candidate: str) -> Option<GitHostInfo> {
+    if candidate.is_empty() { return .None }
+    if candidate.starts_with("github:") { return hgi_shortcut(candidate[7..].clone(), "github") }
+    if candidate.starts_with("gitlab:") { return hgi_shortcut(candidate[7..].clone(), "gitlab") }
+    if candidate.starts_with("bitbucket:") { return hgi_shortcut(candidate[10..].clone(), "bitbucket") }
+    if candidate.starts_with("gist:") { return hgi_shortcut(candidate[5..].clone(), "gist") }
+    if candidate.starts_with("sourcehut:") { return hgi_shortcut(candidate[10..].clone(), "sourcehut") }
+    let main = candidate.clone()
+    let hash = ""
+    if str_find_opt(main.clone(), "#") is .Some(hi) {
+        hash = main[hi + 1..].clone()
+        main = main[0..hi].clone()
+    }
+    if main.starts_with("git@") {
+        if str_find_opt(main.clone(), ":") is .Some(colon) {
+            let host_raw = main[4..colon].clone()
+            let path_raw = main[colon + 1..].clone()
+            if host_raw.is_empty() || path_raw.is_empty() { return .None }
+            let host = hgi_strip_www(std.text.lower(host_raw))
+            let kind = hgi_host_type(host)
+            if kind.is_empty() { return .None }
+            if !hgi_protocol_allowed(kind, "git+ssh:") { return .None }
+            return hgi_extract(kind, "/$path_raw", hash)
+        }
+        return .None
+    }
+    if main.contains("://") {
+        let parts_opt = url_parse_absolute(main.clone())
+        if parts_opt is .None { return .None }
+        let parts = parts_opt ?? GitUrlParts {
+            scheme: "", authority: "", host: "", path: "/", suffix: "",
+        }
+        let scheme_low = std.text.lower(parts.scheme.clone())
+        let protocol = "$scheme_low:"
+        let host = hgi_strip_www(parts.host.clone())
+        let kind = hgi_host_type(host)
+        if kind.is_empty() { return .None }
+        if !hgi_protocol_allowed(kind, protocol) { return .None }
+        return hgi_extract(kind, parts.path.clone(), hash)
+    }
+    hgi_github_shorthand(main)
+}
+
+fn parse_generic_git_url(url: str) -> Option<std.json.Value> {
+    let split = git_split_ref(url)
+    let repo_without_ref = split.0
+    let ref = split.1
+    let repo = repo_without_ref.clone()
+    let host = ""
+    let path = ""
+    if repo_without_ref.starts_with("git@") {
+        if str_find_opt(repo_without_ref.clone(), ":") is .Some(colon) {
+            let h = repo_without_ref[4..colon].clone()
+            let p = repo_without_ref[colon + 1..].clone()
+            if h.is_empty() || p.is_empty() { return .None }
+            host = h
+            path = p
+        } else {
+            return .None
+        }
+    } else if repo_without_ref.starts_with("https://") ||
+        repo_without_ref.starts_with("http://") ||
+        repo_without_ref.starts_with("ssh://") ||
+        repo_without_ref.starts_with("git://") {
+        let parts_opt = url_parse_absolute(repo_without_ref.clone())
+        if parts_opt is .None { return .None }
+        let parts = parts_opt ?? GitUrlParts {
+            scheme: "", authority: "", host: "", path: "/", suffix: "",
+        }
+        host = parts.host.clone()
+        path = git_strip_leading_slashes(parts.path.clone())
+    } else {
+        let slash = repo_without_ref.find("/") catch { _ => 0xFFFFFFFFFFFFFFFF }
+        if slash == 0xFFFFFFFFFFFFFFFF { return .None }
+        host = repo_without_ref[0..slash].clone()
+        path = repo_without_ref[slash + 1..].clone()
+        if !host.contains(".") && host != "localhost" { return .None }
+        repo = "https://$repo_without_ref"
+    }
+    build_git_source(repo, host, path, ref)
+}
+
+fn parse_protocol_url_ci(url: str) -> bool {
+    let sep = url.find("://") catch { _ => 0xFFFFFFFFFFFFFFFF }
+    if sep == 0xFFFFFFFFFFFFFFFF { return false }
+    let scheme = std.text.lower(url[0..sep].clone())
+    scheme == "http" || scheme == "https" || scheme == "ssh" || scheme == "git"
+}
+
+fn git_result_json(opt: Option<std.json.Value>) -> str {
+    if opt is .None { return "null" }
+    let v = opt ?? .Null
+    pi_base.types.encode(v)
+}
+
+pub fn parse_git_url(source: str) -> str {
+    let trimmed = source.trim()
+    let has_prefix = trimmed.starts_with("git:")
+    let url = if has_prefix { trimmed[4..].trim() } else { trimmed }
+    if !has_prefix && !parse_protocol_url_ci(url.clone()) {
+        return "null"
+    }
+    let split = git_split_ref(url)
+    let split_repo = split.0
+    let split_ref = split.1
+    let first_candidate = if !split_ref.is_empty() { "$split_repo#$split_ref" } else { "" }
+    let cands = [first_candidate, url.clone()]
+    for cand in cands {
+        if cand.is_empty() { continue }
+        let info_opt = hgi_from_url(cand)
+        if info_opt is .None { continue }
+        let info = info_opt ?? GitHostInfo { domain: "", user: "", project: "", committish: "" }
+        if !split_ref.is_empty() && info.project.contains("@") { continue }
+        let ref = if !info.committish.is_empty() { info.committish.clone() } else { split_ref.clone() }
+        let use_https = !(split_repo.starts_with("http://") ||
+            split_repo.starts_with("https://") ||
+            split_repo.starts_with("ssh://") ||
+            split_repo.starts_with("git://") ||
+            split_repo.starts_with("git@"))
+        let repo = if use_https { "https://$split_repo" } else { split_repo.clone() }
+        let path = "${info.user}/${info.project}"
+        let built = build_git_source(repo, info.domain, path, ref)
+        return git_result_json(built)
+    }
+    let first_https = if !split_ref.is_empty() { "https://$split_repo#$split_ref" } else { "" }
+    let https_cands = [first_https, "https://$url"]
+    for cand in https_cands {
+        if cand.is_empty() { continue }
+        let info_opt = hgi_from_url(cand)
+        if info_opt is .None { continue }
+        let info = info_opt ?? GitHostInfo { domain: "", user: "", project: "", committish: "" }
+        if !split_ref.is_empty() && info.project.contains("@") { continue }
+        let ref = if !info.committish.is_empty() { info.committish.clone() } else { split_ref.clone() }
+        let repo = "https://$split_repo"
+        let path = "${info.user}/${info.project}"
+        let built = build_git_source(repo, info.domain, path, ref)
+        return git_result_json(built)
+    }
+    git_result_json(parse_generic_git_url(url))
+}
+
+// ---------------------------------------------------------------------------
+// Changelog
+// ---------------------------------------------------------------------------
+
+pub fn parse_changelog(changelog_path: str) -> str needs { std.sys.Fs } {
+    let items = std.buf.new<std.json.Value>()
+    try {
+        if !std.sys.Fs.exists(changelog_path)? { return pi_base.types.encode(.List { items: items }) }
+        let content = std.sys.Fs.read_text(changelog_path)?
+        let lines = content.split("\n")
+        let cur_lines: Vec<str> = Vec.new()
+        let has_cur = false
+        let cur_major: u64 = 0
+        let cur_minor: u64 = 0
+        let cur_patch: u64 = 0
+        for line in lines {
+            if line.starts_with("## ") {
+                if has_cur && cur_lines.len() > 0 {
+                    let body = std.text.join(cur_lines.clone(), "\n").trim()
+                    std.buf.push(mut items, changelog_entry_json(cur_major, cur_minor, cur_patch, body))
+                }
+                if parse_changelog_heading(line.clone()) is .Some((a, b, c)) {
+                    cur_major = a
+                    cur_minor = b
+                    cur_patch = c
+                    cur_lines.clear()
+                    cur_lines.push(line.clone())
+                    has_cur = true
+                } else {
+                    has_cur = false
+                    cur_lines.clear()
+                }
+            } else if has_cur {
+                cur_lines.push(line.clone())
+            }
+        }
+        if has_cur && cur_lines.len() > 0 {
+            let body = std.text.join(cur_lines, "\n").trim()
+            std.buf.push(mut items, changelog_entry_json(cur_major, cur_minor, cur_patch, body))
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+        std.Malformed { .. } => {},
+    }
+    pi_base.types.encode(.List { items: items })
+}
+
+fn parse_changelog_heading(line: str) -> Option<(u64, u64, u64)> {
+    let rest = line[3..].trim_start()
+    let s = if rest.starts_with("[") { rest[1..].clone() } else { rest.clone() }
+    let nums: Vec<u64> = Vec.new()
+    let i = 0
+    while i < s.len() && nums.len() < 3 {
+        let start = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == start { return .None }
+        let n = std.text.parse_u64(s[start..i].clone()) ?? 0
+        nums.push(n)
+        if nums.len() < 3 {
+            if i >= s.len() || s.byte(i) != '.' { return .None }
+            i += 1
+        }
+    }
+    if nums.len() == 3 { .Some((nums[0], nums[1], nums[2])) } else { .None }
+}
+
+fn changelog_entry_json(major: u64, minor: u64, patch: u64, content: str) -> std.json.Value {
+    pi_base.types.obj_of([
+        ("major", pi_base.types.ju64(major)),
+        ("minor", pi_base.types.ju64(minor)),
+        ("patch", pi_base.types.ju64(patch)),
+        ("content", pi_base.types.jstr(content)),
+    ])
+}
+
+pub fn compare_versions_json(v1_json: str, v2_json: str) -> i64 {
+    let a = pi_base.types.parse_or_null(v1_json)
+    let b = pi_base.types.parse_or_null(v2_json)
+    let am = pi_base.types.value_as_u64(pi_base.types.obj_get(a.clone(), "major") ?? .Null, 0)
+    let an = pi_base.types.value_as_u64(pi_base.types.obj_get(a.clone(), "minor") ?? .Null, 0)
+    let ap = pi_base.types.value_as_u64(pi_base.types.obj_get(a, "patch") ?? .Null, 0)
+    let bm = pi_base.types.value_as_u64(pi_base.types.obj_get(b.clone(), "major") ?? .Null, 0)
+    let bn = pi_base.types.value_as_u64(pi_base.types.obj_get(b.clone(), "minor") ?? .Null, 0)
+    let bp = pi_base.types.value_as_u64(pi_base.types.obj_get(b, "patch") ?? .Null, 0)
+    if am != bm { return am.to_i64() - bm.to_i64() }
+    if an != bn { return an.to_i64() - bn.to_i64() }
+    ap.to_i64() - bp.to_i64()
+}
+
+pub fn get_new_entries_json(entries_json: str, last_version: str) -> str {
+    let entries = pi_base.types.parse_or_null(entries_json)
+    let s = last_version.trim()
+    let z = if s.starts_with("v") { s[1..].clone() } else { s.clone() }
+    let i = 0
+    let nums: Vec<u64> = Vec.new()
+    while i < z.len() && nums.len() < 3 {
+        let start = i
+        while i < z.len() && z.byte(i) >= '0' && z.byte(i) <= '9' { i += 1 }
+        if i == start { return "null" }
+        nums.push(std.text.parse_u64(z[start..i].clone()) ?? 0)
+        if nums.len() < 3 {
+            if i >= z.len() || z.byte(i) != '.' { return "null" }
+            i += 1
+        }
+    }
+    if nums.len() != 3 { return "null" }
+    let out = std.buf.new<std.json.Value>()
+    if entries is .List { items } {
+        for k in 0..items.len() {
+            let e = items[k].clone()
+            let em = pi_base.types.value_as_u64(pi_base.types.obj_get(e.clone(), "major") ?? .Null, 0)
+            let en = pi_base.types.value_as_u64(pi_base.types.obj_get(e.clone(), "minor") ?? .Null, 0)
+            let ep = pi_base.types.value_as_u64(pi_base.types.obj_get(e, "patch") ?? .Null, 0)
+            let greater = em > nums[0] || (em == nums[0] && (en > nums[1] || (en == nums[1] && ep > nums[2])))
+            if greater { std.buf.push(mut out, items[k].clone()) }
+        }
+    }
+    pi_base.types.encode(.List { items: out })
+}
+
+fn is_uri_unescaped(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    return b == ';' || b == ',' || b == '/' || b == '?' || b == ':' || b == '@' ||
+        b == '&' || b == '=' || b == '+' || b == '$' || b == '-' || b == '_' ||
+        b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' ||
+        b == ')' || b == '#'
+}
+
+fn encode_uri(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_uri_unescaped(b) {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            let hi = b >> 4
+            let lo = b & 15
+            out.push_byte(if hi < 10 { 48u8 + hi } else { 55u8 + hi })
+            out.push_byte(if lo < 10 { 48u8 + lo } else { 55u8 + lo })
+        }
+        i += 1
+    }
+    out
+}
+
+fn has_url_scheme(t: str) -> bool {
+    if t.is_empty() { return false }
+    let b0 = t.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    let i: u64 = 1
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ':' { return true }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    false
+}
+
+fn strip_legacy_changelog_repo(t: str) -> str {
+    let repo_url = "https://github.com/earendil-works/pi"
+    let p1 = "https://github.com/badlogic/pi-mono"
+    let p2 = "https://github.com/earendil-works/pi-mono"
+    if t.starts_with(p1) && (t.len() == p1.len() || t.byte(p1.len()) == '/') {
+        return "$repo_url${t[p1.len()..]}"
+    }
+    if t.starts_with(p2) && (t.len() == p2.len() || t.byte(p2.len()) == '/') {
+        return "$repo_url${t[p2.len()..]}"
+    }
+    t.clone()
+}
+
+fn normalize_changelog_target(target: str, tag: str) -> str {
+    let repo_url = "https://github.com/earendil-works/pi"
+    let t = strip_legacy_changelog_repo(target)
+    for route in ["blob", "tree"] {
+        for branch in ["main", "master"] {
+            let prefix = "$repo_url/$route/$branch/"
+            if t.starts_with(prefix.clone()) {
+                t = "$repo_url/$route/$tag/${t[prefix.len()..]}"
+            }
+        }
+    }
+    if t.starts_with("#") || t.starts_with("//") || has_url_scheme(t.clone()) {
+        return t
+    }
+    let hash_idx = t.find("#") catch { _ => 0xFFFFFFFFFFFFFFFF }
+    let before_hash = if hash_idx != 0xFFFFFFFFFFFFFFFF { t[0..hash_idx].clone() } else { t.clone() }
+    let fragment = if hash_idx != 0xFFFFFFFFFFFFFFFF { t[hash_idx..].clone() } else { "" }
+    let q_idx = before_hash.find("?") catch { _ => 0xFFFFFFFFFFFFFFFF }
+    let path_part = if q_idx != 0xFFFFFFFFFFFFFFFF { before_hash[0..q_idx].clone() } else { before_hash.clone() }
+    let query = if q_idx != 0xFFFFFFFFFFFFFFFF { before_hash[q_idx..].clone() } else { "" }
+    if path_part.is_empty() { return t }
+    let p = path_part.replace("\\", "/")
+    let repo_path0 = if p.starts_with("/") {
+        p[1..].clone()
+    } else {
+        "packages/coding-agent/$p"
+    }
+    let segs = repo_path0.split("/")
+    let norm = Vec.new()
+    for seg in segs {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if norm.len() == 0 { return t }
+            norm.truncate(norm.len() - 1)
+        } else {
+            norm.push(seg.clone())
+        }
+    }
+    let repo_path = std.text.join(norm, "/")
+    if repo_path.is_empty() { return t }
+    let base = pi_base.types.basename(repo_path.clone())
+    let is_dir = path_part.ends_with("/") || !base.contains(".")
+    let route = if is_dir { "tree" } else { "blob" }
+    let encoded = encode_uri(repo_path)
+    "$repo_url/$route/$tag/$encoded$query$fragment"
+}
+
+pub fn normalize_changelog_links(markdown: str, version: str) -> str {
+    let tag = if version.starts_with("v") { version.clone() } else { "v$version" }
+    let out = ""
+    let i = 0
+    let n = markdown.len()
+    while i < n {
+        let close = markdown.find_from("](", i) catch { _ => 0xFFFFFFFFFFFFFFFF }
+        if close == 0xFFFFFFFFFFFFFFFF {
+            out.push(markdown[i..n].clone())
+            break
+        }
+        let open = 0xFFFFFFFFFFFFFFFF
+        let k = i
+        while k < close {
+            if markdown.byte(k) == '[' { open = k }
+            k += 1
+        }
+        if open == 0xFFFFFFFFFFFFFFFF {
+            out.push(markdown[i..close + 2].clone())
+            i = close + 2
+            continue
+        }
+        let prefix_start = if open > i && markdown.byte(open - 1) == '!' { open - 1 } else { open }
+        out.push(markdown[i..prefix_start].clone())
+        let target_start = close + 2
+        let j = target_start
+        while j < n {
+            let b = markdown.byte(j)
+            if b == ')' || b == ' ' || b == '\t' || b == '\n' { break }
+            j += 1
+        }
+        let target = markdown[target_start..j].clone()
+        let new_target = if target.is_empty() { target.clone() } else { normalize_changelog_target(target.clone(), tag.clone()) }
+        let e = j
+        while e < n && markdown.byte(e) != ')' { e += 1 }
+        out.push(markdown[prefix_start..target_start].clone())
+        out.push(new_target)
+        if e > j { out.push(markdown[j..e].clone()) }
+        if e < n {
+            out.push(")")
+            i = e + 1
+        } else {
+            i = n
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Usage totals
+// ---------------------------------------------------------------------------
+
+fn usage_field(v: std.json.Value, k: str) -> f64 {
+    let u = pi_base.types.obj_get(v, k) ?? .Null
+    pi_base.types.value_as_f64(u, 0.0)
+}
+
+pub fn combine_usage_json(first_json: str, second_json: str) -> str {
+    let a = pi_base.types.parse_or_null(first_json)
+    let b = pi_base.types.parse_or_null(second_json)
+    let out = pi_base.types.obj_of([
+        ("input", pi_base.types.ju64(usage_field(a.clone(), "input").to_u64() + usage_field(b.clone(), "input").to_u64())),
+        ("output", pi_base.types.ju64(usage_field(a.clone(), "output").to_u64() + usage_field(b.clone(), "output").to_u64())),
+        ("cacheRead", pi_base.types.ju64(usage_field(a.clone(), "cacheRead").to_u64() + usage_field(b.clone(), "cacheRead").to_u64())),
+        ("cacheWrite", pi_base.types.ju64(usage_field(a.clone(), "cacheWrite").to_u64() + usage_field(b.clone(), "cacheWrite").to_u64())),
+    ])
+    if pi_base.types.obj_has(a.clone(), "cacheWrite1h") || pi_base.types.obj_has(b.clone(), "cacheWrite1h") {
+        out = pi_base.types.obj_set(out, "cacheWrite1h", pi_base.types.ju64(
+            usage_field(a.clone(), "cacheWrite1h").to_u64() + usage_field(b.clone(), "cacheWrite1h").to_u64()))
+    }
+    if pi_base.types.obj_has(a.clone(), "reasoning") || pi_base.types.obj_has(b.clone(), "reasoning") {
+        out = pi_base.types.obj_set(out, "reasoning", pi_base.types.ju64(
+            usage_field(a.clone(), "reasoning").to_u64() + usage_field(b.clone(), "reasoning").to_u64()))
+    }
+    if pi_base.types.obj_has(a.clone(), "imageOutput") || pi_base.types.obj_has(b.clone(), "imageOutput") {
+        out = pi_base.types.obj_set(out, "imageOutput", pi_base.types.ju64(
+            usage_field(a.clone(), "imageOutput").to_u64() + usage_field(b.clone(), "imageOutput").to_u64()))
+    }
+    out = pi_base.types.obj_set(out, "totalTokens", pi_base.types.ju64(
+        usage_field(a.clone(), "totalTokens").to_u64() + usage_field(b.clone(), "totalTokens").to_u64()))
+    let ac = pi_base.types.obj_get(a.clone(), "cost") ?? pi_base.types.empty_object()
+    let bc = pi_base.types.obj_get(b.clone(), "cost") ?? pi_base.types.empty_object()
+    let tfp_a = pi_base.types.value_as_bool(pi_base.types.obj_get(ac.clone(), "totalFromProvider") ?? .Null, false)
+    let tfp_b = pi_base.types.value_as_bool(pi_base.types.obj_get(bc.clone(), "totalFromProvider") ?? .Null, false)
+    let cost = pi_base.types.obj_of([
+        ("input", pi_base.types.jf64(usage_field(ac.clone(), "input") + usage_field(bc.clone(), "input"))),
+        ("output", pi_base.types.jf64(usage_field(ac.clone(), "output") + usage_field(bc.clone(), "output"))),
+        ("cacheRead", pi_base.types.jf64(usage_field(ac.clone(), "cacheRead") + usage_field(bc.clone(), "cacheRead"))),
+        ("cacheWrite", pi_base.types.jf64(usage_field(ac.clone(), "cacheWrite") + usage_field(bc.clone(), "cacheWrite"))),
+        ("total", pi_base.types.jf64(usage_field(ac.clone(), "total") + usage_field(bc.clone(), "total"))),
+        ("totalFromProvider", pi_base.types.jbool(tfp_a && tfp_b)),
+    ])
+    out = pi_base.types.obj_set(out, "cost", cost)
+    pi_base.types.encode(out)
+}
+
+pub fn usage_cost_breakdown_json(entries_json: str) -> str {
+    let entries = pi_base.types.parse_or_null(entries_json)
+    let out = std.buf.new<std.json.Value>()
+    if entries is .List { items } {
+        let keys: Vec<str> = Vec.new()
+        let costs: Vec<f64> = Vec.new()
+        let tokens: Vec<u64> = Vec.new()
+        for i in 0..items.len() {
+            let e = items[i].clone()
+            let et = match pi_base.types.obj_get(e.clone(), "type") { .Some(.Str { value }) => value.clone(), _ => "" }
+            let key = ""
+            let usage: std.json.Value = if et == "message" {
+                let msg = pi_base.types.obj_get(e.clone(), "message") ?? .Null
+                let role = match pi_base.types.obj_get(msg.clone(), "role") { .Some(.Str { value }) => value.clone(), _ => "" }
+                let u = pi_base.types.obj_get(msg.clone(), "usage") ?? .Null
+                if role == "assistant" {
+                    let prov = match pi_base.types.obj_get(msg.clone(), "provider") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let model = match pi_base.types.obj_get(msg.clone(), "responseModel") {
+                        .Some(.Str { value }) => value.clone(),
+                        _ => match pi_base.types.obj_get(msg, "model") { .Some(.Str { value }) => value.clone(), _ => "" },
+                    }
+                    key = "$prov/$model"
+                    u
+                } else if role == "toolResult" && !(u is .Null) {
+                    key = "Tools/summaries"
+                    u
+                } else { .Null }
+            } else if et == "usage" {
+                let prov = match pi_base.types.obj_get(e.clone(), "provider") { .Some(.Str { value }) => value.clone(), _ => "" }
+                let model = match pi_base.types.obj_get(e.clone(), "model") { .Some(.Str { value }) => value.clone(), _ => "" }
+                key = "$prov/$model"
+                pi_base.types.obj_get(e, "usage") ?? .Null
+            } else if et == "branch_summary" || et == "compaction" {
+                let u = pi_base.types.obj_get(e, "usage") ?? .Null
+                if !(u is .Null) { key = "Tools/summaries" }
+                u
+            } else { .Null }
+            if key.is_empty() || usage is .Null { continue }
+            let cost_obj = pi_base.types.obj_get(usage.clone(), "cost") ?? .Null
+            let cost = usage_field(cost_obj, "total")
+            let tok = usage_field(usage.clone(), "input").to_u64() + usage_field(usage.clone(), "output").to_u64() +
+                usage_field(usage.clone(), "cacheRead").to_u64() + usage_field(usage, "cacheWrite").to_u64()
+            let found = false
+            for k in 0..keys.len() {
+                if keys[k] == key {
+                    costs[k] += cost
+                    tokens[k] += tok
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                keys.push(key)
+                costs.push(cost)
+                tokens.push(tok)
+            }
+        }
+        let order = Vec.new()
+        for k in 0..keys.len() {
+            if costs[k] > 0.0 || tokens[k] > 0 {
+                order.push(k)
+            }
+        }
+        for i in 0..order.len() {
+            let best = i
+            for j in (i + 1)..order.len() {
+                if costs[order[j]] > costs[order[best]] { best = j }
+            }
+            if best != i {
+                let tmp = order[i]
+                order[i] = order[best]
+                order[best] = tmp
+            }
+        }
+        for i in 0..order.len() {
+            let k = order[i]
+            std.buf.push(mut out, pi_base.types.obj_of([
+                ("key", pi_base.types.jstr(keys[k].clone())),
+                ("cost", pi_base.types.jf64(costs[k])),
+                ("tokens", pi_base.types.ju64(tokens[k])),
+            ]))
+        }
+    }
+    pi_base.types.encode(.List { items: out })
+}
+
+// ---------------------------------------------------------------------------
+// Keybindings
+// ---------------------------------------------------------------------------
+
+pub const KEYBINDINGS_JSON: str = r##"{
+  "tui.editor.cursorUp": {
+    "defaultKeys": [
+      "up"
+    ],
+    "description": "Move cursor up"
+  },
+  "tui.editor.cursorDown": {
+    "defaultKeys": [
+      "down"
+    ],
+    "description": "Move cursor down"
+  },
+  "tui.editor.historyPrevious": {
+    "defaultKeys": [],
+    "description": "Select previous prompt history entry"
+  },
+  "tui.editor.historyNext": {
+    "defaultKeys": [],
+    "description": "Select next prompt history entry"
+  },
+  "tui.editor.cursorLeft": {
+    "defaultKeys": [
+      "left",
+      "ctrl+b"
+    ],
+    "description": "Move cursor left"
+  },
+  "tui.editor.cursorRight": {
+    "defaultKeys": [
+      "right",
+      "ctrl+f"
+    ],
+    "description": "Move cursor right"
+  },
+  "tui.editor.cursorWordLeft": {
+    "defaultKeys": [
+      "alt+left",
+      "ctrl+left",
+      "alt+b"
+    ],
+    "description": "Move cursor word left"
+  },
+  "tui.editor.cursorWordRight": {
+    "defaultKeys": [
+      "alt+right",
+      "ctrl+right",
+      "alt+f"
+    ],
+    "description": "Move cursor word right"
+  },
+  "tui.editor.cursorLineStart": {
+    "defaultKeys": [
+      "home",
+      "ctrl+a"
+    ],
+    "description": "Move to line start"
+  },
+  "tui.editor.cursorLineEnd": {
+    "defaultKeys": [
+      "end",
+      "ctrl+e"
+    ],
+    "description": "Move to line end"
+  },
+  "tui.editor.jumpForward": {
+    "defaultKeys": "ctrl+]",
+    "description": "Jump forward to character"
+  },
+  "tui.editor.jumpBackward": {
+    "defaultKeys": "ctrl+alt+]",
+    "description": "Jump backward to character"
+  },
+  "tui.editor.pageUp": {
+    "defaultKeys": [
+      "pageUp",
+      "ctrl+pageUp"
+    ],
+    "description": "Page up"
+  },
+  "tui.editor.pageDown": {
+    "defaultKeys": [
+      "pageDown",
+      "ctrl+pageDown"
+    ],
+    "description": "Page down"
+  },
+  "tui.editor.deleteCharBackward": {
+    "defaultKeys": [
+      "backspace",
+      "shift+backspace"
+    ],
+    "description": "Delete character backward"
+  },
+  "tui.editor.deleteCharForward": {
+    "defaultKeys": [
+      "delete",
+      "shift+delete",
+      "ctrl+d"
+    ],
+    "description": "Delete character forward"
+  },
+  "tui.editor.deleteWordBackward": {
+    "defaultKeys": [
+      "ctrl+w",
+      "alt+backspace"
+    ],
+    "description": "Delete word backward"
+  },
+  "tui.editor.deleteWordForward": {
+    "defaultKeys": [
+      "alt+d",
+      "alt+delete"
+    ],
+    "description": "Delete word forward"
+  },
+  "tui.editor.deleteToLineStart": {
+    "defaultKeys": "ctrl+u",
+    "description": "Delete to line start"
+  },
+  "tui.editor.deleteToLineEnd": {
+    "defaultKeys": "ctrl+k",
+    "description": "Delete to line end"
+  },
+  "tui.editor.yank": {
+    "defaultKeys": "ctrl+y",
+    "description": "Yank"
+  },
+  "tui.editor.yankPop": {
+    "defaultKeys": "alt+y",
+    "description": "Yank pop"
+  },
+  "tui.editor.undo": {
+    "defaultKeys": "ctrl+-",
+    "description": "Undo"
+  },
+  "tui.input.newLine": {
+    "defaultKeys": [
+      "shift+enter",
+      "ctrl+j"
+    ],
+    "description": "Insert newline"
+  },
+  "tui.input.submit": {
+    "defaultKeys": "enter",
+    "description": "Submit input"
+  },
+  "tui.input.tab": {
+    "defaultKeys": "tab",
+    "description": "Tab / autocomplete"
+  },
+  "tui.input.copy": {
+    "defaultKeys": "ctrl+c",
+    "description": "Copy selection"
+  },
+  "tui.select.up": {
+    "defaultKeys": "up",
+    "description": "Move selection up"
+  },
+  "tui.select.down": {
+    "defaultKeys": "down",
+    "description": "Move selection down"
+  },
+  "tui.select.pageUp": {
+    "defaultKeys": "pageUp",
+    "description": "Selection page up"
+  },
+  "tui.select.pageDown": {
+    "defaultKeys": "pageDown",
+    "description": "Selection page down"
+  },
+  "tui.select.confirm": {
+    "defaultKeys": "enter",
+    "description": "Confirm selection"
+  },
+  "tui.select.cancel": {
+    "defaultKeys": [
+      "escape",
+      "ctrl+c"
+    ],
+    "description": "Cancel selection"
+  },
+  "tui.altScreen.pageUp": {
+    "defaultKeys": "pageUp",
+    "description": "Scroll viewport up one page"
+  },
+  "tui.altScreen.pageDown": {
+    "defaultKeys": "pageDown",
+    "description": "Scroll viewport down one page"
+  },
+  "tui.altScreen.halfPageUp": {
+    "defaultKeys": [],
+    "description": "Scroll viewport up half a page"
+  },
+  "tui.altScreen.halfPageDown": {
+    "defaultKeys": [],
+    "description": "Scroll viewport down half a page"
+  },
+  "tui.altScreen.lineUp": {
+    "defaultKeys": [],
+    "description": "Scroll viewport up one line"
+  },
+  "tui.altScreen.lineDown": {
+    "defaultKeys": [],
+    "description": "Scroll viewport down one line"
+  },
+  "tui.altScreen.previousPrompt": {
+    "defaultKeys": [
+      "ctrl+shift+up",
+      "ctrl+up"
+    ],
+    "description": "Jump to previous semantic prompt"
+  },
+  "tui.altScreen.nextPrompt": {
+    "defaultKeys": [
+      "ctrl+shift+down",
+      "ctrl+down"
+    ],
+    "description": "Jump to next semantic prompt"
+  },
+  "tui.altScreen.search": {
+    "defaultKeys": "ctrl+shift+f",
+    "description": "Search the primary scroll view"
+  },
+  "tui.altScreen.searchNext": {
+    "defaultKeys": [
+      "enter",
+      "ctrl+g"
+    ],
+    "description": "Select the next search match"
+  },
+  "tui.altScreen.searchPrevious": {
+    "defaultKeys": [
+      "shift+enter",
+      "ctrl+shift+g"
+    ],
+    "description": "Select the previous search match"
+  },
+  "tui.altScreen.searchClose": {
+    "defaultKeys": "escape",
+    "description": "Close transcript search"
+  },
+  "tui.altScreen.top": {
+    "defaultKeys": "ctrl+home",
+    "description": "Scroll viewport to top"
+  },
+  "tui.altScreen.bottom": {
+    "defaultKeys": "ctrl+end",
+    "description": "Scroll viewport to bottom"
+  },
+  "app.interrupt": {
+    "defaultKeys": "escape",
+    "description": "Cancel or abort"
+  },
+  "app.clear": {
+    "defaultKeys": "ctrl+c",
+    "description": "Clear editor"
+  },
+  "app.exit": {
+    "defaultKeys": "ctrl+d",
+    "description": "Exit when editor is empty"
+  },
+  "app.suspend": {
+    "defaultKeys": "ctrl+z",
+    "description": "Suspend to background"
+  },
+  "app.thinking.cycle": {
+    "defaultKeys": "shift+tab",
+    "description": "Cycle thinking level"
+  },
+  "app.thinking.save": {
+    "defaultKeys": "ctrl+s",
+    "description": "Save thinking level"
+  },
+  "app.model.cycleForward": {
+    "defaultKeys": "ctrl+p",
+    "description": "Cycle to next model"
+  },
+  "app.model.cycleBackward": {
+    "defaultKeys": "shift+ctrl+p",
+    "description": "Cycle to previous model"
+  },
+  "app.model.select": {
+    "defaultKeys": "ctrl+l",
+    "description": "Open model selector"
+  },
+  "app.tools.expand": {
+    "defaultKeys": "ctrl+o",
+    "description": "Toggle tool output"
+  },
+  "app.thinking.toggle": {
+    "defaultKeys": "ctrl+t",
+    "description": "Toggle thinking blocks"
+  },
+  "app.session.toggleNamedFilter": {
+    "defaultKeys": "ctrl+n",
+    "description": "Toggle named session filter"
+  },
+  "app.editor.external": {
+    "defaultKeys": "ctrl+g",
+    "description": "Open external editor"
+  },
+  "app.message.copy": {
+    "defaultKeys": "ctrl+x",
+    "description": "Copy selection or last assistant message"
+  },
+  "app.message.followUp": {
+    "defaultKeys": "alt+enter",
+    "description": "Queue follow-up message"
+  },
+  "app.message.dequeue": {
+    "defaultKeys": "alt+up",
+    "description": "Restore queued messages"
+  },
+  "app.clipboard.pasteImage": {
+    "defaultKeys": "ctrl+v",
+    "description": "Paste files on macOS, images, or text from clipboard"
+  },
+  "app.session.new": {
+    "defaultKeys": [],
+    "description": "Start a new session"
+  },
+  "app.session.tree": {
+    "defaultKeys": [],
+    "description": "Open session tree"
+  },
+  "app.session.fork": {
+    "defaultKeys": [],
+    "description": "Fork current session"
+  },
+  "app.session.resume": {
+    "defaultKeys": [],
+    "description": "Resume a session"
+  },
+  "app.tree.foldOrUp": {
+    "defaultKeys": [
+      "ctrl+left",
+      "alt+left"
+    ],
+    "description": "Fold tree branch or move up"
+  },
+  "app.tree.unfoldOrDown": {
+    "defaultKeys": [
+      "ctrl+right",
+      "alt+right"
+    ],
+    "description": "Unfold tree branch or move down"
+  },
+  "app.tree.editLabel": {
+    "defaultKeys": "shift+l",
+    "description": "Edit tree label"
+  },
+  "app.tree.toggleLabelTimestamp": {
+    "defaultKeys": "shift+t",
+    "description": "Toggle tree label timestamps"
+  },
+  "app.session.togglePath": {
+    "defaultKeys": "ctrl+p",
+    "description": "Toggle session path display"
+  },
+  "app.session.toggleSort": {
+    "defaultKeys": "ctrl+s",
+    "description": "Toggle session sort mode"
+  },
+  "app.session.rename": {
+    "defaultKeys": "ctrl+r",
+    "description": "Rename session"
+  },
+  "app.session.delete": {
+    "defaultKeys": "ctrl+d",
+    "description": "Delete session"
+  },
+  "app.session.deleteNoninvasive": {
+    "defaultKeys": "ctrl+backspace",
+    "description": "Delete session when query is empty"
+  },
+  "app.models.save": {
+    "defaultKeys": "ctrl+s",
+    "description": "Save model selection"
+  },
+  "app.models.enableAll": {
+    "defaultKeys": "ctrl+a",
+    "description": "Enable all models"
+  },
+  "app.models.clearAll": {
+    "defaultKeys": "ctrl+x",
+    "description": "Clear all models"
+  },
+  "app.models.toggleProvider": {
+    "defaultKeys": "ctrl+p",
+    "description": "Toggle all models for provider"
+  },
+  "app.models.reorderUp": {
+    "defaultKeys": "alt+up",
+    "description": "Move model up in order"
+  },
+  "app.models.reorderDown": {
+    "defaultKeys": "alt+down",
+    "description": "Move model down in order"
+  },
+  "app.tree.filter.default": {
+    "defaultKeys": "ctrl+d",
+    "description": "Tree filter: default view"
+  },
+  "app.tree.filter.noTools": {
+    "defaultKeys": "ctrl+t",
+    "description": "Tree filter: hide tool results"
+  },
+  "app.tree.filter.userOnly": {
+    "defaultKeys": "ctrl+u",
+    "description": "Tree filter: user messages only"
+  },
+  "app.tree.filter.labeledOnly": {
+    "defaultKeys": "ctrl+l",
+    "description": "Tree filter: labeled entries only"
+  },
+  "app.tree.filter.all": {
+    "defaultKeys": "ctrl+a",
+    "description": "Tree filter: show all entries"
+  },
+  "app.tree.filter.cycleForward": {
+    "defaultKeys": "ctrl+o",
+    "description": "Tree filter: cycle forward"
+  },
+  "app.tree.filter.cycleBackward": {
+    "defaultKeys": "shift+ctrl+o",
+    "description": "Tree filter: cycle backward"
+  }
+}"##
+
+pub const KEYBINDING_IDS: [str; 90] = ["tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.historyPrevious", "tui.editor.historyNext", "tui.editor.cursorLeft", "tui.editor.cursorRight", "tui.editor.cursorWordLeft", "tui.editor.cursorWordRight", "tui.editor.cursorLineStart", "tui.editor.cursorLineEnd", "tui.editor.jumpForward", "tui.editor.jumpBackward", "tui.editor.pageUp", "tui.editor.pageDown", "tui.editor.deleteCharBackward", "tui.editor.deleteCharForward", "tui.editor.deleteWordBackward", "tui.editor.deleteWordForward", "tui.editor.deleteToLineStart", "tui.editor.deleteToLineEnd", "tui.editor.yank", "tui.editor.yankPop", "tui.editor.undo", "tui.input.newLine", "tui.input.submit", "tui.input.tab", "tui.input.copy", "tui.select.up", "tui.select.down", "tui.select.pageUp", "tui.select.pageDown", "tui.select.confirm", "tui.select.cancel", "tui.altScreen.pageUp", "tui.altScreen.pageDown", "tui.altScreen.halfPageUp", "tui.altScreen.halfPageDown", "tui.altScreen.lineUp", "tui.altScreen.lineDown", "tui.altScreen.previousPrompt", "tui.altScreen.nextPrompt", "tui.altScreen.search", "tui.altScreen.searchNext", "tui.altScreen.searchPrevious", "tui.altScreen.searchClose", "tui.altScreen.top", "tui.altScreen.bottom", "app.interrupt", "app.clear", "app.exit", "app.suspend", "app.thinking.cycle", "app.thinking.save", "app.model.cycleForward", "app.model.cycleBackward", "app.model.select", "app.tools.expand", "app.thinking.toggle", "app.session.toggleNamedFilter", "app.editor.external", "app.message.copy", "app.message.followUp", "app.message.dequeue", "app.clipboard.pasteImage", "app.session.new", "app.session.tree", "app.session.fork", "app.session.resume", "app.tree.foldOrUp", "app.tree.unfoldOrDown", "app.tree.editLabel", "app.tree.toggleLabelTimestamp", "app.session.togglePath", "app.session.toggleSort", "app.session.rename", "app.session.delete", "app.session.deleteNoninvasive", "app.models.save", "app.models.enableAll", "app.models.clearAll", "app.models.toggleProvider", "app.models.reorderUp", "app.models.reorderDown", "app.tree.filter.default", "app.tree.filter.noTools", "app.tree.filter.userOnly", "app.tree.filter.labeledOnly", "app.tree.filter.all", "app.tree.filter.cycleForward", "app.tree.filter.cycleBackward"]
+
+pub const KEYBINDING_MIGRATIONS_JSON: str = r##"{
+  "cursorUp": "tui.editor.cursorUp",
+  "cursorDown": "tui.editor.cursorDown",
+  "cursorLeft": "tui.editor.cursorLeft",
+  "cursorRight": "tui.editor.cursorRight",
+  "cursorWordLeft": "tui.editor.cursorWordLeft",
+  "cursorWordRight": "tui.editor.cursorWordRight",
+  "cursorLineStart": "tui.editor.cursorLineStart",
+  "cursorLineEnd": "tui.editor.cursorLineEnd",
+  "jumpForward": "tui.editor.jumpForward",
+  "jumpBackward": "tui.editor.jumpBackward",
+  "pageUp": "tui.editor.pageUp",
+  "pageDown": "tui.editor.pageDown",
+  "deleteCharBackward": "tui.editor.deleteCharBackward",
+  "deleteCharForward": "tui.editor.deleteCharForward",
+  "deleteWordBackward": "tui.editor.deleteWordBackward",
+  "deleteWordForward": "tui.editor.deleteWordForward",
+  "deleteToLineStart": "tui.editor.deleteToLineStart",
+  "deleteToLineEnd": "tui.editor.deleteToLineEnd",
+  "yank": "tui.editor.yank",
+  "yankPop": "tui.editor.yankPop",
+  "undo": "tui.editor.undo",
+  "newLine": "tui.input.newLine",
+  "submit": "tui.input.submit",
+  "tab": "tui.input.tab",
+  "copy": "tui.input.copy",
+  "selectUp": "tui.select.up",
+  "selectDown": "tui.select.down",
+  "selectPageUp": "tui.select.pageUp",
+  "selectPageDown": "tui.select.pageDown",
+  "selectConfirm": "tui.select.confirm",
+  "selectCancel": "tui.select.cancel",
+  "interrupt": "app.interrupt",
+  "clear": "app.clear",
+  "exit": "app.exit",
+  "suspend": "app.suspend",
+  "cycleThinkingLevel": "app.thinking.cycle",
+  "cycleModelForward": "app.model.cycleForward",
+  "cycleModelBackward": "app.model.cycleBackward",
+  "selectModel": "app.model.select",
+  "expandTools": "app.tools.expand",
+  "toggleThinking": "app.thinking.toggle",
+  "toggleSessionNamedFilter": "app.session.toggleNamedFilter",
+  "externalEditor": "app.editor.external",
+  "followUp": "app.message.followUp",
+  "dequeue": "app.message.dequeue",
+  "pasteImage": "app.clipboard.pasteImage",
+  "newSession": "app.session.new",
+  "tree": "app.session.tree",
+  "fork": "app.session.fork",
+  "resume": "app.session.resume",
+  "treeFoldOrUp": "app.tree.foldOrUp",
+  "treeUnfoldOrDown": "app.tree.unfoldOrDown",
+  "treeEditLabel": "app.tree.editLabel",
+  "treeToggleLabelTimestamp": "app.tree.toggleLabelTimestamp",
+  "toggleSessionPath": "app.session.togglePath",
+  "toggleSessionSort": "app.session.toggleSort",
+  "renameSession": "app.session.rename",
+  "deleteSession": "app.session.delete",
+  "deleteSessionNoninvasive": "app.session.deleteNoninvasive"
+}"##
+
+pub fn keybindings_defaults_json() -> str { KEYBINDINGS_JSON.clone() }
+
+pub fn keybindings_schema_json() -> str {
+    let defaults = pi_base.types.parse_or_null(KEYBINDINGS_JSON)
+    let props = std.json.object()
+    std.json.ObjectBuilder.push(mut props, r"$schema", pi_base.types.obj_of([("type", pi_base.types.jstr("string"))]))
+    for id in KEYBINDING_IDS {
+        let def = pi_base.types.obj_get(defaults.clone(), id.clone()) ?? pi_base.types.empty_object()
+        let desc = match pi_base.types.obj_get(def, "description") { .Some(.Str { value }) => value, _ => "" }
+        let alts = std.buf.new<std.json.Value>()
+        std.buf.push(mut alts, pi_base.types.obj_of([("type", pi_base.types.jstr("string"))]))
+        std.buf.push(mut alts, pi_base.types.obj_of([
+            ("type", pi_base.types.jstr("array")),
+            ("items", pi_base.types.obj_of([("type", pi_base.types.jstr("string"))])),
+        ]))
+        let item = pi_base.types.obj_of([
+            ("anyOf", pi_base.types.jlist(alts)),
+            ("description", pi_base.types.jstr(desc)),
+        ])
+        std.json.ObjectBuilder.push(mut props, id, item)
+    }
+    let schema = pi_base.types.obj_of([
+        ("type", pi_base.types.jstr("object")),
+        ("properties", props.finish()),
+    ])
+    pi_base.types.encode(schema)
+}
+
+fn kb_order_index(id: str) -> i64 {
+    for i in 0..KEYBINDING_IDS.len() {
+        if KEYBINDING_IDS[i] == id { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn migrate_keybindings_config_json(raw_json: str) -> str {
+    let raw = pi_base.types.parse_or_null(raw_json)
+    let mig = pi_base.types.parse_or_null(KEYBINDING_MIGRATIONS_JSON)
+    let cfg = std.json.object()
+    let migrated = false
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let val = values[i].clone()
+            let next_key = key.clone()
+            if pi_base.types.obj_get(mig.clone(), key.clone()) is .Some(.Str { value }) {
+                next_key = value
+            }
+            if next_key != key {
+                migrated = true
+            }
+            if next_key != key && pi_base.types.obj_has(raw.clone(), next_key.clone()) {
+                continue
+            }
+            std.json.ObjectBuilder.push(mut cfg, next_key, val)
+        }
+    }
+    let built = cfg.finish()
+    let ordered = std.json.object()
+    if built is .Object { keys, values } {
+        for id in KEYBINDING_IDS {
+            for i in 0..keys.len() {
+                if keys[i] == id {
+                    std.json.ObjectBuilder.push(mut ordered, id.clone(), values[i].clone())
+                }
+            }
+        }
+        let extras: Vec<str> = Vec.new()
+        for i in 0..keys.len() {
+            if kb_order_index(keys[i].clone()) < 0 { extras.push(keys[i].clone()) }
+        }
+        extras.sort()
+        for ex in extras {
+            for i in 0..keys.len() {
+                if keys[i] == ex {
+                    std.json.ObjectBuilder.push(mut ordered, ex.clone(), values[i].clone())
+                }
+            }
+        }
+    }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("config", ordered.finish()),
+        ("migrated", pi_base.types.jbool(migrated)),
+    ]))
+}
+
+fn kb_base_key_valid(base: str) -> bool {
+    if base.len() == 1 {
+        let b = base.byte(0)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { return true }
+        let punct = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?"
+        for i in 0..punct.len() {
+            if punct.byte(i) == b { return true }
+        }
+        return false
+    }
+    if base == "escape" || base == "esc" || base == "enter" || base == "return" ||
+       base == "tab" || base == "space" || base == "backspace" || base == "delete" ||
+       base == "insert" || base == "clear" || base == "home" || base == "end" ||
+       base == "pageUp" || base == "pageDown" || base == "up" || base == "down" ||
+       base == "left" || base == "right" {
+        return true
+    }
+    if base.len() >= 2 && base.len() <= 3 && base.byte(0) == 'f' {
+        let rest = base[1..].clone()
+        if rest == "1" || rest == "2" || rest == "3" || rest == "4" || rest == "5" ||
+           rest == "6" || rest == "7" || rest == "8" || rest == "9" || rest == "10" ||
+           rest == "11" || rest == "12" {
+            return true
+        }
+    }
+    false
+}
+
+fn kb_key_id_valid(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    let ctrl_seen = false
+    let shift_seen = false
+    let alt_seen = false
+    let super_seen = false
+    let mods: u64 = 0
+    while i < n {
+        let rest = s[i..].clone()
+        let matched: u64 = if rest.starts_with("ctrl+") { 1 }
+            else if rest.starts_with("shift+") { 2 }
+            else if rest.starts_with("alt+") { 3 }
+            else if rest.starts_with("super+") { 4 }
+            else { 0 }
+        if matched == 0 { break }
+        if matched == 1 {
+            if ctrl_seen { return false }
+            ctrl_seen = true
+        } else if matched == 2 {
+            if shift_seen { return false }
+            shift_seen = true
+        } else if matched == 3 {
+            if alt_seen { return false }
+            alt_seen = true
+        } else {
+            if super_seen { return false }
+            super_seen = true
+        }
+        mods += 1
+        if mods > 4 { return false }
+        if matched == 1 { i += 5 }
+        else if matched == 2 { i += 6 }
+        else if matched == 3 { i += 4 }
+        else { i += 6 }
+    }
+    if i >= n { return false }
+    kb_base_key_valid(s[i..].clone())
+}
+
+fn kb_binding_value_valid(v: std.json.Value) -> bool {
+    if v is .Str { value } {
+        return kb_key_id_valid(value)
+    }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                if !kb_key_id_valid(value) { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn kb_filter_config(parsed: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if parsed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key == r"$schema" { continue }
+            if kb_binding_value_valid(values[i].clone()) {
+                std.json.ObjectBuilder.push(mut out, key, values[i].clone())
+            }
+        }
+    }
+    out.finish()
+}
+
+pub fn load_keybindings_json(workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = pi_base.config.keybindings_path(workspace)
+    let error = ""
+    let config = pi_base.types.empty_object()
+    try {
+        if std.sys.Fs.exists(path.clone())? {
+            let text = std.sys.Fs.read_text(path)?
+            let parsed = std.json.Value.parse(pi_base.types.strip_bom(text.trim()))?
+            if parsed is .Object { .. } {
+                let mig = pi_base.types.parse_or_null(migrate_keybindings_config_json(pi_base.types.encode(parsed)))
+                let migrated_cfg = pi_base.types.obj_get(mig, "config") ?? pi_base.types.empty_object()
+                config = kb_filter_config(migrated_cfg)
+            } else {
+                error = "Invalid keybindings file $path: expected a JSON object"
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+        std.Malformed { .. } => {},
+        std.json.Bad { .. } => { error = "Invalid keybindings file $path: invalid JSON" },
+    }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("config", config),
+        ("error", pi_base.types.jstr(error)),
+        ("defaults", pi_base.types.parse_or_null(KEYBINDINGS_JSON)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// Project trust store & options
+// ---------------------------------------------------------------------------
+
+fn trust_entry_json(path: str, decision: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_of([
+        ("path", pi_base.types.jstr(path)),
+        ("decision", decision.clone()),
+    ])
+}
+
+pub fn project_trust_parent_path(cwd: str) -> str needs { std.sys.Env } {
+    let p = pi_base.types.resolve_path(cwd)
+    let parent = pi_base.types.dirname(p.clone())
+    if parent == p { "" } else { parent }
+}
+
+pub fn project_trust_options_json(cwd: str, include_session_only: bool) -> str needs { std.sys.Env } {
+    let trust_path = pi_base.types.resolve_path(cwd)
+    let items = std.buf.new<std.json.Value>()
+    let trust_updates = std.buf.one(trust_entry_json(trust_path.clone(), pi_base.types.jbool(true)))
+    std.buf.push(mut items, pi_base.types.obj_of([
+        ("label", pi_base.types.jstr("Trust")),
+        ("trusted", pi_base.types.jbool(true)),
+        ("updates", pi_base.types.jlist(trust_updates)),
+        ("savedPath", pi_base.types.jstr(trust_path.clone())),
+    ]))
+    let parent = project_trust_parent_path(cwd)
+    if !parent.is_empty() {
+        let pup = std.buf.new<std.json.Value>()
+        std.buf.push(mut pup, trust_entry_json(parent.clone(), pi_base.types.jbool(true)))
+        std.buf.push(mut pup, trust_entry_json(trust_path.clone(), .Null))
+        std.buf.push(mut items, pi_base.types.obj_of([
+            ("label", pi_base.types.jstr("Trust parent folder ($parent)")),
+            ("trusted", pi_base.types.jbool(true)),
+            ("updates", pi_base.types.jlist(pup)),
+            ("savedPath", pi_base.types.jstr(parent)),
+        ]))
+    }
+    if include_session_only {
+        std.buf.push(mut items, pi_base.types.obj_of([
+            ("label", pi_base.types.jstr("Trust (this session only)")),
+            ("trusted", pi_base.types.jbool(true)),
+            ("updates", pi_base.types.jlist_empty()),
+        ]))
+    }
+    let no_updates = std.buf.one(trust_entry_json(trust_path.clone(), pi_base.types.jbool(false)))
+    std.buf.push(mut items, pi_base.types.obj_of([
+        ("label", pi_base.types.jstr("Do not trust")),
+        ("trusted", pi_base.types.jbool(false)),
+        ("updates", pi_base.types.jlist(no_updates)),
+        ("savedPath", pi_base.types.jstr(trust_path)),
+    ]))
+    if include_session_only {
+        std.buf.push(mut items, pi_base.types.obj_of([
+            ("label", pi_base.types.jstr("Do not trust (this session only)")),
+            ("trusted", pi_base.types.jbool(false)),
+            ("updates", pi_base.types.jlist_empty()),
+        ]))
+    }
+    pi_base.types.encode(.List { items: items })
+}
+
+pub fn project_trust_get(workspace: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = pi_base.config.trust_path(workspace)
+    let data = pi_base.types.parse_or_null(read_text_or(path, "{}"))
+    let cwd_abs = pi_base.types.resolve_path(cwd)
+    let cur = cwd_abs.clone()
+    loop {
+        if pi_base.types.obj_get(data.clone(), cur.clone()) is .Some(v) {
+            if v is .Bool { value } { return pi_base.types.encode(pi_base.types.obj_of([
+                ("path", pi_base.types.jstr(cur)),
+                ("decision", pi_base.types.jbool(value)),
+            ])) }
+        }
+        let parent = pi_base.types.dirname(cur.clone())
+        if parent == cur { break }
+        cur = parent
+    }
+    "null"
+}
+
+pub fn project_trust_set_many(workspace: str, updates_json: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = pi_base.config.trust_path(workspace)
+    let data = pi_base.types.parse_or_null(read_text_or(path.clone(), "{}"))
+    let out = if data is .Object { .. } { data } else { pi_base.types.empty_object() }
+    let updates = pi_base.types.parse_or_null(updates_json)
+    if updates is .List { items } {
+        for i in 0..items.len() {
+            let u = items[i].clone()
+            let p = match pi_base.types.obj_get(u.clone(), "path") { .Some(.Str { value }) => pi_base.types.resolve_path(value), _ => "" }
+            if p.is_empty() { continue }
+            let d = pi_base.types.obj_get(u, "decision") ?? .Null
+            if d is .Null {
+                out = pi_base.types.obj_remove(out, p)
+            } else {
+                out = pi_base.types.obj_set(out, p, d)
+            }
+        }
+    }
+    atomic_write(path, std.json.encode_pretty(out))
+}
+
+// ---------------------------------------------------------------------------
+// packages/env paths
+// ---------------------------------------------------------------------------
+
+fn env_get(env: std.json.Value, name: str) -> str {
+    match pi_base.types.obj_get(env, name) {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+fn posix_is_abs(p: str) -> bool {
+    p.starts_with("/")
+}
+
+fn win_is_abs(p: str) -> bool {
+    if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '\\' || p.byte(2) == '/') { return true }
+    p.starts_with("\\") || p.starts_with("//")
+}
+
+fn posix_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+
+fn win_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with("\\") || a.ends_with("/") { "$a$b" } else { "$a\\$b" }
+}
+
+fn posix_folders(env: std.json.Value, home: str) -> std.json.Value {
+    let ch = env_get(env.clone(), "XDG_CACHE_HOME")
+    let sh = env_get(env.clone(), "XDG_STATE_HOME")
+    let dh = env_get(env.clone(), "XDG_DATA_HOME")
+    let cf = env_get(env, "XDG_CONFIG_HOME")
+    let config = if cf.is_empty() || !posix_is_abs(cf.clone()) { posix_join(posix_join(home.clone(), ".config"), "pi") } else { posix_join(cf, "pi") }
+    let data = if dh.is_empty() || !posix_is_abs(dh.clone()) { posix_join(posix_join(home.clone(), ".local/share"), "pi") } else { posix_join(dh, "pi") }
+    let state = if sh.is_empty() || !posix_is_abs(sh.clone()) { posix_join(posix_join(home.clone(), ".local/state"), "pi") } else { posix_join(sh, "pi") }
+    let cache = if ch.is_empty() || !posix_is_abs(ch.clone()) { posix_join(posix_join(home.clone(), ".cache"), "pi") } else { posix_join(ch, "pi") }
+    pi_base.types.obj_of([
+        ("config", pi_base.types.jstr(config)),
+        ("data", pi_base.types.jstr(data)),
+        ("state", pi_base.types.jstr(state)),
+        ("cache", pi_base.types.jstr(cache)),
+    ])
+}
+
+pub fn pi_folders_json(platform: str, env_json: str, home: str) -> str {
+    let env = parse_env_json(env_json)
+    if platform == "darwin" {
+        let library = posix_join(home.clone(), "Library")
+        return pi_base.types.encode(pi_base.types.obj_of([
+            ("config", pi_base.types.jstr(posix_join(posix_join(home.clone(), ".config"), "pi"))),
+            ("data", pi_base.types.jstr(posix_join(library.clone(), "Application Support/Pi"))),
+            ("state", pi_base.types.jstr(posix_join(library.clone(), "Logs/Pi"))),
+            ("cache", pi_base.types.jstr(posix_join(library.clone(), "Caches/Pi"))),
+        ]))
+    }
+    if platform == "win32" {
+        let local0 = env_get(env, "LOCALAPPDATA")
+        let local_base = if !local0.is_empty() && win_is_abs(local0.clone()) {
+            local0
+        } else {
+            win_join(win_join(home.clone(), "AppData"), "Local")
+        }
+        let local = win_join(local_base, "Pi")
+        return pi_base.types.encode(pi_base.types.obj_of([
+            ("config", pi_base.types.jstr(win_join(win_join(home.clone(), ".config"), "pi"))),
+            ("data", pi_base.types.jstr(local.clone())),
+            ("state", pi_base.types.jstr(win_join(local.clone(), "logs"))),
+            ("cache", pi_base.types.jstr(win_join(local, "cache"))),
+        ]))
+    }
+    pi_base.types.encode(posix_folders(env, home))
+}
+
+pub fn env_paths_json(platform: str, env_json: str, home: str) -> str {
+    let env = parse_env_json(env_json)
+    let use_env = if platform == "win32" { env } else { pi_base.types.empty_object() }
+    let folders = if platform == "darwin" {
+        let library = posix_join(home.clone(), "Library")
+        pi_base.types.obj_of([
+            ("config", pi_base.types.jstr(posix_join(posix_join(home.clone(), ".config"), "pi"))),
+            ("data", pi_base.types.jstr(posix_join(library.clone(), "Application Support/Pi"))),
+            ("state", pi_base.types.jstr(posix_join(library.clone(), "Logs/Pi"))),
+            ("cache", pi_base.types.jstr(posix_join(library.clone(), "Caches/Pi"))),
+        ])
+    } else if platform == "win32" {
+        pi_base.types.parse_or_null(pi_folders_json(platform.clone(), env_json, home.clone()))
+    } else {
+        posix_folders(use_env, home.clone())
+    }
+    let data = match pi_base.types.obj_get(folders.clone(), "data") { .Some(.Str { value }) => value, _ => "" }
+    let state = match pi_base.types.obj_get(folders, "state") { .Some(.Str { value }) => value, _ => "" }
+    let win = platform == "win32"
+    let d = platform_join(win, data.clone(), "env")
+    let s = platform_join(win, state, "env")
+    let tools = platform_join(win, data.clone(), "tools")
+    let uploads = platform_join(win, data, "uploads")
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("data", pi_base.types.jstr(d)),
+        ("state", pi_base.types.jstr(s)),
+        ("tools", pi_base.types.jstr(tools)),
+        ("uploads", pi_base.types.jstr(uploads)),
+    ]))
+}
+
+fn platform_join(win: bool, a: str, b: str) -> str {
+    if win { win_join(a, b) } else { posix_join(a, b) }
+}
+
+pub fn remote_tools_dir(platform: str, home: str, data_home: str) -> str {
+    let plat = if platform == "windows" { "win32" } else { platform.clone() }
+    let env = if data_home.is_empty() { "{}" } else { pi_base.types.encode(pi_base.types.obj_of([("LOCALAPPDATA", pi_base.types.jstr(data_home))])) }
+    let p = pi_base.types.parse_or_null(env_paths_json(plat, env, home))
+    match pi_base.types.obj_get(p, "tools") { .Some(.Str { value }) => value, _ => "" }
+}
+
+pub fn remote_uploads_dir(os: str, home: str, data_home: str) -> str {
+    let plat = if os == "macos" { "darwin" } else if os == "windows" { "win32" } else { "linux" }
+    let env = if data_home.is_empty() { "{}" } else { pi_base.types.encode(pi_base.types.obj_of([("LOCALAPPDATA", pi_base.types.jstr(data_home))])) }
+    let p = pi_base.types.parse_or_null(env_paths_json(plat, env, home))
+    match pi_base.types.obj_get(p, "uploads") { .Some(.Str { value }) => value, _ => "" }
+}

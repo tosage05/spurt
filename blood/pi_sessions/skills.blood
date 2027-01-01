@@ -1,0 +1,1560 @@
+namespace pi_sessions.skills
+
+priv struct ParsedDoc {
+    pub name: str = ""
+    pub description: str = ""
+    pub argument_hint: str = ""
+    pub disable_model_invocation: bool = false
+    pub body: str = ""
+}
+
+priv fn strip_bom(s: str) -> str {
+    if s.starts_with("\u{feff}") { s[3..].clone() } else { s.clone() }
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c.to_u64() > 0xFFFF { count += 2 } else { count += 1 }
+        i += d.len
+    }
+    count
+}
+
+priv fn slice_head_utf16(s: str, max_units: u64) -> str {
+    if max_units == 0 { return "" }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let units = if d.c.to_u64() > 0xFFFF { 2u64 } else { 1u64 }
+        if count + units > max_units { break }
+        count += units
+        at += d.len
+    }
+    if at < s.len() { s[0..at].clone() } else { s.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// YAML frontmatter (yaml package), mirroring utils/frontmatter.ts
+// ---------------------------------------------------------------------------
+
+priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> std.json.Value {
+    if depth > 64 { return std.json.Value.Null }
+    match doc.kind(id) {
+        .Scalar => {
+            if doc.is_null(id) { return std.json.Value.Null }
+            if doc.as_bool(id) is .Some(b) { return std.json.Value.Bool { value: b } }
+            if doc.as_u64(id) is .Some(u) { return std.json.Value.from_u64(u) }
+            if doc.as_i64(id) is .Some(i) { return std.json.Value.from_i64(i) }
+            if doc.as_f64(id) is .Some(f) { return std.json.Value.from_f64(f) }
+            if doc.as_str(id) is .Some(s) { return std.json.Value.Str { value: s } }
+            std.json.Value.Null
+        }
+        .Seq => {
+            let items = std.buf.new<std.json.Value>()
+            let cnt = doc.child_count(id)
+            for i in 0..cnt {
+                if doc.at(id, i) is .Some(child) {
+                    std.buf.push(mut items, yaml_node_to_json(doc, child, depth + 1))
+                }
+            }
+            .List { items: items }
+        }
+        .Map => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                let val_id = doc.next_sibling(kid)
+                if val_id is .Some(vid) {
+                    let kstr = doc.as_str(kid) ?? ""
+                    if !kstr.is_empty() {
+                        std.buf.push(mut keys, kstr.clone())
+                        std.buf.push(mut values, yaml_node_to_json(doc, vid, depth + 1))
+                    }
+                    cur = doc.next_sibling(vid)
+                } else {
+                    break
+                }
+            }
+            .Object { keys: keys, values: values }
+        }
+        .Alias => {
+            if doc.resolve(id) is .Some(resolved) {
+                if resolved != id { return yaml_node_to_json(doc, resolved, depth + 1) }
+            }
+            std.json.Value.Null
+        }
+        .Doc => {
+            if doc.root_id() is .Some(root) {
+                yaml_node_to_json(doc, root, depth + 1)
+            } else {
+                std.json.Value.Null
+            }
+        }
+    }
+}
+
+priv fn parse_frontmatter(raw: str) -> ParsedDoc {
+    let doc = ParsedDoc {}
+    let normalized = strip_bom(raw).replace("\r\n", "\n").replace("\r", "\n")
+    let func_start = normalized.find("---") catch { std.NotFound { .. } => u64.MAX }
+    let yaml_string: Option<str> = .None
+    let body = normalized.clone()
+    if func_start == 0 {
+        let end = normalized.find_from("\n---", 3) catch { _ => u64.MAX }
+        if end != u64.MAX {
+            yaml_string = .Some(if end >= 4 { normalized[4..end].clone() } else { "".clone() })
+            let rest_start = end + 4
+            body = if rest_start >= normalized.len() { "" } else { normalized[rest_start..].trim() }
+        }
+    }
+    if body == normalized && normalized.trim().len() > 0 {
+        body = normalized.trim()
+    }
+    let fm: std.json.Value = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    if yaml_string is .Some(ys) {
+        if !ys.trim().is_empty() {
+            try {
+                let ydoc = yaml.Doc.parse(ys)?
+                if ydoc.root_id() is .Some(root) {
+                    let parsed = yaml_node_to_json(ydoc, root, 0)
+                    if parsed.is_object() { fm = parsed }
+                }
+            } catch { _ => {} }
+        }
+    }
+    if fm.is_object() {
+        let name_v = fm.get("name") ?? std.json.Value.Null
+        if name_v.as_str() is .Some(s) { doc.name = s.clone() }
+        let desc_v = fm.get("description") ?? std.json.Value.Null
+        if desc_v.as_str() is .Some(s) { doc.description = s.clone() }
+        let ah_v = fm.get("argument-hint") ?? std.json.Value.Null
+        if ah_v.as_str() is .Some(s) { doc.argument_hint = s.clone() }
+        let dis_v = fm.get("disable-model-invocation") ?? std.json.Value.Null
+        if dis_v.as_bool() is .Some(b) {
+            doc.disable_model_invocation = b
+        } else if dis_v.as_str() is .Some(s) {
+            let low = std.text.ascii_lower_str(s.trim())
+            doc.disable_model_invocation = low == "true" || low == "yes" || low == "on"
+        }
+    }
+    doc.body = body
+    doc
+}
+
+priv fn base_name(p: str) -> str {
+    if std.path.file_name_view(p) is .Some(v) { return v.to_owned() }
+    p.clone()
+}
+
+priv fn stem_name(p: str) -> str {
+    let b = base_name(p)
+    if b.ends_with(".md") { return b[0..b.len() - 3].clone() }
+    if b.ends_with(".json") { return b[0..b.len() - 5].clone() }
+    b
+}
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn stat_follow(path: str, ok: bool) -> (std.sys.FileKind, bool) needs { std.sys.Fs } {
+    let kind: std.sys.FileKind = .Other
+    let exists = false
+    try {
+        let resolved = std.sys.Fs.resolve(path)?
+        let st = std.sys.Fs.stat(resolved)?
+        kind = st.kind
+        exists = true
+    } catch { _ => {} }
+    (kind, exists)
+}
+
+priv fn build_skill_obj(name: str, desc: str, path: str, source: str, disable_model: bool) -> str {
+    pi_sessions.sessions.json_obj([
+        ("name", pi_sessions.sessions.json_quote(name)),
+        ("description", pi_sessions.sessions.json_quote(desc)),
+        ("path", pi_sessions.sessions.json_quote(path)),
+        ("source", pi_sessions.sessions.json_quote(source)),
+        ("disableModelInvocation", if disable_model { "true" } else { "false" }),
+    ])
+}
+
+priv fn load_skill_file(path: str, source: str) -> str needs { std.sys.Fs } {
+    let raw = read_file_text(path)
+    if raw.is_empty() { return "" }
+    let doc = parse_frontmatter(raw)
+    let desc = doc.description.trim()
+    if desc.is_empty() { return "" }
+    let name = doc.name.trim()
+    if name.is_empty() {
+        if std.path.parent_view(path) is .Some(pv) {
+            name = base_name(pv.to_owned())
+        }
+    }
+    if name.is_empty() { return "" }
+    build_skill_obj(name, desc, path, source, doc.disable_model_invocation)
+}
+
+// ---------------------------------------------------------------------------
+// Gitignore-style ignore files for skill scanning
+// ---------------------------------------------------------------------------
+
+priv struct IgnoreRule {
+    pub pat: str
+    pub negated: bool
+    pub has_slash: bool
+    pub dir_only: bool
+}
+
+priv fn read_ignore_rules(dir: str, root_rel: str, inherited: Vec<IgnoreRule>) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    let rules = inherited.clone()
+    for fname in [".gitignore", ".ignore", ".fdignore"] {
+        let p = std.path.join(dir, fname)
+        let (kind, ok) = stat_follow(p, false)
+        if !ok || kind != .File { continue }
+        let content = read_file_text(p)
+        for line in content.lines() {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            if t.starts_with("#") && !t.starts_with("\\#") { continue }
+            let mutp = t.clone()
+            let neg = false
+            if mutp.starts_with("!") { neg = true; mutp = mutp[1..].clone() }
+            else if mutp.starts_with("\\!") { mutp = mutp[1..].clone() }
+            if mutp.starts_with("/") { mutp = mutp[1..].clone() }
+            let dir_only = mutp.ends_with("/")
+            if dir_only { mutp = mutp[0..mutp.len() - 1].clone() }
+            let pat = if root_rel.is_empty() { mutp.clone() } else { "${root_rel}/${mutp}" }
+            rules.push(IgnoreRule { pat: pat, negated: neg, has_slash: pat.contains("/"), dir_only: dir_only })
+        }
+    }
+    rules
+}
+
+priv fn ignore_match(rules: Vec<IgnoreRule>, rel: str, is_dir: bool) -> bool {
+    let ignored = false
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.dir_only && !is_dir { continue }
+        let cand = if r.has_slash { rel.clone() } else { base_name(rel) }
+        let g = walk.Glob.parse(r.pat.clone())
+        let kind: walk.EntryKind = if is_dir { .Dir } else { .File }
+        let hit = g.matches(cand, kind)
+        if hit {
+            if r.negated { ignored = false } else { ignored = true }
+        }
+    }
+    ignored
+}
+
+/// Recursively scan a skills directory. Symlinks are followed; SKILL.md marks a skill root.
+priv fn scan_skills_dir(dir: str, root: str, source: str, include_root_files: bool, inherited_rules: Vec<IgnoreRule>, mut out: Vec<str>) needs { std.sys.Fs } {
+    let (kind0, ok0) = stat_follow(dir, false)
+    if !ok0 || kind0 != .Dir { return }
+    let root_rel = if dir == root { "" } else {
+        let rel_v = std.path.relative(root, dir)
+        rel_v
+    }
+    let rel_clean: str = if root_rel == "." { "" } else { root_rel.replace("\\", "/") }
+    let rules = read_ignore_rules(dir, rel_clean, inherited_rules)
+    let raw_entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = Vec.new<str>()
+    for e in raw_entries { names.push(e.name.clone()) }
+    names.sort_by { a, b => a.cmp(b) }
+    // First pass: SKILL.md wins outright and stops recursion.
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        if name == "SKILL.md" {
+            let full = std.path.join(dir, name.clone())
+            let (k, ok) = stat_follow(full, false)
+            if ok && k == .File {
+                let rel = if rel_clean.is_empty() { name.clone() } else { "${rel_clean}/${name}" }
+                if !ignore_match(rules.clone(), rel, false) {
+                    let s = load_skill_file(full, source)
+                    if !s.is_empty() { out.push(s) }
+                }
+                return
+            }
+        }
+    }
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        if name.starts_with(".") || name == "node_modules" { continue }
+        let full = std.path.join(dir, name.clone())
+        let (kind, ok) = stat_follow(full, false)
+        if !ok { continue }
+        let rel = if rel_clean.is_empty() { name.clone() } else { "${rel_clean}/${name}" }
+        let is_dir = kind == .Dir
+        if ignore_match(rules.clone(), rel, is_dir) { continue }
+        if is_dir {
+            let sub: Vec<str> = Vec.new<str>()
+            scan_skills_dir(full, root, source, true, rules.clone(), mut sub)
+            for s in move sub { out.push(s) }
+        } else if kind == .File && include_root_files && name.ends_with(".md") {
+            let s = load_skill_file(full, source)
+            if !s.is_empty() { out.push(s) }
+        }
+    }
+}
+
+pub fn skills_load(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let user_dir = std.path.join(agent, "skills")
+    let project_dir = std.path.join(std.path.normalize(workspace), ".pi/skills")
+    let raw: Vec<str> = Vec.new<str>()
+    let empty_rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    scan_skills_dir(user_dir, user_dir, "user", true, empty_rules.clone(), mut raw)
+    scan_skills_dir(project_dir, project_dir, "project", true, empty_rules.clone(), mut raw)
+    // ~/.agents/skills
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let ua = std.path.join(std.path.join(home, ".agents"), "skills")
+        scan_skills_dir(ua, ua, "user", true, empty_rules.clone(), mut raw)
+    }
+    // Ancestor .agents/skills from workspace upward (stop at git root if present).
+    let ws_norm = std.path.normalize(workspace)
+    let mut_dir = ws_norm.clone()
+    let guard: u64 = 0
+    while guard < 256 {
+        let ads = std.path.join(std.path.join(mut_dir, ".agents"), "skills")
+        scan_skills_dir(ads, ads, "project", true, empty_rules.clone(), mut raw)
+        if std.sys.Fs.exists(std.path.join(mut_dir, ".git")) ?? false { break }
+        if std.path.parent_view(mut_dir) is .Some(pv) {
+            let parent = pv.to_owned()
+            if parent == mut_dir { break }
+            mut_dir = parent
+        } else { break }
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    let out = "["
+    let count: u64 = 0
+    for s in raw {
+        let obj = std.json.Value.parse(s) ?? std.json.Value.Null
+        let nm = obj.get("name") ?? std.json.Value.Null
+        let name = nm.as_str() ?? ""
+        if name.is_empty() { continue }
+        let is_dup = false
+        for x in 0..seen.len() { if seen[x] == name { is_dup = true } }
+        if is_dup { continue }
+        seen.push(name)
+        if count > 0 { out.push(",") }
+        out.push(s)
+        count += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn prompt_templates_load(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let dirs: Vec<(str, str)> = [
+        (std.path.join(agent, "prompts"), "user"),
+        (std.path.join(std.path.normalize(workspace), ".pi/prompts"), "project"),
+    ]
+    let out = "["
+    let count: u64 = 0
+    let seen: Vec<str> = Vec.new<str>()
+    for pair in dirs {
+        let dir = pair.0
+        let source = pair.1
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if !e.name.ends_with(".md") { continue }
+            let path = std.path.join(dir, e.name)
+            let (kind, ok) = stat_follow(path, false)
+            if !ok || kind != .File { continue }
+            let raw = read_file_text(path)
+            if raw.is_empty() { continue }
+            let doc = parse_frontmatter(raw)
+            let name = stem_name(path)
+            if name.is_empty() { continue }
+            let is_dup = false
+            for x in 0..seen.len() { if seen[x] == name { is_dup = true } }
+            if is_dup { continue }
+            seen.push(name.clone())
+            let desc = if doc.description.trim().is_empty() {
+                let fl = first_nonempty_line(doc.body)
+                if utf16_len(fl) > 60 { "${slice_head_utf16(fl, 60)}..." } else { fl }
+            } else {
+                doc.description.trim()
+            }
+            let obj = pi_sessions.sessions.json_obj([
+                ("name", pi_sessions.sessions.json_quote(name)),
+                ("description", pi_sessions.sessions.json_quote(desc)),
+                ("argumentHint", pi_sessions.sessions.json_quote(doc.argument_hint.trim())),
+                ("content", pi_sessions.sessions.json_quote(doc.body.clone())),
+                ("path", pi_sessions.sessions.json_quote(path)),
+                ("source", pi_sessions.sessions.json_quote(source)),
+            ])
+            if count > 0 { out.push(",") }
+            out.push(obj)
+            count += 1
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn first_nonempty_line(body: str) -> str {
+    for line in body.lines() {
+        if !line.trim().is_empty() { return line.clone() }
+    }
+    ""
+}
+
+pub fn themes_load(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let dirs: Vec<(str, str)> = [
+        (std.path.join(agent, "themes"), "user"),
+        (std.path.join(std.path.normalize(workspace), ".pi/themes"), "project"),
+    ]
+    let out = "["
+    let count: u64 = 0
+    let seen: Vec<str> = Vec.new<str>()
+    for pair in dirs {
+        let dir = pair.0
+        let source = pair.1
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if !e.name.ends_with(".json") { continue }
+            let path = std.path.join(dir, e.name)
+            let (kind, ok) = stat_follow(path, false)
+            if !ok || kind != .File { continue }
+            let raw = read_file_text(path)
+            let parsed = parse_json_obj(raw)
+            if parsed.is_empty() { continue }
+            let pv = std.json.Value.parse(parsed) ?? std.json.Value.Null
+            if !pv.is_object() { continue }
+            let colors_v = pv.get("colors") ?? std.json.Value.Null
+            if !colors_v.is_object() { continue }
+            let nm_v = pv.get("name") ?? std.json.Value.Null
+            let name = if nm_v.as_str() is .Some(s) { s.clone() } else { stem_name(path) }
+            if name.is_empty() { continue }
+            let is_dup = false
+            for x in 0..seen.len() { if seen[x] == name { is_dup = true } }
+            if is_dup { continue }
+            seen.push(name.clone())
+            let obj = pi_sessions.sessions.json_obj([
+                ("name", pi_sessions.sessions.json_quote(name)),
+                ("path", pi_sessions.sessions.json_quote(path)),
+                ("source", pi_sessions.sessions.json_quote(source)),
+                ("colors", parsed),
+            ])
+            if count > 0 { out.push(",") }
+            out.push(obj)
+            count += 1
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn parse_json_obj(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let parsed = pi_sessions.sessions.parse_json_public(t)
+    if parsed is .None { return "" }
+    match parsed {
+        .Some(v) => { if v.is_object() { v.encode() } else { "" } }
+        .None => "",
+    }
+}
+
+pub fn extensions_load(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let dirs: Vec<(str, str)> = [
+        (std.path.join(agent, "extensions"), "user"),
+        (std.path.join(std.path.normalize(workspace), ".pi/extensions"), "project"),
+    ]
+    let out = "["
+    let count: u64 = 0
+    for pair in dirs {
+        let dir = pair.0
+        let source = pair.1
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let path = std.path.join(dir, e.name)
+            let (kind0, _) = stat_follow(path, false)
+            let kind = if kind0 == .Dir { "directory" } else { "file" }
+            let name = if kind0 == .Dir { e.name } else { stem_any(e.name) }
+            let obj = pi_sessions.sessions.json_obj([
+                ("name", pi_sessions.sessions.json_quote(name)),
+                ("path", pi_sessions.sessions.json_quote(path)),
+                ("source", pi_sessions.sessions.json_quote(source)),
+                ("kind", pi_sessions.sessions.json_quote(kind)),
+            ])
+            if count > 0 { out.push(",") }
+            out.push(obj)
+            count += 1
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn stem_any(name: str) -> str {
+    if name.ends_with(".js") { return name[0..name.len() - 3].clone() }
+    if name.ends_with(".ts") { return name[0..name.len() - 3].clone() }
+    if name.ends_with(".mjs") { return name[0..name.len() - 4].clone() }
+    if name.ends_with(".cjs") { return name[0..name.len() - 4].clone() }
+    name.clone()
+}
+
+pub fn resources_load(workspace: str, kind: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if kind == "skills" { return skills_load(workspace) }
+    if kind == "prompt-templates" || kind == "prompts" { return prompt_templates_load(workspace) }
+    if kind == "themes" { return themes_load(workspace) }
+    if kind == "extensions" { return extensions_load(workspace) }
+    "[]"
+}
+
+priv fn context_candidate(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+    for n in names {
+        let p = std.path.join(dir, n)
+        if (std.sys.Fs.exists(p) ?? false) {
+            let (kind, ok) = stat_follow(p, false)
+            if ok && kind == .File { return p }
+        }
+    }
+    ""
+}
+
+pub fn agents_files_json(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let cwd = std.path.normalize(workspace)
+    let files: Vec<(str, str)> = Vec.new<(str, str)>()
+    let seen: Vec<str> = Vec.new<str>()
+    let global = context_candidate(agent)
+    if !global.is_empty() {
+        let gc = strip_bom(read_file_text(global))
+        files.push((global.clone(), gc))
+        seen.push(global)
+    }
+    let chain: Vec<str> = Vec.new<str>()
+    let mut_cur = cwd.clone()
+    let guard: u64 = 0
+    while guard < 256 {
+        chain.push(mut_cur.clone())
+        if std.path.parent_view(mut_cur) is .Some(pv) {
+            let parent = pv.to_owned()
+            if parent == mut_cur { break }
+            mut_cur = parent
+        } else { break }
+        if chain.len() > 200 { break }
+    }
+    let reversed: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..chain.len() {
+        let idx = chain.len() - 1 - i
+        let dir = chain[idx]
+        let f = context_candidate(dir)
+        if f.is_empty() { continue }
+        let is_dup = false
+        for si in 0..seen.len() { if seen[si] == f { is_dup = true } }
+        if is_dup { continue }
+        let fc = strip_bom(read_file_text(f))
+        reversed.push((f.clone(), fc))
+        seen.push(f)
+    }
+    let out = "["
+    let count: u64 = 0
+    for f in files {
+        if count > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_obj([("path", pi_sessions.sessions.json_quote(f.0)), ("content", pi_sessions.sessions.json_quote(f.1))]))
+        count += 1
+    }
+    for f in reversed {
+        if count > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_obj([("path", pi_sessions.sessions.json_quote(f.0)), ("content", pi_sessions.sessions.json_quote(f.1))]))
+        count += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn agents_md_load(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let json = agents_files_json(workspace)
+    let parsed = std.json.Value.parse(json) ?? std.json.Value.Null
+    let out = ""
+    for i in 0..parsed.len() {
+        let item = parsed.at(i) ?? std.json.Value.Null
+        let content = item.get("content") ?? std.json.Value.Null
+        let txt = content.as_str() ?? ""
+        if txt.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(txt)
+    }
+    out
+}
+
+pub fn skills_format_prompt(skills_json: str) -> str {
+    let parsed = std.json.Value.parse(skills_json) ?? std.json.Value.Null
+    let visible: u64 = 0
+    for i in 0..parsed.len() {
+        let item = parsed.at(i) ?? std.json.Value.Null
+        let dis = item.get("disableModelInvocation") ?? std.json.Value.Null
+        if (dis.as_bool() ?? false) { continue }
+        visible += 1
+    }
+    if visible == 0 { return "" }
+    let out = "\n\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>"
+    for i in 0..parsed.len() {
+        let item = parsed.at(i) ?? std.json.Value.Null
+        let dis = item.get("disableModelInvocation") ?? std.json.Value.Null
+        if (dis.as_bool() ?? false) { continue }
+        let name = (item.get("name") ?? std.json.Value.Null).as_str() ?? ""
+        let desc = (item.get("description") ?? std.json.Value.Null).as_str() ?? ""
+        let path = (item.get("path") ?? std.json.Value.Null).as_str() ?? ""
+        out.push("\n  <skill>\n    <name>")
+        out.push(escape_xml(name))
+        out.push("</name>\n    <description>")
+        out.push(escape_xml(desc))
+        out.push("</description>\n    <location>")
+        out.push(escape_xml(path))
+        out.push("</location>\n  </skill>")
+    }
+    out.push("\n</available_skills>")
+    out
+}
+
+priv fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+// ===========================================================================
+// Detailed upstream skills loader + diagnostics + validation (pi 1.12.0)
+// ===========================================================================
+
+priv fn json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Validate a skill name per Agent Skills spec. Returns JSON array of messages.
+pub fn validate_skill_name(name: str) -> str {
+    let errs: Vec<str> = Vec.new<str>()
+    let len = utf16_len(name.clone())
+    if len > 64 {
+        errs.push("name exceeds 64 characters (${len})")
+    }
+    let bad = name.is_empty()
+    if !bad {
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+            if !ok { bad = true }
+        }
+    } else { bad = true }
+    if bad {
+        errs.push("name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)")
+    }
+    if name.starts_with("-") || name.ends_with("-") {
+        errs.push("name must not start or end with a hyphen")
+    }
+    if name.contains("--") {
+        errs.push("name must not contain consecutive hyphens")
+    }
+    json_str_array(errs)
+}
+
+/// Validate a skill description per Agent Skills spec. Returns JSON array of messages.
+pub fn validate_skill_description(description_json: str) -> str {
+    let errs: Vec<str> = Vec.new<str>()
+    let parsed = pi_sessions.sessions.parse_json_public(description_json.trim())
+    let is_str = match parsed { .Some(v) => v.as_str() is .Some(_), .None => false }
+    if !is_str {
+        errs.push("description is required")
+    } else {
+        let s = (parsed ?? std.json.Value.Null).as_str() ?? ""
+        if s.trim().is_empty() {
+            errs.push("description is required")
+        } else {
+            let len = utf16_len(s.clone())
+            if len > 1024 {
+                errs.push("description exceeds 1024 characters (${len})")
+            }
+        }
+    }
+    json_str_array(errs)
+}
+
+priv fn diag_warning(message: str, path: str) -> str {
+    pi_sessions.sessions.json_obj([
+        ("type", pi_sessions.sessions.json_quote("warning")),
+        ("message", pi_sessions.sessions.json_quote(message)),
+        ("path", pi_sessions.sessions.json_quote(path)),
+    ])
+}
+
+priv fn diag_collision(name: str, winner: str, loser: str) -> str {
+    let col = pi_sessions.sessions.json_obj([
+        ("resourceType", pi_sessions.sessions.json_quote("skill")),
+        ("name", pi_sessions.sessions.json_quote(name.clone())),
+        ("winnerPath", pi_sessions.sessions.json_quote(winner.clone())),
+        ("loserPath", pi_sessions.sessions.json_quote(loser.clone())),
+    ])
+    pi_sessions.sessions.json_obj([
+        ("type", pi_sessions.sessions.json_quote("collision")),
+        ("message", pi_sessions.sessions.json_quote("name \"${name}\" collision")),
+        ("path", pi_sessions.sessions.json_quote(loser)),
+        ("collision", col),
+    ])
+}
+
+priv fn parse_frontmatter_checked(raw: str) -> (ParsedDoc, bool) {
+    let doc = ParsedDoc {}
+    let normalized = strip_bom(raw).replace("\r\n", "\n").replace("\r", "\n")
+    let func_start = normalized.find("---") catch { std.NotFound { .. } => u64.MAX }
+    let yaml_string: Option<str> = .None
+    let body = normalized.clone()
+    if func_start == 0 {
+        let end = normalized.find_from("\n---", 3) catch { _ => u64.MAX }
+        if end != u64.MAX {
+            yaml_string = .Some(if end >= 4 { normalized[4..end].clone() } else { "".clone() })
+            let rest_start = end + 4
+            body = if rest_start >= normalized.len() { "" } else { normalized[rest_start..].trim() }
+        }
+    }
+    if body == normalized && normalized.trim().len() > 0 {
+        body = normalized.trim()
+    }
+    let valid = true
+    let fm: std.json.Value = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    if yaml_string is .Some(ys) {
+        if !ys.trim().is_empty() {
+            try {
+                let ydoc = yaml.Doc.parse(ys)?
+                if ydoc.root_id() is .Some(root) {
+                    let parsed = yaml_node_to_json(ydoc, root, 0)
+                    if parsed.is_object() { fm = parsed }
+                }
+            } catch { _ => { valid = false } }
+        }
+    }
+    if fm.is_object() {
+        let name_v = fm.get("name") ?? std.json.Value.Null
+        if name_v.as_str() is .Some(s) { doc.name = s.clone() }
+        let desc_v = fm.get("description") ?? std.json.Value.Null
+        if desc_v.as_str() is .Some(s) { doc.description = s.clone() }
+        let ah_v = fm.get("argument-hint") ?? std.json.Value.Null
+        if ah_v.as_str() is .Some(s) { doc.argument_hint = s.clone() }
+        let dis_v = fm.get("disable-model-invocation") ?? std.json.Value.Null
+        if dis_v.as_bool() is .Some(b) {
+            doc.disable_model_invocation = b
+        } else if dis_v.as_str() is .Some(s) {
+            let low = std.text.ascii_lower_str(s.trim())
+            doc.disable_model_invocation = low == "true" || low == "yes" || low == "on"
+        }
+    }
+    doc.body = body
+    (doc, valid)
+}
+
+priv struct SkillsScanOut {
+    pub skills: Vec<str>
+    pub diags: Vec<str>
+}
+
+priv fn load_skill_file_detailed(path: str, source: str, is_declared: bool) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let diags: Vec<str> = Vec.new<str>()
+    let raw = read_file_text(path)
+    let (doc, valid) = parse_frontmatter_checked(raw.clone())
+    if !valid {
+        if is_declared {
+            diags.push(diag_warning("failed to parse skill file: YAML error at line 1", path.clone()))
+        }
+        return ("", diags)
+    }
+    let desc = doc.description.trim()
+    if desc.is_empty() {
+        if is_declared {
+            diags.push(diag_warning("description is required", path.clone()))
+        }
+        return ("", diags)
+    }
+    let dlen = utf16_len(desc.clone())
+    if dlen > 1024 {
+        diags.push(diag_warning("description exceeds 1024 characters (${dlen})", path.clone()))
+    }
+    let name = doc.name.trim()
+    if name.is_empty() {
+        if std.path.parent_view(path) is .Some(pv) {
+            name = base_name(pv.to_owned())
+        }
+    }
+    if name.is_empty() { return ("", diags) }
+    apply_skill_name_checks(name.clone(), path.clone(), mut diags)
+    let skill = build_skill_obj(name, desc, path, source, doc.disable_model_invocation)
+    (skill, diags)
+}
+
+priv fn apply_skill_name_checks(name: str, path: str, mut diags: Vec<str>) {
+    let len = utf16_len(name.clone())
+    if len > 64 {
+        diags.push(diag_warning("name exceeds 64 characters (${len})", path.clone()))
+    }
+    let bad = name.is_empty()
+    if !bad {
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+            if !ok { bad = true }
+        }
+    }
+    if bad {
+        diags.push(diag_warning("name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)", path.clone()))
+    }
+    if name.starts_with("-") || name.ends_with("-") {
+        diags.push(diag_warning("name must not start or end with a hyphen", path.clone()))
+    }
+    if name.contains("--") {
+        diags.push(diag_warning("name must not contain consecutive hyphens", path.clone()))
+    }
+}
+
+priv fn scan_skills_diag(dir: str, root: str, source: str, include_root_files: bool, inherited_rules: Vec<IgnoreRule>, mut out: SkillsScanOut) needs { std.sys.Fs } {
+    let (kind0, ok0) = stat_follow(dir, false)
+    if !ok0 || kind0 != .Dir { return }
+    let root_rel = if dir == root { "".clone() } else {
+        let rel_v = std.path.relative(root, dir)
+        rel_v
+    }
+    let rel_clean: str = if root_rel == "." { "".clone() } else { root_rel.replace("\\", "/") }
+    let rules = read_ignore_rules(dir, rel_clean, inherited_rules)
+    let raw_entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = Vec.new<str>()
+    for e in raw_entries { names.push(e.name.clone()) }
+    names.sort_by { a, b => a.cmp(b) }
+    // First SKILL.md wins outright and stops recursion.
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        if name == "SKILL.md" {
+            let full = std.path.join(dir, name.clone())
+            let (k, ok) = stat_follow(full.clone(), false)
+            if ok && k == .File {
+                let rel = if rel_clean.is_empty() { name.clone() } else { "${rel_clean}/${name}" }
+                if !ignore_match(rules.clone(), rel, false) {
+                    let (skill, d) = load_skill_file_detailed(full, source, true)
+                    if !skill.is_empty() { out.skills.push(skill) }
+                    for x in d { out.diags.push(x.clone()) }
+                }
+                return
+            }
+        }
+    }
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        if name.starts_with(".") || name == "node_modules" { continue }
+        let full = std.path.join(dir, name.clone())
+        let (kind, ok) = stat_follow(full.clone(), false)
+        if !ok { continue }
+        let rel = if rel_clean.is_empty() { name.clone() } else { "${rel_clean}/${name}" }
+        let is_dir = kind == .Dir
+        if ignore_match(rules.clone(), rel, is_dir) { continue }
+        if is_dir {
+            scan_skills_diag(full, root, source, false, rules.clone(), mut out)
+        } else if kind == .File && include_root_files && name.ends_with(".md") {
+            let (skill, d) = load_skill_file_detailed(full, source, false)
+            if !skill.is_empty() { out.skills.push(skill) }
+            for x in d { out.diags.push(x.clone()) }
+        }
+    }
+}
+
+/// Load skills from one directory with upstream semantics + diagnostics.
+/// Returns JSON `{skills:[...], diagnostics:[...]}`.
+pub fn skills_load_from_dir_detailed(dir: str, source: str) -> str needs { std.sys.Fs } {
+    let out = SkillsScanOut { skills: Vec.new<str>(), diags: Vec.new<str>() }
+    let empty_rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    scan_skills_diag(dir.clone(), dir, source, true, empty_rules, mut out)
+    skills_result_json(out.skills, out.diags)
+}
+
+priv fn skills_result_json(skills: Vec<str>, diags: Vec<str>) -> str {
+    let sj = "["
+    for i in 0..skills.len() {
+        if i > 0 { sj.push(",") }
+        sj.push(skills[i].clone())
+    }
+    sj.push("]")
+    let dj = "["
+    for i in 0..diags.len() {
+        if i > 0 { dj.push(",") }
+        dj.push(diags[i].clone())
+    }
+    dj.push("]")
+    pi_sessions.sessions.json_obj([("skills", sj), ("diagnostics", dj)])
+}
+
+/// Full upstream loadSkills(options) semantics. options JSON:
+/// `{cwd, agentDir, skillPaths:[...], includeDefaults:bool}`.
+pub fn skills_load_options(options_json: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parsed = pi_sessions.sessions.parse_json_public(options_json.trim())
+    let opts = match parsed { .Some(v) => v, .None => std.json.Value.Null }
+    let cwd_in = (opts.get("cwd") ?? std.json.Value.Null).as_str() ?? ""
+    let cwd = if cwd_in.is_empty() { ".".clone() } else { cwd_in.clone() }
+    let agent_in = (opts.get("agentDir") ?? std.json.Value.Null).as_str() ?? ""
+    let agent_dir = if agent_in.is_empty() { pi_sessions.sessions.agent_dir(cwd.clone()) } else { agent_in.clone() }
+    let include_defaults = (opts.get("includeDefaults") ?? std.json.Value.Null).as_bool() ?? true
+    let no_skills = (opts.get("noSkills") ?? std.json.Value.Null).as_bool() ?? false
+    let skill_map_names: Vec<str> = Vec.new<str>()
+    let skill_map_values: Vec<str> = Vec.new<str>()
+    let real_paths: Vec<str> = Vec.new<str>()
+    let all_diags: Vec<str> = Vec.new<str>()
+    let collision_diags: Vec<str> = Vec.new<str>()
+
+    if !no_skills && include_defaults {
+        let udir = std.path.join(agent_dir.clone(), "skills")
+        let out = SkillsScanOut { skills: Vec.new<str>(), diags: Vec.new<str>() }
+        scan_skills_diag(udir.clone(), udir, "user", true, Vec.new<IgnoreRule>(), mut out)
+        add_skills_from_scan(out, mut skill_map_names, mut skill_map_values, mut real_paths, mut all_diags, mut collision_diags)
+        let pdir = std.path.join(std.path.normalize(cwd.clone()), ".pi/skills")
+        let out2 = SkillsScanOut { skills: Vec.new<str>(), diags: Vec.new<str>() }
+        scan_skills_diag(pdir.clone(), pdir, "project", true, Vec.new<IgnoreRule>(), mut out2)
+        add_skills_from_scan(out2, mut skill_map_names, mut skill_map_values, mut real_paths, mut all_diags, mut collision_diags)
+    }
+    if !no_skills {
+        let raw_paths = opts.get("skillPaths") ?? std.json.Value.Null
+        if raw_paths.is_array() {
+            for i in 0..raw_paths.len() {
+                let raw_opt = raw_paths.at(i) ?? std.json.Value.Null
+                let raw_path = raw_opt.as_str() ?? ""
+                let rp = raw_path.trim()
+                if rp.is_empty() { continue }
+                let resolved = if rp.starts_with("/") { std.path.normalize(rp) } else { std.path.normalize(std.path.join(cwd.clone(), rp)) }
+                if !(std.sys.Fs.exists(resolved.clone()) ?? false) {
+                    all_diags.push(diag_warning("skill path does not exist", resolved))
+                    continue
+                }
+                let (kind, ok) = stat_follow(resolved.clone(), false)
+                if !ok {
+                    all_diags.push(diag_warning("failed to read skill path", resolved))
+                    continue
+                }
+                let source = "path"
+                if kind == .Dir {
+                    let out3 = SkillsScanOut { skills: Vec.new<str>(), diags: Vec.new<str>() }
+                    scan_skills_diag(resolved.clone(), resolved.clone(), source, true, Vec.new<IgnoreRule>(), mut out3)
+                    add_skills_from_scan(out3, mut skill_map_names, mut skill_map_values, mut real_paths, mut all_diags, mut collision_diags)
+                } else if kind == .File && resolved.ends_with(".md") {
+                    let (skill, d) = load_skill_file_detailed(resolved.clone(), source, base_name(resolved.clone()) == "SKILL.md")
+                    for x in d { all_diags.push(x.clone()) }
+                    if !skill.is_empty() {
+                        let sk_list: Vec<str> = Vec.new<str>()
+                        sk_list.push(skill)
+                        let single = SkillsScanOut { skills: sk_list, diags: Vec.new<str>() }
+                        add_skills_from_scan(single, mut skill_map_names, mut skill_map_values, mut real_paths, mut all_diags, mut collision_diags)
+                    }
+                } else {
+                    all_diags.push(diag_warning("skill path is not a markdown file", resolved))
+                }
+            }
+        }
+    }
+    for d in collision_diags { all_diags.push(d.clone()) }
+    skills_result_json(skill_map_values, all_diags)
+}
+
+priv fn resolve_or_self(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let p = std.sys.Fs.resolve(path)?
+        p
+    } catch { _ => path.clone() }
+}
+
+priv fn add_skills_from_scan(scan: SkillsScanOut, mut names: Vec<str>, mut values: Vec<str>, mut real_paths: Vec<str>, mut all_diags: Vec<str>, mut collision_diags: Vec<str>) needs { std.sys.Fs } {
+    for d in scan.diags { all_diags.push(d.clone()) }
+    for i in 0..scan.skills.len() {
+        let skill = scan.skills[i].clone()
+        let v = match pi_sessions.sessions.parse_json_public(skill.clone()) { .Some(x) => x, .None => continue }
+        let name = (v.get("name") ?? std.json.Value.Null).as_str() ?? ""
+        let path = (v.get("path") ?? std.json.Value.Null).as_str() ?? ""
+        let real = resolve_or_self(path.clone())
+        let dup_real = false
+        for r in 0..real_paths.len() { if real_paths[r] == real { dup_real = true } }
+        if dup_real { continue }
+        let existing_i: Option<u64> = .None
+        for n in 0..names.len() { if names[n] == name { existing_i = .Some(n) } }
+        match existing_i {
+            .Some(ei) => {
+                let winner_path = match pi_sessions.sessions.parse_json_public(values[ei].clone()) {
+                    .Some(w) => (w.get("path") ?? std.json.Value.Null).as_str() ?? "",
+                    .None => "",
+                }
+                collision_diags.push(diag_collision(name.clone(), winner_path.clone(), path.clone()))
+            }
+            .None => {
+                names.push(name.clone())
+                values.push(skill.clone())
+                real_paths.push(real.clone())
+            }
+        }
+    }
+}
+
+/// Load explicit/global/project skills with diagnostics (`{skills, diagnostics}`).
+pub fn skills_load_detailed(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let opts = pi_sessions.sessions.json_obj([
+        ("cwd", pi_sessions.sessions.json_quote(workspace)),
+        ("agentDir", pi_sessions.sessions.json_quote(pi_sessions.sessions.agent_dir(workspace))),
+        ("skillPaths", "[]"),
+        ("includeDefaults", "true"),
+    ])
+    skills_load_options(opts)
+}
+
+// ===========================================================================
+// Prompt template parsing / substitution / expansion (core/prompt-templates.ts)
+// ===========================================================================
+
+/// Parse command arguments respecting bash-style single/double quotes.
+pub fn parse_command_args(args_string: str) -> str {
+    let args: Vec<str> = Vec.new<str>()
+    let cur = ""
+    let has_token = false
+    let in_quote_byte: u8 = 0
+    let quote_start: u64 = 0
+    let i: u64 = 0
+    while i < args_string.len() {
+        let c = args_string.byte(i)
+        if in_quote_byte != 0 {
+            if c == '\\' && i + 1 < args_string.len() && args_string.byte(i + 1) == in_quote_byte {
+                cur.push_byte(in_quote_byte)
+                i += 2
+                if i == args_string.len() && in_quote_byte != 0 {
+                    // no unclosed behavior: quoted escaped char finished input
+                }
+                continue
+            } else if c == in_quote_byte {
+                in_quote_byte = 0
+            } else {
+                let ch_len = std.text.decode_char(args_string.clone(), i).len
+                cur.push(args_string[i..i + ch_len].clone())
+                i += ch_len
+                continue
+            }
+        } else if (c == '"' || c == '\'') && !has_token {
+            in_quote_byte = c
+            quote_start = i
+            has_token = true
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 {
+            if has_token {
+                args.push(cur.clone())
+                cur = "".clone()
+                has_token = false
+            }
+        } else {
+            let ch_len = std.text.decode_char(args_string.clone(), i).len
+            cur.push(args_string[i..i + ch_len].clone())
+            has_token = true
+            i += ch_len
+            continue
+        }
+        // Unclosed quote at end of input: keep the quote character and reparse rest literally.
+        if in_quote_byte != 0 && i == args_string.len() - 1 {
+            let qb = in_quote_byte
+            in_quote_byte = 0
+            cur = "".clone()
+            cur.push_byte(qb)
+            i = quote_start
+        } else {
+            i += 1
+        }
+    }
+    if has_token { args.push(cur.clone()) }
+    let out = "["
+    for x in 0..args.len() {
+        if x > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_quote(args[x].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn args_from_json(args_json: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parsed = pi_sessions.sessions.parse_json_public(args_json.trim())
+    match parsed {
+        .Some(v) => {
+            if v.is_array() {
+                for i in 0..v.len() {
+                    let item = v.at(i) ?? std.json.Value.Null
+                    out.push(item.as_str() ?? "")
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn substitute_args(content: str, args_json: str) -> str {
+    let args = args_from_json(args_json)
+    let out = ""
+    let i: u64 = 0
+    while i < content.len() {
+        let c = content.byte(i)
+        if c == '$' {
+            // Try ${...} forms first.
+            if i + 1 < content.len() && content.byte(i + 1) == '{' {
+                let close = content.find_from("}", i + 2) catch { std.NotFound { .. } => u64.MAX }
+                if close != u64.MAX {
+                    let inner = content[i + 2..close].clone()
+                    // Form 1: target:-default
+                    let idx1 = inner.find(":-") catch { std.NotFound { .. } => u64.MAX }
+                    if idx1 != u64.MAX {
+                        let target = inner[0..idx1].clone()
+                        let def = inner[idx1 + 2..].clone()
+                        let mut_target_ok = target == "@" || target == "ARGUMENTS"
+                        let mut_tnum: u64 = 0
+                        if !mut_target_ok {
+                            if target.len() > 0 {
+                                let digits = true
+                                for k in 0..target.len() {
+                                    let d = target.byte(k)
+                                    if d < '0' || d > '9' { digits = false }
+                                }
+                                if digits {
+                                    mut_target_ok = true
+                                    mut_tnum = std.num.parse_u64(target.clone()) catch { _ => 0 }
+                                }
+                            }
+                        }
+                        if mut_target_ok {
+                            let value = if target == "@" || target == "ARGUMENTS" {
+                                std.text.join(args.clone(), " ")
+                            } else {
+                                if mut_tnum >= 1 && mut_tnum <= args.len() { args[mut_tnum - 1].clone() } else { "".clone() }
+                            }
+                            if value.is_empty() { out.push(def) } else { out.push(value) }
+                            i = close + 1
+                            continue
+                        }
+                    }
+                    // Form 2: @:N or @:N:L
+                    if inner.starts_with("@:") {
+                        let rest = inner[2..].clone()
+                        let mut_start: u64 = 0
+                        let mut_len: u64 = u64.MAX
+                        let mut_bad = false
+                        let colon2 = rest.find(":") catch { std.NotFound { .. } => u64.MAX }
+                        let start_s = if colon2 == u64.MAX { rest.clone() } else { rest[0..colon2].clone() }
+                        if start_s.len() == 0 { mut_bad = true }
+                        for k in 0..start_s.len() {
+                            let d = start_s.byte(k)
+                            if d < '0' || d > '9' { mut_bad = true }
+                        }
+                        if !mut_bad {
+                            mut_start = std.num.parse_u64(start_s.clone()) catch { _ => 0 }
+                            if colon2 != u64.MAX {
+                                let len_s = rest[colon2 + 1..].clone()
+                                if len_s.len() == 0 { mut_bad = true }
+                                for k in 0..len_s.len() {
+                                    let d = len_s.byte(k)
+                                    if d < '0' || d > '9' { mut_bad = true }
+                                }
+                                if !mut_bad {
+                                    mut_len = std.num.parse_u64(len_s.clone()) catch { _ => 0 }
+                                }
+                            }
+                        }
+                        if !mut_bad {
+                            let s0 = if mut_start < 1 { 0 } else { mut_start - 1 }
+                            let s_num = if s0 > args.len() { args.len() } else { s0 }
+                            let e_num = if mut_len == u64.MAX { args.len() } else if s_num + mut_len > args.len() { args.len() } else { s_num + mut_len }
+                            let parts: Vec<str> = Vec.new<str>()
+                            let k = s_num
+                            while k < e_num { parts.push(args[k].clone()); k += 1 }
+                            out.push(std.text.join(parts, " "))
+                            i = close + 1
+                            continue
+                        }
+                    }
+                }
+                out.push("$")
+                i += 1
+                continue
+            }
+            // Simple forms: $ARGUMENTS, $@, $digits
+            let rest = content[i + 1..].clone()
+            if rest.starts_with("ARGUMENTS") {
+                out.push(std.text.join(args.clone(), " "))
+                i += 1 + 9
+                continue
+            }
+            if rest.starts_with("@") {
+                out.push(std.text.join(args.clone(), " "))
+                i += 1 + 1
+                continue
+            }
+            if rest.len() > 0 {
+                let c1 = rest.byte(0)
+                if c1 >= '0' && c1 <= '9' {
+                    let dlen: u64 = 0
+                    while dlen < rest.len() {
+                        let d = rest.byte(dlen)
+                        if d >= '0' && d <= '9' { dlen += 1 } else { break }
+                    }
+                    let num_s = rest[0..dlen].clone()
+                    let nval = std.num.parse_u64(num_s) catch { _ => 0 }
+                    if nval >= 1 && nval <= args.len() {
+                        out.push(args[nval - 1].clone())
+                    }
+                    i += 1 + dlen
+                    continue
+                }
+            }
+            out.push("$")
+            i += 1
+            continue
+        }
+        let ch = std.text.decode_char(content.clone(), i)
+        out.push(content[i..i + ch.len].clone())
+        i += ch.len
+    }
+    out
+}
+
+/// Expand a slash command prompt template if `text` matches one by name.
+pub fn expand_prompt_template(text: str, templates_json: str) -> str {
+    if !text.starts_with("/") { return text.clone() }
+    // Match /name followed by optional whitespace+args.
+    let n = text.len()
+    let i: u64 = 1
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        i += 1
+    }
+    if i == 1 { return text.clone() }
+    let name = text[1..i].clone()
+    let arg_start = i
+    while arg_start < n {
+        let c = text.byte(arg_start)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { arg_start += 1 } else { break }
+    }
+    let args_string = if arg_start < n { text[arg_start..].clone() } else { "".clone() }
+    let parsed = pi_sessions.sessions.parse_json_public(templates_json.trim())
+    let arr = match parsed { .Some(v) => v, .None => return text.clone() }
+    if !arr.is_array() { return text.clone() }
+    for ti in 0..arr.len() {
+        let t = arr.at(ti) ?? std.json.Value.Null
+        let tname = (t.get("name") ?? std.json.Value.Null).as_str() ?? ""
+        if tname == name {
+            let content = (t.get("content") ?? std.json.Value.Null).as_str() ?? ""
+            let args_json = parse_command_args(args_string)
+            return substitute_args(content, args_json)
+        }
+    }
+    text.clone()
+}
+
+priv fn load_prompt_file_detailed(file_path: str, source: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let diags: Vec<str> = Vec.new<str>()
+    let raw = read_file_text(file_path)
+    let (doc, valid) = parse_frontmatter_checked(raw)
+    if !valid {
+        diags.push(diag_warning("failed to parse prompt template file", file_path.clone()))
+        return ("", diags)
+    }
+    let name = stem_name(file_path)
+    if name.is_empty() { return ("", diags) }
+    let desc = if !doc.description.trim().is_empty() {
+        doc.description.clone()
+    } else {
+        let fl = first_nonempty_line(doc.body.clone())
+        if utf16_len(fl.clone()) > 60 { "${slice_head_utf16(fl.clone(), 60)}..." } else { fl }
+    }
+    let obj = pi_sessions.sessions.json_obj([
+        ("name", pi_sessions.sessions.json_quote(name)),
+        ("description", pi_sessions.sessions.json_quote(desc)),
+        ("argumentHint", pi_sessions.sessions.json_quote(doc.argument_hint.trim())),
+        ("content", pi_sessions.sessions.json_quote(doc.body.clone())),
+        ("path", pi_sessions.sessions.json_quote(file_path)),
+        ("source", pi_sessions.sessions.json_quote(source)),
+    ])
+    (obj, diags)
+}
+
+priv fn load_prompt_dir_detailed(dir: str, source: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let templates: Vec<str> = Vec.new<str>()
+    let diags: Vec<str> = Vec.new<str>()
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) { return (templates, diags) }
+    let entries = std.sys.Fs.list(dir.clone()) ?? []
+    for e in entries {
+        if !e.name.ends_with(".md") { continue }
+        let path = std.path.join(dir.clone(), e.name.clone())
+        let (kind, ok) = stat_follow(path.clone(), false)
+        if !ok || kind != .File { continue }
+        let (t, d) = load_prompt_file_detailed(path, source.clone())
+        if !t.is_empty() { templates.push(t) }
+        for x in d { diags.push(x.clone()) }
+    }
+    (templates, diags)
+}
+
+/// Load prompt templates with explicit paths and diagnostics.
+/// options JSON `{cwd, agentDir, promptPaths:[...], includeDefaults:bool, noPromptTemplates:bool}`.
+pub fn prompt_templates_load_options(options_json: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parsed = pi_sessions.sessions.parse_json_public(options_json.trim())
+    let opts = match parsed { .Some(v) => v, .None => std.json.Value.Null }
+    let cwd_in = (opts.get("cwd") ?? std.json.Value.Null).as_str() ?? ""
+    let cwd = if cwd_in.is_empty() { ".".clone() } else { cwd_in.clone() }
+    let agent_in = (opts.get("agentDir") ?? std.json.Value.Null).as_str() ?? ""
+    let agent_dir = if agent_in.is_empty() { pi_sessions.sessions.agent_dir(cwd.clone()) } else { agent_in.clone() }
+    let include_defaults = (opts.get("includeDefaults") ?? std.json.Value.Null).as_bool() ?? true
+    let no_prompts = (opts.get("noPromptTemplates") ?? std.json.Value.Null).as_bool() ?? false
+    let templates: Vec<str> = Vec.new<str>()
+    let diags: Vec<str> = Vec.new<str>()
+    if !no_prompts && include_defaults {
+        let gdir = std.path.join(agent_dir.clone(), "prompts")
+        let (t1, d1) = load_prompt_dir_detailed(gdir, "user".clone())
+        for x in t1 { templates.push(x.clone()) }
+        for x in d1 { diags.push(x.clone()) }
+        let pdir = std.path.join(std.path.normalize(cwd.clone()), ".pi/prompts")
+        let (t2, d2) = load_prompt_dir_detailed(pdir, "project".clone())
+        for x in t2 { templates.push(x.clone()) }
+        for x in d2 { diags.push(x.clone()) }
+    }
+    if !no_prompts {
+        let raw_paths = opts.get("promptPaths") ?? std.json.Value.Null
+        if raw_paths.is_array() {
+            for i in 0..raw_paths.len() {
+                let raw_opt = raw_paths.at(i) ?? std.json.Value.Null
+                let rp = (raw_opt.as_str() ?? "").trim()
+                if rp.is_empty() { continue }
+                let resolved = if rp.starts_with("/") { std.path.normalize(rp) } else { std.path.normalize(std.path.join(cwd.clone(), rp)) }
+                if !(std.sys.Fs.exists(resolved.clone()) ?? false) { continue }
+                let (kind, ok) = stat_follow(resolved.clone(), false)
+                if !ok { continue }
+                if kind == .Dir {
+                    let (t, d) = load_prompt_dir_detailed(resolved, "path".clone())
+                    for x in t { templates.push(x.clone()) }
+                    for x in d { diags.push(x.clone()) }
+                } else if kind == .File && resolved.ends_with(".md") {
+                    let (t, d) = load_prompt_file_detailed(resolved, "path".clone())
+                    if !t.is_empty() { templates.push(t) }
+                    for x in d { diags.push(x.clone()) }
+                }
+            }
+        }
+    }
+    let tj = "["
+    for i in 0..templates.len() {
+        if i > 0 { tj.push(",") }
+        tj.push(templates[i].clone())
+    }
+    tj.push("]")
+    let dj = "["
+    for i in 0..diags.len() {
+        if i > 0 { dj.push(",") }
+        dj.push(diags[i].clone())
+    }
+    dj.push("]")
+    pi_sessions.sessions.json_obj([("templates", tj.clone()), ("prompts", tj), ("diagnostics", dj)])
+}
+
+/// Load project context files (AGENTS.md hierarchy) with explicit cwd/agentDir.
+pub fn load_project_context_files(cwd: str, agent_dir: str) -> str needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = Vec.new<(str, str)>()
+    let seen: Vec<str> = Vec.new<str>()
+    let global = context_candidate(agent_dir.clone())
+    if !global.is_empty() {
+        let gc = strip_bom(read_file_text(global.clone()))
+        files.push((global.clone(), gc))
+        let real = resolve_or_self(global.clone())
+        seen.push(real)
+    }
+    let chain: Vec<str> = Vec.new<str>()
+    let mut_cur = std.path.normalize(cwd)
+    let guard: u64 = 0
+    while guard < 256 {
+        chain.push(mut_cur.clone())
+        if std.path.parent_view(mut_cur) is .Some(pv) {
+            let parent = pv.to_owned()
+            if parent == mut_cur { break }
+            mut_cur = parent
+        } else { break }
+        if chain.len() > 200 { break }
+    }
+    let reversed: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..chain.len() {
+        let idx = chain.len() - 1 - i
+        let dir = chain[idx]
+        let f = context_candidate(dir)
+        if f.is_empty() { continue }
+        let real = resolve_or_self(f.clone())
+        let dup = false
+        for si in 0..seen.len() { if seen[si] == real { dup = true } }
+        if dup { continue }
+        let fc = strip_bom(read_file_text(f.clone()))
+        reversed.push((f.clone(), fc))
+        seen.push(real)
+    }
+    let out = "["
+    let count: u64 = 0
+    for f in files {
+        if count > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_obj([("path", pi_sessions.sessions.json_quote(f.0)), ("content", pi_sessions.sessions.json_quote(f.1))]))
+        count += 1
+    }
+    for f in reversed {
+        if count > 0 { out.push(",") }
+        out.push(pi_sessions.sessions.json_obj([("path", pi_sessions.sessions.json_quote(f.0)), ("content", pi_sessions.sessions.json_quote(f.1))]))
+        count += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Load themes with diagnostics (malformed / invalid theme files).
+pub fn themes_load_detailed(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let dirs: Vec<(str, str)> = [
+        (std.path.join(agent, "themes"), "user"),
+        (std.path.join(std.path.normalize(workspace), ".pi/themes"), "project"),
+    ]
+    let out = "["
+    let diags: Vec<str> = Vec.new<str>()
+    let count: u64 = 0
+    let seen: Vec<str> = Vec.new<str>()
+    for pair in dirs {
+        let dir = pair.0
+        let source = pair.1
+        if !(std.sys.Fs.exists(dir.clone()) ?? false) { continue }
+        let entries = std.sys.Fs.list(dir.clone()) ?? []
+        for e in entries {
+            if !e.name.ends_with(".json") { continue }
+            let path = std.path.join(dir.clone(), e.name.clone())
+            let (kind, ok) = stat_follow(path.clone(), false)
+            if !ok || kind != .File { continue }
+            let raw = read_file_text(path.clone())
+            let parsed = parse_json_obj(raw.clone())
+            if parsed.is_empty() {
+                diags.push(diag_warning("failed to parse theme JSON", path.clone()))
+                continue
+            }
+            let pv = match pi_sessions.sessions.parse_json_public(parsed.clone()) { .Some(v) => v, .None => std.json.Value.Null }
+            if !pv.is_object() {
+                diags.push(diag_warning("theme must be an object", path.clone()))
+                continue
+            }
+            let colors_v = pv.get("colors") ?? std.json.Value.Null
+            if !colors_v.is_object() {
+                diags.push(diag_warning("theme has no colors", path.clone()))
+                continue
+            }
+            let nm_v = pv.get("name") ?? std.json.Value.Null
+            let name = if nm_v.as_str() is .Some(s) { s.clone() } else { stem_name(path.clone()) }
+            if name.is_empty() { continue }
+            let dup = false
+            for x in 0..seen.len() { if seen[x] == name { dup = true } }
+            if dup { continue }
+            seen.push(name.clone())
+            let obj = pi_sessions.sessions.json_obj([
+                ("name", pi_sessions.sessions.json_quote(name)),
+                ("path", pi_sessions.sessions.json_quote(path.clone())),
+                ("source", pi_sessions.sessions.json_quote(source)),
+                ("colors", parsed),
+            ])
+            if count > 0 { out.push(",") }
+            out.push(obj)
+            count += 1
+        }
+    }
+    out.push("]")
+    let dj = "["
+    for i in 0..diags.len() {
+        if i > 0 { dj.push(",") }
+        dj.push(diags[i].clone())
+    }
+    dj.push("]")
+    pi_sessions.sessions.json_obj([("themes", out), ("diagnostics", dj)])
+}
+
+/// Project context files using the workspace's configured agent dir.
+pub fn project_context_files(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    load_project_context_files(workspace.clone(), pi_sessions.sessions.agent_dir(workspace))
+}
+
+/// All resources with diagnostics in one object (ResourceLoader getters shape).
+pub fn resources_load_detailed(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let skills = skills_load_detailed(workspace.clone())
+    let opts = pi_sessions.sessions.json_obj([
+        ("cwd", pi_sessions.sessions.json_quote(workspace.clone())),
+        ("agentDir", pi_sessions.sessions.json_quote(pi_sessions.sessions.agent_dir(workspace.clone()))),
+        ("promptPaths", "[]"),
+        ("includeDefaults", "true"),
+    ])
+    let prompts = prompt_templates_load_options(opts)
+    let themes = themes_load_detailed(workspace.clone())
+    let agents_files = load_project_context_files(workspace.clone(), pi_sessions.sessions.agent_dir(workspace.clone()))
+    let exts = extensions_load(workspace)
+    let o = std.json.object()
+    o.push("skills", match pi_sessions.sessions.parse_json_public(skills.trim()) { .Some(v) => v, .None => std.json.Value.Null })
+    o.push("prompts", match pi_sessions.sessions.parse_json_public(prompts.trim()) { .Some(v) => v, .None => std.json.Value.Null })
+    o.push("themes", match pi_sessions.sessions.parse_json_public(themes.trim()) { .Some(v) => v, .None => std.json.Value.Null })
+    o.push("agentsFiles", match pi_sessions.sessions.parse_json_public(agents_files.trim()) { .Some(v) => v, .None => std.json.Value.Null })
+    o.push("extensions", match pi_sessions.sessions.parse_json_public(exts.trim()) { .Some(v) => v, .None => std.json.Value.Null })
+    o.finish().encode()
+}
+
+/// Load extensions with diagnostics (malformed / non-local entries reported).
+pub fn extensions_load_detailed(workspace: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let agent = pi_sessions.sessions.agent_dir(workspace)
+    let dirs: Vec<(str, str)> = [
+        (std.path.join(agent, "extensions"), "user"),
+        (std.path.join(std.path.normalize(workspace), ".pi/extensions"), "project"),
+    ]
+    let out = "["
+    let diags: Vec<str> = Vec.new<str>()
+    let count: u64 = 0
+    for pair in dirs {
+        let dir = pair.0
+        let source = pair.1
+        if !(std.sys.Fs.exists(dir.clone()) ?? false) { continue }
+        let entries = std.sys.Fs.list(dir.clone()) ?? []
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let path = std.path.join(dir.clone(), e.name.clone())
+            let (kind0, ok) = stat_follow(path.clone(), false)
+            if !ok {
+                diags.push(diag_warning("broken extension symlink", path))
+                continue
+            }
+            let kind = if kind0 == .Dir { "directory".clone() } else { "file".clone() }
+            let name = if kind0 == .Dir { e.name.clone() } else { stem_any(e.name.clone()) }
+            let obj = pi_sessions.sessions.json_obj([
+                ("name", pi_sessions.sessions.json_quote(name)),
+                ("path", pi_sessions.sessions.json_quote(path)),
+                ("source", pi_sessions.sessions.json_quote(source)),
+                ("kind", pi_sessions.sessions.json_quote(kind)),
+            ])
+            if count > 0 { out.push(",") }
+            out.push(obj)
+            count += 1
+        }
+    }
+    out.push("]")
+    let dj = "["
+    for i in 0..diags.len() {
+        if i > 0 { dj.push(",") }
+        dj.push(diags[i].clone())
+    }
+    dj.push("]")
+    pi_sessions.sessions.json_obj([("extensions", out), ("diagnostics", dj)])
+}

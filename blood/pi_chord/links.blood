@@ -1,0 +1,1210 @@
+namespace pi_chord.links
+
+pub struct LinkError { pub message: str }
+
+pub const PROTOCOL_VERSION: i64 = 5
+pub const NAME_LENGTH: u64 = 256
+pub const CHAIN: u64 = 32
+pub const RETRY_HOPS: u64 = 16
+pub const CARRIER_KEYS: u64 = 8
+pub const CARRIER_LENGTH: u64 = 256
+pub const CAUSE_KINDS: [str; 4] = ["transient", "broken", "waiting", "denied"]
+
+pub const KINDS: [str; 20] = [
+    "hello", "hold", "release", "call", "abort", "bound", "state", "failed",
+    "result", "error", "gone", "retry", "loading", "ack", "closed", "ping",
+    "pong", "revoke", "event", "follow",
+]
+
+priv fn bracket(inner: str) -> str { "[${inner}]" }
+
+pub fn is_known_kind(kind: str) -> bool {
+    for k in KINDS { if k == kind { return true } }
+    false
+}
+
+pub fn message_kind(message_json: str) -> str {
+    pi_chord.json.get_str(pi_chord.json.parse(message_json), "kind")
+}
+
+pub fn origin_of(message_json: str) -> str {
+    let m = pi_chord.json.parse(message_json)
+    let kind = pi_chord.json.get_str(m.clone(), "kind")
+    if kind == "hello" || kind == "revoke" || kind == "ping" || kind == "pong" { return "null" }
+    pi_chord.json.encode(pi_chord.json.get(m, "origin"))
+}
+
+pub fn check_message(message_json: str) -> bool {
+    let m = pi_chord.json.parse(message_json)
+    if !(m is .Object { .. }) { return false }
+    let kind = pi_chord.json.get_str(m.clone(), "kind")
+    if !is_known_kind(kind.clone()) { return false }
+    let has_origin = pi_chord.json.has(m.clone(), "origin") && !pi_chord.json.is_null(pi_chord.json.get(m.clone(), "origin"))
+    if (kind == "hello" || kind == "revoke" || kind == "ping" || kind == "pong") && has_origin { return false }
+    if kind == "hello" {
+        if !pi_chord.json.has(m.clone(), "protocol") || !pi_chord.json.has(m.clone(), "incarnation") { return false }
+    }
+    if kind == "closed" && !pi_chord.json.has(m.clone(), "origin") { return false }
+    if kind == "call" || kind == "hold" {
+        if pi_chord.json.has(m.clone(), "trace") {
+            let tr = pi_chord.json.get(m.clone(), "trace")
+            if !(tr is .Null) && !(tr is .Object { .. }) { return false }
+        }
+    } else if pi_chord.json.has(m.clone(), "trace") {
+        return false
+    }
+    if kind == "failed" {
+        let cause = pi_chord.json.get(m.clone(), "cause")
+        let ck = pi_chord.json.get_str(cause.clone(), "kind")
+        let mut_known_cause = false
+        for c in CAUSE_KINDS { if c == ck { mut_known_cause = true } }
+        if !mut_known_cause { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Wire error
+// ---------------------------------------------------------------------------
+
+pub fn wire_error_from_chord(error_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("chord")),
+        ("error", pi_chord.json.parse(error_json)),
+    ]))
+}
+
+pub fn wire_error_from_plugin(code: str, message: str, details_json: str) -> str {
+    let o = pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("plugin")),
+        ("code", pi_chord.json.jstr(code)),
+        ("message", pi_chord.json.jstr(message)),
+    ])
+    if details_json != "" && details_json != "null" { o = pi_chord.json.set(o, "details", pi_chord.json.parse(details_json)) }
+    pi_chord.json.encode(o)
+}
+
+pub fn error_from_wire(wire_json: str) -> str {
+    let w = pi_chord.json.parse(wire_json)
+    let kind = pi_chord.json.get_str(w.clone(), "kind")
+    if kind == "chord" {
+        return pi_chord.json.encode(pi_chord.json.get(w, "error"))
+    }
+    pi_chord.data.plugin_error_json(
+        pi_chord.json.get_str(w.clone(), "code"),
+        pi_chord.json.get_str(w.clone(), "message"),
+        pi_chord.json.encode(pi_chord.json.get(w, "details")),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Hex helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let n = b.to_u64()
+    let hi = n / 16
+    let lo = n % 16
+    "${digits[hi..hi+1].clone()}${digits[lo..lo+1].clone()}"
+}
+
+pub fn to_hex(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() { out = "${out}${hex_digit(bytes[i])}" }
+    out
+}
+
+pub fn from_hex(text: str) -> Vec<u8> fails { LinkError } {
+    if text.len() % 2 != 0 { fail LinkError { message: "hex: odd length" } }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < text.len() {
+        let hi = hex_val(text.byte(i))
+        let lo = hex_val(text.byte(i+1))
+        if hi < 0 || lo < 0 { fail LinkError { message: "hex: invalid digit" } }
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Text codec
+// ---------------------------------------------------------------------------
+
+priv fn part_text(part: std.json.Value) -> str {
+    if part is .Object { .. } {
+        if pi_chord.json.has(part.clone(), "$$deflated") {
+            let b64 = pi_chord.json.get_str(part, "$$deflated")
+            return "[1,\"${b64}\"]"
+        }
+    }
+    "[0,${pi_chord.json.encode(part)}]"
+}
+
+priv fn part_from_text(value: std.json.Value) -> std.json.Value fails { LinkError } {
+    if value is .List { items } {
+        if items.len() != 2 { fail LinkError { message: "text: a part is no [codec, payload] pair" } }
+        let codec = pi_chord.json.as_u64(items[0].clone())
+        if codec == 0 { return items[1].clone() }
+        if codec == 1 && pi_chord.json.is_str(items[1].clone()) {
+            return pi_chord.json.obj([("$$deflated", items[1].clone())])
+        }
+    }
+    fail LinkError { message: "text: a part of an unknown codec" }
+}
+
+priv fn opt_null(v: std.json.Value) -> bool { v is .Null }
+
+pub fn describe_message(message_json: str) -> str fails { LinkError } {
+    let m = pi_chord.json.parse(message_json)
+    let kind = pi_chord.json.get_str(m.clone(), "kind")
+    let origin = pi_chord.json.get(m.clone(), "origin")
+    let own = if kind == "hello" {
+        let calls = pi_chord.json.get(m.clone(), "calls")
+        if opt_null(calls.clone()) {
+            "[\"h\",${pi_chord.json.get_i64(m.clone(), "protocol", 0)},${pi_chord.json.encode(pi_chord.json.get(m.clone(), "incarnation"))}]"
+        } else {
+            "[\"h\",${pi_chord.json.get_i64(m.clone(), "protocol", 0)},${pi_chord.json.encode(pi_chord.json.get(m.clone(), "incarnation"))},${pi_chord.json.get_i64(m.clone(), "calls", 0)}]"
+        }
+    } else if kind == "hold" {
+        let principal = pi_chord.json.get(m.clone(), "principal")
+        let incarnation = pi_chord.json.get(m.clone(), "incarnation")
+        let chain = pi_chord.json.get(m.clone(), "chain")
+        let limit = pi_chord.json.get(m.clone(), "limit")
+        let trace = pi_chord.json.get(m.clone(), "trace")
+        let follows = pi_chord.json.get(m.clone(), "follows")
+        let rebind = pi_chord.json.get(m.clone(), "rebind")
+        let mut_opts = Vec.new<std.json.Value>()
+        mut_opts.push(principal.clone())
+        mut_opts.push(incarnation.clone())
+        mut_opts.push(chain.clone())
+        mut_opts.push(limit.clone())
+        mut_opts.push(trace.clone())
+        if follows is .Object { .. } {
+            mut_opts.push(pi_chord.json.arr([
+                pi_chord.json.get(follows.clone(), "members"),
+                pi_chord.json.get(follows, "n"),
+            ]))
+        } else { mut_opts.push(.Null) }
+        mut_opts.push(rebind.clone())
+        // trim trailing nulls
+        let mut_len = mut_opts.len()
+        while mut_len > 0 && opt_null(mut_opts[mut_len-1].clone()) { mut_len -= 1 }
+        let suffix = ""
+        for i in 0..mut_len { suffix = "${suffix},${pi_chord.json.encode(mut_opts[i])}" }
+        let addr = pi_chord.json.get(m.clone(), "address")
+        let head = "[\"H\",${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.encode(pi_chord.json.get(m.clone(), "type"))},${pi_chord.json.get_i64(m.clone(), "version", 0)},${pi_chord.json.encode(pi_chord.json.get(m.clone(), "fingerprint"))}"
+        "${head},${part_text(pi_chord.json.get(m.clone(), "params"))},${pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.get(addr.clone(), "kind"), pi_chord.json.get(addr, "params")]))}${suffix}]"
+    } else if kind == "follow" {
+        "[\"F\",${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.encode(pi_chord.json.get(m.clone(), "members"))},${pi_chord.json.get_i64(m.clone(), "n", 0)}]"
+    } else if kind == "release" {
+        "[\"R\",${pi_chord.json.get_i64(m, "hold", 0)}]"
+    } else if kind == "call" {
+        let head = "[\"c\",${pi_chord.json.get_i64(m.clone(), "call", 0)},${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.get_i64(m.clone(), "method", 0)}"
+        let args = pi_chord.json.get(m.clone(), "args")
+        let has_args = pi_chord.json.has(m.clone(), "args") && !opt_null(args.clone())
+        let segs = pi_chord.json.get(m.clone(), "segments")
+        let has_segs = pi_chord.json.has(m.clone(), "segments") && !opt_null(segs.clone())
+        let trace = pi_chord.json.get(m.clone(), "trace")
+        let old = pi_chord.json.get_bool(m.clone(), "old", false)
+        if opt_null(trace.clone()) && !old {
+            if !has_args { "${head}]" }
+            else if !has_segs { "${head},${part_text(args)}]" }
+            else {
+                let lens = pi_chord.json.empty_arr()
+                for i in 0..pi_chord.json.arr_len(segs.clone()) {
+                    let seg = pi_chord.json.as_str(pi_chord.json.arr_get(segs.clone(), i))
+                    lens = pi_chord.json.arr_push(lens, pi_chord.json.numu(seg.len()))
+                }
+                "${head},${part_text(args)},${pi_chord.json.encode(lens)}]"
+            }
+        } else {
+            let part = if has_args { part_text(args) } else { "null".clone() }
+            let lengths = if has_segs {
+                let lens = pi_chord.json.empty_arr()
+                for i in 0..pi_chord.json.arr_len(segs.clone()) {
+                    let seg = pi_chord.json.as_str(pi_chord.json.arr_get(segs.clone(), i))
+                    lens = pi_chord.json.arr_push(lens, pi_chord.json.numu(seg.len()))
+                }
+                pi_chord.json.encode(lens)
+            } else { "null".clone() }
+            let tail = if old { "${pi_chord.json.encode(trace)},true" } else { pi_chord.json.encode(trace) }
+            "${head},${part},${lengths},${tail}]"
+        }
+    } else if kind == "abort" {
+        "[\"x\",${pi_chord.json.get_i64(m, "call", 0)}]"
+    } else if kind == "bound" {
+        let holds = pi_chord.json.get(m.clone(), "holds")
+        let entries = ""
+        for i in 0..pi_chord.json.arr_len(holds.clone()) {
+            let e = pi_chord.json.arr_get(holds.clone(), i)
+            if i > 0 { entries = "${entries}," }
+            let pairs_str = ""
+            let members = pi_chord.json.get(e.clone(), "members")
+            for j in 0..pi_chord.json.arr_len(members.clone()) {
+                if j > 0 { pairs_str = "${pairs_str}," }
+                let mm = pi_chord.json.arr_get(members.clone(), j)
+                pairs_str = "${pairs_str}[${pi_chord.json.get_i64(mm.clone(), "member", 0)},${part_text(pi_chord.json.get(mm, "value"))}]"
+            }
+            let failed = pi_chord.json.get(e.clone(), "failed")
+            let follows = pi_chord.json.get(e.clone(), "follows")
+            let has_follows = pi_chord.json.has(e.clone(), "follows") && !opt_null(follows.clone()) && pi_chord.json.get_i64(follows.clone(), "", 0) != 0
+            let fail_str = ""
+            if has_follows || pi_chord.json.arr_len(failed.clone()) > 0 {
+                let fs = ""
+                for j in 0..pi_chord.json.arr_len(failed.clone()) {
+                    if j > 0 { fs = "${fs}," }
+                    let fm = pi_chord.json.arr_get(failed.clone(), j)
+                    fs = "${fs}[${pi_chord.json.get_i64(fm.clone(), "member", 0)},${pi_chord.json.encode(pi_chord.json.get(fm, "error"))}]"
+                }
+                fail_str = ",${pi_chord.json.encode(pi_chord.json.parse(bracket(fs.clone())))}"
+                if has_follows { fail_str = "${fail_str},${pi_chord.json.get_i64(follows, "", 0)}" }
+            }
+            entries = "${entries}[${pi_chord.json.get_i64(e.clone(), "hold", 0)},${pi_chord.json.encode(pi_chord.json.get(e.clone(), "granted"))},[${pairs_str}]${fail_str}]"
+        }
+        "[\"b\",[${entries}]]"
+    } else if kind == "state" {
+        let holds = pi_chord.json.get(m.clone(), "holds")
+        let entries = ""
+        for i in 0..pi_chord.json.arr_len(holds.clone()) {
+            let e = pi_chord.json.arr_get(holds.clone(), i)
+            if i > 0 { entries = "${entries}," }
+            let pairs_str = ""
+            let members = pi_chord.json.get(e.clone(), "members")
+            for j in 0..pi_chord.json.arr_len(members.clone()) {
+                if j > 0 { pairs_str = "${pairs_str}," }
+                let mm = pi_chord.json.arr_get(members.clone(), j)
+                pairs_str = "${pairs_str}[${pi_chord.json.get_i64(mm.clone(), "member", 0)},${part_text(pi_chord.json.get(mm, "ops"))}]"
+            }
+            let failed = pi_chord.json.get(e.clone(), "failed")
+            let retired = pi_chord.json.get(e.clone(), "retired")
+            let fresh = pi_chord.json.get(e.clone(), "fresh")
+            let has_ret = pi_chord.json.arr_len(retired.clone()) > 0
+            let has_fresh = pi_chord.json.arr_len(fresh.clone()) > 0
+            let tail = ""
+            if !has_ret && !has_fresh {
+                if pi_chord.json.arr_len(failed.clone()) > 0 {
+                    let fs = ""
+                    for j in 0..pi_chord.json.arr_len(failed.clone()) {
+                        if j > 0 { fs = "${fs}," }
+                        let fm = pi_chord.json.arr_get(failed.clone(), j)
+                        fs = "${fs}[${pi_chord.json.get_i64(fm.clone(), "member", 0)},${pi_chord.json.encode(pi_chord.json.get(fm, "error"))}]"
+                    }
+                    tail = ",${pi_chord.json.encode(pi_chord.json.parse(bracket(fs.clone())))}"
+                }
+                entries = "${entries}[${pi_chord.json.get_i64(e.clone(), "hold", 0)},[${pairs_str}]${tail}]"
+            } else {
+                let fs = ""
+                for j in 0..pi_chord.json.arr_len(failed.clone()) {
+                    if j > 0 { fs = "${fs}," }
+                    let fm = pi_chord.json.arr_get(failed.clone(), j)
+                    fs = "${fs}[${pi_chord.json.get_i64(fm.clone(), "member", 0)},${pi_chord.json.encode(pi_chord.json.get(fm, "error"))}]"
+                }
+                let fresh_str = ""
+                if has_fresh {
+                    let fp = ""
+                    for j in 0..pi_chord.json.arr_len(fresh.clone()) {
+                        if j > 0 { fp = "${fp}," }
+                        let fx = pi_chord.json.arr_get(fresh.clone(), j)
+                        fp = "${fp}[${pi_chord.json.get_i64(fx.clone(), "member", 0)},${pi_chord.json.get_i64(fx.clone(), "n", 0)}]"
+                    }
+                    fresh_str = ",${pi_chord.json.encode(pi_chord.json.parse(bracket(fp.clone())))}"
+                }
+                entries = "${entries}[${pi_chord.json.get_i64(e.clone(), "hold", 0)},[${pairs_str}],${pi_chord.json.encode(pi_chord.json.parse(bracket(fs.clone())))},${pi_chord.json.encode(retired)}${fresh_str}]"
+            }
+        }
+        "[\"s\",[${entries}]]"
+    } else if kind == "failed" {
+        let cause = pi_chord.json.get(m.clone(), "cause")
+        let ck = pi_chord.json.get_str(cause.clone(), "kind")
+        let retry = pi_chord.json.get(m.clone(), "retryIn")
+        let suffix = if pi_chord.json.has(m.clone(), "retryIn") && !opt_null(retry.clone()) { ",${pi_chord.json.as_i64(retry)}" } else { "" }
+        "[\"f\",${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.encode(pi_chord.json.jstr(ck[0..1].clone()))},${pi_chord.json.encode(pi_chord.json.get(cause, "error"))}${suffix}]"
+    } else if kind == "result" {
+        let head = "[\"r\",${pi_chord.json.get_i64(m.clone(), "call", 0)}"
+        let value = pi_chord.json.get(m.clone(), "value")
+        let segs = pi_chord.json.get(m.clone(), "segments")
+        let has_value = pi_chord.json.has(m.clone(), "value") && !opt_null(value.clone())
+        let has_segs = pi_chord.json.has(m.clone(), "segments") && !opt_null(segs.clone())
+        if !has_value { "${head}]" }
+        else if !has_segs { "${head},${part_text(value)}]" }
+        else {
+            let lens = pi_chord.json.empty_arr()
+            for i in 0..pi_chord.json.arr_len(segs.clone()) {
+                let seg = pi_chord.json.as_str(pi_chord.json.arr_get(segs.clone(), i))
+                lens = pi_chord.json.arr_push(lens, pi_chord.json.numu(seg.len()))
+            }
+            "${head},${part_text(value)},${pi_chord.json.encode(lens)}]"
+        }
+    } else if kind == "error" {
+        "[\"e\",${pi_chord.json.get_i64(m.clone(), "call", 0)},${pi_chord.json.encode(pi_chord.json.get(m, "error"))}]"
+    } else if kind == "gone" {
+        "[\"g\",${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.encode(pi_chord.json.get(m, "error"))}]"
+    } else if kind == "revoke" {
+        "[\"V\",${pi_chord.json.encode(pi_chord.json.get(m, "revocation"))}]"
+    } else if kind == "retry" {
+        "[\"T\",${pi_chord.json.get_i64(m.clone(), "hold", 0)},${pi_chord.json.get_i64(m, "hops", 0)}]"
+    } else if kind == "loading" {
+        "[\"l\",${pi_chord.json.get_i64(m, "hold", 0)}]"
+    } else if kind == "ack" {
+        if pi_chord.json.has(m.clone(), "events") && !opt_null(pi_chord.json.get(m.clone(), "events")) {
+            "[\"a\",${pi_chord.json.get_i64(m, "events", 0)}]"
+        } else { "[\"a\"]" }
+    } else if kind == "event" {
+        let evs = pi_chord.json.get(m.clone(), "events")
+        let entries = ""
+        for i in 0..pi_chord.json.arr_len(evs.clone()) {
+            if i > 0 { entries = "${entries}," }
+            let e = pi_chord.json.arr_get(evs.clone(), i)
+            entries = "${entries}[${pi_chord.json.get_i64(e.clone(), "hold", 0)},${pi_chord.json.get_i64(e.clone(), "member", 0)},${pi_chord.json.get_i64(e.clone(), "at", 0)},${part_text(pi_chord.json.get(e, "value"))}]"
+        }
+        "[\"E\",[${entries}]]"
+    } else if kind == "closed" { "[\"C\"]" }
+    else if kind == "ping" { "[\"p\"]" }
+    else if kind == "pong" { "[\"P\"]" }
+    else { fail LinkError { message: "text: an unknown kind" } }
+    if pi_chord.json.has(m.clone(), "origin") && !opt_null(origin.clone()) {
+        "[\"@\",${pi_chord.json.get_i64(m, "origin", 0)},${own}]"
+    } else { own }
+}
+
+pub fn text_codec_encode(message_json: str) -> str fails { LinkError } {
+    describe_message(message_json)?
+}
+
+pub fn text_codec_decode(text: str) -> str fails { LinkError } {
+    let pair = pi_chord.json.parse_bool_ok(text.clone())
+    if !pair.1 { fail LinkError { message: "text: invalid JSON tuple" } }
+    let outer = pair.0
+    if !(outer is .List { .. }) { fail LinkError { message: "text: a message is a tuple" } }
+    let fields = outer.clone()
+    let origin = pi_chord.json.null()
+    if pi_chord.json.arr_len(fields.clone()) == 3 && pi_chord.json.as_str(pi_chord.json.arr_get(fields.clone(), 0)) == "@" {
+        origin = pi_chord.json.arr_get(fields.clone(), 1)
+        fields = pi_chord.json.arr_get(fields.clone(), 2)
+        if !(fields is .List { .. }) { fail LinkError { message: "text: an origin wraps one message" } }
+    }
+    let tag = pi_chord.json.as_str(pi_chord.json.arr_get(fields.clone(), 0))
+    let f = fields
+    let f0 = pi_chord.json.arr_get(f.clone(), 0)
+    let f1 = pi_chord.json.arr_get(f.clone(), 1)
+    let f2 = pi_chord.json.arr_get(f.clone(), 2)
+    let f3 = pi_chord.json.arr_get(f.clone(), 3)
+    let f4 = pi_chord.json.arr_get(f.clone(), 4)
+    let f5 = pi_chord.json.arr_get(f.clone(), 5)
+    let f6 = pi_chord.json.arr_get(f.clone(), 6)
+    let f7 = pi_chord.json.arr_get(f.clone(), 7)
+    let f8 = pi_chord.json.arr_get(f.clone(), 8)
+    let f9 = pi_chord.json.arr_get(f.clone(), 9)
+    let f10 = pi_chord.json.arr_get(f.clone(), 10)
+    let f11 = pi_chord.json.arr_get(f.clone(), 11)
+    let f12 = pi_chord.json.arr_get(f.clone(), 12)
+    let n = pi_chord.json.arr_len(f.clone())
+    let mut_msg = pi_chord.json.empty_obj()
+    if tag == "h" {
+        if n != 3 && n != 4 { fail LinkError { message: "text: arity" } }
+        mut_msg = pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("hello")),
+            ("protocol", f1.clone()),
+            ("incarnation", f2.clone()),
+        ])
+        if n == 4 { mut_msg = pi_chord.json.set(mut_msg, "calls", f3.clone()) }
+    } else if tag == "H" {
+        let addr = f5
+        let ks = pi_chord.json.keys(addr.clone())
+        let mut_a = pi_chord.json.get(addr.clone(), "0")
+        let ap = pi_chord.json.get(addr.clone(), "1")
+        mut_msg = pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("hold")),
+            ("hold", f1.clone()),
+            ("type", f2.clone()),
+            ("version", f3.clone()),
+            ("fingerprint", f4.clone()),
+            ("params", part_from_text(f5)?),
+            ("address", pi_chord.json.obj([
+                ("kind", pi_chord.json.arr_get(f5.clone(), 0)),
+                ("params", pi_chord.json.arr_get(f5.clone(), 1)),
+            ])),
+        ])
+        let opts = [f6.clone(), f7.clone(), f8.clone(), f9.clone(), f10.clone(), f11.clone(), f12.clone()]
+        let names = ["principal", "incarnation", "chain", "limit", "trace", "follows", "rebind"]
+        for i in 0..opts.len() {
+            if !opt_null(opts[i].clone()) {
+                let val = if i == 5 {
+                    pi_chord.json.obj([
+                        ("members", pi_chord.json.arr_get(opts[i].clone(), 0)),
+                        ("n", pi_chord.json.arr_get(opts[i].clone(), 1)),
+                    ])
+                } else if i == 6 { pi_chord.json.bool(true) } else { opts[i].clone() }
+                mut_msg = pi_chord.json.set(mut_msg, names[i].clone(), val)
+            }
+        }
+    } else if tag == "F" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("follow")), ("hold", f1.clone()), ("members", f2.clone()), ("n", f3.clone())])
+    } else if tag == "R" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("release")), ("hold", f1.clone())])
+    } else if tag == "c" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("call")), ("call", f1.clone()), ("hold", f2.clone()), ("method", f3.clone())])
+        if n == 4 { mut_msg = pi_chord.json.set(mut_msg, "args", part_from_text(f4)?) }
+        else if n == 5 {
+            mut_msg = pi_chord.json.set(mut_msg, "args", part_from_text(f4)?)
+            mut_msg = pi_chord.json.set(mut_msg, "segments", pi_chord.json.arr_get(f5.clone(), 0))
+        } else if n >= 6 {
+            if !opt_null(f4.clone()) { mut_msg = pi_chord.json.set(mut_msg, "args", part_from_text(f4)?) }
+            if !opt_null(f5.clone()) { mut_msg = pi_chord.json.set(mut_msg, "segments", pi_chord.json.arr_get(f5, 0)) }
+            if !opt_null(f6.clone()) { mut_msg = pi_chord.json.set(mut_msg, "trace", f6.clone()) }
+            if n == 7 { mut_msg = pi_chord.json.set(mut_msg, "old", pi_chord.json.bool(true)) }
+        }
+    } else if tag == "x" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("abort")), ("call", f1.clone())])
+    } else if tag == "b" {
+        let holds = pi_chord.json.empty_arr()
+        let raw = f1.clone()
+        for i in 0..pi_chord.json.arr_len(raw.clone()) {
+            let e = pi_chord.json.arr_get(raw.clone(), i)
+            let entry = pi_chord.json.obj([
+                ("hold", pi_chord.json.arr_get(e.clone(), 0)),
+                ("granted", pi_chord.json.arr_get(e.clone(), 1)),
+            ])
+            let members = pi_chord.json.empty_arr()
+            let mr = pi_chord.json.arr_get(e.clone(), 2)
+            for j in 0..pi_chord.json.arr_len(mr.clone()) {
+                let pair = pi_chord.json.arr_get(mr.clone(), j)
+                members = pi_chord.json.arr_push(members, pi_chord.json.obj([
+                    ("member", pi_chord.json.arr_get(pair.clone(), 0)),
+                    ("value", part_from_text(pi_chord.json.arr_get(pair, 1))?),
+                ]))
+            }
+            let entry = pi_chord.json.set(entry, "members", members)
+            let failed = pi_chord.json.empty_arr()
+            let fr = pi_chord.json.arr_get(e.clone(), 3)
+            for j in 0..pi_chord.json.arr_len(fr.clone()) {
+                let pair = pi_chord.json.arr_get(fr.clone(), j)
+                failed = pi_chord.json.arr_push(failed, pi_chord.json.obj([
+                    ("member", pi_chord.json.arr_get(pair.clone(), 0)),
+                    ("error", pi_chord.json.arr_get(pair, 1)),
+                ]))
+            }
+            let entry = pi_chord.json.set(entry, "failed", failed)
+            if pi_chord.json.arr_len(e.clone()) >= 5 {
+                entry = pi_chord.json.set(entry, "follows", pi_chord.json.arr_get(e, 4))
+            }
+            holds = pi_chord.json.arr_push(holds, entry)
+        }
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("bound")), ("holds", holds)])
+    } else if tag == "s" {
+        let holds = pi_chord.json.empty_arr()
+        let raw = f1.clone()
+        for i in 0..pi_chord.json.arr_len(raw.clone()) {
+            let e = pi_chord.json.arr_get(raw.clone(), i)
+            let entry = pi_chord.json.obj([("hold", pi_chord.json.arr_get(e.clone(), 0))])
+            let members = pi_chord.json.empty_arr()
+            let mr = pi_chord.json.arr_get(e.clone(), 1)
+            for j in 0..pi_chord.json.arr_len(mr.clone()) {
+                let pair = pi_chord.json.arr_get(mr.clone(), j)
+                members = pi_chord.json.arr_push(members, pi_chord.json.obj([
+                    ("member", pi_chord.json.arr_get(pair.clone(), 0)),
+                    ("ops", part_from_text(pi_chord.json.arr_get(pair, 1))?),
+                ]))
+            }
+            entry = pi_chord.json.set(entry, "members", members)
+            let failed = pi_chord.json.empty_arr()
+            let fr = pi_chord.json.arr_get(e.clone(), 2)
+            for j in 0..pi_chord.json.arr_len(fr.clone()) {
+                let pair = pi_chord.json.arr_get(fr.clone(), j)
+                failed = pi_chord.json.arr_push(failed, pi_chord.json.obj([
+                    ("member", pi_chord.json.arr_get(pair.clone(), 0)),
+                    ("error", pi_chord.json.arr_get(pair, 1)),
+                ]))
+            }
+            entry = pi_chord.json.set(entry, "failed", failed)
+            let retired = pi_chord.json.arr_get(e.clone(), 3)
+            entry = pi_chord.json.set(entry, "retired", if retired is .Null { pi_chord.json.empty_arr() } else { retired.clone() })
+            let fresh = pi_chord.json.empty_arr()
+            let fx = pi_chord.json.arr_get(e.clone(), 4)
+            for j in 0..pi_chord.json.arr_len(fx.clone()) {
+                let pair = pi_chord.json.arr_get(fx.clone(), j)
+                fresh = pi_chord.json.arr_push(fresh, pi_chord.json.obj([
+                    ("member", pi_chord.json.arr_get(pair.clone(), 0)),
+                    ("n", pi_chord.json.arr_get(pair, 1)),
+                ]))
+            }
+            entry = pi_chord.json.set(entry, "fresh", fresh)
+            holds = pi_chord.json.arr_push(holds, entry)
+        }
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("state")), ("holds", holds)])
+    } else if tag == "f" {
+        let ck = pi_chord.json.as_str(f2)
+        let mut_kind = ""
+        if ck == "t" { mut_kind = "transient" } else if ck == "b" { mut_kind = "broken" }
+        else if ck == "w" { mut_kind = "waiting" } else if ck == "d" { mut_kind = "denied" }
+        if mut_kind == "" { fail LinkError { message: "text: an unknown failure kind" } }
+        mut_msg = pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("failed")),
+            ("hold", f1.clone()),
+            ("cause", pi_chord.json.obj([("kind", pi_chord.json.jstr(mut_kind)), ("error", f3.clone())])),
+        ])
+        if n == 5 { mut_msg = pi_chord.json.set(mut_msg, "retryIn", f4.clone()) }
+    } else if tag == "r" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("result")), ("call", f1.clone())])
+        if n == 2 { mut_msg = pi_chord.json.set(mut_msg, "value", part_from_text(f2)?) }
+        else if n >= 3 {
+            mut_msg = pi_chord.json.set(mut_msg, "value", part_from_text(f2)?)
+            mut_msg = pi_chord.json.set(mut_msg, "segments", pi_chord.json.arr_get(f3, 0))
+        }
+    } else if tag == "e" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("error")), ("call", f1.clone()), ("error", f2.clone())])
+    } else if tag == "g" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("gone")), ("hold", f1.clone()), ("error", f2.clone())])
+    } else if tag == "V" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("revoke")), ("revocation", f1.clone())])
+    } else if tag == "T" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("retry")), ("hold", f1.clone()), ("hops", f2.clone())])
+    } else if tag == "l" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("loading")), ("hold", f1.clone())])
+    } else if tag == "a" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("ack"))])
+        if n == 2 { mut_msg = pi_chord.json.set(mut_msg, "events", f1.clone()) }
+    } else if tag == "E" {
+        let events = pi_chord.json.empty_arr()
+        let raw = f1.clone()
+        for i in 0..pi_chord.json.arr_len(raw.clone()) {
+            let e = pi_chord.json.arr_get(raw.clone(), i)
+            events = pi_chord.json.arr_push(events, pi_chord.json.obj([
+                ("hold", pi_chord.json.arr_get(e.clone(), 0)),
+                ("member", pi_chord.json.arr_get(e.clone(), 1)),
+                ("at", pi_chord.json.arr_get(e.clone(), 2)),
+                ("value", part_from_text(pi_chord.json.arr_get(e, 3))?),
+            ]))
+        }
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("event")), ("events", events)])
+    } else if tag == "C" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("closed")), ("origin", pi_chord.json.numu(0))])
+    } else if tag == "p" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("ping"))])
+    } else if tag == "P" {
+        mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr("pong"))])
+    } else { fail LinkError { message: "text: an unknown kind" } }
+    if !opt_null(origin.clone()) { mut_msg = pi_chord.json.set(mut_msg, "origin", origin) }
+    pi_chord.json.encode(mut_msg)
+}
+
+// ---------------------------------------------------------------------------
+// Binary codec
+// ---------------------------------------------------------------------------
+
+struct BinReader { data: Vec<u8>, at: u64 }
+
+priv fn rd_byte(mut r: BinReader) -> u8 fails { LinkError } {
+    if r.at >= r.data.len() { fail LinkError { message: "binary: the message ends early" } }
+    let b = r.data[r.at]
+    r.at += 1
+    b
+}
+
+priv fn rd_raw(mut r: BinReader, length: u64) -> Vec<u8> fails { LinkError } {
+    if length > r.data.len() - r.at { fail LinkError { message: "binary: the message ends early" } }
+    let out = Vec.new<u8>()
+    let i = r.at
+    while i < r.at + length {
+        out.push(r.data[i])
+        i += 1
+    }
+    r.at += length
+    out
+}
+
+priv fn rd_varint(mut r: BinReader) -> u64 fails { LinkError } {
+    let mut_val: u64 = 0
+    let mut_scale: u64 = 1
+    let mut_read: u64 = 1
+    loop {
+        if mut_read > 8 { fail LinkError { message: "binary: a varint does not fit" } }
+        let b = rd_byte(mut r)?
+        mut_val += (b & 0x7F).to_u64() * mut_scale
+        if b < 0x80 { return mut_val }
+        mut_scale = mut_scale * 128
+        mut_read += 1
+    }
+}
+
+priv fn rd_string(mut r: BinReader) -> str fails { LinkError } {
+    let len = rd_varint(mut r)?
+    let bytes = rd_raw(mut r, len)?
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+priv fn rd_json(mut r: BinReader) -> std.json.Value fails { LinkError } {
+    let s = rd_string(mut r)?
+    let pair = pi_chord.json.parse_bool_ok(s)
+    if !pair.1 { fail LinkError { message: "binary: invalid JSON field" } }
+    pair.0
+}
+
+priv fn rd_part(mut r: BinReader) -> std.json.Value fails { LinkError } {
+    let prefix = rd_varint(mut r)?
+    let len = prefix / 2
+    let bytes = rd_raw(mut r, len)?
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    let pair = pi_chord.json.parse_bool_ok(text)
+    if !pair.1 { fail LinkError { message: "binary: invalid part JSON" } }
+    pair.0
+}
+
+priv fn uuid_text(bytes: Vec<u8>) -> str {
+    let h = to_hex(bytes)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn wr_byte(mut b: std.bytes.Bytes, v: u8) {
+    std.bytes.Bytes.push_byte(mut b, v)
+}
+
+priv fn wr_varint(mut b: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        std.bytes.Bytes.push_byte(mut b, ((rest % 128) + 128).to_u8())
+        rest = rest / 128
+    }
+    std.bytes.Bytes.push_byte(mut b, rest.to_u8())
+}
+
+priv fn wr_bytes(mut b: std.bytes.Bytes, bytes: Vec<u8>) {
+    for i in 0..bytes.len() { std.bytes.Bytes.push_byte(mut b, bytes[i]) }
+}
+
+priv fn wr_string(mut b: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text.clone())
+    wr_varint(mut b, bytes.len())
+    wr_bytes(mut b, bytes)
+}
+
+priv fn wr_json(mut b: std.bytes.Bytes, v: std.json.Value) {
+    wr_string(mut b, pi_chord.json.encode(v))
+}
+
+priv fn wr_hex8(mut b: std.bytes.Bytes, text: str) fails { LinkError } {
+    let bytes = from_hex(text)?
+    if bytes.len() != 8 { fail LinkError { message: "binary: fingerprint needs 8 bytes" } }
+    wr_bytes(mut b, bytes)
+}
+
+priv fn wr_uuid(mut b: std.bytes.Bytes, text: str) fails { LinkError } {
+    let hex = text.clone().replace("-", "")
+    let bytes = from_hex(hex)?
+    if bytes.len() != 16 { fail LinkError { message: "binary: uuid needs 16 bytes" } }
+    wr_bytes(mut b, bytes)
+}
+
+priv fn wr_part(mut b: std.bytes.Bytes, part: std.json.Value) {
+    let text = pi_chord.json.encode(part)
+    let bytes = std.bytes.of_str(text)
+    wr_varint(mut b, bytes.len() * 2)
+    wr_bytes(mut b, bytes)
+}
+
+priv fn wr_indexes(mut b: std.bytes.Bytes, arr: std.json.Value) {
+    wr_varint(mut b, pi_chord.json.arr_len(arr.clone()))
+    for i in 0..pi_chord.json.arr_len(arr.clone()) {
+        wr_varint(mut b, pi_chord.json.as_u64(pi_chord.json.arr_get(arr.clone(), i)))
+    }
+}
+
+priv fn wr_failed(mut b: std.bytes.Bytes, failed: std.json.Value) {
+    for i in 0..pi_chord.json.arr_len(failed.clone()) {
+        let fm = pi_chord.json.arr_get(failed.clone(), i)
+        wr_varint(mut b, pi_chord.json.as_u64(pi_chord.json.get(fm.clone(), "member")))
+        wr_json(mut b, pi_chord.json.get(fm, "error"))
+    }
+}
+
+priv fn wr_payload(mut b: std.bytes.Bytes, m: std.json.Value, key: str) {
+    let has = pi_chord.json.has(m.clone(), key) && !pi_chord.json.is_null(pi_chord.json.get(m.clone(), key))
+    if !has { wr_varint(mut b, 0); return }
+    let segs = pi_chord.json.get(m.clone(), "segments")
+    let has_segs = pi_chord.json.has(m.clone(), "segments") && !(segs is .Null)
+    wr_varint(mut b, if has_segs { 3 } else { 1 })
+    wr_part(mut b, pi_chord.json.get(m.clone(), key))
+    if has_segs {
+        wr_varint(mut b, pi_chord.json.arr_len(segs.clone()))
+        for i in 0..pi_chord.json.arr_len(segs.clone()) {
+            let seg = pi_chord.json.as_str(pi_chord.json.arr_get(segs.clone(), i))
+            wr_varint(mut b, seg.len())
+        }
+        for i in 0..pi_chord.json.arr_len(segs.clone()) {
+            let seg = pi_chord.json.as_str(pi_chord.json.arr_get(segs.clone(), i))
+            wr_bytes(mut b, std.bytes.of_str(seg))
+        }
+    }
+}
+
+pub fn binary_codec_encode(message_json: str) -> str fails { LinkError } {
+    let m = pi_chord.json.parse(message_json)
+    let kind = pi_chord.json.get_str(m.clone(), "kind")
+    let kind_byte = kind_byte_of(kind.clone())?
+    let origin = pi_chord.json.get(m.clone(), "origin")
+    let has_origin = !(origin is .Null) && pi_chord.json.has(m.clone(), "origin")
+    let trace = pi_chord.json.get(m.clone(), "trace")
+    let has_trace = (kind == "hold" || kind == "call") && pi_chord.json.has(m.clone(), "trace") && !(trace is .Null)
+    let old = (kind == "call" && pi_chord.json.get_bool(m.clone(), "old", false)) || (kind == "ack" && pi_chord.json.has(m.clone(), "events") && !(pi_chord.json.get(m.clone(), "events") is .Null))
+    let byte = kind_byte | (if has_origin { 0x80 } else { 0 }) | (if has_trace { 0x40 } else { 0 }) | (if old { 0x20 } else { 0 })
+    let b = std.bytes.Bytes.with_capacity(64)
+    std.bytes.Bytes.push_byte(mut b, byte.to_u8())
+    if has_origin { wr_varint(mut b, pi_chord.json.as_u64(origin.clone())) }
+    if has_trace { wr_json(mut b, trace.clone()) }
+    if kind == "hello" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "protocol", 0))
+        wr_uuid(mut b, pi_chord.json.get_str(m.clone(), "incarnation"))?
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "calls", 0))
+    } else if kind == "hold" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        wr_string(mut b, pi_chord.json.get_str(m.clone(), "type"))
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "version", 0))
+        wr_hex8(mut b, pi_chord.json.get_str(m.clone(), "fingerprint"))?
+        wr_part(mut b, pi_chord.json.get(m.clone(), "params"))
+        let addr = pi_chord.json.get(m.clone(), "address")
+        wr_string(mut b, pi_chord.json.get_str(addr.clone(), "kind"))
+        wr_json(mut b, pi_chord.json.get(addr, "params"))
+        let principal = pi_chord.json.get(m.clone(), "principal")
+        let inc = pi_chord.json.get(m.clone(), "incarnation")
+        let chain = pi_chord.json.get(m.clone(), "chain")
+        let limit = pi_chord.json.get(m.clone(), "limit")
+        let follows = pi_chord.json.get(m.clone(), "follows")
+        let rebind = pi_chord.json.get_bool(m.clone(), "rebind", false)
+        let has_p = pi_chord.json.has(m.clone(), "principal") && !(principal is .Null)
+        let has_i = pi_chord.json.has(m.clone(), "incarnation") && !(inc is .Null)
+        let has_c = pi_chord.json.has(m.clone(), "chain") && !(chain is .Null)
+        let has_l = pi_chord.json.has(m.clone(), "limit") && !(limit is .Null)
+        let has_f = pi_chord.json.has(m.clone(), "follows") && !(follows is .Null)
+        let flags: u64 = (if has_p { 1 } else { 0 }) | (if has_i { 2 } else { 0 }) | (if has_c { 4 } else { 0 }) | (if has_l { 8 } else { 0 }) | (if has_f { 16 } else { 0 }) | (if rebind { 32 } else { 0 })
+        std.bytes.Bytes.push_byte(mut b, flags.to_u8())
+        if has_p { wr_json(mut b, principal.clone()) }
+        if has_i { wr_uuid(mut b, pi_chord.json.as_str(inc))? }
+        if has_c {
+            wr_varint(mut b, pi_chord.json.arr_len(chain.clone()))
+            for j in 0..pi_chord.json.arr_len(chain.clone()) { wr_uuid(mut b, pi_chord.json.as_str(pi_chord.json.arr_get(chain.clone(), j)))? }
+        }
+        if has_l { wr_varint(mut b, pi_chord.json.as_u64(limit)) }
+        if has_f {
+            wr_indexes(mut b, pi_chord.json.get(follows.clone(), "members"))
+            wr_varint(mut b, pi_chord.json.get_u64(follows, "n", 0))
+        }
+    } else if kind == "follow" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        wr_indexes(mut b, pi_chord.json.get(m.clone(), "members"))
+        wr_varint(mut b, pi_chord.json.get_u64(m, "n", 0))
+    } else if kind == "release" || kind == "loading" {
+        wr_varint(mut b, pi_chord.json.get_u64(m, "hold", 0))
+    } else if kind == "retry" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        wr_varint(mut b, pi_chord.json.get_u64(m, "hops", 0))
+    } else if kind == "call" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "call", 0))
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "method", 0))
+        wr_payload(mut b, m.clone(), "args")
+    } else if kind == "abort" {
+        wr_varint(mut b, pi_chord.json.get_u64(m, "call", 0))
+    } else if kind == "bound" {
+        let holds = pi_chord.json.get(m.clone(), "holds")
+        wr_varint(mut b, pi_chord.json.arr_len(holds.clone()))
+        for i in 0..pi_chord.json.arr_len(holds.clone()) {
+            let e = pi_chord.json.arr_get(holds.clone(), i)
+            wr_varint(mut b, pi_chord.json.get_u64(e.clone(), "hold", 0))
+            wr_indexes(mut b, pi_chord.json.get(e.clone(), "granted"))
+            let members = pi_chord.json.get(e.clone(), "members")
+            wr_varint(mut b, pi_chord.json.arr_len(members.clone()))
+            for j in 0..pi_chord.json.arr_len(members.clone()) {
+                let mm = pi_chord.json.arr_get(members.clone(), j)
+                wr_varint(mut b, pi_chord.json.get_u64(mm.clone(), "member", 0))
+                wr_part(mut b, pi_chord.json.get(mm, "value"))
+            }
+            let failed = pi_chord.json.get(e.clone(), "failed")
+            let follows = pi_chord.json.get(e.clone(), "follows")
+            let has_fol = pi_chord.json.has(e.clone(), "follows") && !(follows is .Null)
+            wr_varint(mut b, pi_chord.json.arr_len(failed.clone()) * 2 + (if has_fol { 1 } else { 0 }))
+            wr_failed(mut b, failed)
+            if has_fol { wr_varint(mut b, pi_chord.json.as_u64(follows)) }
+        }
+    } else if kind == "state" {
+        let holds = pi_chord.json.get(m.clone(), "holds")
+        wr_varint(mut b, pi_chord.json.arr_len(holds.clone()))
+        for i in 0..pi_chord.json.arr_len(holds.clone()) {
+            let e = pi_chord.json.arr_get(holds.clone(), i)
+            wr_varint(mut b, pi_chord.json.get_u64(e.clone(), "hold", 0))
+            let members = pi_chord.json.get(e.clone(), "members")
+            wr_varint(mut b, pi_chord.json.arr_len(members.clone()))
+            for j in 0..pi_chord.json.arr_len(members.clone()) {
+                let mm = pi_chord.json.arr_get(members.clone(), j)
+                wr_varint(mut b, pi_chord.json.get_u64(mm.clone(), "member", 0))
+                wr_part(mut b, pi_chord.json.get(mm, "ops"))
+            }
+            let failed = pi_chord.json.get(e.clone(), "failed")
+            let retired = pi_chord.json.get(e.clone(), "retired")
+            let fresh = pi_chord.json.get(e.clone(), "fresh")
+            let ret_n = pi_chord.json.arr_len(retired.clone())
+            let fresh_n = pi_chord.json.arr_len(fresh.clone())
+            wr_varint(mut b, pi_chord.json.arr_len(failed.clone()) * 4 + (if ret_n > 0 { 1 } else { 0 }) + (if fresh_n > 0 { 2 } else { 0 }))
+            wr_failed(mut b, failed)
+            if ret_n > 0 { wr_indexes(mut b, retired) }
+            if fresh_n > 0 {
+                wr_varint(mut b, fresh_n)
+                for j in 0..fresh_n {
+                    let fx = pi_chord.json.arr_get(fresh.clone(), j)
+                    wr_varint(mut b, pi_chord.json.get_u64(fx.clone(), "member", 0))
+                    wr_varint(mut b, pi_chord.json.get_u64(fx, "n", 0))
+                }
+            }
+        }
+    } else if kind == "failed" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        let cause = pi_chord.json.get(m.clone(), "cause")
+        let ck = pi_chord.json.get_str(cause.clone(), "kind")
+        let mut_idx: u64 = 0
+        for i in 0..CAUSE_KINDS.len() { if CAUSE_KINDS[i] == ck { mut_idx = i } }
+        std.bytes.Bytes.push_byte(mut b, mut_idx.to_u8())
+        wr_json(mut b, pi_chord.json.get(cause, "error"))
+        let retry = pi_chord.json.get(m.clone(), "retryIn")
+        wr_varint(mut b, if pi_chord.json.has(m.clone(), "retryIn") && !(retry is .Null) { pi_chord.json.as_u64(retry) + 1 } else { 0 })
+    } else if kind == "result" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "call", 0))
+        wr_payload(mut b, m.clone(), "value")
+    } else if kind == "error" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "call", 0))
+        wr_json(mut b, pi_chord.json.get(m, "error"))
+    } else if kind == "gone" {
+        wr_varint(mut b, pi_chord.json.get_u64(m.clone(), "hold", 0))
+        wr_json(mut b, pi_chord.json.get(m, "error"))
+    } else if kind == "revoke" {
+        wr_json(mut b, pi_chord.json.get(m, "revocation"))
+    } else if kind == "event" {
+        let evs = pi_chord.json.get(m.clone(), "events")
+        wr_varint(mut b, pi_chord.json.arr_len(evs.clone()))
+        for i in 0..pi_chord.json.arr_len(evs.clone()) {
+            let e = pi_chord.json.arr_get(evs.clone(), i)
+            wr_varint(mut b, pi_chord.json.get_u64(e.clone(), "hold", 0))
+            wr_varint(mut b, pi_chord.json.get_u64(e.clone(), "member", 0))
+            wr_varint(mut b, pi_chord.json.get_u64(e.clone(), "at", 0))
+            wr_part(mut b, pi_chord.json.get(e, "value"))
+        }
+    } else if kind == "ack" {
+        if pi_chord.json.has(m.clone(), "events") && !(pi_chord.json.get(m.clone(), "events") is .Null) {
+            wr_varint(mut b, pi_chord.json.get_u64(m, "events", 0))
+        }
+    }
+    to_hex(b.view_of())
+}
+
+priv fn kind_byte_of(kind: str) -> u64 fails { LinkError } {
+    for i in 0..KINDS.len() { if KINDS[i] == kind { return i } }
+    fail LinkError { message: "binary: an unknown kind" }
+}
+
+pub fn binary_codec_decode(hex: str) -> str fails { LinkError } {
+    let data = from_hex(hex)?
+    let mut_r = BinReader { data: data, at: 0 }
+    let first = rd_byte(mut mut_r)?
+    let low = first & 0x1F
+    if low.to_u64() >= KINDS.len() { fail LinkError { message: "binary: an unknown kind" } }
+    let kind = KINDS[low.to_u64()].clone()
+    let has_origin = (first & 0x80) != 0
+    let has_trace = (first & 0x40) != 0
+    let has_old = (first & 0x20) != 0
+    if has_old && kind != "call" && kind != "ack" { fail LinkError { message: "binary: an unknown kind" } }
+    let origin = if has_origin { pi_chord.json.numu(rd_varint(mut mut_r)?) } else { pi_chord.json.null() }
+    let trace = if has_trace { rd_json(mut mut_r)? } else { pi_chord.json.null() }
+    let mut_msg = pi_chord.json.obj([("kind", pi_chord.json.jstr(kind.clone()))])
+    if kind == "hello" {
+        mut_msg = pi_chord.json.set(mut_msg, "protocol", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        let ub = rd_raw(mut mut_r, 16)?
+        mut_msg = pi_chord.json.set(mut_msg, "incarnation", pi_chord.json.jstr(uuid_text(ub)))
+        let calls = rd_varint(mut mut_r)?
+        if calls != 0 { mut_msg = pi_chord.json.set(mut_msg, "calls", pi_chord.json.numu(calls)) }
+    } else if kind == "hold" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "type", pi_chord.json.jstr(rd_string(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "version", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        let fp = rd_raw(mut mut_r, 8)?
+        mut_msg = pi_chord.json.set(mut_msg, "fingerprint", pi_chord.json.jstr(to_hex(fp)))
+        mut_msg = pi_chord.json.set(mut_msg, "params", rd_part(mut mut_r)?)
+        let ak = rd_string(mut mut_r)?
+        let ap = rd_json(mut mut_r)?
+        mut_msg = pi_chord.json.set(mut_msg, "address", pi_chord.json.obj([("kind", pi_chord.json.jstr(ak)), ("params", ap)]))
+        let flags = rd_byte(mut mut_r)?.to_u64()
+        if flags > 63 { fail LinkError { message: "binary: unknown hold flags" } }
+        if (flags & 1) != 0 { mut_msg = pi_chord.json.set(mut_msg, "principal", rd_json(mut mut_r)?) }
+        if (flags & 2) != 0 {
+            let ub = rd_raw(mut mut_r, 16)?
+            mut_msg = pi_chord.json.set(mut_msg, "incarnation", pi_chord.json.jstr(uuid_text(ub)))
+        }
+        if (flags & 4) != 0 {
+            let cnt = rd_varint(mut mut_r)?
+            let arr = pi_chord.json.empty_arr()
+            for _ in 0..cnt {
+                let ub = rd_raw(mut mut_r, 16)?
+                arr = pi_chord.json.arr_push(arr, pi_chord.json.jstr(uuid_text(ub)))
+            }
+            mut_msg = pi_chord.json.set(mut_msg, "chain", arr)
+        }
+        if (flags & 8) != 0 { mut_msg = pi_chord.json.set(mut_msg, "limit", pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+        if (flags & 16) != 0 {
+            let cnt = rd_varint(mut mut_r)?
+            let members = pi_chord.json.empty_arr()
+            for _ in 0..cnt { members = pi_chord.json.arr_push(members, pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+            let n = rd_varint(mut mut_r)?
+            mut_msg = pi_chord.json.set(mut_msg, "follows", pi_chord.json.obj([("members", members), ("n", pi_chord.json.numu(n))]))
+        }
+        if (flags & 32) != 0 { mut_msg = pi_chord.json.set(mut_msg, "rebind", pi_chord.json.bool(true)) }
+    } else if kind == "follow" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        let cnt = rd_varint(mut mut_r)?
+        let members = pi_chord.json.empty_arr()
+        for _ in 0..cnt { members = pi_chord.json.arr_push(members, pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+        mut_msg = pi_chord.json.set(mut_msg, "members", members)
+        mut_msg = pi_chord.json.set(mut_msg, "n", pi_chord.json.numu(rd_varint(mut mut_r)?))
+    } else if kind == "release" || kind == "loading" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+    } else if kind == "retry" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "hops", pi_chord.json.numu(rd_varint(mut mut_r)?))
+    } else if kind == "call" {
+        mut_msg = pi_chord.json.set(mut_msg, "call", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "method", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = read_payload_into(mut mut_r, mut_msg, "args")?
+    } else if kind == "abort" {
+        mut_msg = pi_chord.json.set(mut_msg, "call", pi_chord.json.numu(rd_varint(mut mut_r)?))
+    } else if kind == "bound" {
+        let holds_count = rd_varint(mut mut_r)?
+        let holds = pi_chord.json.empty_arr()
+        for _ in 0..holds_count {
+            let hold = rd_varint(mut mut_r)?
+            let granted = pi_chord.json.empty_arr()
+            let gcount = rd_varint(mut mut_r)?
+            for _ in 0..gcount { granted = pi_chord.json.arr_push(granted, pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+            let members = pi_chord.json.empty_arr()
+            let mcount = rd_varint(mut mut_r)?
+            for _ in 0..mcount {
+                let mem = rd_varint(mut mut_r)?
+                let val = rd_part(mut mut_r)?
+                members = pi_chord.json.arr_push(members, pi_chord.json.obj([("member", pi_chord.json.numu(mem)), ("value", val)]))
+            }
+            let flags = rd_varint(mut mut_r)?
+            let fcount = flags / 2
+            let failed = pi_chord.json.empty_arr()
+            for _ in 0..fcount {
+                let mem = rd_varint(mut mut_r)?
+                let err = rd_json(mut mut_r)?
+                failed = pi_chord.json.arr_push(failed, pi_chord.json.obj([("member", pi_chord.json.numu(mem)), ("error", err)]))
+            }
+            let entry = pi_chord.json.obj([
+                ("hold", pi_chord.json.numu(hold)),
+                ("granted", granted),
+                ("members", members),
+                ("failed", failed),
+            ])
+            let entry = if (flags & 1) != 0 { pi_chord.json.set(entry, "follows", pi_chord.json.numu(rd_varint(mut mut_r)?)) } else { entry }
+            holds = pi_chord.json.arr_push(holds, entry)
+        }
+        mut_msg = pi_chord.json.set(mut_msg, "holds", holds)
+    } else if kind == "state" {
+        let holds_count = rd_varint(mut mut_r)?
+        let holds = pi_chord.json.empty_arr()
+        for _ in 0..holds_count {
+            let hold = rd_varint(mut mut_r)?
+            let members = pi_chord.json.empty_arr()
+            let mcount = rd_varint(mut mut_r)?
+            for _ in 0..mcount {
+                let mem = rd_varint(mut mut_r)?
+                let ops = rd_part(mut mut_r)?
+                members = pi_chord.json.arr_push(members, pi_chord.json.obj([("member", pi_chord.json.numu(mem)), ("ops", ops)]))
+            }
+            let flags = rd_varint(mut mut_r)?
+            let fcount = flags / 4
+            let failed = pi_chord.json.empty_arr()
+            for _ in 0..fcount {
+                let mem = rd_varint(mut mut_r)?
+                let err = rd_json(mut mut_r)?
+                failed = pi_chord.json.arr_push(failed, pi_chord.json.obj([("member", pi_chord.json.numu(mem)), ("error", err)]))
+            }
+            let retired = pi_chord.json.empty_arr()
+            if (flags & 1) != 0 {
+                let rcount = rd_varint(mut mut_r)?
+                for _ in 0..rcount { retired = pi_chord.json.arr_push(retired, pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+            }
+            let fresh = pi_chord.json.empty_arr()
+            if (flags & 2) != 0 {
+                let xcount = rd_varint(mut mut_r)?
+                for _ in 0..xcount {
+                    let mem = rd_varint(mut mut_r)?
+                    let n = rd_varint(mut mut_r)?
+                    fresh = pi_chord.json.arr_push(fresh, pi_chord.json.obj([("member", pi_chord.json.numu(mem)), ("n", pi_chord.json.numu(n))]))
+                }
+            }
+            holds = pi_chord.json.arr_push(holds, pi_chord.json.obj([
+                ("hold", pi_chord.json.numu(hold)),
+                ("members", members),
+                ("failed", failed),
+                ("retired", retired),
+                ("fresh", fresh),
+            ]))
+        }
+        mut_msg = pi_chord.json.set(mut_msg, "holds", holds)
+    } else if kind == "failed" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        let ci = rd_byte(mut mut_r)?.to_u64()
+        if ci >= CAUSE_KINDS.len() { fail LinkError { message: "binary: an unknown failure kind" } }
+        let err = rd_json(mut mut_r)?
+        mut_msg = pi_chord.json.set(mut_msg, "cause", pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr(CAUSE_KINDS[ci].clone())),
+            ("error", err),
+        ]))
+        let retry = rd_varint(mut mut_r)?
+        if retry != 0 { mut_msg = pi_chord.json.set(mut_msg, "retryIn", pi_chord.json.numu(retry - 1)) }
+    } else if kind == "result" {
+        mut_msg = pi_chord.json.set(mut_msg, "call", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = read_payload_into(mut mut_r, mut_msg, "value")?
+    } else if kind == "error" {
+        mut_msg = pi_chord.json.set(mut_msg, "call", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "error", rd_json(mut mut_r)?)
+    } else if kind == "gone" {
+        mut_msg = pi_chord.json.set(mut_msg, "hold", pi_chord.json.numu(rd_varint(mut mut_r)?))
+        mut_msg = pi_chord.json.set(mut_msg, "error", rd_json(mut mut_r)?)
+    } else if kind == "revoke" {
+        mut_msg = pi_chord.json.set(mut_msg, "revocation", rd_json(mut mut_r)?)
+    } else if kind == "ack" {
+        if has_old { mut_msg = pi_chord.json.set(mut_msg, "events", pi_chord.json.numu(rd_varint(mut mut_r)?)) }
+    } else if kind == "event" {
+        let cnt = rd_varint(mut mut_r)?
+        let evs = pi_chord.json.empty_arr()
+        for _ in 0..cnt {
+            let h = rd_varint(mut mut_r)?
+            let mem = rd_varint(mut mut_r)?
+            let at = rd_varint(mut mut_r)?
+            let val = rd_part(mut mut_r)?
+            evs = pi_chord.json.arr_push(evs, pi_chord.json.obj([
+                ("hold", pi_chord.json.numu(h)), ("member", pi_chord.json.numu(mem)),
+                ("at", pi_chord.json.numu(at)), ("value", val),
+            ]))
+        }
+        mut_msg = pi_chord.json.set(mut_msg, "events", evs)
+    } else if kind == "closed" {
+        mut_msg = pi_chord.json.set(mut_msg, "origin", pi_chord.json.numu(if has_origin { pi_chord.json.as_u64(origin.clone()) } else { 0 }))
+    }
+    if has_origin && kind != "closed" { mut_msg = pi_chord.json.set(mut_msg, "origin", origin) }
+    if has_trace { mut_msg = pi_chord.json.set(mut_msg, "trace", trace) }
+    if has_old && kind == "call" { mut_msg = pi_chord.json.set(mut_msg, "old", pi_chord.json.bool(true)) }
+    pi_chord.json.encode(mut_msg)
+}
+
+priv fn read_payload(mut mut_r: BinReader, msg: std.json.Value, key: str) -> std.json.Value fails { LinkError } {
+    read_payload_into(mut mut_r, msg, key)?
+}
+
+priv fn read_payload_into(mut mut_r: BinReader, msg: std.json.Value, key: str) -> std.json.Value fails { LinkError } {
+    let flags = rd_varint(mut mut_r)?
+    if flags == 0 { return msg.clone() }
+    if flags != 1 && flags != 3 { fail LinkError { message: "binary: unknown payload flags" } }
+    let part = rd_part(mut mut_r)?
+    let msg = pi_chord.json.set(msg, key.clone(), part)
+    if flags == 1 { return msg.clone() }
+    let cnt = rd_varint(mut mut_r)?
+    let lengths = Vec.new<u64>()
+    let mut_total: u64 = 0
+    for _ in 0..cnt { let l = rd_varint(mut mut_r)?; lengths.push(l); mut_total += l }
+    let rest = rd_raw(mut mut_r, mut_total)?
+    let segs = pi_chord.json.empty_arr()
+    let mut_at: u64 = 0
+    for idx in 0..lengths.len() {
+        let l = lengths[idx]
+        let seg = rest[mut_at..mut_at+l].clone()
+        mut_at += l
+        segs = pi_chord.json.arr_push(segs, pi_chord.json.jstr(std.text.from_utf8_slice(seg) ?? ""))
+    }
+    pi_chord.json.set(msg, "segments", segs)
+}
+
+// ---------------------------------------------------------------------------
+// Memory link simulation and transport descriptors
+// ---------------------------------------------------------------------------
+
+pub fn memory_link_pair() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("a", link_end_new()),
+        ("b", link_end_new()),
+    ]))
+}
+
+priv fn link_end_new() -> std.json.Value {
+    pi_chord.json.obj([
+        ("closed", pi_chord.json.bool(false)),
+        ("queue", pi_chord.json.empty_arr()),
+    ])
+}
+
+pub fn link_send(pair_json: str, side: str, message: str) -> str {
+    let p = pi_chord.json.parse(pair_json)
+    let from = pi_chord.json.get(p.clone(), side.clone())
+    if pi_chord.json.get_bool(from.clone(), "closed", false) { return pair_json.clone() }
+    let to_side = if side == "a" { "b" } else { "a" }
+    let to = pi_chord.json.get(p.clone(), to_side.clone())
+    if pi_chord.json.get_bool(to.clone(), "closed", false) { return pair_json.clone() }
+    let q = pi_chord.json.arr_push(pi_chord.json.get(to.clone(), "queue"), pi_chord.json.jstr(message))
+    let to2 = pi_chord.json.set(to, "queue", q)
+    let out = pi_chord.json.set(p, to_side, to2)
+    pi_chord.json.encode(out)
+}
+
+pub fn link_receive(pair_json: str, side: str) -> str {
+    let p = pi_chord.json.parse(pair_json)
+    let end = pi_chord.json.get(p.clone(), "side_marker_missing")
+    let real = pi_chord.json.get(p.clone(), side.clone())
+    let q = pi_chord.json.get(real.clone(), "queue")
+    let cleared = pi_chord.json.set(real, "queue", pi_chord.json.empty_arr())
+    let out = pi_chord.json.set(p, side, cleared)
+    pi_chord.json.encode(pi_chord.json.obj([("pair", out), ("messages", q)]))
+}
+
+pub fn link_close(pair_json: str, _side: str) -> str {
+    let p = pi_chord.json.parse(pair_json)
+    let a = pi_chord.json.set(pi_chord.json.get(p.clone(), "a"), "closed", pi_chord.json.bool(true))
+    let b = pi_chord.json.set(pi_chord.json.get(p.clone(), "b"), "closed", pi_chord.json.bool(true))
+    let out = pi_chord.json.set(p, "a", a)
+    let out = pi_chord.json.set(out, "b", b)
+    pi_chord.json.encode(out)
+}
+
+pub fn ipc_link_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("ipc")),
+        ("frame", pi_chord.json.jstr("length-prefixed")),
+        ("ordered", pi_chord.json.bool(true)),
+        ("supportsBytes", pi_chord.json.bool(true)),
+    ]))
+}
+
+pub fn websocket_link_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("webSocket")),
+        ("frame", pi_chord.json.jstr("binary")),
+        ("ordered", pi_chord.json.bool(true)),
+        ("supportsBytes", pi_chord.json.bool(true)),
+    ]))
+}
+
+pub fn binary_codec_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("name", pi_chord.json.jstr("binary"))]))
+}
+
+pub fn text_codec_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("name", pi_chord.json.jstr("text"))]))
+}

@@ -1,0 +1,132 @@
+/// Prompt cache warming policy (packages/ai/src/cache-warming.ts).
+namespace pi_providers.cache_warming
+
+pub const CACHE_WARMING_MAX_AGE_MS: i64 = 3600000
+pub const CACHE_WARMING_MAX_IDLE_AGE_MS: i64 = 1800000
+pub const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS: f64 = 0.05
+pub const CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY: f64 = 0.15
+
+fn v_str(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn v_bool(v: std.json.Value, key: str, fb: bool) -> bool { pi_providers.media.val_bool(v, key, fb) }
+fn v_f64(v: std.json.Value, key: str, fb: f64) -> f64 { pi_providers.media.val_f64(v, key, fb) }
+
+/// getCacheWarmingDelayMs: -1 when TTL <= 10s (undefined upstream).
+pub fn get_cache_warming_delay_ms(ttl_ms: i64) -> i64 {
+    if ttl_ms <= 10000 { return -1 }
+    let a = (ttl_ms.to_f64() * 0.9).floor()
+    let b = ttl_ms.to_f64() - 10000.0
+    let m = if a < b { a } else { b }
+    if m < 1.0 { 1 } else { m.to_i64() }
+}
+
+/// getPromptCacheTtlMs: -1 when undefined.
+pub fn get_prompt_cache_ttl_ms(model_json: str, options_json: str) -> i64 {
+    let model = try { std.json.Value.parse(model_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let options = try { std.json.Value.parse(options_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let mut_retention = v_str(options, "cacheRetention")
+    if mut_retention.len() == 0 {
+        let env = options.get_view("env") ?? std.json.Value.Null
+        let env_val = v_str(env, "PI_CACHE_RETENTION")
+        mut_retention = if env_val == "long" { "long".clone() } else { "short".clone() }
+    }
+    if mut_retention == "none" { return -1 }
+    let cache = model.get_view("promptCache") ?? std.json.Value.Null
+    if !cache.is_object() { return -1 }
+    if cache.get_view(mut_retention) is .Some(x) {
+        if x.as_f64() is .Some(f) { return (f * 1000.0).to_i64() }
+        if x.as_u64() is .Some(u) { return (u * 1000u64).to_i64() }
+        if x.as_i64() is .Some(i) { return i * 1000i64 }
+    }
+    -1
+}
+
+/// isCacheWarmingReplayable.
+pub fn is_cache_warming_replayable(model_json: str, options_json: str) -> bool {
+    let model = try { std.json.Value.parse(model_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let options = try { std.json.Value.parse(options_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let reasoning = options.get_view("reasoning") ?? std.json.Value.Null
+    let has_reasoning = reasoning.as_str() is .Some(s) && s.len() > 0
+    if !has_reasoning { return true }
+    if v_str(model, "api") != "anthropic-messages" { return true }
+    let compat = model.get_view("compat") ?? std.json.Value.Null
+    v_bool(compat, "forceAdaptiveThinking", false)
+}
+
+/// getCacheWarmingRequestOptions: merge options with maxTokens=1, disableContinuation=true, maxRetries=0, signal set.
+pub fn get_cache_warming_request_options(options_json: str, signal_aborted: bool) -> str {
+    let options = try { std.json.Value.parse(options_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let out = std.text.with_capacity(options_json.len() + 96)
+    out.push("{")
+    let first = true
+    if options.is_object() {
+        if options is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i]
+                if k != "maxTokens" && k != "disableContinuation" && k != "maxRetries" && k != "signal" {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push(std.json.encode(k.clone()))
+                    out.push(":")
+                    out.push(std.json.Value.encode(values[i]))
+                }
+                i += 1
+            }
+        }
+    }
+    if !first { out.push(",") }
+    out.push("\"maxTokens\":1,\"disableContinuation\":true,\"maxRetries\":0,\"signal\":")
+    out.push(if signal_aborted { "{\"aborted\":true}" } else { "{\"aborted\":false}" })
+    out.push("}")
+    out
+}
+
+fn price(model: std.json.Value, input: f64, output: f64, cache_read: f64, cache_write: f64) -> f64 {
+    let usage = std.text.with_capacity(160)
+    usage.push("{\"input\":")
+    pi_providers.media.push_num(mut usage, input)
+    usage.push(",\"output\":")
+    pi_providers.media.push_num(mut usage, output)
+    usage.push(",\"cacheRead\":")
+    pi_providers.media.push_num(mut usage, cache_read)
+    usage.push(",\"cacheWrite\":")
+    pi_providers.media.push_num(mut usage, cache_write)
+    usage.push("}")
+    let uv = try { std.json.Value.parse(usage)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let cost = pi_providers.media.calculate_cost_json(model, uv)
+    let c = try { std.json.Value.parse(cost)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    v_f64(c, "total", 0.0)
+}
+
+/// evaluateCacheWarming(model, promptTokens, phase) -> decision JSON.
+pub fn evaluate_cache_warming(model_json: str, prompt_tokens: f64, phase: str) -> str {
+    let model = try { std.json.Value.parse(model_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let cache_hit_cost = price(model, 0.0, 0.0, prompt_tokens, 0.0)
+    let cost = model.get_view("cost") ?? std.json.Value.Null
+    let cache_write_rate = v_f64(cost, "cacheWrite", 0.0)
+    let cache_miss_cost = if cache_write_rate > 0.0 { price(model, 0.0, 0.0, 0.0, prompt_tokens) } else { price(model, prompt_tokens, 0.0, 0.0, 0.0) }
+    let warm_cost = price(model, 0.0, 1.0, prompt_tokens, 0.0)
+    let mut_miss = cache_miss_cost - cache_hit_cost
+    if mut_miss < 0.0 { mut_miss = 0.0 }
+    let cont = if phase == "idle" { CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY } else { 1.0 }
+    let economics = prompt_tokens > 0.0 && (cache_hit_cost > 0.0 || cache_miss_cost > 0.0)
+    let expected = cont * mut_miss - warm_cost
+    let action = if expected >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS { "warm" } else { "stop" }
+    let out = std.text.with_capacity(256)
+    out.push("{\"phase\":")
+    out.push(std.json.encode(phase))
+    out.push(",\"warmCost\":")
+    pi_providers.media.push_num(mut out, warm_cost)
+    out.push(",\"missCost\":")
+    pi_providers.media.push_num(mut out, mut_miss)
+    out.push(",\"continuationProbability\":")
+    pi_providers.media.push_num(mut out, cont)
+    out.push(",\"expectedSavings\":")
+    pi_providers.media.push_num(mut out, expected)
+    out.push(",\"economicsAvailable\":")
+    out.push(if economics { "true" } else { "false" })
+    out.push(",\"action\":")
+    out.push(std.json.encode(action))
+    out.push("}")
+    out
+}

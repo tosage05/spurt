@@ -1,0 +1,241 @@
+/// Cloudflare Workers / Durable Object binding semantics for codemode:
+/// codemode/src/cloudflare.ts + cloudflare-modules.d.ts declarations, the
+/// RemoteCodemodeSandbox RPC exchange wire protocol, and Durable Object alarm/wake rules.
+namespace pi_mcp.cloudflare_rpc
+
+pub const DEFAULT_REMOTE_MEMORY_LIMIT_BYTES: u64 = 32 * 1024 * 1024
+pub const DEFAULT_INTERRUPT_BUDGET: u64 = 100_000
+pub const QUICKJS_WASM_SPECIFIER: str = "quickjs-wasi/quickjs.wasm"
+pub const DURABLE_OBJECT_HTTP_STATUS: u16 = 404
+pub const DURABLE_OBJECT_HTTP_BODY: str = "Not found"
+
+fn jp(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers_free_str(v, key) }
+fn pi_providers_free_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+fn jint(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return n }
+        if x.as_u64() is .Some(n) { return n.to_i64() }
+        if x.as_f64() is .Some(f) { return f.to_i64() }
+    }
+    fallback
+}
+fn has_key(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// cloudflare-modules.d.ts declarations (cloudflare:workers DurableObject + */quickjs.wasm).
+pub fn cloudflare_modules_declarations_json() -> str {
+    "{\"modules\":[{\"specifier\":\"cloudflare:workers\",\"declarations\":[\"export abstract class DurableObject<Env = unknown> {\",\"  protected ctx: unknown;\",\"  protected env: Env;\",\"  constructor(ctx: unknown, env: Env);\",\"}\"]},{\"specifier\":\"*/quickjs.wasm\",\"declarations\":[\"const module: unknown;\",\"export default module;\"]}],\"published\":false}".clone()
+}
+
+/// cloudflare.ts constants and class defaults.
+pub fn cloudflare_entry_metadata_json() -> str {
+    "{\"defaultRemoteMemoryLimitBytes\":${DEFAULT_REMOTE_MEMORY_LIMIT_BYTES},\"defaultInterruptBudget\":${DEFAULT_INTERRUPT_BUDGET},\"quickjsWasmSpecifier\":\"${QUICKJS_WASM_SPECIFIER}\",\"class\":\"CodemodeSandboxDurableObject\",\"httpStatus\":${DURABLE_OBJECT_HTTP_STATUS},\"httpBody\":\"${DURABLE_OBJECT_HTTP_BODY}\"}".clone()
+}
+
+/// CodemodeSandboxDurableObject.execute(request, exchange) over the Workers RPC wire:
+/// `replies_json` is the list of client exchange replies (array of CodemodeRemoteReply batches).
+/// Produces the ordered exchange batches the client would receive and final remote state.
+pub fn cloudflare_durable_object_execute_json(binding_json: str, request_json: str, replies_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let binding = jp(binding_json)
+    let class_budget = if has_key(binding.clone(), "maxInterruptBudget") { jint(binding.clone(), "maxInterruptBudget", 100000) } else { 100000 }
+    let class_memory = if has_key(binding.clone(), "maxMemoryLimitBytes") { jint(binding.clone(), "maxMemoryLimitBytes", 33554432) } else { 33554432 }
+    let req = jp(request_json)
+    let rb = if has_key(req.clone(), "interruptBudget") { jint(req.clone(), "interruptBudget", class_budget) } else { class_budget }
+    let data = req.get_view("data") ?? std.json.Value.Null
+    let rm = if data.is_object() && has_key(data.clone(), "memoryLimitBytes") { jint(data.clone(), "memoryLimitBytes", class_memory) } else { class_memory }
+    let eff_b = if rb < class_budget { rb } else { class_budget }
+    let eff_m = if rm < class_memory { rm } else { class_memory }
+    let mem_str = "${eff_m}"
+    let data_obj = if data.is_object() { data.to_owned() } else { std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+    let new_data = set_obj_field(data_obj, "memoryLimitBytes", .Number { value: std.json.Number { text: mem_str.clone() } })
+    let encoded_data = std.json.Value.encode(new_data)
+    let run_req = "{\"data\":${encoded_data},\"interruptBudget\":${eff_b}}"
+    // Start remote serve
+    let started = jp(pi_mcp.codemode_runtime.remote_serve_start_json(run_req, class_budget, class_memory))
+    let batches: buf<str> = std.buf.new<str>()
+    let exchanges = jp(replies_json)
+    let first_exchange = std.json.Value.encode(started.get_view("exchange") ?? std.json.Value.Null)
+    batches.push(first_exchange)
+    let mut_state = std.json.Value.encode(started.get_view("state") ?? std.json.Value.Null)
+    let mut_terminal = jbool(started.clone(), "terminal")
+    if exchanges.is_array() {
+        let i = 0u64
+        while i < exchanges.len() && !mut_terminal {
+            let reply_batch = exchanges.at_view(i) ?? std.json.Value.Null
+            let next = if reply_batch.is_array() {
+                let reply_json = std.json.Value.encode(reply_batch)
+                pi_mcp.codemode_runtime.remote_serve_replies_json(mut_state.clone(), reply_json)
+            } else if reply_batch.is_null() {
+                pi_mcp.codemode_runtime.remote_serve_next_json(mut_state.clone())
+            } else {
+                pi_mcp.codemode_runtime.remote_serve_reply_json(mut_state, std.json.Value.encode(reply_batch))
+            }
+            let nv = jp(next)
+            batches.push(std.json.Value.encode(nv.get_view("exchange") ?? std.json.Value.Null))
+            mut_state = std.json.Value.encode(nv.get_view("state") ?? std.json.Value.Null)
+            mut_terminal = jbool(nv, "terminal")
+            i += 1u64
+        }
+    }
+    let out = std.text.with_capacity(512)
+    out.push("{\"ok\":true,\"effective\":{\"interruptBudget\":${eff_b},\"memoryLimitBytes\":${eff_m}},\"exchanges\":[")
+    let f = true
+    for i in 0..batches.len() {
+        if !f { out.push(",") }
+        f = false
+        out.push(batches[i].clone())
+    }
+    out.push("],\"terminal\":")
+    out.push(if mut_terminal { "true" } else { "false" })
+    out.push(",\"state\":")
+    out.push(mut_state)
+    out.push("}")
+    out
+}
+
+fn set_obj_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        let found = false
+        let i = 0u64
+        while i < keys.len() {
+            if keys[i] == key { out.push(key.clone(), value.clone()); found = true } else { out.push(keys[i].clone(), values[i].clone()) }
+            i += 1u64
+        }
+        if !found { out.push(key.clone(), value) }
+        return out.finish()
+    }
+    let o = std.json.object()
+    o.push(key.clone(), value)
+    o.finish()
+}
+
+/// Durable Object fetch handler for the sandbox Worker: direct HTTP requests get 404 "Not found";
+/// WebSocket upgrades carry JSON text frames of the RPC exchange protocol.
+pub fn cloudflare_durable_object_fetch_json(method: str, path: str, upgrade_websocket: bool) -> str {
+    let _ = path
+    let _ = method
+    let _ = upgrade_websocket
+    "{\"status\":${DURABLE_OBJECT_HTTP_STATUS},\"body\":\"${DURABLE_OBJECT_HTTP_BODY}\"}".clone()
+}
+
+/// WebSocket frame wire codec for exchange messages (text frames only; each frame is one JSON
+/// message batch, exactly as Workers RPC serializes structured clones).
+pub fn cloudflare_websocket_encode_json(messages_json: str) -> str {
+    let v = jp(messages_json)
+    if !(v.is_array() || v.is_object()) { return "{\"ok\":false,\"error\":\"frame body must be JSON\"}".clone() }
+    "{\"ok\":true,\"opcode\":1,\"fin\":true,\"payload\":${std.json.Value.encode(v)}}".clone()
+}
+
+pub fn cloudflare_websocket_decode_json(frame_json: str) -> str {
+    let frame = jp(frame_json)
+    if !jbool(frame.clone(), "fin") { return "{\"ok\":false,\"error\":\"fragmented frames unsupported\"}".clone() }
+    let op = jint(frame.clone(), "opcode", 0)
+    if op != 1 { return "{\"ok\":false,\"error\":\"expected text frame\"}".clone() }
+    let payload = frame.get_view("payload") ?? std.json.Value.Null
+    "{\"ok\":true,\"messages\":${std.json.Value.encode(payload)}}".clone()
+}
+
+// ---------- Durable Object alarm / wake semantics ----------
+
+pub fn cloudflare_alarm_at_json(wake_json: str, offset: i64, now: i64, heartbeat_ms: i64) -> str {
+    let wake = jp(wake_json)
+    let active = jbool(wake.clone(), "active")
+    let has_at = has_key(wake.clone(), "at") && !((wake.get_view("at") ?? std.json.Value.Null).is_null())
+    let heartbeat = if active { now + heartbeat_ms } else { -1 }
+    let sleep_at = if has_at { jint(wake, "at", -1) - offset } else { -1 }
+    let at = if heartbeat < 0 { sleep_at }
+        else if sleep_at < 0 { heartbeat }
+        else if heartbeat < sleep_at { heartbeat } else { sleep_at }
+    if at < 0 { "null".clone() } else { "${at}" }
+}
+
+pub fn cloudflare_arm_json(wake_json: str, offset: i64, now: i64, heartbeat_ms: i64) -> str {
+    let alarm = cloudflare_alarm_at_json(wake_json, offset, now, heartbeat_ms)
+    if alarm == "null" { "{\"action\":\"deleteAlarm\",\"at\":null}".clone() }
+    else { "{\"action\":\"setAlarm\",\"at\":${alarm}}" }
+}
+
+pub fn cloudflare_native_timer_declined_json(in_workers: bool, background: bool) -> str {
+    let declined = in_workers && background
+    if declined { "null".clone() } else { "{\"armed\":true}".clone() }
+}
+
+pub fn cloudflare_open_arm_json(current_alarm_json: str, now: i64, heartbeat_ms: i64) -> str {
+    let cur = jp(current_alarm_json)
+    let fallback = now + heartbeat_ms
+    let mut_has = false
+    let mut_cur: i64 = 0
+    if cur.as_i64() is .Some(n) { mut_cur = n; mut_has = true }
+    else if cur.as_u64() is .Some(n) { mut_cur = n.to_i64(); mut_has = true }
+    else if cur.as_f64() is .Some(f) { mut_cur = f.to_i64(); mut_has = true }
+    if !mut_has || mut_cur > fallback {
+        "{\"action\":\"setAlarm\",\"at\":${fallback},\"fallback\":true}".clone()
+    } else {
+        "{\"action\":\"keepAlarm\",\"at\":${mut_cur},\"fallback\":false}".clone()
+    }
+}
+
+fn wake_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if jbool(a.clone(), "active") != jbool(b.clone(), "active") { return false }
+    let aa = a.get_view("at") ?? std.json.Value.Null
+    let ba = b.get_view("at") ?? std.json.Value.Null
+    if aa.is_null() && ba.is_null() { return true }
+    if aa.is_null() || ba.is_null() { return false }
+    let ai = if aa.as_i64() is .Some(n) { n } else if aa.as_u64() is .Some(n) { n.to_i64() } else if aa.as_f64() is .Some(f) { f.to_i64() } else { -1 }
+    let bi = if ba.as_i64() is .Some(n) { n } else if ba.as_u64() is .Some(n) { n.to_i64() } else if ba.as_f64() is .Some(f) { f.to_i64() } else { -1 }
+    ai == bi
+}
+
+pub fn cloudflare_wake_notify_json(last_wake_json: str, next_wake_json: str) -> str {
+    let last = jp(last_wake_json)
+    let next = jp(next_wake_json)
+    let has_last = !last.is_null()
+    let changed = !has_last || !wake_same(last.clone(), next.clone())
+    let out = std.text.with_capacity(256)
+    out.push("{\"notify\":")
+    out.push(if changed { "true" } else { "false" })
+    out.push(",\"wake\":")
+    out.push(std.json.Value.encode(next.clone()))
+    out.push(",\"lastWake\":")
+    out.push(std.json.Value.encode(if changed { next } else { last }))
+    out.push("}")
+    out
+}
+
+/// One alarm turn: if now >= alarmAt, clear alarm, expose wake {active,at}, and schedule the next alarm.
+pub fn cloudflare_alarm_turn_json(state_json: str, now: i64, heartbeat_ms: i64) -> str {
+    let st = jp(state_json)
+    let alarm_at = if has_key(st.clone(), "alarmAt") && !((st.get_view("alarmAt") ?? std.json.Value.Null).is_null()) { jint(st.clone(), "alarmAt", -1) } else { -1 }
+    let fired = alarm_at >= 0 && now >= alarm_at
+    let wake = st.get_view("wake") ?? std.json.Value.Null
+    let arm = if fired { cloudflare_arm_json(std.json.Value.encode(wake), 0, now, heartbeat_ms) } else { "{\"action\":\"keepAlarm\",\"at\":${alarm_at}}".clone() }
+    // Wake due sleeps/signals after firing; expose active false when nothing remains scheduled.
+    let next_wake = if fired {
+        let w = std.json.object()
+        w.push("active", .Bool { value: false })
+        w.finish()
+    } else { wake.to_owned() }
+    let out = std.text.with_capacity(256)
+    out.push("{\"fired\":")
+    out.push(if fired { "true" } else { "false" })
+    out.push(",\"wake\":")
+    out.push(std.json.Value.encode(next_wake.clone()))
+    out.push(",\"arm\":")
+    out.push(arm)
+    out.push("}")
+    out
+}

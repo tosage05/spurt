@@ -1,0 +1,560 @@
+/// Canonical Blood port of packages/tui/src/layout.ts (upstream commit 145f6b3a).
+/// Full layout-box tree construction (stack/scroll/leaf nodes), cached component
+/// rendering, scrollbar painting, hit-testing and scroll-view lookup.
+namespace pi_tui.tui_canonical_layout
+
+pub const OSC133_ZONE_PREFIX: str = "^\\x1b\\]133;[ABC](?:\\x07|\\x1b\\\\)+"
+
+struct LayoutContext {
+    pub viewport_width: u64,
+    pub viewport_height: u64,
+    pub cache_json: str = "{}",
+    pub primary_scroll_view: str = "null",
+}
+
+// ---------------------------------------------------------------------------
+// public API
+// ---------------------------------------------------------------------------
+
+/// Upstream `renderLayoutFrame(root, width, height, requestRender, reusableOutput?)`.
+/// Root JSON is a component description: `{"id":str,"lines":[str],"layoutNode": {...}}`.
+/// Layout nodes: `{"type":"vstack"|"hstack","entries":[...],"gap":n,"align":str}`
+/// or `{"type":"scroll","component":{...},"state":{scrollTop,contentWidth,viewportHeight,scrollbar,...}}`.
+pub fn render_layout_frame(root_json: str, width: u64, height: u64, reusable_output_json: str) -> str {
+    let safe_width = std.num.max(1i64, width.to_i64()).to_u64()
+    let safe_height = std.num.max(1i64, height.to_i64()).to_u64()
+    let ctx = LayoutContext { viewport_width: safe_width, viewport_height: safe_height }
+    let root_box = layout_component(move ctx, root_json, 0, 0, safe_width, safe_height.to_i64(), rect_json(0, 0, safe_width, safe_height), reusable_output_json)
+    ctx = root_box.0
+    let root_box_json = root_box.1
+    let screen: Vec<str> = []
+    let i: u64 = 0
+    while i < safe_height { screen.push(""); i += 1 }
+    paint_box(root_box_json, mut screen, safe_width)
+    let frame = std.json.object()
+    frame.push("root", pi_tui.terminal.jparse(root_box_json))
+    frame.push("width", std.json.Value.Number { value: std.json.Number { text: "${safe_width}" } })
+    frame.push("height", std.json.Value.Number { value: std.json.Number { text: "${safe_height}" } })
+    let lines_buf = std.buf.new<std.json.Value>()
+    for line in screen { std.buf.push(mut lines_buf, std.json.Value.Str { value: line.clone() }) }
+    frame.push("lines", std.json.Value.List { items: lines_buf })
+    frame.push("renderCache", pi_tui.terminal.jparse(ctx.cache_json))
+    if ctx.primary_scroll_view != "null" {
+        frame.push("primaryScrollView", pi_tui.terminal.jparse(ctx.primary_scroll_view))
+    }
+    std.json.encode(frame.finish())
+}
+
+/// Upstream `getScrollbarGeometry(box, includeHiddenAuto = false)` -> JSON or `null`.
+/// Box JSON: `{rect,clip,contentHeight,scrollTop,scrollbarVisible,scrollbar,scrollbarThumbStyle,scrollbarTrackStyle,scrollbarActive}`.
+pub fn get_scrollbar_geometry(box_json: str, include_hidden_auto: bool) -> str {
+    let b = pi_tui.terminal.jparse(box_json)
+    let rect = pi_tui.terminal.jget(b.clone(), "rect")
+    let clip = pi_tui.terminal.jget(b.clone(), "clip")
+    let rw = pi_tui.terminal.jf64(rect.clone(), "width")
+    let rh = pi_tui.terminal.jf64(rect.clone(), "height")
+    if rw <= 0.0 || rh <= 0.0 { return "null" }
+    let scrollbar = pi_tui.terminal.jstr(b.clone(), "scrollbar")
+    let visible = pi_tui.terminal.jbool(b.clone(), "isScrollbarVisible") ||
+        pi_tui.terminal.jbool(b.clone(), "scrollbarVisible")
+    let content_h = pi_tui.terminal.jf64(b.clone(), "contentHeight")
+    let can_reveal = include_hidden_auto && scrollbar == "auto" && content_h > rh
+    if !visible && !can_reveal { return "null" }
+    let min_thumb = std.num.min(2.0, rh)
+    let thumb_h = std.num.max(min_thumb, std.num.min(rh, (rh * rh / content_h).round()))
+    let max_scroll = std.num.max(0.0, content_h - rh)
+    let max_thumb_top = rh - thumb_h
+    let scroll_top = pi_tui.terminal.jf64(b, "scrollTop")
+    let offset = if max_scroll == 0.0 { 0.0 } else { (scroll_top / max_scroll * max_thumb_top).round() }
+    let column = pi_tui.terminal.jf64(rect.clone(), "x") + rw - 1.0
+    let cx = pi_tui.terminal.jf64(clip.clone(), "x")
+    if column < cx || column >= cx + pi_tui.terminal.jf64(clip, "width") { return "null" }
+    pi_tui.terminal.jobj([
+        ("column", "${column}"),
+        ("trackTop", "${pi_tui.terminal.jf64(rect, "y")}"),
+        ("trackHeight", "${rh}"),
+        ("thumbTop", "${pi_tui.terminal.jf64(rect, "y") + offset}"),
+        ("thumbHeight", "${thumb_h}"),
+        ("maxScrollTop", "${max_scroll}"),
+    ])
+}
+
+/// Upstream `getLayoutBoxesAt(frame, x, y)` -> JSON array of layout boxes (deepest first).
+pub fn get_layout_boxes_at(frame_json: str, x: i64, y: i64) -> str {
+    let frame = pi_tui.terminal.jparse(frame_json)
+    let found: Vec<(str, i64, i64)> = []
+    visit_boxes(pi_tui.terminal.jget(frame, "root"), x, y, 0, mut found)
+    found.sort_by({ a, b => if b.1 != a.1 { b.1.cmp(a.1) } else { b.2.cmp(a.2) } })
+    let out: Vec<str> = []
+    for item in found { out.push(move item.0.clone()) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Upstream `getScrollViewBox(frame, scrollView)` -> JSON box or `null`.
+pub fn get_scroll_view_box(frame_json: str, scroll_view_id: str) -> str {
+    find_scroll_view_box(pi_tui.terminal.jget(pi_tui.terminal.jparse(frame_json), "root"), scroll_view_id)
+}
+
+/// Upstream `getScrollViewsAt(frame, x, y)` -> JSON array of scroll views (deepest first).
+pub fn get_scroll_views_at(frame_json: str, x: i64, y: i64) -> str {
+    let frame = pi_tui.terminal.jparse(frame_json)
+    let found: Vec<(str, i64)> = []
+    visit_scroll_views(pi_tui.terminal.jget(frame, "root"), x, y, 0, mut found)
+    found.sort_by({ a, b => b.1.cmp(a.1) })
+    let out: Vec<str> = []
+    for item in found { out.push(move item.0.clone()) }
+    "[${std.text.join(out, ",")}]"
+}
+
+// ---------------------------------------------------------------------------
+// layout construction
+// ---------------------------------------------------------------------------
+
+priv fn make_box(component: str, rect: str, clip: str, children_json: str, lines: Vec<str>, line_offset: i64, scroll_view: str, scroll_content_lines: str) -> str {
+    let o = std.json.object()
+    o.push("component", pi_tui.terminal.jparse(component))
+    o.push("rect", pi_tui.terminal.jparse(rect))
+    o.push("clip", pi_tui.terminal.jparse(clip))
+    o.push("children", pi_tui.terminal.jparse(children_json))
+    let lb = std.buf.new<std.json.Value>()
+    for line in lines { std.buf.push(mut lb, std.json.Value.Str { value: line.clone() }) }
+    o.push("lines", std.json.Value.List { items: lb })
+    o.push("lineOffset", std.json.Value.Number { value: std.json.Number { text: "${line_offset}" } })
+    o.push("layer", std.json.Value.Number { value: std.json.Number { text: "0" } })
+    if scroll_view != "null" { o.push("scrollView", pi_tui.terminal.jparse(scroll_view)) }
+    if scroll_content_lines != "null" { o.push("scrollContentLines", pi_tui.terminal.jparse(scroll_content_lines)) }
+    std.json.encode(o.finish())
+}
+
+priv fn rect_json(x: u64, y: u64, w: u64, h: u64) -> str {
+    "{\"x\":${x},\"y\":${y},\"width\":${w},\"height\":${h}}"
+}
+
+priv fn intersect_json(a: str, b: str) -> str {
+    let av = pi_tui.terminal.jparse(a)
+    let bv = pi_tui.terminal.jparse(b)
+    let ax = pi_tui.terminal.jf64(av.clone(), "x")
+    let ay = pi_tui.terminal.jf64(av.clone(), "y")
+    let ar = ax + pi_tui.terminal.jf64(av.clone(), "width")
+    let ab = ay + pi_tui.terminal.jf64(av, "height")
+    let bx = pi_tui.terminal.jf64(bv.clone(), "x")
+    let by = pi_tui.terminal.jf64(bv.clone(), "y")
+    let br = bx + pi_tui.terminal.jf64(bv.clone(), "width")
+    let bb = by + pi_tui.terminal.jf64(bv, "height")
+    let x = std.num.max(ax, bx)
+    let y = std.num.max(ay, by)
+    let w = std.num.max(0.0, std.num.min(ar, br) - x)
+    let h = std.num.max(0.0, std.num.min(ab, bb) - y)
+    "{\"x\":${x},\"y\":${y},\"width\":${w},\"height\":${h}}"
+}
+
+priv fn cache_render(move ctx: LayoutContext, component: str, width: u64, reusable_output: str) -> (LayoutContext, Vec<str>) {
+    let safe_width = std.num.max(1i64, width.to_i64()).to_u64()
+    let c = pi_tui.terminal.jparse(component)
+    let id = pi_tui.terminal.jstr(c.clone(), "id")
+    let cache = pi_tui.terminal.jparse(ctx.cache_json)
+    let entry = pi_tui.terminal.jget(cache.clone(), id)
+    let key = "${safe_width}"
+    let cached = pi_tui.terminal.jget(entry, key)
+    let hit = match cached { .List { .. } => true, _ => false }
+    let lines = if hit { json_value_to_lines(cached) } else { [] }
+    if lines.len() == 0 {
+        let reusable = pi_tui.terminal.jget(pi_tui.terminal.jparse(reusable_output), id)
+        lines = json_value_to_lines(pi_tui.terminal.jget(reusable, key))
+    }
+    if lines.len() == 0 {
+        lines = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(component), "lines")
+    }
+    let new_cache = if hit { cache } else {
+        let comp_entry = entry
+        let lb = std.buf.new<std.json.Value>()
+        for line in lines { std.buf.push(mut lb, std.json.Value.Str { value: line.clone() }) }
+        comp_entry = json_set(comp_entry, key, std.json.Value.List { items: lb })
+        json_set(cache, id, comp_entry)
+    }
+    ctx.cache_json = std.json.encode(new_cache)
+    (ctx, lines)
+}
+
+priv fn json_value_to_lines(v: std.json.Value) -> Vec<str> {
+    match v {
+        .List { items } => json_buf_to_lines(items),
+        _ => [],
+    }
+}
+
+priv fn json_buf_to_lines(items: buf<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = std.buf.len(items)
+    let i: u64 = 0
+    while i < n {
+        match std.buf.get(items, i) {
+            .Str { value } => out.push(value.clone()),
+            _ => out.push(""),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn has_field(v: std.json.Value, k: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() { if keys[i] == k { return true }; i += 1 }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn json_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            let found = false
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key { o.push(key, value.clone()); found = true }
+                else { o.push(keys[i].clone(), values[i].clone()) }
+                i += 1
+            }
+            if !found { o.push(key, value) }
+            o.finish()
+        },
+        _ => {
+            let o = std.json.object()
+            o.push(key, value)
+            o.finish()
+        },
+    }
+}
+
+/// Returns `(updated context, box JSON)`.
+priv fn layout_component(move ctx: LayoutContext, component: str, x: u64, y: u64, width: u64, height: i64, clip: str, reusable_output: str) -> (LayoutContext, str) {
+    let safe_width = std.num.max(1i64, width.to_i64()).to_u64()
+    let c = pi_tui.terminal.jparse(component)
+    let node = pi_tui.terminal.jget(c.clone(), "layoutNode")
+    if node is .Null {
+        let cached = cache_render(move ctx, component, safe_width, reusable_output)
+        ctx = cached.0
+        let lines = cached.1
+        let allocated_height = if height < 0 { lines.len().to_i64() } else { std.num.max(0i64, height) }
+        let line_offset: i64 = 0
+        if lines.len().to_i64() > allocated_height && allocated_height > 0 {
+            let cursor_line: i64 = -1
+            let i: u64 = 0
+            while i < lines.len() {
+                if lines[i].contains(pi_tui.tui_canonical_editor.CURSOR_MARKER) { cursor_line = i.to_i64(); break }
+                i += 1
+            }
+            if cursor_line >= allocated_height { line_offset = cursor_line - allocated_height + 1 }
+        }
+        let rect = rect_json(x, y, safe_width, allocated_height.to_u64())
+        return (ctx, make_box(component, rect, intersect_json(clip, rect), "[]", lines, line_offset, "null", "null"))
+    }
+    let node_type = pi_tui.terminal.jstr(node.clone(), "type")
+    if node_type == "scroll" {
+        let state = pi_tui.terminal.jget(node.clone(), "state")
+        let prev_scroll = pi_tui.terminal.jf64(state.clone(), "scrollTop").to_u64()
+        let content_width = if has_field(state.clone(), "contentWidth") {
+            std.num.max(1i64, pi_tui.terminal.jf64(state.clone(), "contentWidth").to_i64()).to_u64()
+        } else { safe_width }
+        let child_y = if y >= prev_scroll { y - prev_scroll } else { 0 }
+        let child = layout_component(move ctx, std.json.encode(pi_tui.terminal.jget(node.clone(), "component")), x, child_y, content_width, -1, clip, reusable_output)
+        ctx = child.0
+        let child_box = child.1
+        let content_height = pi_tui.terminal.jf64(pi_tui.terminal.jget(pi_tui.terminal.jparse(child_box), "rect"), "height").to_u64()
+        let viewport_height = if height < 0 { content_height } else { std.num.max(0i64, height).to_u64() }
+        let updated_state = json_set(state.clone(), "contentHeight", std.json.Value.Number { value: std.json.Number { text: "${content_height}" } })
+        let updated_state = json_set(updated_state, "viewportHeight", std.json.Value.Number { value: std.json.Number { text: "${viewport_height}" } })
+        let max_scroll = if content_height > viewport_height { content_height - viewport_height } else { 0 }
+        let new_scroll = std.num.min(prev_scroll, max_scroll)
+        let scroll_view = json_set(updated_state, "scrollTop", std.json.Value.Number { value: std.json.Number { text: "${new_scroll}" } })
+        let scroll_id = pi_tui.terminal.jstr(scroll_view.clone(), "id")
+        if pi_tui.terminal.jbool(scroll_view.clone(), "primary") || ctx.primary_scroll_view == "null" {
+            ctx.primary_scroll_view = std.json.encode(scroll_view)
+        }
+        let rect = rect_json(x, y, safe_width, viewport_height)
+        let child_clip = intersect_json(clip, rect)
+        let svc = cache_render(move ctx, std.json.encode(pi_tui.terminal.jget(node.clone(), "component")), content_width, reusable_output)
+        ctx = svc.0
+        let child_box = json_set(pi_tui.terminal.jparse(child_box), "clip", pi_tui.terminal.jparse(intersect_json(child_clip, pi_tui.terminal.jstr(pi_tui.terminal.jget(pi_tui.terminal.jparse(child_box), "rect"), "x"))))
+        let child_arr = std.buf.new<std.json.Value>()
+        std.buf.push(mut child_arr, child_box)
+        let box_obj = std.json.object()
+        box_obj.push("component", pi_tui.terminal.jparse(component))
+        box_obj.push("rect", pi_tui.terminal.jparse(rect))
+        box_obj.push("clip", pi_tui.terminal.jparse(child_clip))
+        box_obj.push("children", std.json.Value.List { items: child_arr })
+        box_obj.push("scrollView", pi_tui.terminal.jparse(std.json.encode(scroll_view)))
+        box_obj.push("scrollViewId", std.json.Value.Str { value: scroll_id })
+        let slb = std.buf.new<std.json.Value>()
+        for line in svc.1 { std.buf.push(mut slb, std.json.Value.Str { value: line.clone() }) }
+        box_obj.push("scrollContentLines", std.json.Value.List { items: slb })
+        box_obj.push("layer", std.json.Value.Number { value: std.json.Number { text: "0" } })
+        return (ctx, std.json.encode(box_obj.finish()))
+    }
+    let gap = pi_tui.terminal.jf64(node.clone(), "gap").to_i64()
+    let align = pi_tui.terminal.jstr(node.clone(), "align")
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jget(node.clone(), "entries"))
+    let viewport = pi_tui.terminal.jobj([("width", "${ctx.viewport_width}"), ("height", "${ctx.viewport_height}")])
+    let visible_entries = pi_tui.tui_canonical_stack.visible_stack_entries(std.json.encode(std.json.Value.List { items: buf_of(entries.clone()) }), viewport)
+    let visible = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(visible_entries))
+    if node_type == "vstack" {
+        let intrinsic: Vec<str> = []
+        let i: u64 = 0
+        while i < visible.len() {
+            let e = visible[i]
+            let b = pi_tui.terminal.jget(e, "basis")
+            let h = if b is .Number { pi_tui.terminal.jf64(b, "0").to_u64() } else {
+                let r = cache_render(move ctx, std.json.encode(pi_tui.terminal.jget(e, "component")), safe_width, reusable_output)
+                ctx = r.0
+                r.1.len()
+            }
+            intrinsic.push("${h}")
+            i += 1
+        }
+        let sizes_str = pi_tui.tui_canonical_stack.allocate_stack_sizes(visible_entries, "[${std.text.join(intrinsic, ",")}]", if height < 0 { "null" } else { "${height}" }, gap)
+        let sizes = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(sizes_str))
+        let gap_total = if visible.len() > 1 { (visible.len() - 1).to_i64() * gap } else { 0 }
+        let total = 0i64
+        for s in sizes { total += pi_tui.tui_canonical_utils.json_num(s).to_i64() }
+        let allocated_h = if height < 0 { (total + gap_total).to_u64() } else { std.num.max(0i64, height).to_u64() }
+        let rect = rect_json(x, y, safe_width, allocated_h)
+        let clip_rect = intersect_json(clip, rect)
+        let children: buf<std.json.Value> = std.buf.new()
+        let child_y = y.to_i64()
+        i = 0
+        while i < visible.len() {
+            let size = pi_tui.tui_canonical_utils.json_num(sizes[i]).to_i64()
+            let child = layout_component(move ctx, std.json.encode(pi_tui.terminal.jget(visible[i], "component")), x, child_y.to_u64(), safe_width, size, clip_rect, reusable_output)
+            ctx = child.0
+            std.buf.push(mut children, pi_tui.terminal.jparse(child.1))
+            child_y += size + gap
+            i += 1
+        }
+        let o = std.json.object()
+        o.push("component", pi_tui.terminal.jparse(component))
+        o.push("rect", pi_tui.terminal.jparse(rect))
+        o.push("clip", pi_tui.terminal.jparse(clip_rect))
+        o.push("children", std.json.Value.List { items: children })
+        o.push("layer", std.json.Value.Number { value: std.json.Number { text: "0" } })
+        return (ctx, std.json.encode(o.finish()))
+    }
+    // hstack
+    let intrinsic: Vec<str> = []
+    let i: u64 = 0
+    while i < visible.len() {
+        let e = visible[i]
+        let b = pi_tui.terminal.jget(e, "basis")
+        let w = if b is .Number { pi_tui.terminal.jf64(b, "0").to_u64() } else {
+            let r = cache_render(move ctx, std.json.encode(pi_tui.terminal.jget(e, "component")), safe_width, reusable_output)
+            ctx = r.0
+            let mw: u64 = 0
+            for line in r.1 { mw = std.num.max(mw, pi_tui.tui_canonical_utils.visible_width(line)) }
+            mw
+        }
+        intrinsic.push("${w}")
+        i += 1
+    }
+    let widths_str = pi_tui.tui_canonical_stack.allocate_stack_sizes(visible_entries, "[${std.text.join(intrinsic, ",")}]", "${safe_width}", gap)
+    let widths = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(widths_str))
+    let max_h: u64 = 0
+    i = 0
+    while i < visible.len() {
+        let cw = std.num.max(1i64, pi_tui.tui_canonical_utils.json_num(widths[i]).to_i64()).to_u64()
+        let r = cache_render(move ctx, std.json.encode(pi_tui.terminal.jget(visible[i], "component")), cw, reusable_output)
+        ctx = r.0
+        max_h = std.num.max(max_h, r.1.len())
+        i += 1
+    }
+    let allocated_h = if height < 0 { max_h } else { std.num.max(0i64, height).to_u64() }
+    let rect = rect_json(x, y, safe_width, allocated_h)
+    let clip_rect = intersect_json(clip, rect)
+    let children: buf<std.json.Value> = std.buf.new()
+    let child_x = x.to_i64()
+    i = 0
+    while i < visible.len() {
+        let cw = pi_tui.tui_canonical_utils.json_num(widths[i]).to_i64()
+        let nr = cache_render(move ctx, std.json.encode(pi_tui.terminal.jget(visible[i], "component")), std.num.max(1i64, cw).to_u64(), reusable_output)
+        ctx = nr.0
+        let natural_h = nr.1.len().to_i64()
+        let child_h = if align == "stretch" { allocated_h.to_i64() } else { std.num.min(allocated_h.to_i64(), natural_h) }
+        let child_y = y.to_i64()
+        if align == "center" { child_y += (allocated_h.to_i64() - child_h) / 2 }
+        else if align == "end" { child_y += allocated_h.to_i64() - child_h }
+        if cw == 0 {
+            let zero = std.json.object()
+            zero.push("component", pi_tui.terminal.jget(visible[i], "component"))
+            zero.push("rect", pi_tui.terminal.jparse(rect_json(child_x.to_u64(), child_y.to_u64(), 0, child_h.to_u64())))
+            zero.push("clip", pi_tui.terminal.jparse(rect_json(child_x.to_u64(), child_y.to_u64(), 0, 0)))
+            let empty: buf<std.json.Value> = std.buf.new()
+            zero.push("children", std.json.Value.List { items: empty })
+            zero.push("layer", std.json.Value.Number { value: std.json.Number { text: "0" } })
+            std.buf.push(mut children, zero.finish())
+        } else {
+            let child = layout_component(move ctx, std.json.encode(pi_tui.terminal.jget(visible[i], "component")), child_x.to_u64(), child_y.to_u64(), cw.to_u64(), child_h, clip_rect, reusable_output)
+            ctx = child.0
+            std.buf.push(mut children, pi_tui.terminal.jparse(child.1))
+        }
+        child_x += cw + gap
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("component", pi_tui.terminal.jparse(component))
+    o.push("rect", pi_tui.terminal.jparse(rect))
+    o.push("clip", pi_tui.terminal.jparse(clip_rect))
+    o.push("children", std.json.Value.List { items: children })
+    o.push("layer", std.json.Value.Number { value: std.json.Number { text: "0" } })
+    (ctx, std.json.encode(o.finish()))
+}
+
+// ---------------------------------------------------------------------------
+// painting
+// ---------------------------------------------------------------------------
+
+priv fn paint_box(box_json: str, mut screen: Vec<str>, total_width: u64) -> () {
+    let b = pi_tui.terminal.jparse(box_json)
+    let lines = pi_tui.tui_canonical_utils.json_str_arr(std.json.encode(pi_tui.terminal.jget(b.clone(), "lines")))
+    if lines.len() > 0 {
+        let offset = pi_tui.terminal.ju64(b.clone(), "lineOffset")
+        let rect = pi_tui.terminal.jget(b.clone(), "rect")
+        let clip = pi_tui.terminal.jget(b.clone(), "clip")
+        let first_row = std.num.max(std.num.max(pi_tui.terminal.jf64(rect.clone(), "y"), pi_tui.terminal.jf64(clip.clone(), "y")), 0.0).to_u64()
+        let last_row = std.num.min(std.num.min(pi_tui.terminal.jf64(rect.clone(), "y") + pi_tui.terminal.jf64(rect.clone(), "height"), pi_tui.terminal.jf64(clip.clone(), "y") + pi_tui.terminal.jf64(clip, "height")), screen.len().to_f64()).to_u64()
+        let bx = pi_tui.terminal.jf64(rect.clone(), "x").to_u64()
+        let bw = pi_tui.terminal.jf64(rect, "width").to_u64()
+        let row = first_row
+        while row < last_row {
+            let src_index = offset + row - pi_tui.terminal.jf64(pi_tui.terminal.jget(b.clone(), "rect"), "y").to_u64()
+            if src_index < lines.len() {
+                let line = strip_osc133(lines[src_index].clone())
+                if bx == 0 && bw >= total_width {
+                    screen[row] = line
+                } else {
+                    screen[row] = pi_tui.layout_compositor.composite_tui_line(screen[row].clone(), line, bx, bw, total_width)
+                }
+            }
+            row += 1
+        }
+    }
+    for child in pi_tui.terminal.jvalues(pi_tui.terminal.jget(b.clone(), "children")) {
+        paint_box(std.json.encode(child), mut screen, total_width)
+    }
+    let geom = get_scrollbar_geometry(box_json, false)
+    if geom != "null" {
+        let g = pi_tui.terminal.jparse(geom)
+        let column = pi_tui.terminal.jf64(g.clone(), "column").to_u64()
+        let track_top = pi_tui.terminal.jf64(g.clone(), "trackTop").to_u64()
+        let track_h = pi_tui.terminal.jf64(g.clone(), "trackHeight").to_u64()
+        let thumb_top = pi_tui.terminal.jf64(g.clone(), "thumbTop").to_u64()
+        let thumb_h = pi_tui.terminal.jf64(g.clone(), "thumbHeight").to_u64()
+        let view = pi_tui.terminal.jget(b, "scrollView")
+        let clip = pi_tui.terminal.jget(pi_tui.terminal.jparse(box_json), "clip")
+        let off: u64 = 0
+        while off < track_h {
+            let r = track_top + off
+            if r >= pi_tui.terminal.jf64(clip.clone(), "y").to_u64() &&
+               r < pi_tui.terminal.jf64(clip.clone(), "y").to_u64() + pi_tui.terminal.jf64(clip, "height").to_u64() &&
+               r < screen.len() {
+                let is_thumb = r >= thumb_top && r < thumb_top + thumb_h
+                let thumb = if pi_tui.terminal.jbool(view.clone(), "scrollbarActive") { "█" } else { "┃" }
+                let replacement = if is_thumb { thumb } else { "│" }
+                let preserve = pi_tui.terminal.jstr(view.clone(), "scrollbar") != "always"
+                screen[r] = replace_scrollbar_cell(screen[r].clone(), column, total_width, replacement, preserve)
+            }
+            off += 1
+        }
+    }
+}
+
+priv fn replace_scrollbar_cell(line: str, column: u64, total_width: u64, replacement: str, preserve_bg: bool) -> str {
+    let range_json = pi_tui.tui_canonical_utils.get_grapheme_cell_range(line, column)
+    let start = if range_json == "null" { column } else { pi_tui.terminal.ju64(pi_tui.terminal.jparse(range_json), "start") }
+    let end = if range_json == "null" { column + 1 } else { pi_tui.terminal.ju64(pi_tui.terminal.jparse(range_json), "end") }
+    let before = pi_tui.tui_canonical_utils.slice_by_column(line, 0, start, true)
+    let target = pi_tui.tui_canonical_utils.slice_by_column(line, start, end - start, true)
+    let after = pi_tui.tui_canonical_utils.slice_by_column(line, end, if total_width > end { total_width - end } else { 0 }, true)
+    let target_prefix = ""
+    let idx: u64 = 0
+    while idx < target.len() {
+        let code = pi_tui.tui_canonical_utils.extract_ansi_code(target, idx)
+        if code == "null" { break }
+        let ansi = pi_tui.terminal.jparse(code)
+        target_prefix.push(pi_tui.terminal.jstr(ansi.clone(), "code"))
+        idx += pi_tui.terminal.ju64(ansi, "length")
+    }
+    let before_pad = pi_tui.terminal.repeat(" ", if start > pi_tui.tui_canonical_utils.visible_width(before) { start - pi_tui.tui_canonical_utils.visible_width(before) } else { 0 })
+    let cell_pad_before = pi_tui.terminal.repeat(" ", if column > start { column - start } else { 0 })
+    let cell_pad_after = pi_tui.terminal.repeat(" ", if end > column + 1 { end - column - 1 } else { 0 })
+    let bg = if preserve_bg { pi_tui.tui_canonical_utils.get_active_background_ansi(target_prefix) } else { "" }
+    "${before}${before_pad}\x1b[0m\x1b]8;;\x07${bg}${cell_pad_before}${replacement}${cell_pad_after}${after}"
+}
+
+priv fn strip_osc133(move line: str) -> str {
+    let m = try { regex.Matcher.compile("^(?:\\x1b\\]133;[ABC](?:\\x07|\\x1b\\\\))+", regex.CompileOptions {})? } catch { regex.Refused { .. } => return line }
+    match regex.Matcher.captures(m, line) {
+        .None => line,
+        .Some(c) => match regex.Captures.get(c, 0) {
+            .None => line,
+            .Some(span) => line[span.hi..].clone(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hit-testing
+// ---------------------------------------------------------------------------
+
+priv fn contains_point(rect_json: str, x: i64, y: i64) -> bool {
+    let r = pi_tui.terminal.jparse(rect_json)
+    let rx = pi_tui.terminal.jf64(r.clone(), "x")
+    let ry = pi_tui.terminal.jf64(r.clone(), "y")
+    x.to_f64() >= rx && x.to_f64() < rx + pi_tui.terminal.jf64(r.clone(), "width") &&
+    y.to_f64() >= ry && y.to_f64() < ry + pi_tui.terminal.jf64(r, "height")
+}
+
+priv fn visit_boxes(box_json: std.json.Value, x: i64, y: i64, depth: i64, mut out: Vec<(str, i64, i64)>) -> () {
+    let clip = std.json.encode(pi_tui.terminal.jget(box_json.clone(), "clip"))
+    if !contains_point(clip, x, y) { return }
+    let layer = pi_tui.terminal.jf64(box_json.clone(), "layer").to_i64()
+    out.push(move (std.json.encode(box_json.clone()), layer, depth))
+    for child in pi_tui.terminal.jvalues(pi_tui.terminal.jget(box_json, "children")) {
+        visit_boxes(child, x, y, depth + 1, mut out)
+    }
+}
+
+priv fn find_scroll_view_box(box_json: std.json.Value, scroll_view_id: str) -> str {
+    let sv = pi_tui.terminal.jget(box_json.clone(), "scrollViewId")
+    if pi_tui.terminal.jstr(sv.clone(), "0") == scroll_view_id || std.json.encode(sv) == "\"${scroll_view_id}\"" {
+        return std.json.encode(box_json)
+    }
+    for child in pi_tui.terminal.jvalues(pi_tui.terminal.jget(box_json, "children")) {
+        let found = find_scroll_view_box(child, scroll_view_id.clone())
+        if found != "null" { return found }
+    }
+    "null"
+}
+
+priv fn visit_scroll_views(box_json: std.json.Value, x: i64, y: i64, depth: i64, mut out: Vec<(str, i64)>) -> () {
+    let clip = std.json.encode(pi_tui.terminal.jget(box_json.clone(), "clip"))
+    if !contains_point(clip, x, y) { return }
+    let rect = std.json.encode(pi_tui.terminal.jget(box_json.clone(), "rect"))
+    let sv = pi_tui.terminal.jget(box_json.clone(), "scrollViewId")
+    let sv_json = std.json.encode(sv.clone())
+    if sv_json != "null" && sv_json != "\"\"" && contains_point(rect, x, y) {
+        out.push(move (std.json.encode(sv), depth))
+    }
+    for child in pi_tui.terminal.jvalues(pi_tui.terminal.jget(box_json, "children")) {
+        visit_scroll_views(child, x, y, depth + 1, mut out)
+    }
+}
+
+priv fn buf_of(items: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b = std.buf.new<std.json.Value>()
+    for item in items { std.buf.push(mut b, move item.clone()) }
+    b
+}
+
+priv fn pi_tui_terminal_has_field(v: std.json.Value, k: str) -> bool { has_field(v, k) }

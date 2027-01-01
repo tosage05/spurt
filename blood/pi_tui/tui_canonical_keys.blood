@@ -1,0 +1,803 @@
+/// Canonical Blood port of packages/tui/src/keys.ts (upstream commit 145f6b3a).
+/// Legacy + Kitty keyboard protocol parsing, matching, key release/repeat detection
+/// and CSI-u printable decoding. Module-level mutable state from upstream is modeled
+/// as an explicit `KittyProtocolState` value passed through the API.
+namespace pi_tui.tui_canonical_keys
+
+pub const KEY_EVENT_TYPES: [str; 3] = ["press", "repeat", "release"]
+pub const MODIFIER_SHIFT: i64 = 1
+pub const MODIFIER_ALT: i64 = 2
+pub const MODIFIER_CTRL: i64 = 4
+pub const MODIFIER_SUPER: i64 = 8
+pub const LOCK_MASK: i64 = 64 + 128
+pub const KITTY_FUNCTIONAL_PUA_START: i64 = 57344
+pub const KITTY_FUNCTIONAL_PUA_END: i64 = 63743
+pub const NATIVE_SHIFT_ENTER_SEQUENCE: str = "\x1b[13;2u"
+
+/// Upstream `Key` helper object (special keys, symbol keys, modifier builder names).
+pub const KEY_JSON: str = r##"{"escape":"escape","esc":"esc","enter":"enter","return":"return","tab":"tab","space":"space","backspace":"backspace","delete":"delete","insert":"insert","clear":"clear","home":"home","end":"end","pageUp":"pageUp","pageDown":"pageDown","up":"up","down":"down","left":"left","right":"right","f1":"f1","f2":"f2","f3":"f3","f4":"f4","f5":"f5","f6":"f6","f7":"f7","f8":"f8","f9":"f9","f10":"f10","f11":"f11","f12":"f12","backtick":"`","hyphen":"-","equals":"=","leftbracket":"[","rightbracket":"]","backslash":"\\","semicolon":";","quote":"'","comma":",","period":".","slash":"/","exclamation":"!","at":"@","hash":"#","dollar":"$","percent":"%","caret":"^","ampersand":"&","asterisk":"*","leftparen":"(","rightparen":")","underscore":"_","plus":"+","pipe":"|","tilde":"~","leftbrace":"{","rightbrace":"}","colon":":","lessthan":"<","greaterthan":">","question":"?","ctrl":"ctrl","shift":"shift","alt":"alt","super":"super","ctrlShift":"ctrl+shift","shiftCtrl":"shift+ctrl","ctrlAlt":"ctrl+alt","altCtrl":"alt+ctrl","shiftAlt":"shift+alt","altShift":"alt+shift","ctrlSuper":"ctrl+super","superCtrl":"super+ctrl","shiftSuper":"shift+super","superShift":"super+shift","altSuper":"alt+super","superAlt":"super+alt","ctrlShiftAlt":"ctrl+shift+alt","ctrlShiftSuper":"ctrl+shift+super"}"##
+
+pub struct KittyProtocolState {
+    pub active: bool = false,
+    pub last_event_type: str = "press",
+}
+
+pub fn state_new() -> KittyProtocolState { KittyProtocolState {} }
+
+/// Upstream `setKittyProtocolActive(active)`.
+pub fn set_kitty_protocol_active(move state: KittyProtocolState, active: bool) -> KittyProtocolState {
+    state.active = active
+    state
+}
+
+/// Upstream `isKittyProtocolActive()`.
+pub fn is_kitty_protocol_active(state: KittyProtocolState) -> bool { state.active }
+
+/// Upstream `isKeyRelease(data)` — bracketed paste guarded.
+pub fn is_key_release(data: str) -> bool {
+    if data.contains("\x1b[200~") { return false }
+    for suffix in [":3u", ":3~", ":3A", ":3B", ":3C", ":3D", ":3H", ":3F", ":3P", ":3Q", ":3S"] {
+        if data.contains(suffix) { return true }
+    }
+    false
+}
+
+/// Upstream `isKeyRepeat(data)` — bracketed paste guarded.
+pub fn is_key_repeat(data: str) -> bool {
+    if data.contains("\x1b[200~") { return false }
+    for suffix in [":2u", ":2~", ":2A", ":2B", ":2C", ":2D", ":2H", ":2F", ":2P", ":2Q", ":2S"] {
+        if data.contains(suffix) { return true }
+    }
+    false
+}
+
+/// Upstream `matchesKey(data, keyId)`.
+pub fn matches_key(state: KittyProtocolState, data: str, key_id: str) -> bool needs { std.sys.Env } {
+    let parsed = parse_key_id(key_id)
+    if !parsed.ok { return false }
+    let modifier: i64 = 0
+    if parsed.shift { modifier |= MODIFIER_SHIFT }
+    if parsed.alt { modifier |= MODIFIER_ALT }
+    if parsed.ctrl { modifier |= MODIFIER_CTRL }
+    if parsed.super_key { modifier |= MODIFIER_SUPER }
+    let key = parsed.key
+    let kitty = state.active
+
+    match key {
+        "escape" | "esc" => {
+            if modifier != 0 { return false }
+            return data == "\x1b" || matches_kitty_sequence(data, 27, 0) || matches_modify_other_keys(data, 27, 0)
+        },
+        "space" => {
+            if !kitty && modifier == MODIFIER_CTRL && data == "\x00" { return true }
+            if !kitty && modifier == MODIFIER_ALT && data == "\x1b " { return true }
+            if modifier == 0 {
+                return data == " " || matches_kitty_sequence(data, 32, 0) || matches_modify_other_keys(data, 32, 0)
+            }
+            return matches_kitty_sequence(data, 32, modifier) || matches_modify_other_keys(data, 32, modifier)
+        },
+        "tab" => {
+            if modifier == MODIFIER_SHIFT {
+                return data == "\x1b[Z" || matches_kitty_sequence(data, 9, MODIFIER_SHIFT) ||
+                    matches_modify_other_keys(data, 9, MODIFIER_SHIFT)
+            }
+            if modifier == 0 { return data == "\t" || matches_kitty_sequence(data, 9, 0) }
+            return matches_kitty_sequence(data, 9, modifier) || matches_modify_other_keys(data, 9, modifier)
+        },
+        "enter" | "return" => {
+            if modifier == MODIFIER_SHIFT {
+                if matches_kitty_sequence(data, 13, MODIFIER_SHIFT) ||
+                   matches_kitty_sequence(data, 57414, MODIFIER_SHIFT) ||
+                   matches_modify_other_keys(data, 13, MODIFIER_SHIFT) { return true }
+                if kitty { return data == "\x1b\r" || data == "\n" }
+                return false
+            }
+            if modifier == MODIFIER_ALT {
+                if matches_kitty_sequence(data, 13, MODIFIER_ALT) ||
+                   matches_kitty_sequence(data, 57414, MODIFIER_ALT) ||
+                   matches_modify_other_keys(data, 13, MODIFIER_ALT) { return true }
+                if !kitty { return data == "\x1b\r" }
+                return false
+            }
+            if modifier == 0 {
+                return data == "\r" || (!kitty && data == "\n") || data == "\x1bOM" ||
+                    matches_kitty_sequence(data, 13, 0) || matches_kitty_sequence(data, 57414, 0)
+            }
+            return matches_kitty_sequence(data, 13, modifier) || matches_kitty_sequence(data, 57414, modifier) ||
+                matches_modify_other_keys(data, 13, modifier)
+        },
+        "backspace" => {
+            if modifier == MODIFIER_ALT {
+                if data == "\x1b\x7f" || data == "\x1b\u{8}" { return true }
+                return matches_kitty_sequence(data, 127, MODIFIER_ALT) || matches_modify_other_keys(data, 127, MODIFIER_ALT)
+            }
+            if modifier == MODIFIER_CTRL {
+                if matches_raw_backspace(data, MODIFIER_CTRL) { return true }
+                return matches_kitty_sequence(data, 127, MODIFIER_CTRL) || matches_modify_other_keys(data, 127, MODIFIER_CTRL)
+            }
+            if modifier == 0 {
+                return matches_raw_backspace(data, 0) || matches_kitty_sequence(data, 127, 0) ||
+                    matches_modify_other_keys(data, 127, 0)
+            }
+            return matches_kitty_sequence(data, 127, modifier) || matches_modify_other_keys(data, 127, modifier)
+        },
+        "insert" => return special_matches(data, modifier, "insert", -11, data == "\x1b[2~"),
+        "delete" => return special_matches(data, modifier, "delete", -10, data == "\x1b[3~"),
+        "clear" => {
+            if modifier == 0 { return matches_legacy_sequence(data, LEGACY_SEQUENCES_CLEAR) }
+            return matches_legacy_modifier_sequence(data, "clear", modifier)
+        },
+        "home" => return special_matches(data, modifier, "home", -14, matches_any(data, LEGACY_SEQUENCES_HOME)),
+        "end" => return special_matches(data, modifier, "end", -15, matches_any(data, LEGACY_SEQUENCES_END)),
+        "pageup" => return special_matches(data, modifier, "pageUp", -12, matches_any(data, LEGACY_SEQUENCES_PAGE_UP)),
+        "pagedown" => return special_matches(data, modifier, "pageDown", -13, matches_any(data, LEGACY_SEQUENCES_PAGE_DOWN)),
+        "up" => {
+            if modifier == MODIFIER_ALT { return data == "\x1bp" || matches_kitty_sequence(data, -1, MODIFIER_ALT) }
+            if modifier == 0 { return matches_any(data, LEGACY_SEQUENCES_UP) || matches_kitty_sequence(data, -1, 0) }
+            return matches_legacy_modifier_sequence(data, "up", modifier) || matches_kitty_sequence(data, -1, modifier)
+        },
+        "down" => {
+            if modifier == MODIFIER_ALT { return data == "\x1bn" || matches_kitty_sequence(data, -2, MODIFIER_ALT) }
+            if modifier == 0 { return matches_any(data, LEGACY_SEQUENCES_DOWN) || matches_kitty_sequence(data, -2, 0) }
+            return matches_legacy_modifier_sequence(data, "down", modifier) || matches_kitty_sequence(data, -2, modifier)
+        },
+        "left" => {
+            if modifier == MODIFIER_ALT {
+                return data == "\x1b[1;3D" || (!kitty && data == "\x1bB") || data == "\x1bb" ||
+                    matches_kitty_sequence(data, -4, MODIFIER_ALT)
+            }
+            if modifier == MODIFIER_CTRL {
+                return data == "\x1b[1;5D" || matches_legacy_modifier_sequence(data, "left", MODIFIER_CTRL) ||
+                    matches_kitty_sequence(data, -4, MODIFIER_CTRL)
+            }
+            if modifier == 0 { return matches_any(data, LEGACY_SEQUENCES_LEFT) || matches_kitty_sequence(data, -4, 0) }
+            return matches_legacy_modifier_sequence(data, "left", modifier) || matches_kitty_sequence(data, -4, modifier)
+        },
+        "right" => {
+            if modifier == MODIFIER_ALT {
+                return data == "\x1b[1;3C" || (!kitty && data == "\x1bF") || data == "\x1bf" ||
+                    matches_kitty_sequence(data, -3, MODIFIER_ALT)
+            }
+            if modifier == MODIFIER_CTRL {
+                return data == "\x1b[1;5C" || matches_legacy_modifier_sequence(data, "right", MODIFIER_CTRL) ||
+                    matches_kitty_sequence(data, -3, MODIFIER_CTRL)
+            }
+            if modifier == 0 { return matches_any(data, LEGACY_SEQUENCES_RIGHT) || matches_kitty_sequence(data, -3, 0) }
+            return matches_legacy_modifier_sequence(data, "right", modifier) || matches_kitty_sequence(data, -3, modifier)
+        },
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            let cp = function_codepoint(key)
+            if modifier == 0 && matches_any(data, legacy_function_sequences(key)) { return true }
+            return matches_kitty_sequence(data, cp, modifier)
+        },
+        _ => {},
+    }
+
+    if key.len() != 1 { return false }
+    let b = key.byte(0)
+    let is_letter = b >= 'a' && b <= 'z'
+    let is_digit = b >= '0' && b <= '9'
+    let is_symbol = is_symbol_key(key)
+    if !(is_letter || is_digit || is_symbol) { return false }
+    let codepoint = b.to_i64()
+    let raw_ctrl = raw_ctrl_char(key)
+    let ctrl_alt = MODIFIER_CTRL + MODIFIER_ALT
+    let shift_ctrl = MODIFIER_SHIFT + MODIFIER_CTRL
+
+    if modifier == ctrl_alt && !kitty && !raw_ctrl.is_empty() && data == "\x1b${raw_ctrl}" { return true }
+    if modifier == MODIFIER_ALT && !kitty && (is_letter || is_digit || is_symbol) && data == "\x1b${key}" { return true }
+    if modifier == MODIFIER_CTRL {
+        if !raw_ctrl.is_empty() && data == raw_ctrl { return true }
+        return matches_kitty_sequence(data, codepoint, MODIFIER_CTRL) ||
+            matches_printable_modify_other_keys(data, codepoint, MODIFIER_CTRL)
+    }
+    if modifier == shift_ctrl {
+        return matches_kitty_sequence(data, codepoint, shift_ctrl) ||
+            matches_printable_modify_other_keys(data, codepoint, shift_ctrl)
+    }
+    if modifier == MODIFIER_SHIFT {
+        if is_letter && data == std.text.ascii_upper_str(key) { return true }
+        return matches_kitty_sequence(data, codepoint, MODIFIER_SHIFT) ||
+            matches_printable_modify_other_keys(data, codepoint, MODIFIER_SHIFT)
+    }
+    if modifier != 0 {
+        return matches_kitty_sequence(data, codepoint, modifier) ||
+            matches_printable_modify_other_keys(data, codepoint, modifier)
+    }
+    data == key || matches_kitty_sequence(data, codepoint, 0) || matches_printable_modify_other_keys(data, codepoint, 0)
+}
+
+/// Upstream `parseKey(data)`.
+pub fn parse_key(state: KittyProtocolState, data: str) -> str needs { std.sys.Env } {
+    match parse_kitty_sequence(data) {
+        .Some(s) => {
+            let shifted = s.shifted_key
+            let logical = get_logical_shifted_symbol_candidate(shifted, s.modifier, SYMBOL_KEYS)
+            let cp = if logical.ok { logical.codepoint } else { s.codepoint }
+            let modv = if logical.ok { logical.modifier } else { s.modifier }
+            return format_parsed_key(cp, modv, s.base_layout_key)
+        },
+        .None => {},
+    }
+    match parse_modify_other_keys_sequence(data) {
+        .Some(s) => {
+            let logical = get_logical_shifted_symbol_candidate(s.codepoint, s.modifier, SHIFTED_SYMBOL_KEYS)
+            let cp = if logical.ok { logical.codepoint } else { s.codepoint }
+            let modv = if logical.ok { logical.modifier } else { s.modifier }
+            return format_parsed_key(cp, modv, -1)
+        },
+        .None => {},
+    }
+    if state.active && (data == "\x1b\r" || data == "\n") { return "shift+enter" }
+    let legacy = legacy_sequence_key_id(data)
+    if !legacy.is_empty() { return legacy }
+    if data == "\x1b" { return "escape" }
+    if data == "\x1c" { return "ctrl+\\" }
+    if data == "\x1d" { return "ctrl+]" }
+    if data == "\x1f" { return "ctrl+-" }
+    if data == "\x1b\x1b" { return "ctrl+alt+[" }
+    if data == "\x1b\x1c" { return "ctrl+alt+\\" }
+    if data == "\x1b\x1d" { return "ctrl+alt+]" }
+    if data == "\x1b\x1f" { return "ctrl+alt+-" }
+    if data == "\t" { return "tab" }
+    if data == "\r" || (!state.active && data == "\n") || data == "\x1bOM" { return "enter" }
+    if data == "\x00" { return "ctrl+space" }
+    if data == " " { return "space" }
+    if data == "\x7f" { return "backspace" }
+    if data == "\x08" { return if is_windows_terminal_session() { "ctrl+backspace" } else { "backspace" } }
+    if data == "\x1b[Z" { return "shift+tab" }
+    if !state.active && data == "\x1b\r" { return "alt+enter" }
+    if !state.active && data == "\x1b " { return "alt+space" }
+    if data == "\x1b\x7f" || data == "\x1b\u{8}" { return "alt+backspace" }
+    if !state.active && data == "\x1bB" { return "alt+left" }
+    if !state.active && data == "\x1bF" { return "alt+right" }
+    if data.len() == 2 && data.byte(0) == 0x1b && !state.active {
+        let code = data.byte(1).to_i64()
+        if code >= 1 && code <= 26 { return "ctrl+alt+${char_from_cp(code + 96)}" }
+        let ch = char_from_cp(code)
+        if (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || is_symbol_key(ch) { return "alt+${ch}" }
+    }
+    if data == "\x1b[A" { return "up" }
+    if data == "\x1b[B" { return "down" }
+    if data == "\x1b[C" { return "right" }
+    if data == "\x1b[D" { return "left" }
+    if data == "\x1b[H" || data == "\x1bOH" { return "home" }
+    if data == "\x1b[F" || data == "\x1bOF" { return "end" }
+    if data == "\x1b[3~" { return "delete" }
+    if data == "\x1b[5~" { return "pageUp" }
+    if data == "\x1b[6~" { return "pageDown" }
+    if data.len() == 1 {
+        let code = data.byte(0).to_i64()
+        if code >= 1 && code <= 26 { return "ctrl+${char_from_cp(code + 96)}" }
+        if code >= 32 && code <= 126 { return data.clone() }
+    }
+    ""
+}
+
+/// Upstream `decodeKittyPrintable(data)` -> string or "" for undefined.
+pub fn decode_kitty_printable(data: str) -> str {
+    let m = try { regex.Matcher.compile("^\\x1b\\[(\\d+)(?::(\\d*))?(?::(\\d+))?(?:;(\\d+))?(?::(\\d+))?u$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return "" }
+    match regex.Matcher.captures(m, data) {
+        .None => "",
+        .Some(c) => {
+            let cp = group_i64(c, data, 1)
+            let shifted_i = group_i64(c, data, 2)
+            let shifted: Option<i64> = match regex.Captures.text(c, data, 2) {
+                .Some(t) if !t.is_empty() => .Some(shifted_i),
+                _ => .None,
+            }
+            let mod_val = match regex.Captures.text(c, data, 4) {
+                .Some(t) if !t.is_empty() => group_i64(c, data, 4),
+                _ => 1,
+            }
+            let modifier = mod_val - 1
+            let allowed = MODIFIER_SHIFT | LOCK_MASK
+            if (modifier & ~allowed) != 0 { return "" }
+            if (modifier & (MODIFIER_ALT | MODIFIER_CTRL)) != 0 { return "" }
+            let effective = cp
+            if (modifier & MODIFIER_SHIFT) != 0 {
+                match shifted { .Some(s) => effective = s, .None => {} }
+            }
+            effective = normalize_kitty_functional_codepoint(effective)
+            if !std.f64.is_finite(effective.to_f64()) || is_control_codepoint(effective) { return "" }
+            if effective >= KITTY_FUNCTIONAL_PUA_START && effective <= KITTY_FUNCTIONAL_PUA_END { return "" }
+            if effective > 0x10ffff || (effective >= 0xd800 && effective <= 0xdfff) { return "" }
+            char_from_cp(effective)
+        },
+    }
+}
+
+/// Upstream `decodePrintableKey(data)` -> string or "" for undefined.
+pub fn decode_printable_key(data: str) -> str {
+    let kitty = decode_kitty_printable(data)
+    if !kitty.is_empty() { return kitty }
+    match parse_modify_other_keys_sequence(data) {
+        .Some(s) => {
+            let modifier = s.modifier & ~LOCK_MASK
+            if (modifier & ~MODIFIER_SHIFT) != 0 { return "" }
+            if is_control_codepoint(s.codepoint) || s.codepoint > 0x10ffff ||
+               (s.codepoint >= 0xd800 && s.codepoint <= 0xdfff) { return "" }
+            char_from_cp(s.codepoint)
+        },
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// constants and helpers
+// ---------------------------------------------------------------------------
+
+const SYMBOL_KEYS: str = "` - = [ ] \\ ; ' , . / ! @ # $ % ^ & * ( ) _ + | ~ { } : < > ?"
+const SHIFTED_SYMBOL_KEYS: str = "~!@#$%^&*()_+|{}:<>?"
+
+const LEGACY_SEQUENCES_UP: [str; 2] = ["\x1b[A", "\x1bOA"]
+const LEGACY_SEQUENCES_DOWN: [str; 2] = ["\x1b[B", "\x1bOB"]
+const LEGACY_SEQUENCES_RIGHT: [str; 2] = ["\x1b[C", "\x1bOC"]
+const LEGACY_SEQUENCES_LEFT: [str; 2] = ["\x1b[D", "\x1bOD"]
+const LEGACY_SEQUENCES_HOME: [str; 4] = ["\x1b[H", "\x1bOH", "\x1b[1~", "\x1b[7~"]
+const LEGACY_SEQUENCES_END: [str; 4] = ["\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~"]
+const LEGACY_SEQUENCES_INSERT: [str; 1] = ["\x1b[2~"]
+const LEGACY_SEQUENCES_DELETE: [str; 1] = ["\x1b[3~"]
+const LEGACY_SEQUENCES_PAGE_UP: [str; 2] = ["\x1b[5~", "\x1b[[5~"]
+const LEGACY_SEQUENCES_PAGE_DOWN: [str; 2] = ["\x1b[6~", "\x1b[[6~"]
+const LEGACY_SEQUENCES_CLEAR: [str; 2] = ["\x1b[E", "\x1bOE"]
+
+struct ParsedKeyId {
+    pub ok: bool,
+    pub key: str,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
+struct KittySeq {
+    pub codepoint: i64,
+    pub shifted_key: i64,
+    pub has_shifted: bool,
+    pub base_layout_key: i64,
+    pub has_base: bool,
+    pub modifier: i64,
+    pub event_type: str,
+}
+
+struct ModifyOtherSeq {
+    pub codepoint: i64,
+    pub modifier: i64,
+}
+
+struct SymbolCandidate {
+    pub ok: bool,
+    pub codepoint: i64,
+    pub modifier: i64,
+}
+
+priv fn char_from_cp(cp: i64) -> str {
+    if cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { return "" }
+    std.text.from_scalar(cp.to_u32())
+}
+
+priv fn is_symbol_key(key: str) -> bool { SYMBOL_KEYS.contains(" ${key} ") }
+
+priv fn is_control_codepoint(cp: i64) -> bool {
+    cp < 32 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)
+}
+
+priv fn matches_any(data: str, seqs: [str]) -> bool {
+    for s in seqs { if data == s { return true } }
+    false
+}
+
+priv fn matches_legacy_sequence(data: str, seqs: [str]) -> bool { matches_any(data, seqs) }
+
+priv fn matches_legacy_modifier_sequence(data: str, key: str, modifier: i64) -> bool {
+    if modifier == MODIFIER_SHIFT {
+        if key == "up" { return data == "\x1b[a" }
+        if key == "down" { return data == "\x1b[b" }
+        if key == "right" { return data == "\x1b[c" }
+        if key == "left" { return data == "\x1b[d" }
+        if key == "clear" { return data == "\x1b[e" }
+        if key == "insert" { return data == "\x1b[2$" }
+        if key == "delete" { return data == "\x1b[3$" }
+        if key == "pageUp" { return data == "\x1b[5$" }
+        if key == "pageDown" { return data == "\x1b[6$" }
+        if key == "home" { return data == "\x1b[7$" }
+        if key == "end" { return data == "\x1b[8$" }
+    }
+    if modifier == MODIFIER_CTRL {
+        if key == "up" { return data == "\x1bOa" }
+        if key == "down" { return data == "\x1bOb" }
+        if key == "right" { return data == "\x1bOc" }
+        if key == "left" { return data == "\x1bOd" }
+        if key == "clear" { return data == "\x1bOe" }
+        if key == "insert" { return data == "\x1b[2^" }
+        if key == "delete" { return data == "\x1b[3^" }
+        if key == "pageUp" { return data == "\x1b[5^" }
+        if key == "pageDown" { return data == "\x1b[6^" }
+        if key == "home" { return data == "\x1b[7^" }
+        if key == "end" { return data == "\x1b[8^" }
+    }
+    false
+}
+
+priv fn special_matches(data: str, modifier: i64, key: str, functional_cp: i64, base_legacy: bool) -> bool {
+    if modifier == 0 { return base_legacy || matches_kitty_sequence(data, functional_cp, 0) }
+    matches_legacy_modifier_sequence(data, key, modifier) || matches_kitty_sequence(data, functional_cp, modifier)
+}
+
+priv fn function_codepoint(key: str) -> i64 {
+    -20 - (std.num.parse_i64(key[1..]) catch { _ => 1 })
+}
+
+priv fn legacy_function_sequences(key: str) -> Vec<str> {
+    match key {
+        "f1" => ["\x1bOP", "\x1b[11~", "\x1b[[A"],
+        "f2" => ["\x1bOQ", "\x1b[12~", "\x1b[[B"],
+        "f3" => ["\x1bOR", "\x1b[13~", "\x1b[[C"],
+        "f4" => ["\x1bOS", "\x1b[14~", "\x1b[[D"],
+        "f5" => ["\x1b[15~", "\x1b[[E"],
+        "f6" => ["\x1b[17~"],
+        "f7" => ["\x1b[18~"],
+        "f8" => ["\x1b[19~"],
+        "f9" => ["\x1b[20~"],
+        "f10" => ["\x1b[21~"],
+        "f11" => ["\x1b[23~"],
+        "f12" => ["\x1b[24~"],
+        _ => [],
+    }
+}
+
+priv fn legacy_sequence_key_id(data: str) -> str {
+    if data == "\x1bOA" { return "up" }
+    if data == "\x1bOB" { return "down" }
+    if data == "\x1bOC" { return "right" }
+    if data == "\x1bOD" { return "left" }
+    if data == "\x1bOH" { return "home" }
+    if data == "\x1bOF" { return "end" }
+    if data == "\x1b[E" || data == "\x1bOE" { return "clear" }
+    if data == "\x1bOe" { return "ctrl+clear" }
+    if data == "\x1b[e" { return "shift+clear" }
+    if data == "\x1b[2~" { return "insert" }
+    if data == "\x1b[2$" { return "shift+insert" }
+    if data == "\x1b[2^" { return "ctrl+insert" }
+    if data == "\x1b[3~" { return "delete" }
+    if data == "\x1b[3$" { return "shift+delete" }
+    if data == "\x1b[3^" { return "ctrl+delete" }
+    if data == "\x1b[[5~" { return "pageUp" }
+    if data == "\x1b[[6~" { return "pageDown" }
+    if data == "\x1b[a" { return "shift+up" }
+    if data == "\x1b[b" { return "shift+down" }
+    if data == "\x1b[c" { return "shift+right" }
+    if data == "\x1b[d" { return "shift+left" }
+    if data == "\x1bOa" { return "ctrl+up" }
+    if data == "\x1bOb" { return "ctrl+down" }
+    if data == "\x1bOc" { return "ctrl+right" }
+    if data == "\x1bOd" { return "ctrl+left" }
+    if data == "\x1b[5$" { return "shift+pageUp" }
+    if data == "\x1b[6$" { return "shift+pageDown" }
+    if data == "\x1b[7$" { return "shift+home" }
+    if data == "\x1b[8$" { return "shift+end" }
+    if data == "\x1b[5^" { return "ctrl+pageUp" }
+    if data == "\x1b[6^" { return "ctrl+pageDown" }
+    if data == "\x1b[7^" { return "ctrl+home" }
+    if data == "\x1b[8^" { return "ctrl+end" }
+    if data == "\x1bOP" { return "f1" }
+    if data == "\x1bOQ" { return "f2" }
+    if data == "\x1bOR" { return "f3" }
+    if data == "\x1bOS" { return "f4" }
+    if data == "\x1b[11~" { return "f1" }
+    if data == "\x1b[12~" { return "f2" }
+    if data == "\x1b[13~" { return "f3" }
+    if data == "\x1b[14~" { return "f4" }
+    if data == "\x1b[[A" { return "f1" }
+    if data == "\x1b[[B" { return "f2" }
+    if data == "\x1b[[C" { return "f3" }
+    if data == "\x1b[[D" { return "f4" }
+    if data == "\x1b[[E" || data == "\x1b[15~" { return "f5" }
+    if data == "\x1b[17~" { return "f6" }
+    if data == "\x1b[18~" { return "f7" }
+    if data == "\x1b[19~" { return "f8" }
+    if data == "\x1b[20~" { return "f9" }
+    if data == "\x1b[21~" { return "f10" }
+    if data == "\x1b[23~" { return "f11" }
+    if data == "\x1b[24~" { return "f12" }
+    if data == "\x1bb" { return "alt+left" }
+    if data == "\x1bf" { return "alt+right" }
+    if data == "\x1bp" { return "alt+up" }
+    if data == "\x1bn" { return "alt+down" }
+    ""
+}
+
+priv fn group_i64(c: regex.Captures, hay: str, idx: u64) -> i64 {
+    match regex.Captures.text(c, hay, idx) {
+        .Some(t) => std.num.parse_i64(t) catch { _ => 0 },
+        .None => 0,
+    }
+}
+
+priv fn parse_event_type(s: str) -> str {
+    if s.is_empty() { return "press" }
+    let n = std.num.parse_i64(s) catch { _ => 1 }
+    if n == 2 { "repeat" } else if n == 3 { "release" } else { "press" }
+}
+
+priv fn normalize_kitty_functional_codepoint(cp: i64) -> i64 {
+    match cp {
+        57399 => 48, 57400 => 49, 57401 => 50, 57402 => 51, 57403 => 52,
+        57404 => 53, 57405 => 54, 57406 => 55, 57407 => 56, 57408 => 57,
+        57409 => 46, 57410 => 47, 57411 => 42, 57412 => 45, 57413 => 43,
+        57415 => 61, 57416 => 44,
+        57417 => -4, 57418 => -3, 57419 => -1, 57420 => -2,
+        57421 => -12, 57422 => -13, 57423 => -14, 57424 => -15,
+        57425 => -11, 57426 => -10,
+        _ => cp,
+    }
+}
+
+priv fn normalize_shifted_letter_identity_codepoint(cp: i64, modifier: i64) -> i64 {
+    let effective = modifier & ~LOCK_MASK
+    if (effective & MODIFIER_SHIFT) != 0 && cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+}
+
+priv fn get_logical_shifted_symbol_candidate(cp: i64, modifier: i64, allowed: str) -> SymbolCandidate {
+    if (modifier & MODIFIER_SHIFT) == 0 { return SymbolCandidate { ok: false, codepoint: 0, modifier: 0 } }
+    let norm = normalize_kitty_functional_codepoint(cp)
+    let ch = char_from_cp(norm)
+    if !is_allowed_symbol(ch, allowed) { return SymbolCandidate { ok: false, codepoint: 0, modifier: 0 } }
+    SymbolCandidate { ok: true, codepoint: norm, modifier: modifier & ~MODIFIER_SHIFT }
+}
+
+priv fn is_allowed_symbol(ch: str, allowed: str) -> bool {
+    if allowed == SYMBOL_KEYS { return is_symbol_key(ch) }
+    SHIFTED_SYMBOL_KEYS.contains(ch)
+}
+
+priv fn parse_kitty_sequence(data: str) -> Option<KittySeq> {
+    let csi_u = try { regex.Matcher.compile("^\\x1b\\[(\\d+)(?::(\\d*))?(?::(\\d+))?(?:;(\\d+))?(?::(\\d+))?u$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(csi_u, data) {
+        .Some(c) => {
+            let shifted_text: Option<i64> = match regex.Captures.text(c, data, 2) {
+                .Some(t) if !t.is_empty() => .Some(group_i64(c, data, 2)),
+                _ => .None,
+            }
+            let base_text: Option<i64> = match regex.Captures.text(c, data, 3) {
+                .Some(t) if !t.is_empty() => .Some(group_i64(c, data, 3)),
+                _ => .None,
+            }
+            let mod_val = match regex.Captures.text(c, data, 4) {
+                .Some(t) if !t.is_empty() => group_i64(c, data, 4),
+                _ => 1,
+            }
+            let ev = match regex.Captures.text(c, data, 5) {
+                .Some(t) => parse_event_type(t),
+                .None => "press",
+            }
+            return .Some(KittySeq {
+                codepoint: group_i64(c, data, 1),
+                shifted_key: match shifted_text { .Some(v) => v, .None => 0 },
+                has_shifted: shifted_text is .Some,
+                base_layout_key: match base_text { .Some(v) => v, .None => -1 },
+                has_base: base_text is .Some,
+                modifier: mod_val - 1,
+                event_type: ev,
+            })
+        },
+        .None => {},
+    }
+    let arrow = try { regex.Matcher.compile("^\\x1b\\[1;(\\d+)(?::(\\d+))?([ABCD])$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(arrow, data) {
+        .Some(c) => {
+            let letter = match regex.Captures.text(c, data, 3) { .Some(t) => t, .None => "A" }
+            let cp = match letter { "A" => -1, "B" => -2, "C" => -3, _ => -4 }
+            let ev = match regex.Captures.text(c, data, 2) { .Some(t) => parse_event_type(t), .None => "press" }
+            return .Some(KittySeq { codepoint: cp, shifted_key: 0, has_shifted: false, base_layout_key: -1, has_base: false, modifier: group_i64(c, data, 1) - 1, event_type: ev })
+        },
+        .None => {},
+    }
+    let func = try { regex.Matcher.compile("^\\x1b\\[(\\d+)(?:;(\\d+))?(?::(\\d+))?~$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(func, data) {
+        .Some(c) => {
+            let num = group_i64(c, data, 1)
+            let cp: i64 = match num {
+                2 => -11, 3 => -10, 5 => -12, 6 => -13, 7 => -14, 8 => -15,
+                11 => -21, 12 => -22, 13 => -23, 14 => -24, 15 => -25,
+                17 => -26, 18 => -27, 19 => -28, 20 => -29, 21 => -30,
+                23 => -31, 24 => -32,
+                _ => 0,
+            }
+            if cp != 0 {
+                let mod_val = match regex.Captures.text(c, data, 2) {
+                    .Some(t) if !t.is_empty() => group_i64(c, data, 2),
+                    _ => 1,
+                }
+                let ev = match regex.Captures.text(c, data, 3) { .Some(t) => parse_event_type(t), .None => "press" }
+                return .Some(KittySeq { codepoint: cp, shifted_key: 0, has_shifted: false, base_layout_key: -1, has_base: false, modifier: mod_val - 1, event_type: ev })
+            }
+        },
+        .None => {},
+    }
+    let home_end = try { regex.Matcher.compile("^\\x1b\\[1;(\\d+)(?::(\\d+))?([HF])$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(home_end, data) {
+        .Some(c) => {
+            let letter = match regex.Captures.text(c, data, 3) { .Some(t) => t, .None => "H" }
+            let ev = match regex.Captures.text(c, data, 2) { .Some(t) => parse_event_type(t), .None => "press" }
+            return .Some(KittySeq { codepoint: if letter == "H" { -14 } else { -15 }, shifted_key: 0, has_shifted: false, base_layout_key: -1, has_base: false, modifier: group_i64(c, data, 1) - 1, event_type: ev })
+        },
+        .None => {},
+    }
+    let fkey = try { regex.Matcher.compile("^\\x1b\\[(?:1;(\\d+)(?::(\\d+))?)?([PQS])$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(fkey, data) {
+        .Some(c) => {
+            let letter = match regex.Captures.text(c, data, 3) { .Some(t) => t, .None => "P" }
+            let cp = match letter { "P" => -21, "Q" => -22, _ => -24 }
+            let mod_val = match regex.Captures.text(c, data, 1) {
+                .Some(t) if !t.is_empty() => group_i64(c, data, 1),
+                _ => 1,
+            }
+            let ev = match regex.Captures.text(c, data, 2) { .Some(t) => parse_event_type(t), .None => "press" }
+            return .Some(KittySeq { codepoint: cp, shifted_key: 0, has_shifted: false, base_layout_key: -1, has_base: false, modifier: mod_val - 1, event_type: ev })
+        },
+        .None => {},
+    }
+    .None
+}
+
+priv fn matches_kitty_sequence(data: str, expected_cp: i64, expected_modifier: i64) -> bool {
+    match parse_kitty_sequence(data) {
+        .None => false,
+        .Some(p) => {
+            let actual_mod = p.modifier & ~LOCK_MASK
+            let expected_mod = expected_modifier & ~LOCK_MASK
+            let norm_cp = normalize_shifted_letter_identity_codepoint(normalize_kitty_functional_codepoint(p.codepoint), p.modifier)
+            let norm_expected = normalize_shifted_letter_identity_codepoint(normalize_kitty_functional_codepoint(expected_cp), expected_modifier)
+            if actual_mod == expected_mod && norm_cp == norm_expected { return true }
+            if p.has_shifted {
+                let logical = get_logical_shifted_symbol_candidate(p.shifted_key, actual_mod, SYMBOL_KEYS)
+                if logical.ok && (logical.modifier & ~LOCK_MASK) == expected_mod &&
+                   logical.codepoint == normalize_kitty_functional_codepoint(expected_cp) { return true }
+            }
+            if actual_mod != expected_mod { return false }
+            if p.has_base && p.base_layout_key == expected_cp {
+                let cp = norm_cp
+                let is_latin = cp >= 97 && cp <= 122
+                let is_known_symbol = is_symbol_key(char_from_cp(cp))
+                if !is_latin && !is_known_symbol { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn parse_modify_other_keys_sequence(data: str) -> Option<ModifyOtherSeq> {
+    let m = try { regex.Matcher.compile("^\\x1b\\[27;(\\d+);(\\d+)~$", regex.CompileOptions {})? } catch { regex.Refused { .. } => return .None }
+    match regex.Matcher.captures(m, data) {
+        .Some(c) => .Some(ModifyOtherSeq { codepoint: group_i64(c, data, 2), modifier: group_i64(c, data, 1) - 1 }),
+        .None => .None,
+    }
+}
+
+priv fn matches_modify_other_keys(data: str, expected_cp: i64, expected_modifier: i64) -> bool {
+    match parse_modify_other_keys_sequence(data) {
+        .Some(p) => p.codepoint == expected_cp && p.modifier == expected_modifier,
+        .None => false,
+    }
+}
+
+priv fn matches_printable_modify_other_keys(data: str, expected_cp: i64, expected_modifier: i64) -> bool {
+    match parse_modify_other_keys_sequence(data) {
+        .Some(p) => {
+            if p.modifier == expected_modifier &&
+               normalize_shifted_letter_identity_codepoint(p.codepoint, p.modifier) ==
+               normalize_shifted_letter_identity_codepoint(expected_cp, expected_modifier) { return true }
+            let logical = get_logical_shifted_symbol_candidate(p.codepoint, p.modifier, SHIFTED_SYMBOL_KEYS)
+            logical.ok && logical.modifier == expected_modifier && logical.codepoint == expected_cp
+        },
+        .None => false,
+    }
+}
+
+priv fn is_windows_terminal_session() -> bool needs { std.sys.Env } {
+    let wt = std.sys.Env.var("WT_SESSION") ?? ""
+    let ssh_conn = std.sys.Env.var("SSH_CONNECTION") ?? ""
+    let ssh_client = std.sys.Env.var("SSH_CLIENT") ?? ""
+    let ssh_tty = std.sys.Env.var("SSH_TTY") ?? ""
+    !wt.is_empty() && ssh_conn.is_empty() && ssh_client.is_empty() && ssh_tty.is_empty()
+}
+
+priv fn matches_raw_backspace(data: str, expected_modifier: i64) -> bool needs { std.sys.Env } {
+    if data == "\x7f" { return expected_modifier == 0 }
+    if data != "\x08" { return false }
+    if is_windows_terminal_session() { expected_modifier == MODIFIER_CTRL } else { expected_modifier == 0 }
+}
+
+priv fn raw_ctrl_char(key: str) -> str {
+    let ch = std.text.ascii_lower_str(key)
+    if ch.len() != 1 { return "" }
+    let code = ch.byte(0).to_i64()
+    if (code >= 97 && code <= 122) || ch == "[" || ch == "\\" || ch == "]" || ch == "_" {
+        return char_from_cp(code & 0x1f)
+    }
+    if ch == "-" { return char_from_cp(31) }
+    ""
+}
+
+priv fn parse_key_id(key_id: str) -> ParsedKeyId {
+    let key = std.text.ascii_lower_str(key_id)
+    let shift = false
+    let alt = false
+    let ctrl = false
+    let super_key = false
+    let parsing = true
+    while parsing {
+        parsing = false
+        for name in ["shift", "alt", "ctrl", "super"] {
+            if key.starts_with("${name}+") {
+                let dup = match name {
+                    "shift" => shift, "alt" => alt, "ctrl" => ctrl, _ => super_key,
+                }
+                if dup { return ParsedKeyId { ok: false, key: "", ctrl: false, shift: false, alt: false, super_key: false } }
+                match name {
+                    "shift" => shift = true, "alt" => alt = true,
+                    "ctrl" => ctrl = true, _ => super_key = true,
+                }
+                key = key[name.len() + 1..].clone()
+                parsing = true
+                break
+            }
+        }
+    }
+    if key.is_empty() || (key.contains("+") && key != "+") {
+        return ParsedKeyId { ok: false, key: "", ctrl: false, shift: false, alt: false, super_key: false }
+    }
+    ParsedKeyId { ok: true, key: key, ctrl: ctrl, shift: shift, alt: alt, super_key: super_key }
+}
+
+priv fn format_key_name_with_modifiers(key_name: str, modifier: i64) -> str {
+    let effective = modifier & ~LOCK_MASK
+    let supported = MODIFIER_SHIFT | MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SUPER
+    if (effective & ~supported) != 0 { return "" }
+    let mods: Vec<str> = []
+    if (effective & MODIFIER_SHIFT) != 0 { mods.push("shift") }
+    if (effective & MODIFIER_CTRL) != 0 { mods.push("ctrl") }
+    if (effective & MODIFIER_ALT) != 0 { mods.push("alt") }
+    if (effective & MODIFIER_SUPER) != 0 { mods.push("super") }
+    let joined = std.text.join(mods, "+")
+    if mods.len() > 0 { "${joined}+${key_name}" } else { key_name }
+}
+
+priv fn format_parsed_key(cp: i64, modifier: i64, base_layout_key: i64) -> str {
+    let norm = normalize_kitty_functional_codepoint(cp)
+    let identity = normalize_shifted_letter_identity_codepoint(norm, modifier)
+    let is_latin = identity >= 97 && identity <= 122
+    let is_digit = identity >= 48 && identity <= 57
+    let is_known_symbol = is_symbol_key(char_from_cp(identity))
+    let effective = if is_latin || is_digit || is_known_symbol {
+        identity
+    } else if base_layout_key >= 0 {
+        base_layout_key
+    } else {
+        identity
+    }
+    let key_name = ""
+    if effective == 27 { key_name = "escape" }
+    else if effective == 9 { key_name = "tab" }
+    else if effective == 13 || effective == 57414 { key_name = "enter" }
+    else if effective == 32 { key_name = "space" }
+    else if effective == 127 { key_name = "backspace" }
+    else if effective == -10 { key_name = "delete" }
+    else if effective == -11 { key_name = "insert" }
+    else if effective == -14 { key_name = "home" }
+    else if effective == -15 { key_name = "end" }
+    else if effective == -12 { key_name = "pageUp" }
+    else if effective == -13 { key_name = "pageDown" }
+    else if effective <= -21 && effective >= -32 { key_name = "f${-20 - effective}" }
+    else if effective == -1 { key_name = "up" }
+    else if effective == -2 { key_name = "down" }
+    else if effective == -4 { key_name = "left" }
+    else if effective == -3 { key_name = "right" }
+    else if (effective >= 48 && effective <= 57) || (effective >= 97 && effective <= 122) || is_symbol_key(char_from_cp(effective)) {
+        key_name = char_from_cp(effective)
+    }
+    if key_name.is_empty() { return "" }
+    format_key_name_with_modifiers(key_name, modifier)
+}

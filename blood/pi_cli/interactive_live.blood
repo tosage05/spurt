@@ -1,0 +1,1710 @@
+/// Live interactive runtime wiring: binds the pi_tui interactive state machine
+/// to pi_cli live slash/export/import/debug/bug/share execution, matching
+/// packages/coding-agent/src/modes/interactive/interactive-mode.ts,
+/// modes/interactive/bug-report.ts and modes/interactive/session-share.ts.
+namespace pi_cli.interactive_live
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    try { std.json.Value.get(v, key)? } catch { NotFound { .. } => std.json.Value.Null }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if jfield(v.clone(), key).as_str() is .Some(s) { return s }
+    ""
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    jfield(v, key).as_bool() ?? false
+}
+
+priv fn jarr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let f = jfield(v, key)
+    if f is .List { items } {
+        let i: u64 = 0
+        while i < items.len() {
+            out.push(items[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn raw_arr_field(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let items = jarr(v, key)
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].encode())
+        i += 1
+    }
+    out
+}
+
+priv fn jeq(a: str, b: str) -> bool { a == b }
+
+priv fn raw_field(state_json: str, key: str) -> str {
+    let v = jparse(state_json)
+    let f = jfield(v, key)
+    if f.is_null() || f.is_str() {
+        f.as_str() ?? ""
+    } else {
+        f.encode()
+    }
+}
+
+priv fn with_state(state_json: str, updates: Vec<(str, str)>) -> str {
+    pi_tui.interactive_mode_runtime.with_fields(state_json, updates)
+}
+
+priv fn flatten_text(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+}
+
+priv fn show_live_status(state_json: str, text: str) -> str {
+    let flat = flatten_text(text)
+    let s = pi_tui.interactive_mode_runtime.show_status(state_json, flat)
+    with_state(s, [("liveOutput", pi_tui.terminal.jquote(text))])
+}
+
+priv fn show_live_error(state_json: str, text: str) -> str {
+    let flat = flatten_text(text)
+    let s = pi_tui.interactive_mode_runtime.show_error(state_json, flat)
+    with_state(s, [("liveOutput", pi_tui.terminal.jquote(text))])
+}
+
+priv fn clear_live_for_command(state_json: str) -> str {
+    with_state(state_json, [
+        ("error", "\"\""),
+        pi_tui.terminal.jbool_field("busy", false),
+        ("editor", pi_tui.editor.editor_new("")),
+        ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
+    ])
+}
+
+priv fn result_json(state_json: str, actions: Vec<str>) -> str {
+    let s = with_state(state_json, [("actions", "[]")])
+    pi_tui.terminal.jobj([
+        ("state", s),
+        ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+    ])
+}
+
+priv fn cfg_of(state_json: str) -> std.json.Value {
+    jparse(pi_tui.interactive.get_config(state_json))
+}
+
+priv fn ctx_cwd(state_json: str) -> str {
+    let cfg = cfg_of(state_json)
+    let c = jstr(cfg.clone(), "cwd")
+    if !c.is_empty() { return c }
+    let w = jstr(cfg, "workspace")
+    if !w.is_empty() { return w }
+    "."
+}
+
+priv fn cfg_str(state_json: str, key: str) -> str {
+    jstr(cfg_of(state_json), key)
+}
+
+priv fn now_iso_ms() -> str needs { std.sys.Clock } {
+    let iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let dot = try { iso.find(".")? } catch { std.NotFound { .. } => return iso.clone() }
+    if !iso.ends_with("Z") { return iso.clone() }
+    let frac_len = iso.len() - dot - 2
+    if frac_len >= 3 {
+        let b = std.bytes.Bytes.with_capacity(dot + 6)
+        b.push_str(iso[0..dot + 4].clone())
+        b.push_byte('Z')
+        return b.to_str() ?? iso.clone()
+    }
+    iso.clone()
+}
+
+priv fn resolve_rel(cwd: str, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    std.path.join(if cwd.is_empty() { "." } else { cwd.clone() }, path)
+}
+
+priv fn base_name_no_ext(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == 47 { break }
+        i -= 1
+    }
+    let leaf = path[i..].clone()
+    if leaf.ends_with(".jsonl") { leaf[0..leaf.len() - 6].clone() } else { leaf }
+}
+
+priv fn agent_dir_of(state_json: str) -> str needs { std.sys.Env } {
+    let ld = cfg_str(state_json, "logDirectory")
+    if !ld.is_empty() { return ld }
+    pi_cli.runtime_flags.agent_dir()
+}
+
+priv fn theme_json_of(state_json: str) -> str {
+    let t = pi_tui.interactive.interactive_theme(state_json)
+    if t.is_empty() { pi_tui.theme.SYSTEM_INDEXED_THEME.clone() } else { t }
+}
+
+priv fn theme_name_of(state_json: str) -> str {
+    let th = jparse(theme_json_of(state_json))
+    let n = jstr(th, "name")
+    if n == "light" || n == "dark" { return n }
+    let cfgth = cfg_str(state_json, "theme")
+    if cfgth == "light" || cfgth == "dark" { return cfgth }
+    "dark".clone()
+}
+
+priv fn settings_of(state_json: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let ws = ctx_cwd(state_json)
+    let txt = pi_base.config.load_settings(if ws.is_empty() { ".".clone() } else { ws })
+    jparse(txt)
+}
+
+priv fn current_session_file(state_json: str) -> str {
+    let live = raw_field(state_json, "liveSessionFile")
+    if !live.is_empty() { return live }
+    cfg_str(state_json, "sessionFile")
+}
+
+priv fn ensure_session(move state_json: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let existing = current_session_file(state_json)
+    if !existing.is_empty() {
+        let ex = try { std.sys.Fs.exists(existing.clone())? } catch { _ => false }
+        if ex { return (state_json, existing) }
+    }
+    let cwd = ctx_cwd(state_json)
+    let raw = std.sys.Random.bytes(8u64) ?? []
+    let rhex = std.enc.hex_str(raw)
+    let rid = if rhex.len() >= 16 { rhex[0..8].clone() } else { "00000000".clone() }
+    let sid = cfg_str(state_json, "sessionId")
+    let sid = if sid.is_empty() {
+        let raw2 = std.sys.Random.bytes(16u64) ?? []
+        let h = std.enc.hex_str(raw2)
+        if h.len() >= 32 { "${h[0..8]}-${h[8..12]}-7${h[13..16]}-8${h[17..20]}-${h[20..32]}" }
+        else { "00000000-0000-7000-8000-000000000000" }
+    } else { sid }
+    let tmp = pi_cli.runtime_flags.tmpdir()
+    let path = std.path.join(tmp, "pi-interactive-${rid}.jsonl")
+    let hdr = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("type", "session"),
+        ("version", "3"),
+        pi_tui.terminal.jstr_field("id", sid.clone()),
+        pi_tui.terminal.jstr_field("timestamp", now_iso_ms()),
+        pi_tui.terminal.jstr_field("cwd", cwd),
+    ])
+    let content = "${hdr}\n"
+    let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(content))?; true } catch { _ => false }
+    let s = with_state(state_json, [
+        ("liveSessionFile", pi_tui.terminal.jquote(path.clone())),
+        ("liveSessionId", pi_tui.terminal.jquote(sid)),
+    ])
+    (s, path)
+}
+
+priv fn append_action_item(state_json: str, action: str) -> str {
+    let acts = pi_tui.terminal.jstr_arr(jparse(state_json), "actions")
+    acts.push(action.clone())
+    with_state(state_json, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+}
+
+priv fn dispatch_ctx(state_json: str) -> str {
+    let v = jparse(state_json)
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jbool_field("streaming", jbool(v.clone(), "streaming")),
+        pi_tui.terminal.jbool_field("compacting", jbool(v.clone(), "compacting")),
+        pi_tui.terminal.jbool_field("bashRunning", jbool(v.clone(), "bashRunning")),
+        pi_tui.terminal.jbool_field("isExtensionCommand", false),
+    ])
+}
+
+priv fn keybindings_display_json() -> str {
+    let bindings = jparse(pi_tui.interactive.keybindings_json())
+    let pairs: Vec<(str, str)> = Vec.new()
+    if bindings is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let raw = values[i].as_str() ?? ""
+            let normalized = std.text.join(raw.split("|"), "/")
+            let disp = pi_tui.upstream_features.format_key_text(normalized, true)
+            pairs.push((keys[i].clone(), pi_tui.terminal.jquote(disp)))
+            i += 1
+        }
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+priv fn package_changelog_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PI_PACKAGE_DIR") is .Some(d) {
+        if !d.is_empty() {
+            let p = std.path.join(pi_base.types.resolve_path(d), "CHANGELOG.md")
+            let ex = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+            if ex { return p }
+        }
+    }
+    if std.sys.Env.var("PI_MANAGED_INSTALL_ROOT") is .Some(root) {
+        if !root.is_empty() {
+            let p = std.path.join(root, "releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/CHANGELOG.md")
+            let ex = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+            if ex { return p }
+            if !root.ends_with("/install") {
+                let p2 = std.path.join(root, "install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/CHANGELOG.md")
+                let ex2 = try { std.sys.Fs.exists(p2.clone())? } catch { _ => false }
+                if ex2 { return p2 }
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let p = std.path.join(home, ".pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/CHANGELOG.md")
+            let ex = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+            if ex { return p }
+        }
+    }
+    let pkg = pi_base.core_extra.package_dir()
+    std.path.join(pkg, "CHANGELOG.md")
+}
+
+/// KeybindingsManager.getLoadError() exact warning for `<agentDir>/keybindings.json`.
+priv fn keybindings_load_error_text(workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = pi_base.config.keybindings_path(workspace)
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if !exists { return "" }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "Invalid keybindings file ${path}: EISDIR: illegal operation on a directory, read"
+    }
+    let stripped = pi_base.types.strip_bom(text)
+    let jerr = pi_base.config.json_error_v8(stripped.clone())
+    if !jerr.is_empty() { return "Invalid keybindings file ${path}: ${jerr}" }
+    let parsed = try { std.json.Value.parse(stripped)? } catch { std.json.Bad { .. } => return "Invalid keybindings file ${path}: invalid JSON" }
+    if !(parsed is .Object { .. }) { return "Invalid keybindings file ${path}: expected a JSON object" }
+    ""
+}
+
+// =============================================================================
+// Slash command live execution
+// =============================================================================
+
+pub fn execute_command_live(move state_json: str, text: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let trimmed = text.trim()
+    let dispatch = jparse(pi_tui.interactive_mode_slash.slash_submit_dispatch(trimmed.clone(), dispatch_ctx(state_json)))
+    let cmd = jstr(dispatch.clone(), "command")
+    let arg = jstr(dispatch, "arg")
+    let s = clear_live_for_command(state_json)
+    let actions: Vec<str> = Vec.new()
+
+    if cmd == "/reload" {
+        let ws = ctx_cwd(s.clone())
+        let merr = pi_cli.model_features.models_config_error_text(ws.clone())
+        let kerr = keybindings_load_error_text(ws)
+        let live = pi_tui.interactive_mode_slash.reload_live(s.clone(),
+            jbool(jparse(s.clone()), "streaming"), jbool(jparse(s.clone()), "compacting"),
+            false, merr, kerr)
+        actions.push("reload")
+        return result_json(live, actions)
+    }
+    if cmd == "/export" {
+        let cwd = ctx_cwd(s.clone())
+        let arg_path = pi_tui.interactive_mode_commands.get_path_command_argument(trimmed.clone(), "/export")
+        let (ensured, sf) = ensure_session(s.clone())
+        let mut_target = if arg_path.is_empty() { "".clone() } else { resolve_rel(cwd.clone(), arg_path) }
+        if mut_target.is_empty() {
+            mut_target = resolve_rel(cwd.clone(), "pi-session-${base_name_no_ext(sf.clone())}.html")
+        }
+        let res_json = if mut_target.ends_with(".jsonl") {
+            pi_sessions.export.export_jsonl(sf.clone(), mut_target.clone())
+        } else {
+            pi_sessions.export.export_html_theme(sf.clone(), mut_target.clone(), theme_name_of(ensured.clone()))
+        }
+        let res = jparse(res_json)
+        let ok = jbool(res.clone(), "ok")
+        let err = if ok { "".clone() } else { jstr(res.clone(), "error") }
+        let out_path = jstr(res, "path")
+        let live = pi_tui.interactive_mode_slash.export_live(ensured, trimmed.clone(), out_path, err)
+        actions.push("slash:export")
+        return result_json(live, actions)
+    }
+    if cmd == "/import" {
+        let path = pi_tui.interactive_mode_commands.get_path_command_argument(trimmed.clone(), "/import")
+        if path.is_empty() {
+            let live = pi_tui.interactive_mode_slash.import_live(s.clone(), trimmed.clone(), true, false, "", "")
+            actions.push("slash:import")
+            return result_json(live, actions)
+        }
+        let prompt = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("kind", "importConfirm"),
+            pi_tui.terminal.jstr_field("text", trimmed.clone()),
+            pi_tui.terminal.jstr_field("path", path.clone()),
+        ])
+        let status = "Import session Replace current session with ${path}? [y/N]"
+        let live = show_live_status(with_state(s, [("livePrompt", prompt)]), status)
+        actions.push("slash:import")
+        return result_json(live, actions)
+    }
+    if cmd == "/hotkeys" {
+        let display = keybindings_display_json()
+        let md = pi_tui.interactive_mode_commands.hotkeys_markdown(jparse(display), "[]", false)
+        let th = theme_json_of(s.clone())
+        let children = pi_tui.interactive_mode_slash.hotkeys_children(md.clone(), th)
+        let live = show_live_status(with_state(s, [("liveChatChildren", children)]),
+            "Keyboard Shortcuts ${md}")
+        actions.push("hotkeys")
+        return result_json(live, actions)
+    }
+    if cmd == "/session" {
+        let sf = current_session_file(s.clone())
+        let stats = if !sf.is_empty() {
+            let ex = try { std.sys.Fs.exists(sf.clone())? } catch { _ => false }
+            if ex { pi_sessions.sessions.session_stats(sf) } else { "{}".clone() }
+        } else { "{}".clone() }
+        let mut_stats = jparse(stats)
+        if !mut_stats.is_object() { mut_stats = jparse("{}") }
+        let sid = cfg_str(s.clone(), "sessionId")
+        let mut_lines: Vec<(str, str)> = Vec.new()
+        if jfield(mut_stats.clone(), "sessionFile").as_str() is .None {
+            mut_lines.push(pi_tui.terminal.jstr_field("sessionFile", if sf.is_empty() { "".clone() } else { sf.clone() }))
+        }
+        if jfield(mut_stats.clone(), "sessionId").as_str() is .None {
+            mut_lines.push(pi_tui.terminal.jstr_field("sessionId", sid));
+        }
+        let mut_stats2 = if mut_lines.is_empty() { mut_stats.encode() } else {
+            with_state(mut_stats.encode(), mut_lines)
+        };
+        // Fill required zero fields if missing.
+        for k in ["userMessages", "assistantMessages", "toolCalls", "toolResults", "totalMessages"] {
+            if jfield(jparse(mut_stats2.clone()), k).is_null() {
+                mut_stats2 = with_state(mut_stats2, [(k.clone(), "0")]);
+            }
+        }
+        if jfield(jparse(mut_stats2.clone()), "tokens").is_null() {
+            mut_stats2 = with_state(mut_stats2, [("tokens", "{\"input\":0,\"cacheRead\":0,\"cacheWrite\":0,\"output\":0,\"total\":0}")]);
+        }
+        if jfield(jparse(mut_stats2.clone()), "cost").is_null() {
+            mut_stats2 = with_state(mut_stats2, [("cost", "0.0")]);
+        }
+        let th = theme_json_of(s.clone());
+        let provider = cfg_str(s.clone(), "provider");
+        let model = cfg_str(s.clone(), "model");
+        let model_key = if provider.is_empty() { model.clone() } else { "${provider}/${model}" };
+        let settings = settings_of(s.clone());
+        let cw_mode = jstr(settings, "cacheWarmingMode");
+        let cw_mode = if cw_mode.is_empty() { "off".clone() } else { cw_mode };
+        let now_ms = pi_sessions.sessions.now_ms().to_f64();
+        let info = pi_tui.interactive_mode_live.session_info_live(th, mut_stats2.clone(),
+            cfg_str(s.clone(), "sessionName"), cw_mode, "", "[]", model_key,
+            "{\"missedTokens\":0,\"missCount\":0,\"missedCost\":0.0}", now_ms);
+        let children = pi_tui.interactive_mode_slash.session_children(info.clone());
+        let live = show_live_status(with_state(s, [("liveChatChildren", children)]), info);
+        actions.push("slash:session");
+        return result_json(live, actions);
+    }
+    if cmd == "/changelog" {
+        let path = package_changelog_path();
+        let entries_json = pi_base.util.parse_changelog(path);
+        let entries = pi_tui.terminal.jvalues(jparse(entries_json));
+        let transformed: Vec<str> = Vec.new();
+        for e in entries {
+            let content = pi_tui.terminal.jstr(e.clone(), "content");
+            let major = pi_tui.terminal.ju64(e.clone(), "major");
+            let minor = pi_tui.terminal.ju64(e.clone(), "minor");
+            let patch = pi_tui.terminal.ju64(e.clone(), "patch");
+            let norm = pi_base.util.normalize_changelog_links(content, "${major}.${minor}.${patch}");
+            let o = pi_tui.terminal.jobj([
+                ("major", "${major}"),
+                ("minor", "${minor}"),
+                ("patch", "${patch}"),
+                pi_tui.terminal.jstr_field("content", norm),
+            ]);
+            transformed.push(o);
+        }
+        let entries_arr = pi_tui.terminal.jraw_arr_encode(transformed);
+        let md = pi_tui.interactive_mode_commands.changelog_markdown_from_entries(entries_arr.clone());
+        let th = theme_json_of(s.clone());
+        let children = pi_tui.interactive_mode_commands.changelog_children(md.clone(), th);
+        let live = show_live_status(with_state(s, [("liveChatChildren", children)]),
+            "What's New ${md}");
+        actions.push("slash:changelog");
+        return result_json(live, actions);
+    }
+    if cmd == "/debug" {
+        let cols = {
+            let c = cfg_str(s.clone(), "cols");
+            let v = std.num.parse_u64(c) catch { _ => 80u64 };
+            if v == 0 { 80u64 } else { v }
+        };
+        let rows = {
+            let c = cfg_str(s.clone(), "rows");
+            let v = std.num.parse_u64(c) catch { _ => 24u64 };
+            if v == 0 { 24u64 } else { v }
+        };
+        let th = theme_json_of(s.clone());
+        let lines = pi_tui.tty_render.frame_lines(s.clone(), cols, rows, th);
+        let line_objs: Vec<str> = Vec.new();
+        for l in lines {
+            let w = pi_tui.terminal.vis_width(l.clone());
+            line_objs.push(pi_tui.terminal.jobj([
+                pi_tui.terminal.jstr_field("text", l),
+                ("width", "${w}"),
+            ]));
+        }
+        let lines_json = pi_tui.terminal.jraw_arr_encode(line_objs);
+        let msgs = pi_tui.terminal.jarr(jparse(s.clone()), "messages");
+        let msg_jsons: Vec<str> = Vec.new();
+        for m in msgs { msg_jsons.push(m.encode()) }
+        let messages_json = pi_tui.terminal.jraw_arr_encode(msg_jsons);
+        let adir = agent_dir_of(s.clone());
+        let ts = now_iso_ms();
+        let children = pi_tui.interactive_mode_slash.debug_live_write(adir, ts, cols, rows, lines_json, messages_json);
+        let text = "✓ Debug log written ${pi_tui.interactive_mode_slash.debug_log_path(agent_dir_of(s.clone()))}";
+        for ch in pi_tui.terminal.jvalues(jparse(children.clone())) {
+            let t = pi_tui.terminal.jstr(ch, "text");
+            if !t.is_empty() { text = t }
+        }
+        let live = show_live_status(with_state(s, [("liveChatChildren", children)]), text);
+        actions.push("slash:debug");
+        return result_json(live, actions);
+    }
+    if cmd == "/bug" {
+        let hint = arg.trim()
+        let prompt = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("kind", "bug"),
+            pi_tui.terminal.jstr_field("stage", "desc"),
+            pi_tui.terminal.jstr_field("input", hint.clone()),
+            ("selected", "0"),
+            pi_tui.terminal.jbool_field("includeSession", true),
+            pi_tui.terminal.jbool_field("includeSummary", false),
+            pi_tui.terminal.jstr_field("rawText", trimmed.clone()),
+        ]);
+        let status = "Report a bug ${pi_tui.interactive_mode_bug_report.DISCLAIMER}\n\nWhat went wrong? (optional)\n${hint}";
+        let live = show_live_status(with_state(s, [("livePrompt", prompt)]), status);
+        actions.push("slash:bug");
+        return result_json(live, actions);
+    }
+    if cmd == "/share" {
+        let (ensured, sf) = ensure_session(s.clone());
+        let settings = settings_of(ensured.clone());
+        let dest = jstr(settings.clone(), "sessionShareDestination");
+        let dest = if dest.is_empty() { "auto".clone() } else { dest };
+        let state_obj = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("systemPrompt", ""),
+            ("tools", "[]"),
+        ]);
+        let req = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("sessionFile", sf.clone()),
+            pi_tui.terminal.jstr_field("destination", dest.clone()),
+            pi_tui.terminal.jstr_field("themeName", theme_name_of(ensured.clone())),
+            ("state", state_obj),
+        ]);
+        let res = jparse(pi_cli.bug_report_live.share_session_json(req));
+        let ok = jbool(res.clone(), "ok");
+        let live = if ok {
+            let status = jstr(res.clone(), "status");
+            let gist_id = jstr(res.clone(), "id");
+            if !gist_id.is_empty() {
+                // gist success: still pass through share_live_execute for routing, then apply exact status.
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "gist"),
+                    ("ghStatus", "0"),
+                    ("gistCode", "0"),
+                    pi_tui.terminal.jstr_field("gistStdout", jstr(res.clone(), "gistUrl")),
+                ]);
+                let s1 = pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj);
+                show_live_status(s1, status)
+            } else {
+                let rup = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jbool_field("ok", true),
+                    pi_tui.terminal.jstr_field("url", jstr(res.clone(), "url")),
+                ]);
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "radius"),
+                    pi_tui.terminal.jbool_field("hasProvider", true),
+                    pi_tui.terminal.jbool_field("hasToken", true),
+                    pi_tui.terminal.jstr_field("radiusResult", rup),
+                ]);
+                pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj)
+            }
+        } else {
+            let err = jstr(res.clone(), "error");
+            if err.starts_with("Failed to upload Radius artifact") || err.starts_with("Radius authentication") {
+                let has = !err.starts_with("Radius authentication");
+                let rup = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jbool_field("ok", false),
+                    pi_tui.terminal.jstr_field("message", err.clone()),
+                ]);
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "radius"),
+                    pi_tui.terminal.jbool_field("hasProvider", has),
+                    pi_tui.terminal.jbool_field("hasToken", has),
+                    pi_tui.terminal.jstr_field("radiusResult", rup),
+                ]);
+                pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj)
+            } else if err.starts_with("Failed to export session: ") {
+                let detail = err["Failed to export session: ".len()..].clone();
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "auto"),
+                    pi_tui.terminal.jstr_field("tempDirError", detail),
+                ]);
+                pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj)
+            } else if err.starts_with("GitHub CLI") {
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "gist"),
+                    ("ghStatus", "1"),
+                    pi_tui.terminal.jbool_field("ghMissing", err.contains("not installed")),
+                ]);
+                pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj)
+            } else if err.starts_with("Failed to create gist: ") {
+                let detail = err["Failed to create gist: ".len()..].clone();
+                let proj = pi_tui.terminal.jobj([
+                    pi_tui.terminal.jstr_field("destination", "gist"),
+                    ("ghStatus", "0"),
+                    ("gistCode", "1"),
+                    pi_tui.terminal.jstr_field("gistStderr", detail),
+                ]);
+                pi_tui.interactive_mode_slash.share_live_execute(ensured.clone(), proj)
+            } else {
+                show_live_error(ensured.clone(), err)
+            }
+        };
+        actions.push("slash:share");
+        return result_json(live, actions);
+    }
+    result_json(s, actions)
+}
+
+pub fn is_live_command(text: str, state_json: str) -> bool {
+    let dispatch = jparse(pi_tui.interactive_mode_slash.slash_submit_dispatch(text.trim(), dispatch_ctx(state_json)))
+    if jstr(dispatch.clone(), "kind") != "command" { return false }
+    let c = jstr(dispatch, "command")
+    c == "/reload" || c == "/export" || c == "/import" || c == "/hotkeys" || c == "/session" ||
+    c == "/changelog" || c == "/debug" || c == "/bug" || c == "/share"
+}
+
+// =============================================================================
+// /bug and /import interactive prompts
+// =============================================================================
+
+priv fn prompt_with(state_json: str, prompt: std.json.Value, updates: Vec<(str, str)>) -> str {
+    let next = with_state(prompt.encode(), updates)
+    with_state(state_json, [("livePrompt", next)])
+}
+
+priv fn gateway_host() -> str needs { std.sys.Env } {
+    let g = pi_base.core_extra.get_radius_gateway_url()
+    let s = if g.starts_with("https://") { g[8..].clone() }
+        else if g.starts_with("http://") { g[7..].clone() }
+        else { g.clone() }
+    let slash = std.text.find(s.clone(), "/") ?? s.len()
+    s[0..slash].clone()
+}
+
+priv fn model_name_from_cfg(state_json: str) -> str {
+    cfg_str(state_json, "model")
+}
+
+priv fn model_provider_from_cfg(state_json: str) -> str {
+    cfg_str(state_json, "provider")
+}
+
+priv fn bug_prompt_text(state_json: str, prompt: std.json.Value) -> str needs { std.sys.Env } {
+    let stage = jstr(prompt.clone(), "stage")
+    let input = jstr(prompt.clone(), "input")
+    let sel = jfield(prompt.clone(), "selected").as_u64() ?? 0u64
+    let include_session = jbool(prompt.clone(), "includeSession")
+    let include_summary = jbool(prompt.clone(), "includeSummary")
+    if stage == "desc" {
+        return "Report a bug\n${pi_tui.interactive_mode_bug_report.DISCLAIMER}\n\nWhat went wrong? (optional)\n${input}".clone()
+    }
+    if stage == "transcript" {
+        let yes_mark = if sel == 0 { "> " } else { "  " }
+        let no_mark = if sel == 1 { "> " } else { "  " }
+        return "Include the session transcript?\n${pi_tui.interactive_mode_bug_report.TRANSCRIPT_NOTE}\n${yes_mark}Yes, include the transcript\n${no_mark}No".clone()
+    }
+    if stage == "summary" {
+        let yes_mark = if sel == 0 { "> " } else { "  " }
+        let no_mark = if sel == 1 { "> " } else { "  " }
+        let mn = model_name_from_cfg(state_json)
+        let mp = model_provider_from_cfg(state_json)
+        return "${pi_tui.interactive_mode_bug_report.summary_opt_in_title(mn.clone())}\n${pi_tui.interactive_mode_bug_report.summary_opt_in_description(mn, mp)}\n${yes_mark}Yes, generate a summary\n${no_mark}No".clone()
+    }
+    let mark0 = if sel == 0 { "> " } else { "  " }
+    let mark1 = if sel == 1 { "> " } else { "  " }
+    let mark2 = if sel == 2 { "> " } else { "  " }
+    let mn = model_name_from_cfg(state_json)
+    let mp = model_provider_from_cfg(state_json)
+    let desc = pi_tui.interactive_mode_bug_report.delivery_description(input, include_session, include_summary, mn, mp, gateway_host())
+    "Bug report\n${desc}\n${mark0}Upload Report\n${mark1}Export as Zip\n${mark2}Cancel".clone()
+}
+
+priv fn bug_cancel(state_json: str) -> str {
+    let outcome = jparse(pi_tui.interactive_mode_slash.bug_live_flow("{\"delivery\":\"cancel\"}"))
+    let status = jstr(outcome.clone(), "status")
+    let s = with_state(state_json, [("livePrompt", "null")])
+    show_live_status(s, status)
+}
+
+// =============================================================================
+// Bug summary generation (core/bug-report.ts generateBugReportSummary)
+// =============================================================================
+
+pub const BUG_SUMMARY_SYSTEM_PROMPT: str = r#"You are helping a user file a bug report about pi, the coding agent they are talking to. You will be shown the conversation transcript. Write a report for the pi developers describing what the user was doing and what went wrong.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the report."#
+
+pub const BUG_SUMMARY_INSTRUCTIONS: str = r#"Write the bug report in Markdown with these sections:
+
+## What the user was doing
+One short paragraph.
+
+## What went wrong
+Concrete description of the failure: wrong output, errors, hangs, tool failures, unexpected behavior. Quote error messages and tool output verbatim where they exist.
+
+## Steps to reproduce
+Numbered list, as specific as the transcript allows.
+
+## Relevant details
+Tool calls involved, files touched, model behavior, anything else that helps a developer reproduce or locate the problem.
+
+Do not include file contents, secrets, or credentials from the transcript; refer to files by path only. Keep the report factual and concise."#
+
+priv fn summary_model_info(state_json: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ws = ctx_cwd(state_json.clone())
+    let provider = cfg_str(state_json.clone(), "provider")
+    let model = cfg_str(state_json.clone(), "model")
+    let mut_provider = provider
+    let mut_model = model
+    if mut_model.contains("/") && mut_provider.is_empty() {
+        let slash = try { mut_model.find("/")? } catch { std.NotFound { .. } => u64.MAX }
+        if slash > 0 && slash < mut_model.len() {
+            mut_provider = mut_model[0..slash].clone()
+            mut_model = mut_model[slash + 1..].clone()
+        }
+    }
+    let models_cfg = try { std.sys.Fs.read_text(pi_base.config.models_path(ws.clone()))? } catch { _ => "" }
+    let catalog = pi_cli.model_features.compose_catalog_json(pi_providers.catalog.catalog_json(), models_cfg)
+    let pairs: Vec<(str, str)> = Vec.new()
+    if !mut_provider.is_empty() { pairs.push(("cliProvider", pi_tui.terminal.jquote(mut_provider.clone()))) }
+    pairs.push(("cliModel", pi_tui.terminal.jquote(mut_model.clone())))
+    pairs.push(("inlineApiKey", "true"))
+    pairs.push(("usableProviders", "[]"))
+    let req_json = pi_tui.terminal.jobj(pairs)
+    let res = jparse(pi_cli.model_resolver.resolve_cli_model_with_catalog_json(req_json, catalog))
+    let err = jstr(res.clone(), "error")
+    if !err.is_empty() {
+        return jparse(pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("error", err)]))
+    }
+    let mv = jfield(res.clone(), "model")
+    if mv.is_null() {
+        return jparse(pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("error", "No model selected")]))
+    }
+    let provider_id = jstr(mv.clone(), "provider")
+    let api_key = pi_base.auth.api_key_for(provider_id.clone(), ws.clone())
+    let mut_key = api_key
+    if mut_key.is_empty() { mut_key = pi_providers.auth.get_env_api_key(provider_id.clone()) }
+    let mut_thinking = cfg_str(state_json.clone(), "thinkingLevel")
+    if mut_thinking.is_empty() { mut_thinking = jstr(res, "thinkingLevel") }
+    if mut_thinking.is_empty() { mut_thinking = pi_base.types.DEFAULT_THINKING_LEVEL }
+    let out_pairs: Vec<(str, str)> = Vec.new()
+    out_pairs.push(pi_tui.terminal.jstr_field("provider", provider_id))
+    out_pairs.push(pi_tui.terminal.jstr_field("id", jstr(mv.clone(), "id")))
+    out_pairs.push(pi_tui.terminal.jstr_field("api", jstr(mv.clone(), "api")))
+    out_pairs.push(pi_tui.terminal.jstr_field("baseUrl", jstr(mv.clone(), "baseUrl")))
+    out_pairs.push(pi_tui.terminal.jstr_field("apiKey", mut_key))
+    out_pairs.push(pi_tui.terminal.jstr_field("thinking", mut_thinking))
+    out_pairs.push(pi_tui.terminal.jstr_field("modelJson", mv.encode()))
+    out_pairs.push(("contextWindow", "${pi_tui.terminal.ju64(mv.clone(), "contextWindow")}"))
+    out_pairs.push(("maxTokens", "${pi_tui.terminal.ju64(mv, "maxTokens")}"))
+    jparse(pi_tui.terminal.jobj(out_pairs))
+}
+
+/// Generate bug report summary via the session model. Returns `{ok:true,text}` or
+/// `{ok:false,error}` with exact upstream error messages.
+pub fn generate_bug_report_summary_json(request_json: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client
+} {
+    let req = jparse(request_json)
+    let messages = jarr(req.clone(), "messages")
+    let hint = jstr(req.clone(), "hint").trim()
+    let model = jfield(req.clone(), "model")
+    if model.is_null() {
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", false), pi_tui.terminal.jstr_field("error", "No model selected")])
+    }
+    let context_window = pi_tui.terminal.ju64(model.clone(), "contextWindow")
+    let cw = if context_window > 0 { context_window } else { 128000u64 }
+    let budget = (cw.to_f64() * 0.6).floor().to_u64()
+    // selectMessages: walk from the end while within 60% context budget.
+    let selected_rev: Vec<std.json.Value> = Vec.new()
+    let mut_tokens: u64 = 0
+    let idx = messages.len()
+    while idx > 0 {
+        idx -= 1
+        let m = messages[idx].clone()
+        let next = pi_agent.estimate_message_tokens(m.clone())
+        if selected_rev.len() > 0 && mut_tokens + next > budget { break }
+        selected_rev.push(m)
+        mut_tokens += next
+    }
+    let selected: Vec<std.json.Value> = Vec.new()
+    let si = selected_rev.len()
+    while si > 0 {
+        si -= 1
+        selected.push(selected_rev[si].clone())
+    }
+    let sel_parts: Vec<str> = Vec.new()
+    for m in selected.clone() { sel_parts.push(m.encode()) }
+    let llm_text = pi_agent.convert_to_llm(pi_tui.terminal.jraw_arr_encode(sel_parts))
+    let llm_vec: Vec<std.json.Value> = Vec.new()
+    for m in pi_tui.terminal.jvalues(jparse(llm_text)) { llm_vec.push(m.clone()) }
+    let conversation = pi_agent.serialize_conversation(llm_vec)
+    let mut_prompt = ""
+    if selected.len() < messages.len() {
+        mut_prompt.push("Note: only the last ${selected.len()} of ${messages.len()} messages are shown.\n\n")
+    }
+    mut_prompt.push("<conversation>\n")
+    mut_prompt.push(conversation)
+    mut_prompt.push("\n</conversation>")
+    if !hint.is_empty() {
+        mut_prompt.push("\n\n<user-report>\n")
+        mut_prompt.push(hint.clone())
+        mut_prompt.push("\n</user-report>")
+    }
+    mut_prompt.push("\n\n")
+    mut_prompt.push(BUG_SUMMARY_INSTRUCTIONS)
+    let prompt = mut_prompt
+    let sys_msg = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("role", "system"),
+        ("content", "[{\"type\":\"text\",\"text\":${pi_tui.terminal.jquote(BUG_SUMMARY_SYSTEM_PROMPT)}}]"),
+    ])
+    let user_msg = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("role", "user"),
+        ("content", "[{\"type\":\"text\",\"text\":${pi_tui.terminal.jquote(prompt)}}]"),
+        ("timestamp", "${pi_base.util.now_ms()}"),
+    ])
+    let model_json = jfield(model.clone(), "modelJson")
+    let mut_max_tokens = pi_tui.terminal.ju64(model.clone(), "maxTokens")
+    if mut_max_tokens == 0 || mut_max_tokens > 4096 { mut_max_tokens = 4096 }
+    let mut_thinking = jstr(model.clone(), "thinking")
+    let reasoning = jbool(model_json.clone(), "reasoning")
+    if !reasoning || mut_thinking == "off" { mut_thinking = "off".clone() }
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("provider", pi_tui.terminal.jquote(jstr(model.clone(), "provider"))))
+    pairs.push(("model", pi_tui.terminal.jquote(jstr(model.clone(), "id"))))
+    pairs.push(("apiKey", pi_tui.terminal.jquote(jstr(model.clone(), "apiKey"))))
+    pairs.push(("api", pi_tui.terminal.jquote(jstr(model.clone(), "api"))))
+    pairs.push(("baseUrl", pi_tui.terminal.jquote(jstr(model.clone(), "baseUrl"))))
+    pairs.push(("thinking", pi_tui.terminal.jquote(mut_thinking)))
+    pairs.push(("maxTokens", "${mut_max_tokens}"))
+    pairs.push(("stream", "true"))
+    pairs.push(("maxRetries", "0"))
+    pairs.push(("timeoutMs", "300000"))
+    pairs.push(("sessionId", pi_tui.terminal.jquote(jstr(req.clone(), "sessionId"))))
+    pairs.push(("identity", pi_cli.model_features.get_client_identity_json()))
+    pairs.push(("messages", "[${sys_msg},${user_msg}]"))
+    let api_kind = jstr(model.clone(), "api")
+    if api_kind == "anthropic-messages" || api_kind == "openai-completions" || api_kind == "openai-responses" ||
+       api_kind == "openai-codex-responses" || api_kind == "azure-openai-responses" {
+        pairs.push(("headers", "{\"x-stainless-timeout\":\"300\"}"))
+    }
+    let resp_text = pi_providers.providers.request_stream_json(pi_tui.terminal.jobj(pairs))
+    let resp = jparse(resp_text)
+    let stop = jstr(resp.clone(), "stopReason")
+    if stop == "aborted" {
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", false), pi_tui.terminal.jstr_field("error", "Bug report summary was cancelled")])
+    }
+    let fail_wrapped = pi_agent.get_summarization_failure(resp.encode(), "Bug report summary")
+    if fail_wrapped != "null" {
+        let fv = jparse(fail_wrapped)
+        let msg = fv.as_str() ?? "Bug report summary failed"
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", false), pi_tui.terminal.jstr_field("error", msg)])
+    }
+    let mut_text = ""
+    let mut_has_call = false
+    let content = jfield(resp.clone(), "content")
+    if content.as_str() is .Some(s) { mut_text = s.clone() }
+    else if content.is_array() {
+        for b in pi_tui.terminal.jvalues(content) {
+            let t = jstr(b.clone(), "type")
+            if t == "toolCall" { mut_has_call = true }
+            if t == "text" { mut_text.push(jstr(b, "text")) }
+        }
+    }
+    let tcalls = jfield(resp.clone(), "toolCalls")
+    if tcalls.is_array() && tcalls.len() > 0 { mut_has_call = true }
+    if mut_has_call {
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", false), pi_tui.terminal.jstr_field("error", "Bug report summary attempted to call a tool")])
+    }
+    let text = mut_text.trim()
+    if text.is_empty() {
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", false), pi_tui.terminal.jstr_field("error", "Bug report summary was empty")])
+    }
+    pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", true), pi_tui.terminal.jstr_field("text", text)])
+}
+
+priv fn bug_export_zip_result(state_json: str, bundle: str, cwd: str, session_file: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let bmeta = jfield(jparse(bundle.clone()), "metadata")
+    let id = jstr(bmeta, "id")
+    let archive_name = pi_tui.interactive_mode_bug_report.bug_report_archive_file_name(id)
+    let archive_path = resolve_rel(cwd.clone(), archive_name)
+    let zip_res = jparse(pi_cli.bug_report_live.write_bug_report_archive_json(bundle.clone(), archive_path.clone()))
+    let archive_error = if jbool(zip_res.clone(), "ok") { "".clone() } else { jstr(zip_res, "error") }
+    let flow = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("delivery", "zip"),
+        pi_tui.terminal.jstr_field("cwd", cwd),
+        pi_tui.terminal.jstr_field("bundleJson", bundle.clone()),
+        pi_tui.terminal.jstr_field("archiveError", archive_error),
+    ])
+    let outcome = jparse(pi_tui.interactive_mode_slash.bug_live_flow(flow))
+    let status = jstr(outcome.clone(), "status")
+    let err = jstr(outcome, "error")
+    if !status.is_empty() {
+        if jbool(jparse(pi_tui.interactive_mode_slash.bug_live_flow(flow)), "clearCrashLog") { pi_cli.runtime_flags.clear_crash_log_cli() }
+        if !session_file.is_empty() {
+            let _ = pi_cli.bug_report_live.record_bug_report_in_session(session_file, bundle, "zip", archive_path);
+        }
+        return show_live_status(state_json, status);
+    }
+    show_live_error(state_json, err)
+}
+
+priv fn bug_execute_delivery(move state_json: str, prompt: std.json.Value, delivery: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let hint = jstr(prompt.clone(), "input").trim()
+    let include_session = jbool(prompt.clone(), "includeSession")
+    let include_summary = jbool(prompt.clone(), "includeSummary")
+    let cwd = ctx_cwd(state_json.clone())
+    let off = pi_cli.upstream_core.is_offline_mode_enabled()
+    let mut_s = with_state(state_json, [("livePrompt", "null")])
+    if delivery == "upload" && off {
+        let outcome = jparse(pi_tui.interactive_mode_slash.bug_live_flow("{\"delivery\":\"upload\",\"offline\":true}"))
+        return show_live_error(mut_s, jstr(outcome, "error"));
+    }
+    let mut_sf = current_session_file(mut_s.clone())
+    if include_session && mut_sf.is_empty() {
+        let tup = ensure_session(mut_s.clone())
+        mut_s = tup.0
+        mut_sf = tup.1
+    }
+    // Generate summary before building the bundle (upstream reportBug order).
+    let mut_summary = ""
+    if include_summary {
+        let msgs = jarr(jparse(mut_s.clone()), "messages")
+        let msg_parts: Vec<str> = Vec.new()
+        for m in msgs { msg_parts.push(m.encode()) }
+        let minfo = summary_model_info(mut_s.clone())
+        let nonce = std.enc.hex_str(std.sys.Random.bytes(8u64) ?? [])
+        let sreq = pi_tui.terminal.jobj([
+            ("messages", pi_tui.terminal.jraw_arr_encode(msg_parts)),
+            pi_tui.terminal.jstr_field("hint", hint.clone()),
+            ("model", minfo.encode()),
+            pi_tui.terminal.jstr_field("sessionId", cfg_str(mut_s.clone(), "sessionId")),
+        ])
+        let sres = jparse(generate_bug_report_summary_json(sreq))
+        if jbool(sres.clone(), "ok") {
+            mut_summary = jstr(sres, "text")
+        } else {
+            let serr = jstr(sres, "error")
+            return show_live_error(mut_s, "${pi_tui.interactive_mode_bug_report.BUG_SUMMARY_FAILED_PREFIX}${serr}");
+        }
+        let _ = nonce
+    }
+    let cfg = cfg_of(mut_s.clone())
+    let settings = settings_of(mut_s.clone())
+    let msgs = jarr(jparse(mut_s.clone()), "messages")
+    let metadata_opts = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("hint", hint.clone()),
+        pi_tui.terminal.jstr_field("sessionId", cfg_str(mut_s.clone(), "sessionId")),
+        pi_tui.terminal.jstr_field("cwd", cwd.clone()),
+        pi_tui.terminal.jbool_field("includeSession", include_session),
+        pi_tui.terminal.jbool_field("includeSummary", include_summary),
+        ("messageCount", "${msgs.len()}"),
+        pi_tui.terminal.jstr_field("thinkingLevel", jstr(cfg.clone(), "thinkingLevel")),
+        ("extensions", "[]"),
+        ("extensionErrors", "[]"),
+        ("globalSettings", settings.encode()),
+        ("projectSettings", "{}"),
+        pi_tui.terminal.jstr_field("sessionFile", mut_sf.clone()),
+    ]);
+    let meta = pi_cli.bug_report_live.collect_bug_report_metadata_json(metadata_opts);
+    let mut_bundle_req_pairs: Vec<(str, str)> = Vec.new()
+    mut_bundle_req_pairs.push(("metadata", meta))
+    mut_bundle_req_pairs.push(pi_tui.terminal.jstr_field("sessionFile", mut_sf.clone()))
+    mut_bundle_req_pairs.push(pi_tui.terminal.jbool_field("includeSession", include_session))
+    if !mut_summary.is_empty() {
+        mut_bundle_req_pairs.push(pi_tui.terminal.jstr_field("summary", mut_summary))
+    }
+    let req = pi_tui.terminal.jobj(mut_bundle_req_pairs)
+    let bundle = pi_cli.bug_report_live.build_bug_report_bundle_json(req);
+    if delivery == "upload" {
+        let token_opt = jparse(pi_cli.bug_report_live.radius_token_json())
+        let token = token_opt.as_str() ?? ""
+        let opts = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("token", token),
+            pi_tui.terminal.jstr_field("gatewayUrl", ""),
+        ]);
+        let up = jparse(pi_cli.bug_report_live.upload_bug_report_json(bundle.clone(), opts));
+        let upload_result = if jbool(up.clone(), "ok") {
+            pi_tui.terminal.jobj([
+                pi_tui.terminal.jbool_field("ok", true),
+                pi_tui.terminal.jstr_field("id", jstr(up, "id")),
+            ])
+        } else {
+            pi_tui.terminal.jobj([
+                pi_tui.terminal.jbool_field("ok", false),
+                pi_tui.terminal.jstr_field("error", jstr(up.clone(), "message")),
+            ])
+        };
+        let flow = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("delivery", "upload"),
+            pi_tui.terminal.jbool_field("offline", false),
+            pi_tui.terminal.jstr_field("bundleJson", bundle.clone()),
+            pi_tui.terminal.jstr_field("uploadResultJson", upload_result),
+            pi_tui.terminal.jstr_field("cwd", cwd.clone()),
+        ]);
+        let outcome = jparse(pi_tui.interactive_mode_slash.bug_live_flow(flow));
+        let status = jstr(outcome.clone(), "status");
+        let err = jstr(outcome.clone(), "error");
+        if !status.is_empty() {
+            if jbool(outcome, "clearCrashLog") { pi_cli.runtime_flags.clear_crash_log_cli() }
+            if !mut_sf.is_empty() {
+                let _ = pi_cli.bug_report_live.record_bug_report_in_session(mut_sf.clone(), bundle.clone(), "upload", "");
+            }
+            return show_live_status(mut_s, status);
+        }
+        // Upload failed: upstream shows a fallback selector ["Export as Zip", "Cancel"].
+        let failure = if !err.is_empty() { err } else { jstr(jparse(bundle.clone()), "error") }
+        let failure_text = if !failure.is_empty() { failure } else { jstr(up, "message") }
+        let mut_failure = failure_text
+        if mut_failure.is_empty() { mut_failure = "Bug report upload failed" }
+        let p = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("kind", "bugUploadFallback"),
+            ("selected", "0"),
+            pi_tui.terminal.jstr_field("failure", mut_failure),
+            pi_tui.terminal.jstr_field("bundleJson", bundle),
+            pi_tui.terminal.jstr_field("cwd", cwd),
+            pi_tui.terminal.jstr_field("sessionFile", mut_sf),
+        ]);
+        let status_text = "Upload failed\n${mut_failure}\n\nExport the report as a zip archive instead?\n> Export as Zip\n  Cancel"
+        let live = show_live_status(with_state(mut_s, [("livePrompt", p)]), status_text);
+        return live
+    }
+    let mut_s_for_zip = with_state(mut_s, [("livePrompt", "null")])
+    bug_export_zip_result(mut_s_for_zip, bundle, cwd, mut_sf)
+}
+
+priv fn do_import_confirm(state_json: str, prompt: std.json.Value) -> str needs { std.sys.Fs } {
+    let text = jstr(prompt.clone(), "text")
+    let path = jstr(prompt.clone(), "path")
+    let resolved = resolve_rel(ctx_cwd(state_json.clone()), path.clone())
+    let mut_s = with_state(state_json, [("livePrompt", "null")])
+    let exists = try { std.sys.Fs.exists(resolved.clone())? } catch { _ => false }
+    if !exists {
+        let live = pi_tui.interactive_mode_slash.import_live(mut_s, text, true, false, "File not found: ${path}", "")
+        return live
+    }
+    let content = try { std.sys.Fs.read_text(resolved.clone())? } catch { _ => "".clone() }
+    let mut_valid = false
+    let mut_sid = ""
+    for line in content.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let v = jparse(t)
+        if jstr(v.clone(), "type") == "session" && jfield(v.clone(), "id").as_str() is .Some(s) {
+            mut_valid = true
+            mut_sid = s
+        }
+        break
+    }
+    if !mut_valid {
+        let live = pi_tui.interactive_mode_slash.import_live(mut_s, text, true, false, "", "not a valid pi session")
+        return live
+    }
+    let mut_s = with_state(mut_s, [
+        ("liveSessionFile", pi_tui.terminal.jquote(resolved)),
+        ("liveSessionId", pi_tui.terminal.jquote(mut_sid)),
+    ])
+    // Upstream runtimeHost.importFromJsonl replaces the live session and rebuilds
+    // the displayed chat transcript from the imported session's context messages.
+    let loaded = jparse(pi_sessions.sessions.session_load(resolved))
+    let loaded_msgs = jfield(loaded, "messages")
+    if loaded_msgs.is_array() {
+        let enc: Vec<str> = Vec.new()
+        for m in pi_tui.terminal.jvalues(loaded_msgs) {
+            enc.push(m.encode())
+        }
+        mut_s = with_state(mut_s, [("messages", pi_tui.terminal.jraw_arr_encode(enc))])
+    }
+    let live = pi_tui.interactive_mode_slash.import_live(mut_s, text, true, false, "", "")
+    live
+}
+
+priv fn remove_last_grapheme(s: str) -> str {
+    let ed = pi_tui.editor.editor_new(s)
+    let ed2 = pi_tui.editor.editor_backspace(ed)
+    pi_tui.editor.editor_text(ed2)
+}
+
+priv fn handle_live_prompt_key(state_json: str, key_json: str, prompt: std.json.Value) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let kind = jstr(prompt.clone(), "kind")
+    let key = jstr(jparse(key_json.clone()), "key")
+    if kind == "bugUploadFallback" {
+        if pi_tui.terminal.key_matches(key_json.clone(), "escape|ctrl+c") {
+            return result_json(bug_cancel(state_json), ["slash:bug".clone()])
+        }
+        let sel = jfield(prompt.clone(), "selected").as_u64() ?? 0u64
+        let mut_sel = sel
+        if pi_tui.terminal.key_matches(key_json.clone(), "up|k|left") {
+            if sel > 0 { mut_sel = sel - 1 }
+            let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+            let failure = jstr(prompt.clone(), "failure")
+            let mark0 = if mut_sel == 0 { "> " } else { "  " }
+            let mark1 = if mut_sel == 1 { "> " } else { "  " }
+            let text = "Upload failed\n${failure}\n\nExport the report as a zip archive instead?\n${mark0}Export as Zip\n${mark1}Cancel"
+            let s3 = with_state(state_json, [("livePrompt", p2)])
+            return result_json(show_live_status(s3, text), Vec.new());
+        }
+        if pi_tui.terminal.key_matches(key_json.clone(), "down|j|right|tab") {
+            if sel < 1 { mut_sel = sel + 1 }
+            let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+            let failure = jstr(prompt.clone(), "failure")
+            let mark0 = if mut_sel == 0 { "> " } else { "  " }
+            let mark1 = if mut_sel == 1 { "> " } else { "  " }
+            let text = "Upload failed\n${failure}\n\nExport the report as a zip archive instead?\n${mark0}Export as Zip\n${mark1}Cancel"
+            let s3 = with_state(state_json, [("livePrompt", p2)])
+            return result_json(show_live_status(s3, text), Vec.new());
+        }
+        if pi_tui.terminal.key_matches(key_json.clone(), "enter|space") {
+            if mut_sel == 0 {
+                let bundle = jstr(prompt.clone(), "bundleJson")
+                let cwd = jstr(prompt.clone(), "cwd")
+                let sf = jstr(prompt.clone(), "sessionFile")
+                let s1 = with_state(state_json, [("livePrompt", "null")])
+                let live = bug_export_zip_result(s1, bundle, cwd, sf)
+                return result_json(live, ["slash:bug".clone()])
+            }
+            return result_json(bug_cancel(state_json), ["slash:bug".clone()])
+        }
+        return result_json(state_json, Vec.new())
+    }
+    if kind == "importConfirm" {
+        if pi_tui.terminal.key_matches(key_json.clone(), "y|enter") {
+            let live = do_import_confirm(state_json, prompt)
+            return result_json(live, ["slash:import".clone()])
+        }
+        if pi_tui.terminal.key_matches(key_json.clone(), "n|escape|ctrl+c") {
+            let text = jstr(prompt.clone(), "text")
+            let s = with_state(state_json, [("livePrompt", "null")])
+            let live = pi_tui.interactive_mode_slash.import_live(s, text, false, false, "", "")
+            return result_json(live, ["slash:import".clone()])
+        }
+        return result_json(state_json, Vec.new())
+    }
+    // bug flow
+    let stage = jstr(prompt.clone(), "stage")
+    if pi_tui.terminal.key_matches(key_json.clone(), "escape|ctrl+c") {
+        return result_json(bug_cancel(state_json), ["slash:bug".clone()])
+    }
+    if stage == "desc" {
+        if pi_tui.terminal.key_matches(key_json.clone(), "enter") {
+            // Move to transcript selector.
+            let p2 = with_state(prompt.encode(), [("stage", pi_tui.terminal.jquote("transcript")), ("selected", "0")])
+            let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+            let text = bug_prompt_text(s3.clone(), jparse(p2))
+            let live = show_live_status(s3, text)
+            return result_json(live, ["bug:step".clone()])
+        }
+        let parsed = jparse(key_json.clone())
+        let seq = jstr(parsed.clone(), "seq")
+        let mut_input = jstr(prompt.clone(), "input")
+        if pi_tui.terminal.key_matches(key_json.clone(), "backspace") {
+            mut_input = remove_last_grapheme(mut_input)
+        } else if key == "paste" {
+            mut_input = "${mut_input}${seq}"
+        } else if key == "space" {
+            mut_input = "${mut_input} "
+        } else if !seq.is_empty() && !seq.starts_with("\x1b") && !jbool(parsed.clone(), "ctrl") && !jbool(parsed, "alt") && (key == seq) {
+            mut_input = "${mut_input}${seq}"
+        }
+        let p2 = with_state(prompt.encode(), [("input", pi_tui.terminal.jquote(mut_input))])
+        let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+        let text = bug_prompt_text(s3.clone(), jparse(p2))
+        return result_json(show_live_status(s3, text), Vec.new());
+    }
+    if stage == "transcript" || stage == "summary" {
+        let sel = jfield(prompt.clone(), "selected").as_u64() ?? 0u64
+        let mut_sel = sel
+        if pi_tui.terminal.key_matches(key_json.clone(), "up|k|left") {
+            if sel > 0 { mut_sel = sel - 1 }
+            let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+            let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+            let text = bug_prompt_text(s3.clone(), jparse(p2))
+            return result_json(show_live_status(s3, text), Vec.new());
+        }
+        if pi_tui.terminal.key_matches(key_json.clone(), "down|j|right|tab") {
+            if sel < 1 { mut_sel = sel + 1 }
+            let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+            let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+            let text = bug_prompt_text(s3.clone(), jparse(p2))
+            return result_json(show_live_status(s3, text), Vec.new());
+        }
+        if pi_tui.terminal.key_matches(key_json.clone(), "enter|space") {
+            if stage == "transcript" {
+                let include = mut_sel == 0
+                if include {
+                    let p2 = with_state(prompt.encode(), [
+                        pi_tui.terminal.jbool_field("includeSession", true),
+                        ("stage", pi_tui.terminal.jquote("delivery")),
+                        ("selected", "0"),
+                    ])
+                    let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+                    let text = bug_prompt_text(s3.clone(), jparse(p2))
+                    return result_json(show_live_status(s3, text), ["bug:step".clone()]);
+                } else {
+                    let p2 = with_state(prompt.encode(), [
+                        pi_tui.terminal.jbool_field("includeSession", false),
+                        ("stage", pi_tui.terminal.jquote("summary")),
+                        ("selected", "0"),
+                    ])
+                    let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+                    let text = bug_prompt_text(s3.clone(), jparse(p2))
+                    return result_json(show_live_status(s3, text), ["bug:step".clone()]);
+                }
+            } else {
+                let include_sum = mut_sel == 0
+                let p2 = with_state(prompt.encode(), [
+                    pi_tui.terminal.jbool_field("includeSummary", include_sum),
+                    ("stage", pi_tui.terminal.jquote("delivery")),
+                    ("selected", "0"),
+                ])
+                let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+                let text = bug_prompt_text(s3.clone(), jparse(p2))
+                return result_json(show_live_status(s3, text), ["bug:step".clone()]);
+            }
+        }
+        return result_json(state_json, Vec.new());
+    }
+    // delivery stage
+    let sel = jfield(prompt.clone(), "selected").as_u64() ?? 0u64
+    let mut_sel = sel
+    if pi_tui.terminal.key_matches(key_json.clone(), "up|k|left") {
+        if sel > 0 { mut_sel = sel - 1 }
+        let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+        let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+        let text = bug_prompt_text(s3.clone(), jparse(p2))
+        return result_json(show_live_status(s3, text), Vec.new());
+    }
+    if pi_tui.terminal.key_matches(key_json.clone(), "down|j|right|tab") {
+        if sel < 2 { mut_sel = sel + 1 }
+        let p2 = with_state(prompt.encode(), [("selected", "${mut_sel}")])
+        let s3 = with_state(state_json, [("livePrompt", p2.clone())])
+        let text = bug_prompt_text(s3.clone(), jparse(p2))
+        return result_json(show_live_status(s3, text), Vec.new());
+    }
+    if pi_tui.terminal.key_matches(key_json.clone(), "enter|space") {
+        if mut_sel == 2 {
+            return result_json(bug_cancel(state_json), ["slash:bug".clone()])
+        }
+        let delivery = if mut_sel == 0 { "upload".clone() } else { "zip".clone() };
+        let live = bug_execute_delivery(state_json.clone(), prompt, delivery)
+        return result_json(live, ["slash:bug".clone()])
+    }
+    result_json(state_json, Vec.new())
+}
+
+
+// =============================================================================
+// Live provider prompt dispatch + pi_cli-owned TTY overlays
+// =============================================================================
+
+priv fn replace_config_field(state_json: str, key: str, val_json: str) -> str {
+    let cfg = jparse(pi_tui.interactive.get_config(state_json.clone()))
+    pi_base.types.obj_put(mut cfg, key.clone(), jparse(val_json))
+    with_state(state_json, [("config", cfg.encode())])
+}
+
+priv fn model_dialog_filtered(dialog_json: str, config_json: str) -> Vec<std.json.Value> {
+    let d = jparse(dialog_json)
+    let query = jstr(d.clone(), "query")
+    let cat = jstr(d.clone(), "catalog")
+    let catalog = if cat.is_empty() {
+        pi_tui.configured_catalog.catalog_for_config(config_json.clone())
+    } else {
+        cat
+    }
+    let cfg = jparse(config_json)
+    let cur = jstr(cfg, "model")
+    let sorted = pi_tui.configured_catalog.sorted_for_selector(catalog, cur.clone(), cur)
+    let filtered = if query.trim().is_empty() {
+        sorted
+    } else {
+        pi_tui.interactive.model_search(query, sorted)
+    }
+    pi_tui.terminal.jvalues(jparse(filtered))
+}
+
+/// Exact upstream error banner / user-message block for live prompt failures
+/// rendered on top of the pi_tui frame (theme-aware truecolor/256 ANSI).
+priv fn live_frame_lines(state_json: str, cols: u64, rows: u64, theme_json: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let lines = pi_tui.tty_render.frame_lines(state_json.clone(), cols, rows, theme_json.clone())
+    let v = jparse(state_json.clone())
+    let head = jstr(v.clone(), "liveErrorHead")
+    let hint = jstr(v.clone(), "liveErrorHint")
+    let user = jstr(v, "liveUserLine")
+    if head.is_empty() && user.is_empty() { return lines }
+    let w = if cols == 0 { 80u64 } else { cols }
+    let h = if rows == 0 { 24u64 } else { rows }
+    let th = if theme_json.is_empty() { pi_tui.interactive.interactive_theme(state_json.clone()) } else { theme_json.clone() }
+    let out = lines
+    if !user.is_empty() {
+        let bg_hex = pi_tui.theme.theme_hex(th.clone(), "userMessageBg")
+        let bg_pre = pi_tui.tty_render.bg_ansi(bg_hex, pi_tui.tty_render.color_mode())
+        let bg_suf = "\x1b[49m"
+        let (txt_pre, txt_suf) = pi_tui.tty_render.token_sgr(th.clone(), "userMessageText")
+        let blank_bg = "${bg_pre}${pi_tui.terminal.repeat(" ", w)}${bg_suf}"
+        let urow = if h > 15 { h - 15 } else { 0 }
+        out[urow] = blank_bg.clone()
+        let used = 1 + pi_tui.terminal.vis_width(user.clone())
+        let rest_w = if w > used { w - used } else { 0 }
+        out[urow + 1] = "${bg_pre} ${txt_pre}${user}${txt_suf}${pi_tui.terminal.repeat(" ", rest_w)}${bg_suf}"
+        if urow + 2 < out.len() { out[urow + 2] = blank_bg.clone() }
+    }
+    if !head.is_empty() {
+        let (err_pre, err_suf) = pi_tui.tty_render.token_sgr(th.clone(), "error")
+        let (mut_pre, mut_suf) = pi_tui.tty_render.token_sgr(th, "muted")
+        let hrow = if h > 11 { h - 11 } else { 0 }
+        if hrow < out.len() { out[hrow] = " ${err_pre}${head}${err_suf}" }
+        if hrow + 1 < out.len() { out[hrow + 1] = " ${mut_pre}${hint}${mut_suf}" }
+    }
+    out
+}
+
+/// Dispatch a real provider prompt request for a non-builtin slash prompt, rendering
+/// the exact upstream authentication/provider error banner on failure.
+priv fn dispatch_live_prompt(move state_json: str, prompt: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let minfo = summary_model_info(state_json.clone())
+    let minfo_err = jstr(minfo.clone(), "error")
+    if !minfo_err.is_empty() {
+        let mut_s = with_state(state_json, [
+            pi_tui.terminal.jstr_field("error", minfo_err.clone()),
+        ])
+        mut_s = with_state(mut_s, [
+            ("editor", pi_tui.editor.editor_new("")),
+            ("busy", "false"),
+        ])
+        return result_json(mut_s, ["error".clone()])
+    }
+    let messages = raw_arr_field(jparse(state_json.clone()), "messages")
+    let user_msg = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("role", "user"),
+        ("content", "[{\"type\":\"text\",\"text\":${pi_tui.terminal.jquote(prompt)}}]"),
+        ("timestamp", "${pi_base.util.now_ms()}"),
+    ])
+    let msgs = messages
+    msgs.push(user_msg.clone())
+    let model_json = jfield(minfo.clone(), "modelJson")
+    let api_kind = jstr(minfo.clone(), "api")
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(pi_tui.terminal.jstr_field("provider", jstr(minfo.clone(), "provider")))
+    pairs.push(pi_tui.terminal.jstr_field("model", jstr(minfo.clone(), "id")))
+    pairs.push(pi_tui.terminal.jstr_field("apiKey", jstr(minfo.clone(), "apiKey")))
+    pairs.push(pi_tui.terminal.jstr_field("api", api_kind.clone()))
+    pairs.push(pi_tui.terminal.jstr_field("baseUrl", jstr(minfo.clone(), "baseUrl")))
+    pairs.push(pi_tui.terminal.jstr_field("thinking", jstr(minfo.clone(), "thinking")))
+    pairs.push(("maxTokens", "${pi_tui.terminal.ju64(minfo.clone(), "maxTokens")}"))
+    pairs.push(pi_tui.terminal.jbool_field("stream", true))
+    pairs.push(("maxRetries", "0"))
+    pairs.push(("timeoutMs", "300000"))
+    pairs.push(pi_tui.terminal.jstr_field("sessionId", cfg_str(state_json.clone(), "sessionId")))
+    pairs.push(("identity", pi_cli.model_features.get_client_identity_json()))
+    pairs.push(("modelInfo", model_json.encode()))
+    pairs.push(("messages", "[${user_msg}]"))
+    if api_kind == "anthropic-messages" || api_kind == "openai-completions" || api_kind == "openai-responses" ||
+       api_kind == "openai-codex-responses" || api_kind == "azure-openai-responses" {
+        pairs.push(("headers", "{\"x-stainless-timeout\":\"300\"}"))
+    }
+    let resp = jparse(pi_providers.providers.request_json(pi_tui.terminal.jobj(pairs)))
+    let ok = jbool(resp.clone(), "ok")
+    let err = jstr(resp, "error")
+    let mut_s = with_state(state_json, [
+        ("editor", pi_tui.editor.editor_new("")),
+        ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
+        ("messages", pi_tui.terminal.jraw_arr_encode(msgs)),
+        pi_tui.terminal.jbool_field("busy", false),
+        pi_tui.terminal.jnum_field("contextPercent", 1),
+        pi_tui.terminal.jstr_field("error", ""),
+        ("status", "{\"text\":\"\"}"),
+        pi_tui.terminal.jstr_field("liveUserLine", prompt.clone()),
+        pi_tui.terminal.jstr_field("liveErrorHead", if ok { "".clone() } else { "Error: ${err}" }),
+        pi_tui.terminal.jstr_field("liveErrorHint", if ok { "".clone() } else { "If this looks like a pi bug, use /bug to send a report to the developers.".clone() }),
+    ])
+    result_json(mut_s, ["prompt:${prompt}"])
+}
+
+priv fn start_spinner_pulse() -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "while :; do printf '\\033[?2026h\\033[?2026l'; sleep 0.08; done")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return .None }
+    .Some(move child)
+}
+
+priv fn live_prompt_line_for_key(state_json: str, key_json: str) -> str {
+    if !pi_tui.terminal.key_matches(key_json.clone(), "enter") { return "" }
+    let dialog_raw = pi_tui.interactive.get_field(state_json.clone(), "dialog")
+    let approval_raw = pi_tui.interactive.get_field(state_json.clone(), "approval")
+    let prompt_raw = raw_field(state_json.clone(), "livePrompt")
+    if dialog_raw != "null" && !dialog_raw.is_empty() { return "" }
+    if approval_raw != "null" && !approval_raw.is_empty() { return "" }
+    if !prompt_raw.is_empty() && prompt_raw != "null" { return "" }
+    let editor = pi_tui.interactive.interactive_editor(state_json.clone())
+    let text = pi_tui.terminal.jstr(jparse(editor), "text")
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") { return "" }
+    if is_live_command(trimmed.clone(), state_json.clone()) { return "" }
+    if is_builtin_slash_line(trimmed.clone()) { return "" }
+    trimmed
+}
+
+priv fn is_builtin_slash_line(line: str) -> bool {
+    let body = if line.starts_with("/") { line[1..].clone() } else { line.clone() }
+    let sp = std.text.find_byte_from(body, 0, { b => b == ' ' }) ?? body.len()
+    let name = body[0..sp].clone()
+    for c in pi_tui.terminal.jvalues(jparse(pi_tui.interactive.slash_commands_json())) {
+        if jstr(c, "name") == name { return true }
+    }
+    false
+}
+
+// =============================================================================
+// Key dispatch + transport loop + raw TTY loop
+// =============================================================================
+
+pub fn handle_key_live(move state_json: str, key_json: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let prompt_raw = raw_field(state_json.clone(), "livePrompt")
+    if !prompt_raw.is_empty() && prompt_raw != "null" {
+        let prompt = jparse(prompt_raw)
+        if !prompt.is_null() {
+            return handle_live_prompt_key(state_json, key_json, prompt)
+        }
+    }
+    let dialog_raw = pi_tui.interactive.get_field(state_json.clone(), "dialog")
+    let approval_raw = pi_tui.interactive.get_field(state_json.clone(), "approval")
+    let no_overlay = (dialog_raw.is_empty() || dialog_raw == "null") && (approval_raw.is_empty() || approval_raw == "null")
+    if no_overlay && pi_tui.terminal.key_matches(key_json.clone(), "enter") {
+        let editor = pi_tui.interactive.interactive_editor(state_json.clone())
+        let text = pi_tui.terminal.jstr(jparse(editor), "text")
+        let trimmed = text.trim()
+        if trimmed.starts_with("/") && is_live_command(trimmed.clone(), state_json.clone()) {
+            return execute_command_live(state_json, trimmed.clone())
+        }
+        if trimmed.starts_with("/") && !is_builtin_slash_line(trimmed.clone()) {
+            return dispatch_live_prompt(state_json, trimmed.clone())
+        }
+    }
+    if !no_overlay && (dialog_raw != "null" && !dialog_raw.is_empty()) {
+        let d = jparse(dialog_raw.clone())
+        if jstr(d.clone(), "type") == "model" {
+            if pi_tui.terminal.key_matches(key_json.clone(), "down|up") {
+                let cfg = pi_tui.interactive.get_config(state_json.clone())
+                let models = model_dialog_filtered(dialog_raw.clone(), cfg)
+                let cur = pi_tui.terminal.ju64(d.clone(), "selected")
+                let mut_sel = cur
+                if pi_tui.terminal.key_matches(key_json.clone(), "down") {
+                    if cur + 1 < models.len() { mut_sel = cur + 1 }
+                } else {
+                    if cur > 0 { mut_sel = cur - 1 }
+                }
+                let d2 = with_state(dialog_raw, [("selected", "${mut_sel}")])
+                return result_json(with_state(state_json, [("dialog", d2)]), Vec.new())
+            }
+            if pi_tui.terminal.key_matches(key_json.clone(), "enter") {
+                let cfg = pi_tui.interactive.get_config(state_json.clone())
+                let models = model_dialog_filtered(dialog_raw.clone(), cfg.clone())
+                let sel = pi_tui.terminal.ju64(d.clone(), "selected")
+                if sel < models.len() {
+                    let id = jstr(models[sel].clone(), "id")
+                    let model = pi_tui.configured_catalog.find_model(cfg.clone(), id.clone())
+                    let level = jstr(jparse(cfg.clone()), "thinkingLevel")
+                    let eff = if model.is_empty() { "high".clone() } else { pi_tui.configured_catalog.clamp_level(model, level) }
+                    let s2 = with_state(state_json, [("dialog", "null")])
+                    let s3 = replace_config_field(s2, "model", pi_tui.terminal.jquote(id.clone()))
+                    let s4 = replace_config_field(s3, "thinkingLevel", pi_tui.terminal.jquote(eff))
+                    let status = pi_tui.terminal.jobj([pi_tui.terminal.jstr_field("text", "Model: ${id}")])
+                    let s5 = with_state(s4, [("status", status), ("error", "\"\""), ("busy", "false")])
+                    return result_json(s5, ["dialog:model:${id}".clone()])
+                }
+            }
+        }
+    }
+    pi_tui.interactive.interactive_handle_key(state_json, key_json)
+}
+
+pub fn transport_loop_json(config_json: str, transport_json: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
+} {
+    let tr = jparse(transport_json)
+    let cfg_str = if jstr(tr.clone(), "config").is_empty() {
+        config_json.clone()
+    } else {
+        jstr(tr.clone(), "config")
+    }
+    let mut_state = pi_tui.interactive.interactive_state_new(cfg_str.clone())
+    let all_actions: Vec<str> = Vec.new()
+    let emitted: Vec<str> = Vec.new()
+    for ev in jarr(tr.clone(), "events") {
+        mut_state = pi_tui.interactive.interactive_handle_event(mut_state, ev.encode())
+        emitted.push(ev.encode())
+    }
+    let incoming_msgs = jarr(tr.clone(), "messages")
+    let mut_msgs = raw_arr_field(jparse(mut_state.clone()), "messages")
+    for msg in incoming_msgs {
+        mut_msgs.push(msg.encode())
+    }
+    if !mut_msgs.is_empty() {
+        mut_state = with_state(mut_state, [("messages", pi_tui.terminal.jraw_arr_encode(mut_msgs))])
+    }
+    let mut_pending = pi_tui.terminal.jstr(tr.clone(), "pending")
+    for rk in jarr(tr.clone(), "keys") {
+        let seq = rk.as_str() ?? ""
+        let buf = pi_tui.terminal.stdin_buffer_process(seq, mut_pending)
+        let bv = jparse(buf)
+        mut_pending = pi_tui.terminal.jstr(bv.clone(), "pending")
+        for s in pi_tui.terminal.jstr_arr(bv, "sequences") {
+            let parsed = if s.starts_with("{") { s.clone() } else { pi_tui.terminal.key_parse(s) }
+            let res = handle_key_live(mut_state, parsed)
+            let rv = jparse(res)
+            mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+            for a in pi_tui.terminal.jstr_arr(rv, "actions") {
+                all_actions.push(a.clone())
+            }
+        }
+        if mut_pending == "\x1b" {
+            mut_pending = ""
+            let res = handle_key_live(mut_state, pi_tui.terminal.key_parse("\x1b"))
+            let rv = jparse(res)
+            mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+            for a in pi_tui.terminal.jstr_arr(rv, "actions") { all_actions.push(a.clone()) }
+        }
+    }
+    let c = jparse(cfg_str)
+    let cols = pi_tui.terminal.ju64(c.clone(), "cols")
+    let rows = pi_tui.terminal.ju64(c, "rows")
+    let frame = pi_tui.interactive.render_frame(mut_state.clone(), cols, rows, pi_tui.interactive.get_field(mut_state.clone(), "theme"))
+    pi_tui.terminal.jobj([
+        ("state", mut_state),
+        ("frame", pi_tui.terminal.jquote(frame)),
+        ("actions", pi_tui.terminal.jstr_arr_encode(all_actions)),
+        ("events", pi_tui.terminal.jraw_arr_encode(emitted)),
+    ])
+}
+
+priv fn should_show_first_run_setup_tty(workspace: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("PI_EXPERIMENTAL") {
+        .Some(v) => if v != "1" { return false },
+        .None => return false,
+    }
+    if std.sys.Env.var("PI_CODING_AGENT_DIR").is_some() { return false }
+    let home = std.sys.Env.var("HOME") ?? { return false }
+    let settings = "${home}/.pi/agent/settings.json"
+    let ex = try { std.sys.Fs.exists(settings)? } catch { _ => false }
+    !ex
+}
+
+/// Persist live rendered state for post-exit main-screen restoration, then write the diff.
+priv fn live_render(prev: Vec<str>, next: Vec<str>, full: bool, state: str, cols: u64, rows: u64)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let diff = pi_tui.tty_render.render_diff(prev, next, full, state.clone(), cols, rows)
+    let ev = pi_tui.terminal.jparse(pi_tui.interactive.interactive_editor(state.clone()))
+    let text = pi_tui.terminal.jstr(ev.clone(), "text")
+    let cur = std.text.floor_char_boundary(text, std.num.min(pi_tui.terminal.ju64(ev, "cursor"), text.len()))
+    let ac = pi_tui.terminal.jparse(pi_tui.interactive.get_field(state.clone(), "autocomplete"))
+    let extra = if pi_tui.terminal.jstr(ac, "kind") == "model" { 1 } else { 0 }
+    let col = pi_tui.terminal.vis_width(text[0..cur].clone()) + 1 + extra
+    let erow = if rows > 3 { rows - 3 } else { 1 }
+    pi_tui.terminal.tty_save_cursor_addr("${erow};${col}")
+    pi_tui.terminal.tty_save_live_state(state)
+    pi_tui.terminal.tty_save_frame_lines(pi_tui.tty_render.prepare_frame_lines(next, cols, state.clone()))
+    pi_tui.terminal.terminal_write(diff)
+}
+
+pub fn run_tty(config_json: str) -> str needs {
+    std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Host, std.sys.Signals, http.Client, std.os.Libc
+} {
+    if !std.sys.Stdio.is_tty(0) {
+        return pi_tui.terminal.jobj([
+            pi_tui.terminal.jbool_field("ok", false),
+            pi_tui.terminal.jstr_field("error", "stdin is not a tty"),
+        ])
+    }
+    let first_run_tty = should_show_first_run_setup_tty(jstr(jparse(config_json.clone()), "workspace"))
+    let enter = pi_tui.terminal.terminal_enter_with_alt(!first_run_tty)
+    let ev = jparse(enter)
+    if !jbool(ev.clone(), "ok") { return enter }
+    let saved = pi_tui.terminal.ju64(ev, "saved")
+    let _ = pi_tui.terminal.terminal_set_read_timeout(saved, 1)
+    let sigs = match try { std.sys.Signals.open([std.sys.Signal.Term])? } {
+        .Ok(w) => move w,
+        .Err(_) => {
+            pi_tui.terminal.terminal_exit_with_alt(saved, !first_run_tty)
+            return pi_tui.terminal.jobj([
+                pi_tui.terminal.jbool_field("ok", false),
+                pi_tui.terminal.jstr_field("error", "failed to install signal handler"),
+            ])
+        },
+    }
+    // Upstream's event loop processes OSC 10/11/4 color replies before the first
+    // frame; drain immediately available replies so system theme resolves up front.
+    std.time.sleep(std.time.millis(8))
+    let _ = pi_tui.terminal.terminal_read_chunk(4096)
+    let state0 = pi_tui.interactive.interactive_state_new(config_json.clone())
+    let mut_state = with_state(state0, [("firstRun", if first_run_tty { "true" } else { "false" })])
+    let theme = pi_tui.interactive.get_field(mut_state.clone(), "theme")
+    let mut_pending = ""
+    let actions: Vec<str> = Vec.new()
+    let size = pi_tui.terminal.terminal_size()
+    let mut_cols = pi_tui.terminal.ju64(jparse(size.clone()), "cols")
+    let mut_rows = pi_tui.terminal.ju64(jparse(size.clone()), "rows")
+    let mut_prev = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+    live_render(Vec.new(), mut_prev.clone(), true, mut_state.clone(), mut_cols, mut_rows)
+    // Upstream issues a second zero-byte synchronized cursor-only frame on startup.
+    pi_tui.terminal.terminal_write("\x1b[?2026h\x1b[${mut_rows - 3};1H\x1b[?25l\x1b[?2026l")
+    loop {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sigs)? } catch { _ => .None }
+        if got is .Some(_) {
+            pi_tui.terminal.terminal_exit_with_alt(saved, !first_run_tty)
+            let _ = try std.sys.Signals.close(move sigs)
+            std.sys.Process.exit(0)
+            return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", true)])
+        }
+        let sz2 = pi_tui.terminal.terminal_size()
+        let c2 = pi_tui.terminal.ju64(jparse(sz2.clone()), "cols")
+        let r2 = pi_tui.terminal.ju64(jparse(sz2), "rows")
+        if c2 != mut_cols || r2 != mut_rows {
+            mut_cols = c2
+            mut_rows = r2
+            let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+            live_render(mut_prev.clone(), next.clone(), true, mut_state.clone(), mut_cols, mut_rows)
+            mut_prev = next
+        }
+        let esc_wait = mut_pending == "\x1b"
+        if esc_wait {
+            std.time.sleep(std.time.millis(pi_tui.terminal.escape_timeout_ms().to_i64()))
+            let _ = pi_tui.terminal.terminal_set_read_timeout(saved, 0)
+        }
+        let chunk = pi_tui.terminal.terminal_read_chunk(4096)
+        if esc_wait {
+            let _ = pi_tui.terminal.terminal_set_read_timeout(saved, 1)
+        }
+        if chunk.is_empty() {
+            if !esc_wait { continue }
+            mut_pending = ""
+            let res = handle_key_live(mut_state, pi_tui.terminal.key_parse("\x1b"))
+            let rv = jparse(res)
+            mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+            for a in pi_tui.terminal.jstr_arr(rv, "actions") {
+                actions.push(a.clone())
+            }
+            if !pi_tui.interactive.interactive_is_running(mut_state.clone()) {
+                pi_tui.terminal.tty_save_live_state(with_state(mut_state.clone(), [("editor", pi_tui.editor.editor_new(""))]))
+                pi_tui.terminal.tty_save_cursor_addr("${mut_rows - 3};1")
+                pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
+                let _ = try std.sys.Signals.close(move sigs)
+                return pi_tui.terminal.jobj([
+                    pi_tui.terminal.jbool_field("ok", true),
+                    ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+                    ("state", mut_state),
+                ])
+            }
+            let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+            live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
+            mut_prev = next
+            continue
+        }
+        let buf = pi_tui.terminal.stdin_buffer_process(chunk, mut_pending)
+        let bv = jparse(buf)
+        mut_pending = pi_tui.terminal.jstr(bv.clone(), "pending")
+        for seq in pi_tui.terminal.jstr_arr(bv, "sequences") {
+            let parsed = if seq.starts_with("{") { seq.clone() } else { pi_tui.terminal.key_parse(seq) }
+            let prompt_line = live_prompt_line_for_key(mut_state.clone(), parsed.clone())
+            if !prompt_line.is_empty() {
+                let busy_state = with_state(mut_state.clone(), [
+                    ("editor", pi_tui.editor.editor_new("")),
+                    ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
+                    pi_tui.terminal.jbool_field("busy", true),
+                    pi_tui.terminal.jnum_field("contextPercent", 1),
+                    pi_tui.terminal.jstr_field("error", ""),
+                    ("status", "{\"text\":\"\"}"),
+                    pi_tui.terminal.jstr_field("liveUserLine", prompt_line.clone()),
+                    pi_tui.terminal.jstr_field("liveErrorHead", ""),
+                    pi_tui.terminal.jstr_field("liveErrorHint", ""),
+                ])
+                let mid = live_frame_lines(busy_state.clone(), mut_cols, mut_rows, theme.clone())
+                live_render(mut_prev.clone(), mid.clone(), false, busy_state.clone(), mut_cols, mut_rows)
+                mut_prev = mid
+                let pulse = start_spinner_pulse()
+                let res = dispatch_live_prompt(busy_state, prompt_line.clone())
+                match pulse {
+                    .Some(c) => std.sys.IoChild.abort(move c),
+                    .None => (),
+                }
+                let rv = jparse(res)
+                mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+                for a in pi_tui.terminal.jstr_arr(rv, "actions") {
+                    actions.push(a.clone())
+                }
+                let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+                live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
+                mut_prev = next
+            } else {
+                let res = handle_key_live(mut_state, parsed)
+                let rv = jparse(res)
+                mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+                for a in pi_tui.terminal.jstr_arr(rv, "actions") {
+                    actions.push(a.clone())
+                }
+                if !pi_tui.interactive.interactive_is_running(mut_state.clone()) {
+                    pi_tui.terminal.tty_save_live_state(with_state(mut_state.clone(), [("editor", pi_tui.editor.editor_new(""))]))
+                    pi_tui.terminal.tty_save_cursor_addr("${mut_rows - 3};1")
+                    pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
+                    let _ = try std.sys.Signals.close(move sigs)
+                    return pi_tui.terminal.jobj([
+                        pi_tui.terminal.jbool_field("ok", true),
+                        ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+                        ("state", mut_state),
+                    ])
+                }
+            }
+        }
+        let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+        live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
+        mut_prev = next
+    }
+    let _ = try std.sys.Signals.close(move sigs)
+    pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jbool_field("ok", true),
+        ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+        ("state", mut_state),
+    ])
+}

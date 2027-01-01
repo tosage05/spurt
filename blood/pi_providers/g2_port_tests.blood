@@ -1,0 +1,578 @@
+/// G2 derived tests from upstream packages/ai/test: google-ai-ultra-oauth, oauth-callback-server,
+/// github-copilot-oauth, streaming-json, models-runtime, compat-schema, telemetry.
+namespace pi_providers.g2_port_tests
+
+priv fn pj(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    ""
+}
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    false
+}
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return f }
+        if x.as_u64() is .Some(u) { return u.to_f64() }
+        if x.as_i64() is .Some(i) { return i.to_f64() }
+    }
+    0.0
+}
+priv fn b64u_dec(s: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(s.clone()).view_of(), std.enc.Base64.UrlNoPad)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+}
+priv fn der_int(mag: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let at = 0u64
+    while at < mag.len() && at < mag.len() - 1u64 && mag[at] == 0 { at += 1 }
+    let sign = (mag[at] & 0x80u8) != 0
+    out.push(0x02)
+    out.push((mag.len() - at + if sign { 1u64 } else { 0u64 }).to_u8())
+    if sign { out.push(0u8) }
+    let i = at
+    while i < mag.len() { out.push(mag[i]); i += 1 }
+    out
+}
+priv fn raw_to_der(raw: [u8; 64]) -> Vec<u8> {
+    let r: [u8; 32] = [0u8; 32]
+    let s: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32 { r[i] = raw[i]; s[i] = raw[i + 32u64]; i += 1 }
+    let rb = der_int(r)
+    let sb = der_int(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(0x30)
+    out.push((rb.len() + sb.len()).to_u8())
+    let j = 0u64
+    while j < rb.len() { out.push(rb[j]); j += 1 }
+    let k = 0u64
+    while k < sb.len() { out.push(sb[k]); k += 1 }
+    out
+}
+test "Google AI Ultra DPoP key generation and ES256 proof signatures verify" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let key_json = pi_providers.dpop.create_dpop_key_json()
+        let key = pj(key_json.clone())
+        assert jstr(key.clone(), "kty") == "EC"
+        assert jstr(key.clone(), "crv") == "P-256"
+        assert jstr(key.clone(), "x").len() == 43u64
+        assert jstr(key.clone(), "y").len() == 43u64
+        assert jstr(key.clone(), "d").len() == 43u64
+        let proof = pi_providers.dpop.create_dpop_proof(key_json.clone(), r#"{"jti":"jti-1","nonce":"n-1","iat":1700000000}"#)
+        let parts = proof.split(".")
+        assert parts.len() == 3u64
+        // header and payload are valid base64url JSON.
+        let header_v = pj(std.text.from_utf8_lossy(b64u_dec(parts[0].clone()).view_of()))
+        assert jstr(header_v.clone(), "typ") == "dpop+jwt"
+        assert jstr(header_v.clone(), "alg") == "ES256"
+        let jwk = header_v.get_view("jwk") ?? std.json.Value.Null
+        assert jstr(jwk.clone(), "kty") == "EC"
+        assert jstr(jwk.clone(), "crv") == "P-256"
+        assert jstr(jwk.clone(), "d").len() == 0u64
+        let payload_v = pj(std.text.from_utf8_lossy(b64u_dec(parts[1].clone()).view_of()))
+        assert jstr(payload_v.clone(), "htm") == "POST"
+        assert jstr(payload_v.clone(), "htu") == "https://oauth2.googleapis.com/token"
+        assert jstr(payload_v.clone(), "jti") == "jti-1"
+        assert jstr(payload_v.clone(), "nonce") == "n-1"
+        assert jnum(payload_v, "iat") == 1700000000.0
+        assert parts[2].len() == 86u64
+        let raw_sig = b64u_dec(parts[2].clone())
+        assert raw_sig.len() == 64u64
+        let raw: [u8; 64] = [0u8; 64]
+        let si = 0u64
+        while si < 64u64 { raw[si] = raw_sig[si]; si += 1 }
+        let der = raw_to_der(raw)
+        let xb = b64u_dec(jstr(key.clone(), "x"))
+        let yb = b64u_dec(jstr(key.clone(), "y"))
+        let point: [u8; 65] = [0u8; 65]
+        point[0] = 0x04u8
+        let pi = 0u64
+        while pi < 32u64 { point[1u64 + pi] = xb[pi]; point[33u64 + pi] = yb[pi]; pi += 1 }
+        let input = "${parts[0]}.${parts[1]}"
+        let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(input).view_of())
+        let der_vec = der
+        let verified: bool = try { tls.ecdsa_verify(tls.Curve.P256, point, digest, der_vec.view_of())?; true } catch { tls.BadSignature { .. } => false }
+        assert verified
+    }
+}
+
+test "Google AI Ultra DPoP refresh returns credential and retries bounded" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let key_json = pi_providers.dpop.create_dpop_key_json()
+        let cred = "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"rt\",\"expires\":0,\"dpopKey\":${key_json}}"
+        let client = r#"{"clientId":"app-client","clientSecret":"app-secret"}"#
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"new","expires_in":3599}"#)
+        let out = pj(pi_providers.dpop.google_ai_ultra_refresh(client.clone(), cred.clone()))
+        assert jstr(out.clone(), "access") == "new"
+        assert jstr(out.clone(), "refresh") == "rt"
+        assert out.get_view("dpopKey") is .Some(_)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://oauth2.googleapis.com/token"
+        assert reqs[0u64].headers.get("DPoP") is .Some(_)
+        // invalid_grant -> sign in again.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant"}"#)
+        let err1 = pj(pi_providers.dpop.google_ai_ultra_refresh(client.clone(), cred.clone()))
+        assert jstr(err1, "error") == "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again."
+        // Clock-skew retry is attempted once and then gives up (2 total calls).
+        http.ClientStubCtrl.clear_routes()
+        let date_hdrs = http.ClientHeaders.new()
+        date_hdrs.set("date", "Wed, 25 Nov 2026 12:00:00 GMT") ?? ()
+        let route = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/token" }, 400u16, date_hdrs, std.bytes.of_str(r#"{"error":"invalid_dpop_proof"}"#))
+        http.ClientStubCtrl.add_route(route)
+        http.ClientStubCtrl.clear_requests()
+        let err2 = pj(pi_providers.dpop.google_ai_ultra_refresh(client.clone(), cred.clone()))
+        assert jstr(err2, "error") == "Google token refresh failed: 400 invalid_dpop_proof"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        // Malformed key refuses without any HTTP call.
+        http.ClientStubCtrl.clear_requests()
+        let bad = pj(pi_providers.dpop.google_ai_ultra_refresh(client, r#"{"type":"oauth","access":"a","refresh":"r","expires":0,"dpopKey":{"kty":"EC"}}"#))
+        assert jstr(bad, "error").contains("no longer valid")
+    }
+}
+
+test "StreamingJsonParser snapshots, changes and tool call arguments" {
+    // Changes vectors from upstream streaming-json.test.ts.
+    let p = pi_providers.streaming_json.StreamingJsonParser.new()
+    let c1 = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p, r#"{"n":1"#))
+    assert c1.len() == 1u64
+    assert jstr(c1.at_view(0) ?? std.json.Value.Null, "kind") == "set"
+    assert pi_providers.streaming_json.StreamingJsonParser.take_snapshot(mut p) == r#"{"n":1}"#
+    let c2 = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p, r#"2,"s":"ab"#))
+    assert c2.len() == 2u64
+    assert jstr(c2.at_view(0) ?? std.json.Value.Null, "kind") == "set"
+    assert jnum(c2.at_view(0) ?? std.json.Value.Null, "value") == 12.0
+    assert jstr(c2.at_view(1) ?? std.json.Value.Null, "value") == "ab"
+    let c3 = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p, r#"c","t":tru"#))
+    assert c3.len() == 1u64
+    assert jstr(c3.at_view(0) ?? std.json.Value.Null, "kind") == "append"
+    assert jstr(c3.at_view(0) ?? std.json.Value.Null, "text") == "c"
+    let snap_pending = pi_providers.streaming_json.StreamingJsonParser.take_snapshot(mut p)
+    assert snap_pending == r#"{"n":12,"s":"abc","t":true}"#
+    let c4 = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p, r#"e} {"ignored":1}"#))
+    assert c4.len() == 1u64
+    assert pi_providers.streaming_json.StreamingJsonParser.take_snapshot(mut p) == r#"{"n":12,"s":"abc","t":true}"#
+
+    // Ported partial-json/fix-json vectors at chunk sizes.
+    let vectors = [
+        ("\"", "\"\""),
+        ("[\"", "[\"\"]"),
+        ("{\"\": \"", "{\"\":\"\"}"),
+        ("n", "null"),
+        ("t", "true"),
+        ("f", "false"),
+        ("0", "0"),
+        ("-1.25e+4", "-1.25e+4"),
+        ("-1.25e+", "-1.25"),
+        ("I", ""),
+        ("N", ""),
+        ("-", ""),
+        ("12.", ""),
+        ("[[[]], [[]", "[[[]],[[]]]"),
+        ("{\"key\":", "{}"),
+        ("{\"a\": {\"b\": {\"c\": {\"d\":", "{\"a\":{\"b\":{\"c\":{}}}}"),
+    ]
+    for pair in vectors {
+        let inp = pair.0
+        let want = pair.1
+        let one = pi_providers.streaming_json.streaming_json_snapshot(inp)
+        if want.len() == 0 { assert one.len() == 0 } else { assert pj(one) == pj(want) }
+        // chunk size 1
+        let q = pi_providers.streaming_json.StreamingJsonParser.new()
+        let i = 0u64
+        while i < inp.len() {
+            let _ = pi_providers.streaming_json.StreamingJsonParser.append(mut q, inp[i..i + 1u64].clone())
+            i += 1u64
+        }
+        let got = pi_providers.streaming_json.StreamingJsonParser.take_snapshot(mut q)
+        if want.len() == 0 { assert got.len() == 0 } else { assert pj(got) == pj(want) }
+    }
+    // Malformed tolerance and plain JSON snapshots.
+    let malformed = [
+        ("{\"a\":1 \"b\":2}", "{\"a\":1,\"b\":2}"),
+        ("{\"a\" 1, \"b\": 2}", "{\"a\":1,\"b\":2}"),
+        ("[1 2, , 3,]", "[1,2,3]"),
+        ("{\"a\":NaN,\"b\":Infinity,\"e\":1}", "{\"e\":1}"),
+        ("{\"a\":\"x\"} trailing garbage {\"b\":2}", "{\"a\":\"x\"}"),
+    ]
+    for pair in malformed {
+        let got = pi_providers.streaming_json.streaming_json_snapshot(pair.0)
+        assert pj(got) == pj(pair.1)
+    }
+    // Escapes held until complete; invalid escapes kept literal; literal \u cut dropped.
+    let p2 = pi_providers.streaming_json.StreamingJsonParser.new()
+    let _ = pi_providers.streaming_json.StreamingJsonParser.append(mut p2, r#"{"a":"x"#)
+    let ch = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p2, r#"\u00"#))
+    assert ch.len() == 0u64
+    let em = pj(pi_providers.streaming_json.StreamingJsonParser.append(mut p2, r#"e9"#))
+    assert em.len() == 1u64
+    assert jstr(em.at_view(0) ?? std.json.Value.Null, "kind") == "append"
+    assert jstr(em.at_view(0) ?? std.json.Value.Null, "text") == "é"
+    let p3 = pi_providers.streaming_json.StreamingJsonParser.new()
+    let _ = pi_providers.streaming_json.StreamingJsonParser.append(mut p3, r#"{"text":"ab\u00"#)
+    assert pi_providers.streaming_json.StreamingJsonParser.take_snapshot(mut p3) == r#"{"text":"ab"}"#
+    let bad_escape = pi_providers.streaming_json.streaming_json_snapshot(r#"{"a":"x\ny \\d \\u12"}"#)
+    assert jstr(pj(bad_escape), "a") == "x\ny \\d \\u12"
+    // Duplicate key keeps first position, last value.
+    let dup = pi_providers.streaming_json.streaming_json_snapshot(r#"{"a":1,"b":2,"a":"three"}"#)
+    assert dup == r#"{"a":"three","b":2}"#
+
+    // ToolCallArgumentsStream append/replace/finish.
+    let args = pi_providers.streaming_json.ToolCallArgumentsStream.new()
+    assert pi_providers.streaming_json.ToolCallArgumentsStream.append(mut args, "  ") == "{}"
+    let a1 = pi_providers.streaming_json.ToolCallArgumentsStream.append(mut args, r#"{"path":"a.ts","content":"x"#)
+    assert jstr(pj(a1), "path") == "a.ts"
+    assert jstr(pj(a1), "content") == "x"
+    assert pi_providers.streaming_json.ToolCallArgumentsStream.text(args) == r#"  {"path":"a.ts","content":"x"#
+    let rep = pj(pi_providers.streaming_json.ToolCallArgumentsStream.replace(mut args, r#"{"path":"a.ts","content":"xy"}"#))
+    assert rep.get_view("delta") == .Some(std.json.Value.Null)
+    assert jstr(rep.get_view("arguments") ?? std.json.Value.Null, "content") == "xy"
+    let rep2 = pj(pi_providers.streaming_json.ToolCallArgumentsStream.replace(mut args, r#"{"b":2}"#))
+    assert rep2.get_view("delta") == .Some(std.json.Value.Null)
+    assert jnum(rep2.get_view("arguments") ?? std.json.Value.Null, "b") == 2.0
+    let fin = pj(pi_providers.streaming_json.ToolCallArgumentsStream.finish(args))
+    assert jnum(fin.get_view("arguments") ?? std.json.Value.Null, "b") == 2.0
+}
+
+fn complete_echo(code: str, _redirect_uri: str) -> pi_providers.callback_server.CallbackOutcome {
+    pi_providers.callback_server.CallbackOutcome.Ok { value: code.clone() }
+}
+
+test "OAuth loopback callback server handles browser callbacks, errors, timeout and bind failure" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let res = pi_providers.callback_server.start_oauth_callback_server(r#"{"providerName":"Example","host":"127.0.0.1","port":0,"path":"/callback","state":"expected-state"}"#)
+        let srv0 = match res { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let port = pi_providers.callback_server.CallbackServer.port(srv0)
+        let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { _ => { pi_providers.callback_server.CallbackServer.close(move srv0); assert false; return } }
+        let req = "GET /callback?code=the-code&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let wait_res = pi_providers.callback_server.CallbackServer.wait(mut srv0, complete_echo, 2000u64)
+        let bytes = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let n = try { std.sys.Net.recv_upto(fd, mut bytes, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+        }
+        std.sys.Net.close_quiet(move fd)
+        let browser_text = std.text.from_utf8_lossy(bytes.view_of())
+        pi_providers.callback_server.CallbackServer.close(move srv0)
+        assert port > 0u16
+        match wait_res {
+            .Ok(opt) => {
+                assert opt is .Some(v) && v == "the-code"
+            },
+            .Err(_) => assert false,
+        }
+        assert browser_text.contains("HTTP/1.1 200")
+        assert browser_text.contains("text/html; charset=utf-8")
+        assert browser_text.contains("Authentication successful")
+        assert browser_text.contains("Signed in to Example.")
+
+        // Error redirect completes with provider error page and rejects wait.
+        let res2 = pi_providers.callback_server.start_oauth_callback_server(r#"{"providerName":"Example","host":"127.0.0.1","port":0,"path":"/callback","state":"s"}"#)
+        let srv2 = match res2 { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p2 = pi_providers.callback_server.CallbackServer.port(srv2)
+        let fd2 = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(p2), Option.None)? } catch { _ => { pi_providers.callback_server.CallbackServer.close(move srv2); assert false; return } }
+        let req2 = "GET /callback?error=access_denied&error_description=User+denied+access&state=s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd2, std.bytes.of_str(req2).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let wr2 = pi_providers.callback_server.CallbackServer.wait(mut srv2, complete_echo, 2000u64)
+        let bytes2 = std.bytes.Bytes.new()
+        let d2 = std.sys.Clock.now() + 2_000_000_000u64
+        while std.sys.Clock.now() < d2 {
+            let n = try { std.sys.Net.recv_upto(fd2, mut bytes2, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+        }
+        std.sys.Net.close_quiet(move fd2)
+        let bt2 = std.text.from_utf8_lossy(bytes2.view_of())
+        pi_providers.callback_server.CallbackServer.close(move srv2)
+        match wr2 { .Err(e) => { assert e == "Example authorization failed: User denied access" }, _ => assert false }
+        assert bt2.contains("HTTP/1.1 400")
+        assert bt2.contains("User denied access")
+
+        // Timeout and cancel.
+        let res3 = pi_providers.callback_server.start_oauth_callback_server(r#"{"providerName":"Example","host":"127.0.0.1","port":0,"path":"/callback"}"#)
+        let srv3 = match res3 { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let wr3 = pi_providers.callback_server.CallbackServer.wait(mut srv3, complete_echo, 15u64)
+        pi_providers.callback_server.CallbackServer.close(move srv3)
+        match wr3 { .Err(e) => assert e == "Example sign-in timed out", _ => assert false }
+        let res4 = pi_providers.callback_server.start_oauth_callback_server(r#"{"providerName":"Example","host":"127.0.0.1","port":0,"path":"/callback"}"#)
+        let srv4 = match res4 { .Ok(s) => s, .Err(_) => { assert false; return } }
+        pi_providers.callback_server.CallbackServer.cancel(mut srv4)
+        let wr4 = pi_providers.callback_server.CallbackServer.wait(mut srv4, complete_echo, 100u64)
+        pi_providers.callback_server.CallbackServer.close(move srv4)
+        match wr4 { .Ok(opt) => assert opt is .None, _ => assert false }
+
+        // Requested port taken fails instead of picking another port.
+        let blocker = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })? } catch { _ => { assert false; return } }
+        let bport = try { std.sys.Net.local_port(blocker)? } catch { _ => { std.sys.Net.close_quiet(move blocker); assert false; return } }
+        let busy_opts = "{\"providerName\":\"Example\",\"host\":\"127.0.0.1\",\"port\":${bport},\"path\":\"/callback\"}"
+        let busy = pi_providers.callback_server.start_oauth_callback_server(busy_opts)
+        std.sys.Net.close_quiet(move blocker)
+        match busy { .Err(e) => assert e == "EADDRINUSE", .Ok(s) => pi_providers.callback_server.CallbackServer.close(move s) }
+
+        // Pure wait/manual race and app redirect accepts.
+        let r_manual = pj(pi_providers.callback_server.wait_for_callback_or_manual_input("null", r#"{"input":"pasted"}"#))
+        assert jstr(r_manual, "type") == "manual"
+        assert jstr(r_manual, "input") == "pasted"
+        let r_cb = pj(pi_providers.callback_server.wait_for_callback_or_manual_input(r#"{"type":"callback","value":"V"}"#, r#"{"error":"prompt cancelled"}"#))
+        assert jstr(r_cb, "type") == "callback" && jstr(r_cb, "value") == "V"
+        assert pi_providers.callback_server.redirect_accepts(r#"{"type":"exact","uri":"http://localhost:1455/auth/callback"}"#, "http://localhost:1455/auth/callback")
+        assert !pi_providers.callback_server.redirect_accepts(r#"{"type":"exact","uri":"http://localhost:1455/auth/callback"}"#, "http://localhost:1455/other")
+        assert pi_providers.callback_server.redirect_accepts(r#"{"type":"loopback","path":"/cb"}"#, "http://127.0.0.1:53692/cb")
+        assert !pi_providers.callback_server.redirect_accepts(r#"{"type":"loopback","path":"/cb"}"#, "http://127.0.0.1/cb")
+        let caught = pj(pi_providers.callback_server.catch_oauth_redirect_in_app(r#"{"providerName":"Example","accepts":{"type":"loopback","path":"/cb"},"state":"st","address":"http://127.0.0.1:123/cb?code=c1&state=st","redirectUri":"http://127.0.0.1:123/cb"}"#))
+        assert jbool(caught, "caught")
+        assert jstr(caught, "code") == "c1"
+    }
+}
+
+test "GitHub Copilot catalog policy fallback, classifier ids and login policy enablement" {
+    let ids = pi_providers.providers.copilot_chat_model_ids()
+    assert ids.len() > 2u64
+    let m0 = ids[0u64].clone()
+    let m1 = ids[1u64].clone()
+    let m2 = ids[2u64].clone()
+    let cat1 = "{\"data\":[{\"id\":\"${m0}\",\"model_picker_enabled\":true,\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"${m1}\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"disabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"${m2}\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"gpt-6-luna-decisions\",\"model_picker_enabled\":false,\"capabilities\":{\"type\":\"decisions\",\"supports\":{}}},{\"id\":\"disabled-decisions\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"disabled\"},\"capabilities\":{\"type\":\"decisions\",\"supports\":{}}}]}"
+    let parsed = pj(pi_providers.copilot.parse_catalog(pj(cat1), true))
+    assert jbool(parsed.clone(), "ok")
+    let avail = parsed.get_view("availableModelIds") ?? std.json.Value.Null
+    assert avail.len() == 1u64 && jstr(avail.at_view(0) ?? std.json.Value.Null, "") == ""
+    assert (avail.at_view(0) ?? std.json.Value.Null).as_str() == .Some(m0.clone())
+    let cls = parsed.get_view("classifierModelIds") ?? std.json.Value.Null
+    assert cls.len() == 1u64 && (cls.at_view(0) ?? std.json.Value.Null).as_str() == .Some("gpt-6-luna-decisions")
+    let pol = parsed.get_view("policyModelIds") ?? std.json.Value.Null
+    // m1/m2 have enabled/disabled policies, no unconfigured known model -> empty.
+    assert pol.len() == 0u64
+    // Policy fallback when picker catalog empty (Individual endpoint).
+    let cat2 = "{\"data\":[{\"id\":\"${m0}\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"${m1}\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"unconfigured\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"remote-only\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"unconfigured\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}}]}"
+    let p2 = pj(pi_providers.copilot.parse_catalog(pj(cat2.clone()), true))
+    let a2 = p2.get_view("availableModelIds") ?? std.json.Value.Null
+    assert a2.len() == 1u64 && (a2.at_view(0) ?? std.json.Value.Null).as_str() == .Some(m0.clone())
+    let pol2 = p2.get_view("policyModelIds") ?? std.json.Value.Null
+    assert pol2.len() == 1u64 && (pol2.at_view(0) ?? std.json.Value.Null).as_str() == .Some(m1.clone())
+    // Non-individual no fallback.
+    let p3 = pj(pi_providers.copilot.parse_catalog(pj(cat2), false))
+    let a3 = p3.get_view("availableModelIds") ?? std.json.Value.Null
+    assert a3.len() == 0u64
+    // Filtering by credential account lists.
+    let models_json = r#"[{"id":"a","type":"chat"},{"id":"b","type":"chat"},{"id":"c","type":"classifier"}]"#
+    let cred_json = r#"{"type":"oauth","availableModelIds":["a"],"availableClassifierModelIds":["c"]}"#
+    assert pj(pi_providers.copilot.filter_models(models_json, cred_json, "all")).len() == 2u64
+    assert pj(pi_providers.copilot.filter_models(models_json, cred_json, "chat")).len() == 1u64
+    assert pj(pi_providers.copilot.filter_models(models_json, cred_json, "classifier")).len() == 1u64
+    // Empty account lists preserve all models.
+    assert pj(pi_providers.copilot.filter_models(models_json, r#"{"type":"oauth"}"#, "all")).len() == 3u64
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let policy_id = m1.clone()
+        http.ClientStubCtrl.on_get("/copilot_internal/v2/token", 200, r#"{"token":"tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;","expires_at":9999999999}"#)
+        let cat3 = "{\"data\":[{\"id\":\"${m0}\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"${policy_id}\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"unconfigured\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}}]}"
+        http.ClientStubCtrl.on_get("/models", 200, cat3)
+        http.ClientStubCtrl.on_post("/models/${policy_id}/policy", 200, "")
+        let cred = pj(pi_providers.copilot.finish_login("ghu_refresh_token", ""))
+        assert jstr(cred.clone(), "type") == "oauth"
+        assert jstr(cred.clone(), "refresh") == "ghu_refresh_token"
+        let av = cred.get_view("availableModelIds") ?? std.json.Value.Null
+        assert av.len() == 2u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        // Policy request carries upstream intent headers and enabled body.
+        let pol_req = reqs[2u64]
+        assert pol_req.url.contains("/models/${policy_id}/policy")
+        assert pol_req.headers.get("openai-intent") is .Some(h) && h == "chat-policy"
+    }
+}
+
+test "Models and InMemoryCredentialStore locking runtime" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    let st0 = pi_providers.models_runtime.credential_store_new()
+    let m1 = pi_providers.models_runtime.credential_store_modify(st0.clone(), "p", r#"{"kind":"set","credential":{"type":"api_key","key":"secret"}}"#, r#"{"aborted":false}"#)
+    let m1v = pj(m1)
+    assert jbool(m1v.clone(), "ok")
+    let state1 = std.json.Value.encode(m1v.get_view("state") ?? std.json.Value.Null)
+    let rd = pj(pi_providers.models_runtime.credential_store_read(state1.clone(), "p", r#"{"aborted":false}"#))
+    assert jstr(rd.get_view("credential") ?? std.json.Value.Null, "key") == "secret"
+    let ls = pj(pi_providers.models_runtime.credential_store_list(state1.clone(), r#"{"aborted":false}"#))
+    assert ls.get_view("list") is .Some(l) && l.len() == 1u64
+    assert !pi_providers.models_runtime.credential_store_list(state1.clone(), r#"{"aborted":false}"#).contains("secret")
+    // Abort rejects without changing state.
+    let ab = pj(pi_providers.models_runtime.credential_store_modify(state1.clone(), "p", r#"{"kind":"set","credential":{"type":"api_key","key":"new"}}"#, r#"{"aborted":true}"#))
+    assert !jbool(ab.clone(), "ok") && jstr(ab, "code") == "aborted"
+    // Locking: second enqueue waits, complete activates next, abort on queued id doesn't release.
+    let e1 = pj(pi_providers.models_runtime.credential_store_enqueue(state1.clone(), "p", "op1", r#"{"aborted":false}"#))
+    assert jbool(e1.clone(), "started")
+    let s2 = std.json.Value.encode(e1.get_view("state") ?? std.json.Value.Null)
+    let busy_mod = pj(pi_providers.models_runtime.credential_store_modify(s2.clone(), "p", r#"{"kind":"set","credential":{"type":"api_key","key":"x"}}"#, r#"{"aborted":false}"#))
+    assert jbool(busy_mod, "queued")
+    let e2 = pj(pi_providers.models_runtime.credential_store_enqueue(s2.clone(), "p", "op2", r#"{"aborted":false}"#))
+    assert !jbool(e2.clone(), "started")
+    let s3 = std.json.Value.encode(e2.get_view("state") ?? std.json.Value.Null)
+    let c1 = pj(pi_providers.models_runtime.credential_store_complete(s3.clone(), "p", "op1"))
+    assert jbool(c1.clone(), "ok")
+    assert jstr(c1, "nextOp") == "op2"
+    let c1_state = std.json.Value.encode(c1.get_view("state") ?? std.json.Value.Null)
+    let c2 = pj(pi_providers.models_runtime.credential_store_complete(c1_state, "p", "op2"))
+    assert c2.get_view("nextOp") == .Some(std.json.Value.Null)
+    // Delete removes credential.
+    let del = pj(pi_providers.models_runtime.credential_store_delete(state1, "p", r#"{"aborted":false}"#))
+    let state_del = std.json.Value.encode(del.get_view("state") ?? std.json.Value.Null)
+    let rd2 = pj(pi_providers.models_runtime.credential_store_read(state_del, "p", r#"{"aborted":false}"#))
+    assert r2_is_null(rd2)
+    // Models registry, availability filtering and default model.
+    let ms0 = pi_providers.models_runtime.models_new()
+    let p1 = r#"{"id":"p1","models":[{"id":"m1","type":"chat","api":"test-api"},{"id":"m2","type":"chat","api":"test-api"}]}"#
+    let p2 = r#"{"id":"p2","models":[{"id":"m3","type":"chat","api":"other","baseUrl":"https://example.test"}]}"#
+    let s1 = pj(pi_providers.models_runtime.models_set_provider(ms0, p1))
+    let s1_text = std.json.Value.encode(s1.get_view("state") ?? std.json.Value.Null)
+    let s2_text = std.json.Value.encode(pj(pi_providers.models_runtime.models_set_provider(s1_text, p2)).get_view("state") ?? std.json.Value.Null)
+    let provs = pj(pi_providers.models_runtime.models_get_providers(s2_text.clone()))
+    assert provs.len() == 2u64 && jstr(provs.at_view(0) ?? std.json.Value.Null, "id") == "p1"
+    let all = pj(pi_providers.models_runtime.models_get_models(s2_text.clone(), "", false))
+    assert all.len() == 3u64
+    let one = pj(pi_providers.models_runtime.models_get_model(s2_text.clone(), "p2", "m3"))
+    assert jstr(one.clone(), "id") == "m3"
+    assert pi_providers.models_runtime.models_has_api(std.json.Value.encode(one), "other")
+    let filtered = pj(pi_providers.models_runtime.models_get_available(s2_text.clone(), "p1", r#"{"type":"oauth","availableModelIds":["m2"]}"#, "chat"))
+    assert filtered.len() == 1u64 && jstr(filtered.at_view(0) ?? std.json.Value.Null, "id") == "m2"
+    // Auth resolution: stored api key and oauth refresh persisted under modify.
+    let cs_key = pj(pi_providers.models_runtime.models_login(pi_providers.models_runtime.credential_store_new(), "p", r#"{"type":"api_key","key":"k1"}"#))
+    let cs_key_state = std.json.Value.encode(cs_key.get_view("state") ?? std.json.Value.Null)
+    let auth_key = pj(pi_providers.models_runtime.models_get_auth(cs_key_state, r#"{"id":"p"}"#, r#"{"aborted":false}"#))
+    assert jstr(auth_key.get_view("auth") ?? std.json.Value.Null, "apiKey") == "k1"
+    assert jstr(auth_key, "source") == "stored credential"
+    let cred_oauth = r#"{"type":"oauth","access":"old","refresh":"r","expires":0}"#
+    let oauth_login = pj(pi_providers.models_runtime.models_login(pi_providers.models_runtime.credential_store_new(), "anthropic", cred_oauth))
+    let oauth_state = std.json.Value.encode(oauth_login.get_view("state") ?? std.json.Value.Null)
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"fresh","refresh_token":"fresh-r","expires_in":3600}"#)
+    let auth = pj(pi_providers.models_runtime.models_get_auth(oauth_state, r#"{"id":"anthropic","oauthFlow":"anthropic"}"#, r#"{"aborted":false,"nowMs":0}"#))
+    assert jbool(auth.clone(), "ok")
+    assert jstr(auth.clone(), "source") == "OAuth"
+    assert jstr(auth.get_view("auth") ?? std.json.Value.Null, "apiKey") == "fresh"
+    let new_state = auth.get_view("state") ?? std.json.Value.Null
+    let rd = pj(pi_providers.models_runtime.credential_store_read(std.json.Value.encode(new_state), "anthropic", r#"{"aborted":false}"#))
+    assert jstr(rd.get_view("credential") ?? std.json.Value.Null, "access") == "fresh"
+    }
+}
+
+priv fn r2_is_null(v: std.json.Value) -> bool {
+    if v.get_view("credential") is .Some(c) { return c.is_null() }
+    false
+}
+
+test "compat-schema complete builder metadata, fields, defaults and builder helpers" {
+    let completions = pj(pi_providers.compat_schema.openai_completions_compat_schema_json())
+    let cp = completions.get_view("properties") ?? std.json.Value.Null
+    assert cp.len() == 30u64
+    assert jstr(completions.clone(), "additionalProperties") == ""
+    assert jbool(completions.clone(), "additionalProperties")
+    let comp_defaults = completions.get_view("properties") ?? std.json.Value.Null
+    assert jbool(comp_defaults.get_view("supportsUsageInStreaming") ?? std.json.Value.Null, "default")
+    assert jbool(comp_defaults.get_view("supportsOpenAIGrammarTools") ?? std.json.Value.Null, "default") == false
+    assert comp_defaults.get_view("supportsLongCacheRetention") is .Some(v) && v.get_view("default") is .None
+    let tf = cp.get_view("thinkingFormat") ?? std.json.Value.Null
+    let variants = tf.get_view("anyOf") ?? std.json.Value.Null
+    assert variants.len() == 11u64
+    let first_const = jstr(variants.at_view(0) ?? std.json.Value.Null, "const")
+    assert first_const == "openai"
+    let responses = pj(pi_providers.compat_schema.openai_responses_compat_schema_json())
+    let rp = responses.get_view("properties") ?? std.json.Value.Null
+    assert rp.len() == 12u64
+    assert jbool(rp.get_view("supportsDeveloperRole") ?? std.json.Value.Null, "default")
+    let anthropic = pj(pi_providers.compat_schema.anthropic_messages_compat_schema_json())
+    let ap = anthropic.get_view("properties") ?? std.json.Value.Null
+    assert ap.len() == 14u64
+    assert jbool(ap.get_view("supportsLongCacheRetention") ?? std.json.Value.Null, "default")
+    assert ap.get_view("sendSessionAffinityHeaders") is .Some(v) && v.get_view("default") is .None
+    let bedrock = pj(pi_providers.compat_schema.bedrock_compat_schema_json())
+    assert jbool((bedrock.get_view("properties") ?? std.json.Value.Null).get_view("supportsStrictMode") ?? std.json.Value.Null, "default") == false
+    let provider = pj(pi_providers.compat_schema.provider_compat_schema_json())
+    let pp = provider.get_view("properties") ?? std.json.Value.Null
+    assert pp.len() == 49u64
+    assert pp.get_view("supportsStore") is .Some(_)
+    assert pp.get_view("supportsDeveloperRole") is .Some(v) && v.get_view("default") is .None
+    assert pp.get_view("sendSessionAffinityHeaders") is .Some(v) && v.get_view("default") is .None
+    assert pp.get_view("supportsLongCacheRetention") is .Some(v) && v.get_view("default") is .None
+    assert pp.get_view("supportsStrictMode") is .Some(v) && v.get_view("default") is .None
+    let defs = pj(pi_providers.utils.compat_schema_defaults_json())
+    assert jbool(defs.get_view("OpenAIResponses") ?? std.json.Value.Null, "supportsDeveloperRole")
+    assert !jbool(defs.get_view("Provider") ?? std.json.Value.Null, "supportsDeveloperRole")
+    assert !jbool(defs.get_view("Provider") ?? std.json.Value.Null, "supportsLongCacheRetention")
+    // Field builder helpers.
+    let obj = pj(pi_providers.compat_schema.open_object_schema(r#"{"a":{"type":"string"}}"#, r#"{"description":"d"}"#))
+    assert jbool(obj.clone(), "additionalProperties")
+    assert jstr(obj, "description") == "d"
+    let lit = pj(pi_providers.compat_schema.string_literal_schema("x", r#"{"description":"dx"}"#))
+    assert jstr(lit.clone(), "type") == "string" && jstr(lit.clone(), "const") == "x" && jstr(lit, "description") == "dx"
+    let rec = pj(pi_providers.compat_schema.string_record_schema(r#"{"type":"number"}"#, r#"{"description":"map"}"#))
+    let pat = rec.get_view("patternProperties") ?? std.json.Value.Null
+    assert jstr(pat.get_view("^.*$") ?? std.json.Value.Null, "type") == "number"
+    // Routing/fallback schemas expose their nested properties.
+    let orr = pj(pi_providers.compat_schema.openrouter_routing_schema_json())
+    let orp = orr.get_view("properties") ?? std.json.Value.Null
+    assert jbool(orp.get_view("allow_fallbacks") ?? std.json.Value.Null, "default")
+    assert jstr(orp.get_view("data_collection") ?? std.json.Value.Null, "default") == "allow"
+    let fallback = pj(pi_providers.compat_schema.anthropic_allowed_fallback_model_schema_json())
+    assert (fallback.get_view("required") ?? std.json.Value.Null).len() == 3u64
+}
+
+test "Telemetry instrumentation wires provider streams and bounds errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"secret answer","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"x\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":7}}"#)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"sk","telemetry":{},"messages":[{"role":"user","content":"hi"}]}"#
+        let out = pj(pi_providers.providers.request_json(req))
+        assert jbool(out.clone(), "ok")
+        assert jstr(out, "content") == "secret answer"
+        let tel = out.get_view("telemetry") ?? std.json.Value.Null
+        assert tel.is_object()
+        let span = tel.get_view("span") ?? std.json.Value.Null
+        assert jstr(span.clone(), "name") == "pi.ai.request"
+        let attrs = span.get_view("attributes") ?? std.json.Value.Null
+        assert jstr(attrs.clone(), "provider") == "openai"
+        assert jstr(attrs.clone(), "stop") == "toolUse"
+        assert jnum(attrs.clone(), "usage.input") == 12.0
+        assert jnum(attrs.clone(), "usage.output") == 7.0
+        assert jstr(attrs, "response.id") == "c1"
+        let events = span.get_view("events") ?? std.json.Value.Null
+        assert events.len() == 3u64
+        assert jstr(events.at_view(0) ?? std.json.Value.Null, "name") == "pi.ai.first_chunk"
+        let block1 = events.at_view(1) ?? std.json.Value.Null
+        assert jstr(block1.get_view("attributes") ?? std.json.Value.Null, "type") == "text"
+        assert jnum(block1.get_view("attributes") ?? std.json.Value.Null, "chars") == 13.0
+        let block2 = events.at_view(2) ?? std.json.Value.Null
+        assert jstr(block2.get_view("attributes") ?? std.json.Value.Null, "tool") == "lookup"
+        assert jstr(span.get_view("status") ?? std.json.Value.Null, "status") == "ok"
+        let metrics = tel.get_view("metrics") ?? std.json.Value.Null
+        assert metrics.len() == 7u64
+        assert !std.json.Value.encode(tel).contains("secret answer")
+        // Error status bounded at 500 chars and tool_call stream events count delta chars.
+        let long_err = std.text.with_capacity(600)
+        let i = 0u64
+        while i < 600u64 { long_err.push("e"); i += 1u64 }
+        let comp_err = "{\"stopReason\":\"error\",\"error\":\"${long_err}tail\",\"content\":\"x\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":3,\"cacheWrite\":4,\"cost\":{\"total\":0.5}},\"responseId\":\"r\"}"
+        let tel_err = pj(pi_providers.telemetry_runtime.build_request_telemetry_json("p", "api", "m", "", comp_err, 12.5, "{}"))
+        let st = tel_err.get_view("span") ?? std.json.Value.Null
+        let status = st.get_view("status") ?? std.json.Value.Null
+        assert jstr(status.clone(), "status") == "error"
+        let err = status.get_view("error") ?? std.json.Value.Null
+        assert jstr(err.clone(), "name") == "provider_error"
+        assert jstr(err, "message").len() == 500u64
+        assert !std.json.Value.encode(tel_err).contains("tail")
+        // Poll pending/deferred exclude token and cost counters.
+        let comp_pending = "{\"stopReason\":\"pending\",\"error\":\"\",\"content\":\"\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"total\":0.1}},\"responseId\":\"r\"}"
+        let poll_tel = pj(pi_providers.telemetry_runtime.build_request_telemetry_json("p", "api", "m", "", comp_pending, 1.0, r#"{"poll":true}"#))
+        assert jstr((poll_tel.get_view("span") ?? std.json.Value.Null), "name") == "pi.ai.poll"
+        assert (poll_tel.get_view("metrics") ?? std.json.Value.Null).len() == 2u64
+        // Observer event counts interleaved tool deltas per content index.
+        let obs0 = "{}"
+        let obs1 = pi_providers.telemetry_runtime.observer_apply_event(obs0, r#"{"type":"toolcall_delta","contentIndex":2,"delta":"ab"}"#)
+        let obs2 = pi_providers.telemetry_runtime.observer_apply_event(obs1, r#"{"type":"toolcall_delta","contentIndex":3,"delta":"123"}"#)
+        let obs3 = pi_providers.telemetry_runtime.observer_apply_event(obs2, r#"{"type":"toolcall_delta","contentIndex":2,"delta":"c"}"#)
+        let counts = pj(obs3).get_view("toolChars") ?? std.json.Value.Null
+        assert counts.get_view("2") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert counts.get_view("3") is .Some(v) && v.as_u64() == .Some(3u64)
+    }
+}

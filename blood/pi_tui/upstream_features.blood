@@ -1,0 +1,1262 @@
+/// pi_tui.upstream_features — exact Blood 0.0.28 ports of upstream pi v1.12.0
+/// (145f6b3a) TUI production algorithms:
+///   packages/tui/src/program-status.ts
+///   packages/tui/src/program-resume.ts
+///   packages/tui/src/alt-screen-search.ts
+///   packages/tui/src/autocomplete.ts
+///   packages/tui/src/keybindings.ts
+///   packages/coding-agent/src/core/keybindings.ts
+///   packages/coding-agent/src/modes/interactive/components/{keybinding-hints,provider-brand,footer}.ts
+///   packages/tui/src/colors.ts / components/visual-truncate.ts
+namespace pi_tui.upstream_features
+
+priv fn ascii_upper(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push(std.text.from_scalar((b.to_u32() - 32)))
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// =============================================================================
+// utils.ts: replaceControlCharacters, sanitizeStatusText, formatCwdForFooter
+// =============================================================================
+
+/// Upstream `utils.ts:replaceControlCharacters` — each run of C0/C1 controls -> one space.
+pub fn replace_control_chars(s: str) -> str {
+    let out = ""
+    let in_run = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_ctrl = b < 0x20 || (b >= 0x7f && b <= 0x9f)
+        if is_ctrl {
+            if !in_run { out.push(" ") }
+            in_run = true
+        } else {
+            in_run = false
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+        }
+        i += d_end(s, i)
+    }
+    out
+}
+
+priv fn d_end(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 1 }
+    std.text.decode_char(s, i).len
+}
+
+/// Upstream `components/footer.ts:sanitizeStatusText`.
+pub fn sanitize_status_text(s: str) -> str {
+    let norm = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let out = ""
+    let prev_space = false
+    let i: u64 = 0
+    while i < norm.len() {
+        let b = norm.byte(i)
+        if b == ' ' {
+            if !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+        } else {
+            out.push(norm[i..i + std.text.decode_char(norm, i).len])
+            prev_space = false
+        }
+        i += d_end(norm, i)
+    }
+    out.trim()
+}
+
+/// Upstream `components/footer.ts:formatCwdForFooter` (POSIX separator `/`).
+pub fn format_cwd_for_footer(cwd: str, home: str) -> str {
+    if home.is_empty() { return cwd.clone() }
+    let resolved_cwd = if cwd.starts_with("/") { cwd.clone() } else { "/${cwd}" }
+    let resolved_home = if home.starts_with("/") { home.clone() } else { "/${home}" }
+    let h = if resolved_home.ends_with("/") && resolved_home.len() > 1 {
+        resolved_home[0..resolved_home.len() - 1].clone()
+    } else {
+        resolved_home.clone()
+    }
+    if resolved_cwd == h { return "~" }
+    if resolved_cwd.starts_with("${h}/") {
+        return "~${resolved_cwd[h.len()..]}"
+    }
+    cwd.clone()
+}
+
+/// Upstream `components/footer.ts:formatTokens` — exact toFixed(1) rounding.
+pub fn format_tokens_exact(count: u64) -> str {
+    if count < 1000 { return "${count}" }
+    if count < 10000 {
+        let v = ((count.to_f64() / 1000.0) * 10.0).round().to_u64()
+        return "${v / 10}.${v % 10}k"
+    }
+    if count < 1000000 { return "${(count + 500) / 1000}k" }
+    if count < 10000000 {
+        let v = ((count.to_f64() / 1000000.0) * 10.0).round().to_u64()
+        return "${v / 10}.${v % 10}M"
+    }
+    "${(count + 500000) / 1000000}M"
+}
+
+// =============================================================================
+// program-status.ts: OSC 7501 Program Status Protocol
+// =============================================================================
+
+/// Encode an OSC 7501 status report (upstream `program-status.ts:formatProgramStatus`).
+/// Status JSON: `{state, app?, kind?, message?}`.
+pub fn format_program_status(status_json: str) -> str {
+    let s = pi_tui.terminal.jparse(status_json)
+    let state = pi_tui.terminal.jstr(s, "state")
+    let valid = state == "idle" || state == "working" || state == "blocked" || state == "done" ||
+        state == "error" || state == "clear"
+    let st = if valid { state.clone() } else { "" }
+    if st.is_empty() { return "" }
+    let pairs: Vec<str> = ["state=${st}"]
+    let app = pi_tui.terminal.jstr(s, "app")
+    if is_valid_app_name(app.clone()) {
+        pairs.push("app=${app}")
+    }
+    if st == "blocked" {
+        let kind = pi_tui.terminal.jstr(s, "kind")
+        if kind == "permission" || kind == "question" || kind == "auth" {
+            pairs.push("kind=${kind}")
+        }
+    }
+    let raw_msg = replace_control_chars(pi_tui.terminal.jstr(s, "message")).trim()
+    let msg = truncate_utf8_bytes(raw_msg, 2048)
+    if !msg.is_empty() {
+        let b64 = std.enc.base64_str(std.bytes.of_str(msg), std.enc.Base64.Standard)
+        pairs.push("msg=${b64}")
+    }
+    "\x1b]7501;${std.text.join(pairs, ":")}\x1b\\"
+}
+
+priv fn is_valid_app_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '_' || b == '.' || b == '+' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() <= max_bytes { return s.clone() }
+    let out = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let clen = d.len
+        if used + clen > max_bytes { break }
+        out.push(s[i..i + clen])
+        used += clen
+        i += clen
+    }
+    out
+}
+
+// =============================================================================
+// alt-screen-search.ts: exact corpus/match index + 3-line search box
+// =============================================================================
+
+/// Exact upstream `alt-screen-search.ts:findAltScreenSearchMatches(lines, query)`.
+/// Returns a JSON array of `{segments:[{row,startCol,endCol}]}`.
+pub fn find_alt_screen_search_matches(lines_json: str, query: str) -> str {
+    let normalized = normalize_search_query(query)
+    if normalized.is_empty() { return "[]" }
+    let lines: Vec<str> = []
+    for v in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(lines_json)) {
+        lines.push(v.as_str() ?? "")
+    }
+    let (corpus, spans) = build_search_corpus(lines)
+    let matches = find_corpus_matches(corpus, spans, normalized)
+    let encoded: Vec<str> = []
+    for m in matches { encoded.push(m.clone()) }
+    pi_tui.terminal.jraw_arr_encode(encoded)
+}
+
+priv fn normalize_search_query(q: str) -> str {
+    let out = ""
+    let prev_space = false
+    let i: u64 = 0
+    while i < q.len() {
+        let d = std.text.decode_char(q, i)
+        let c = d.c
+        let ws = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 ||
+            c == 0x00a0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+            c == 0x202f || c == 0x205f || c == 0x3000
+        if ws {
+            if !prev_space { out.push(" "); prev_space = true }
+        } else {
+            out.push(q[i..i + d.len])
+            prev_space = false
+        }
+        i += d.len
+    }
+    out.trim()
+}
+
+/// Span: (textStart, textEnd, row, startCol, endCol, linearColumns)
+priv fn build_search_corpus(lines: Vec<str>) -> (str, Vec<(u64, u64, u64, u64, u64, bool)>) {
+    let chunks = ""
+    let spans: Vec<(u64, u64, u64, u64, u64, bool)> = []
+    let text_length: u64 = 0
+    let pending_sep = false
+    for row in 0..lines.len() {
+        let line = pi_tui.terminal.ansi_strip(lines[row])
+        let column: u64 = 0
+        let index: u64 = 0
+        while index < line.len() {
+            if !line.is_char_boundary(index) { continue }
+            let d = std.text.decode_char(line, index)
+            let clen = d.len
+            let c = d.c
+            let ws = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 ||
+                c == 0x00a0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+                c == 0x202f || c == 0x205f || c == 0x3000
+            if ws {
+                if text_length > 0 { pending_sep = true }
+                column += pi_tui.terminal.vis_width(line[index..index + clen])
+            } else {
+                // Find end of non-whitespace grapheme run (ASCII fast path matches upstream).
+                let end = index + clen
+                let linear = true
+                while end < line.len() {
+                    let nd = std.text.decode_char(line, end)
+                    let nc = nd.c
+                    let nws = nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == 11 || nc == 12 ||
+                        nc == 0x00a0 || nc == 0x1680 || (nc >= 0x2000 && nc <= 0x200a) || nc == 0x2028 ||
+                        nc == 0x2029 || nc == 0x202f || nc == 0x205f || nc == 0x3000
+                    if nws { break }
+                    if nd.len > 1 { linear = false }
+                    end += nd.len
+                }
+                if pending_sep {
+                    chunks.push(" ")
+                    text_length += 1
+                    pending_sep = false
+                }
+                let text = line[index..end]
+                let w = pi_tui.terminal.vis_width(text)
+                chunks.push(text.clone())
+                spans.push((text_length, text_length + text.len(), row, column, column + w, linear))
+                text_length += text.len()
+                column += w
+                index = end
+                continue
+            }
+            index += clen
+        }
+        if text_length > 0 { pending_sep = true }
+    }
+    (chunks, spans)
+}
+
+/// Case-insensitive literal substring search over corpus, emitting segment ranges.
+priv fn find_corpus_matches(corpus: str, spans: Vec<(u64, u64, u64, u64, u64, bool)>, query: str) -> Vec<str> {
+    let matches: Vec<str> = []
+    if query.is_empty() { return matches }
+    let lower_corpus = std.text.ascii_lower_str(corpus.clone())
+    let lower_query = std.text.ascii_lower_str(query.clone())
+    let span_index: u64 = 0
+    let search_from: u64 = 0
+    loop {
+        let rel = lower_corpus.find_from(lower_query.clone(), search_from) ?? break
+        let start = rel
+        let end = start + lower_query.len()
+        let si = span_index
+        while si < spans.len() && spans[si].1 <= start { si += 1 }
+        let segments: Vec<str> = []
+        let k = si
+        while k < spans.len() {
+            let sp = spans[k]
+            if sp.0 >= end { break }
+            if sp.1 <= start { k += 1; continue }
+            let sc = if sp.5 { sp.3 + std.num.max(start, sp.0) - sp.0 } else { sp.3 }
+            let ec = if sp.5 { sp.3 + std.num.min(end, sp.1) - sp.0 } else { sp.4 }
+            if !segments.is_empty() {
+                let last = segments[segments.len() - 1]
+                let lp = pi_tui.terminal.jparse(last)
+                let lrow = pi_tui.terminal.ju64(lp, "row")
+                let lend = pi_tui.terminal.ju64(lp, "endCol")
+                if lrow == sp.2 && sc <= lend {
+                    segments[segments.len() - 1] = pi_tui.terminal.jobj([
+                        ("row", "${lrow}"),
+                        ("startCol", "${pi_tui.terminal.ju64(lp, "startCol")}"),
+                        ("endCol", "${std.num.max(lend, ec)}"),
+                    ])
+                    k += 1
+                    continue
+                }
+            }
+            segments.push(pi_tui.terminal.jobj([("row", "${sp.2}"), ("startCol", "${sc}"), ("endCol", "${ec}")]))
+            k += 1
+        }
+        if !segments.is_empty() {
+            matches.push(pi_tui.terminal.jobj([("segments", pi_tui.terminal.jraw_arr_encode(segments))]))
+        }
+        while span_index < spans.len() && spans[span_index].1 <= end { span_index += 1 }
+        search_from = start + 1
+    }
+    matches
+}
+
+/// Upstream `getAltScreenSearchMatchKey`.
+pub fn get_alt_screen_search_match_key(match_json: str) -> str {
+    let m = pi_tui.terminal.jparse(match_json)
+    let segs = pi_tui.terminal.jarr(m, "segments")
+    if segs.is_empty() { return "" }
+    let first = segs[0]
+    let last = segs[segs.len() - 1]
+    "${pi_tui.terminal.ju64(first, "row")}:${pi_tui.terminal.ju64(first, "startCol")}:${pi_tui.terminal.ju64(last, "row")}:${pi_tui.terminal.ju64(last, "endCol")}"
+}
+
+/// Exact 3-line `AltScreenSearchComponent.render` box from `alt-screen-search.ts`.
+/// `prev_key`/`next_key` are already display-formatted (e.g. "Shift+Enter", "Enter").
+pub fn alt_screen_search_render(
+    query: str, prev_key: str, next_key: str, result_index: i64, result_count: u64, width: u64,
+) -> str {
+    let safe_width = if width < 1 { 1 } else { width }
+    let inner_width = if safe_width > 2 { safe_width - 2 } else { 0 }
+    let result = if query.is_empty() {
+        ""
+    } else if result_count == 0 {
+        "No matches"
+    } else {
+        "${result_index + 1}/${result_count}"
+    }
+    let result_space = if inner_width > 3 { inner_width - 3 } else { 0 }
+    let visible_result = pi_tui.terminal.truncate_to_width(result, result_space, "")
+    let result_text = if visible_result.is_empty() {
+        ""
+    } else {
+        "\x1b[2m ${visible_result} \x1b[22m"
+    }
+    let result_text_w = pi_tui.terminal.vis_width(result_text)
+    let input_width = if inner_width > result_text_w { inner_width - result_text_w } else { 0 }
+    let content = if input_width > 0 {
+        let q = pi_tui.terminal.truncate_to_width(query, input_width, "")
+        "${q}${pi_tui.terminal.repeat(" ", input_width - pi_tui.terminal.vis_width(q))}${result_text}"
+    } else {
+        result_text.clone()
+    }
+    let prev_button = "↑ ${prev_key}"
+    let next_button = "↓ ${next_key}"
+    let separator = " · "
+    let outer_gap: u64 = 1
+    let available = if inner_width > outer_gap * 2 + 1 { inner_width - outer_gap * 2 - 1 } else { 0 }
+    let controls_w = pi_tui.terminal.vis_width(prev_button) + pi_tui.terminal.vis_width(separator) + pi_tui.terminal.vis_width(next_button)
+    if controls_w > available {
+        prev_button = "↑"
+        next_button = "↓"
+        separator = " "
+        controls_w = 3
+    }
+    let show_buttons = controls_w <= available
+    let buttons = if show_buttons { "${prev_button}${separator}${next_button}" } else { "" }
+    let outer_gaps = if show_buttons { outer_gap * 2 } else { 0 }
+    let right_rule = if !buttons.is_empty() && inner_width > controls_w + outer_gaps { 1 } else { 0 }
+    let left_rule = if inner_width > (if show_buttons { controls_w } else { 0 }) + outer_gaps + right_rule {
+        inner_width - (if show_buttons { controls_w } else { 0 }) - outer_gaps - right_rule
+    } else { 0 }
+    if safe_width == 1 { return std.text.join(["┌", "│", "└"], "\n") }
+    let bottom = "└${pi_tui.terminal.repeat("─", left_rule)}${if buttons.is_empty() { "" } else { " " }}${buttons}${if buttons.is_empty() { "" } else { " " }}${pi_tui.terminal.repeat("─", right_rule)}┘"
+    std.text.join([
+        "┌${pi_tui.terminal.repeat("─", inner_width)}┐",
+        "│${content}│",
+        bottom,
+    ], "\n")
+}
+
+// =============================================================================
+// autocomplete.ts: exact path prefix parsing and applyCompletion
+// =============================================================================
+
+const PATH_DELIMITERS: str = " \t\"'="
+
+/// Upstream `parsePathPrefix`.
+pub fn autocomplete_parse_path_prefix(prefix: str) -> str {
+    let (raw, at, quoted) = parse_prefix(prefix)
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("rawPrefix", raw),
+        pi_tui.terminal.jbool_field("isAtPrefix", at),
+        pi_tui.terminal.jbool_field("isQuotedPrefix", quoted),
+    ])
+}
+
+priv fn parse_prefix(prefix: str) -> (str, bool, bool) {
+    if prefix.starts_with("@\"") { return (prefix[2..].clone(), true, true) }
+    if prefix.starts_with("\"") { return (prefix[1..].clone(), false, true) }
+    if prefix.starts_with("@") { return (prefix[1..].clone(), true, false) }
+    (prefix.clone(), false, false)
+}
+
+/// Upstream `buildCompletionValue`.
+pub fn autocomplete_build_completion_value(path: str, is_at: bool, is_quoted: bool) -> str {
+    let prefix = if is_at { "@" } else { "" }
+    let text = if is_at && path.starts_with("!") { "./${path}" } else { path.clone() }
+    let sep = is_separator_char(text)
+    let abs_single = text.starts_with("/") && !text[1..].contains("/")
+    let needs_quotes = is_quoted || sep || (is_at && abs_single)
+    if !needs_quotes { return "${prefix}${text}" }
+    "${prefix}\"${text}\""
+}
+
+priv fn is_separator_char(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            (c >= 0x3000 && c <= 0x303f) || (c >= 0xff00 && c <= 0xffef) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// Upstream `CombinedAutocompleteProvider.applyCompletion`.
+/// Returns `{lines:[...], cursorLine, cursorCol}`.
+pub fn autocomplete_apply_completion(
+    lines_json: str, cursor_line: u64, cursor_col: u64, item_json: str, prefix: str,
+) -> str {
+    let parsed_lines = pi_tui.terminal.jparse(lines_json)
+    let lines: Vec<str> = []
+    if parsed_lines.is_array() {
+        for e in pi_tui.terminal.jvalues(parsed_lines) { lines.push(e.as_str() ?? "") }
+    } else {
+        for e in pi_tui.terminal.jstr_arr(parsed_lines, "lines") { lines.push(e.clone()) }
+    }
+    let item = pi_tui.terminal.jparse(item_json)
+    let value = pi_tui.terminal.jstr(item, "value")
+    let label = pi_tui.terminal.jstr(item, "label")
+    let current_line = if cursor_line < lines.len() { lines[cursor_line].clone() } else { "" }
+    let before_prefix = if cursor_col >= prefix.len() { current_line[0..cursor_col - prefix.len()].clone() } else { "" }
+    let after_cursor = if cursor_col < current_line.len() { current_line[cursor_col..].clone() } else { "" }
+    let is_quoted_prefix = prefix.starts_with("\"") || prefix.starts_with("@\"")
+    let has_leading_quote = after_cursor.starts_with("\"")
+    let has_trailing_quote = value.ends_with("\"")
+    let adjusted_after = if is_quoted_prefix && has_trailing_quote && has_leading_quote {
+        after_cursor[1..].clone()
+    } else {
+        after_cursor.clone()
+    }
+    let is_slash = prefix.starts_with("/") && before_prefix.trim().is_empty() && !prefix[1..].contains("/")
+    let text_before = if cursor_col <= current_line.len() { current_line[0..cursor_col].clone() } else { current_line.clone() }
+    let is_at = !is_slash && prefix.starts_with("@")
+    let is_arg = !is_slash && !is_at && text_before.contains("/") && text_before.contains(" ")
+
+    let (new_line, cursor_offset, suffix_len): (str, u64, u64) = if is_slash {
+        ("${before_prefix}/${value} ${adjusted_after}", value.len(), 2)
+    } else if is_at {
+        let is_dir = label.ends_with("/")
+        let suffix = if is_dir { "" } else { " " }
+        let co = if is_dir && value.ends_with("\"") {
+            if value.len() > 0 { value.len() - 1 } else { 0 }
+        } else { value.len() }
+        ("${before_prefix}${value}${suffix}${adjusted_after}", co, suffix.len())
+    } else {
+        let is_dir = label.ends_with("/")
+        let suffix = if is_arg { "" } else { "" }
+        let _ = suffix
+        let co = if is_dir && value.ends_with("\"") {
+            if value.len() > 0 { value.len() - 1 } else { 0 }
+        } else { value.len() }
+        ("${before_prefix}${value}${adjusted_after}", co, 0)
+    }
+    let out_lines: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if i == cursor_line { out_lines.push(new_line.clone()) }
+        else { out_lines.push(lines[i].clone()) }
+        i += 1
+    }
+    if cursor_line >= lines.len() { out_lines.push(new_line.clone()) }
+    pi_tui.terminal.jobj([
+        ("lines", pi_tui.terminal.jstr_arr_encode(out_lines)),
+        ("cursorLine", "${cursor_line}"),
+        ("cursorCol", "${before_prefix.len() + cursor_offset + suffix_len}"),
+    ])
+}
+
+// =============================================================================
+// keybindings.ts + core/keybindings.ts: exact TUI_KEYBINDINGS / KEYBINDINGS
+// (Linux defaults, matching upstream process.platform !== "win32" && !isWSL)
+// =============================================================================
+
+/// Exact upstream `packages/tui/src/keybindings.ts:TUI_KEYBINDINGS` default keys (Linux).
+pub fn tui_keybindings_json() -> str {
+    pi_tui.terminal.jobj([
+        ("tui.editor.cursorUp", "\"up\""),
+        ("tui.editor.cursorDown", "\"down\""),
+        ("tui.editor.historyPrevious", "[]"),
+        ("tui.editor.historyNext", "[]"),
+        ("tui.editor.cursorLeft", "[\"left\",\"ctrl+b\"]"),
+        ("tui.editor.cursorRight", "[\"right\",\"ctrl+f\"]"),
+        ("tui.editor.cursorWordLeft", "[\"alt+left\",\"ctrl+left\",\"alt+b\"]"),
+        ("tui.editor.cursorWordRight", "[\"alt+right\",\"ctrl+right\",\"alt+f\"]"),
+        ("tui.editor.cursorLineStart", "[\"home\",\"ctrl+a\"]"),
+        ("tui.editor.cursorLineEnd", "[\"end\",\"ctrl+e\"]"),
+        ("tui.editor.jumpForward", "\"ctrl+]\""),
+        ("tui.editor.jumpBackward", "\"ctrl+alt+]\""),
+        ("tui.editor.pageUp", "[\"pageUp\",\"ctrl+pageUp\"]"),
+        ("tui.editor.pageDown", "[\"pageDown\",\"ctrl+pageDown\"]"),
+        ("tui.editor.deleteCharBackward", "[\"backspace\",\"shift+backspace\"]"),
+        ("tui.editor.deleteCharForward", "[\"delete\",\"shift+delete\",\"ctrl+d\"]"),
+        ("tui.editor.deleteWordBackward", "[\"ctrl+w\",\"alt+backspace\"]"),
+        ("tui.editor.deleteWordForward", "[\"alt+d\",\"alt+delete\"]"),
+        ("tui.editor.deleteToLineStart", "\"ctrl+u\""),
+        ("tui.editor.deleteToLineEnd", "\"ctrl+k\""),
+        ("tui.editor.yank", "\"ctrl+y\""),
+        ("tui.editor.yankPop", "\"alt+y\""),
+        ("tui.editor.undo", "\"ctrl+-\""),
+        ("tui.input.newLine", "[\"shift+enter\",\"ctrl+j\"]"),
+        ("tui.input.submit", "\"enter\""),
+        ("tui.input.tab", "\"tab\""),
+        ("tui.input.copy", "\"ctrl+c\""),
+        ("tui.select.up", "\"up\""),
+        ("tui.select.down", "\"down\""),
+        ("tui.select.pageUp", "\"pageUp\""),
+        ("tui.select.pageDown", "\"pageDown\""),
+        ("tui.select.confirm", "\"enter\""),
+        ("tui.select.cancel", "[\"escape\",\"ctrl+c\"]"),
+        ("tui.altScreen.pageUp", "\"pageUp\""),
+        ("tui.altScreen.pageDown", "\"pageDown\""),
+        ("tui.altScreen.halfPageUp", "[]"),
+        ("tui.altScreen.halfPageDown", "[]"),
+        ("tui.altScreen.lineUp", "[]"),
+        ("tui.altScreen.lineDown", "[]"),
+        ("tui.altScreen.previousPrompt", "[\"ctrl+shift+up\",\"ctrl+up\"]"),
+        ("tui.altScreen.nextPrompt", "[\"ctrl+shift+down\",\"ctrl+down\"]"),
+        ("tui.altScreen.search", "\"ctrl+shift+f\""),
+        ("tui.altScreen.searchNext", "[\"enter\",\"ctrl+g\"]"),
+        ("tui.altScreen.searchPrevious", "[\"shift+enter\",\"ctrl+shift+g\"]"),
+        ("tui.altScreen.searchClose", "\"escape\""),
+        ("tui.altScreen.top", "\"ctrl+home\""),
+        ("tui.altScreen.bottom", "\"ctrl+end\""),
+    ])
+}
+
+/// Exact upstream `packages/coding-agent/src/core/keybindings.ts:KEYBINDINGS` defaults (Linux).
+pub fn keybindings_defaults_json() -> str {
+    pi_tui.terminal.jobj([
+        ("tui.editor.cursorUp", "\"up\""),
+        ("tui.editor.cursorDown", "\"down\""),
+        ("tui.editor.historyPrevious", "[]"),
+        ("tui.editor.historyNext", "[]"),
+        ("tui.editor.cursorLeft", "[\"left\",\"ctrl+b\"]"),
+        ("tui.editor.cursorRight", "[\"right\",\"ctrl+f\"]"),
+        ("tui.editor.cursorWordLeft", "[\"alt+left\",\"ctrl+left\",\"alt+b\"]"),
+        ("tui.editor.cursorWordRight", "[\"alt+right\",\"ctrl+right\",\"alt+f\"]"),
+        ("tui.editor.cursorLineStart", "[\"home\",\"ctrl+a\"]"),
+        ("tui.editor.cursorLineEnd", "[\"end\",\"ctrl+e\"]"),
+        ("tui.editor.jumpForward", "\"ctrl+]\""),
+        ("tui.editor.jumpBackward", "\"ctrl+alt+]\""),
+        ("tui.editor.pageUp", "[\"pageUp\",\"ctrl+pageUp\"]"),
+        ("tui.editor.pageDown", "[\"pageDown\",\"ctrl+pageDown\"]"),
+        ("tui.editor.deleteCharBackward", "[\"backspace\",\"shift+backspace\"]"),
+        ("tui.editor.deleteCharForward", "[\"delete\",\"shift+delete\",\"ctrl+d\"]"),
+        ("tui.editor.deleteWordBackward", "[\"ctrl+w\",\"alt+backspace\"]"),
+        ("tui.editor.deleteWordForward", "[\"alt+d\",\"alt+delete\"]"),
+        ("tui.editor.deleteToLineStart", "\"ctrl+u\""),
+        ("tui.editor.deleteToLineEnd", "\"ctrl+k\""),
+        ("tui.editor.yank", "\"ctrl+y\""),
+        ("tui.editor.yankPop", "\"alt+y\""),
+        ("tui.editor.undo", "\"ctrl+-\""),
+        ("tui.input.newLine", "[\"shift+enter\",\"ctrl+j\"]"),
+        ("tui.input.submit", "\"enter\""),
+        ("tui.input.tab", "\"tab\""),
+        ("tui.input.copy", "\"ctrl+c\""),
+        ("tui.select.up", "\"up\""),
+        ("tui.select.down", "\"down\""),
+        ("tui.select.pageUp", "\"pageUp\""),
+        ("tui.select.pageDown", "\"pageDown\""),
+        ("tui.select.confirm", "\"enter\""),
+        ("tui.select.cancel", "[\"escape\",\"ctrl+c\"]"),
+        ("tui.altScreen.pageUp", "\"pageUp\""),
+        ("tui.altScreen.pageDown", "\"pageDown\""),
+        ("tui.altScreen.halfPageUp", "[]"),
+        ("tui.altScreen.halfPageDown", "[]"),
+        ("tui.altScreen.lineUp", "[]"),
+        ("tui.altScreen.lineDown", "[]"),
+        ("tui.altScreen.previousPrompt", "[\"ctrl+shift+up\",\"ctrl+up\"]"),
+        ("tui.altScreen.nextPrompt", "[\"ctrl+shift+down\",\"ctrl+down\"]"),
+        ("tui.altScreen.search", "\"ctrl+shift+f\""),
+        ("tui.altScreen.searchNext", "[\"enter\",\"ctrl+g\"]"),
+        ("tui.altScreen.searchPrevious", "[\"shift+enter\",\"ctrl+shift+g\"]"),
+        ("tui.altScreen.searchClose", "\"escape\""),
+        ("tui.altScreen.top", "\"ctrl+home\""),
+        ("tui.altScreen.bottom", "\"ctrl+end\""),
+        ("app.interrupt", "\"escape\""),
+        ("app.clear", "\"ctrl+c\""),
+        ("app.exit", "\"ctrl+d\""),
+        ("app.suspend", "\"ctrl+z\""),
+        ("app.thinking.cycle", "\"shift+tab\""),
+        ("app.thinking.save", "\"ctrl+s\""),
+        ("app.model.cycleForward", "\"ctrl+p\""),
+        ("app.model.cycleBackward", "\"shift+ctrl+p\""),
+        ("app.model.select", "\"ctrl+l\""),
+        ("app.tools.expand", "\"ctrl+o\""),
+        ("app.thinking.toggle", "\"ctrl+t\""),
+        ("app.session.toggleNamedFilter", "\"ctrl+n\""),
+        ("app.editor.external", "\"ctrl+g\""),
+        ("app.message.copy", "\"ctrl+x\""),
+        ("app.message.followUp", "\"alt+enter\""),
+        ("app.message.dequeue", "\"alt+up\""),
+        ("app.clipboard.pasteImage", "\"ctrl+v\""),
+        ("app.session.new", "[]"),
+        ("app.session.tree", "[]"),
+        ("app.session.fork", "[]"),
+        ("app.session.resume", "[]"),
+        ("app.tree.foldOrUp", "[\"ctrl+left\",\"alt+left\"]"),
+        ("app.tree.unfoldOrDown", "[\"ctrl+right\",\"alt+right\"]"),
+        ("app.tree.editLabel", "\"shift+l\""),
+        ("app.tree.toggleLabelTimestamp", "\"shift+t\""),
+        ("app.session.togglePath", "\"ctrl+p\""),
+        ("app.session.toggleSort", "\"ctrl+s\""),
+        ("app.session.rename", "\"ctrl+r\""),
+        ("app.session.delete", "\"ctrl+d\""),
+        ("app.session.deleteNoninvasive", "\"ctrl+backspace\""),
+        ("app.models.save", "\"ctrl+s\""),
+        ("app.models.enableAll", "\"ctrl+a\""),
+        ("app.models.clearAll", "\"ctrl+x\""),
+        ("app.models.toggleProvider", "\"ctrl+p\""),
+        ("app.models.reorderUp", "\"alt+up\""),
+        ("app.models.reorderDown", "\"alt+down\""),
+        ("app.tree.filter.default", "\"ctrl+d\""),
+        ("app.tree.filter.noTools", "\"ctrl+t\""),
+        ("app.tree.filter.userOnly", "\"ctrl+u\""),
+        ("app.tree.filter.labeledOnly", "\"ctrl+l\""),
+        ("app.tree.filter.all", "\"ctrl+a\""),
+        ("app.tree.filter.cycleForward", "\"ctrl+o\""),
+        ("app.tree.filter.cycleBackward", "\"shift+ctrl+o\""),
+    ])
+}
+
+/// Upstream `KEYBINDING_NAME_MIGRATIONS` (legacy -> namespaced).
+pub fn legacy_keybinding_migration(move name: str) -> str {
+    match name {
+        "cursorUp" => "tui.editor.cursorUp",
+        "cursorDown" => "tui.editor.cursorDown",
+        "cursorLeft" => "tui.editor.cursorLeft",
+        "cursorRight" => "tui.editor.cursorRight",
+        "cursorWordLeft" => "tui.editor.cursorWordLeft",
+        "cursorWordRight" => "tui.editor.cursorWordRight",
+        "cursorLineStart" => "tui.editor.cursorLineStart",
+        "cursorLineEnd" => "tui.editor.cursorLineEnd",
+        "jumpForward" => "tui.editor.jumpForward",
+        "jumpBackward" => "tui.editor.jumpBackward",
+        "pageUp" => "tui.editor.pageUp",
+        "pageDown" => "tui.editor.pageDown",
+        "deleteCharBackward" => "tui.editor.deleteCharBackward",
+        "deleteCharForward" => "tui.editor.deleteCharForward",
+        "deleteWordBackward" => "tui.editor.deleteWordBackward",
+        "deleteWordForward" => "tui.editor.deleteWordForward",
+        "deleteToLineStart" => "tui.editor.deleteToLineStart",
+        "deleteToLineEnd" => "tui.editor.deleteToLineEnd",
+        "yank" => "tui.editor.yank",
+        "yankPop" => "tui.editor.yankPop",
+        "undo" => "tui.editor.undo",
+        "newLine" => "tui.input.newLine",
+        "submit" => "tui.input.submit",
+        "tab" => "tui.input.tab",
+        "copy" => "tui.input.copy",
+        "selectUp" => "tui.select.up",
+        "selectDown" => "tui.select.down",
+        "selectPageUp" => "tui.select.pageUp",
+        "selectPageDown" => "tui.select.pageDown",
+        "selectConfirm" => "tui.select.confirm",
+        "selectCancel" => "tui.select.cancel",
+        "interrupt" => "app.interrupt",
+        "clear" => "app.clear",
+        "exit" => "app.exit",
+        "suspend" => "app.suspend",
+        "cycleThinkingLevel" => "app.thinking.cycle",
+        "cycleModelForward" => "app.model.cycleForward",
+        "cycleModelBackward" => "app.model.cycleBackward",
+        "selectModel" => "app.model.select",
+        "expandTools" => "app.tools.expand",
+        "toggleThinking" => "app.thinking.toggle",
+        "toggleSessionNamedFilter" => "app.session.toggleNamedFilter",
+        "externalEditor" => "app.editor.external",
+        "followUp" => "app.message.followUp",
+        "dequeue" => "app.message.dequeue",
+        "pasteImage" => "app.clipboard.pasteImage",
+        "newSession" => "app.session.new",
+        "tree" => "app.session.tree",
+        "fork" => "app.session.fork",
+        "resume" => "app.session.resume",
+        "treeFoldOrUp" => "app.tree.foldOrUp",
+        "treeUnfoldOrDown" => "app.tree.unfoldOrDown",
+        "treeEditLabel" => "app.tree.editLabel",
+        "treeToggleLabelTimestamp" => "app.tree.toggleLabelTimestamp",
+        "toggleSessionPath" => "app.session.togglePath",
+        "toggleSessionSort" => "app.session.toggleSort",
+        "renameSession" => "app.session.rename",
+        "deleteSession" => "app.session.delete",
+        "deleteSessionNoninvasive" => "app.session.deleteNoninvasive",
+        _ => name,
+    }
+}
+
+/// Upstream `migrateKeybindingsConfig` + `orderKeybindingsConfig`.
+/// Returns `{config:{...}, migrated:bool}` with keys ordered by KEYBINDINGS then sorted extras.
+pub fn migrate_keybindings_config(raw_json: str) -> str {
+    let raw = pi_tui.terminal.jparse(raw_json)
+    let (keys, vals) = obj_entries(raw)
+    let migrated_keys: Vec<str> = []
+    let migrated_vals: Vec<str> = []
+    let migrated = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        let ck = legacy_keybinding_migration(k.clone())
+        if ck != k {
+            migrated = true
+            let shadowed = false
+            let j: u64 = 0
+            while j < keys.len() {
+                if legacy_keybinding_migration(keys[j].clone()) == ck && keys[j] != k {
+                    shadowed = true
+                }
+                j += 1
+            }
+            if shadowed { i += 1; continue }
+        }
+        migrated_keys.push(ck)
+        migrated_vals.push(vals[i].clone())
+        i += 1
+    }
+    let (def_keys, _) = obj_entries(pi_tui.terminal.jparse(keybindings_defaults_json()))
+    let ordered_keys: Vec<str> = []
+    let ordered_vals: Vec<str> = []
+    for dk in def_keys {
+        let j: u64 = 0
+        while j < migrated_keys.len() {
+            if migrated_keys[j] == dk {
+                ordered_keys.push(dk.clone())
+                ordered_vals.push(migrated_vals[j].clone())
+            }
+            j += 1
+        }
+    }
+    let extras: Vec<(str, str)> = []
+    let j: u64 = 0
+    while j < migrated_keys.len() {
+        let k = migrated_keys[j]
+        let known = false
+        for dk in def_keys {
+            if dk == k { known = true }
+        }
+        if !known { extras.push((k.clone(), migrated_vals[j].clone())) }
+        j += 1
+    }
+    extras.sort_by({ a, b => a.0.cmp(b.0) })
+    for e in extras {
+        ordered_keys.push(e.0.clone())
+        ordered_vals.push(e.1.clone())
+    }
+    let pairs: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < ordered_keys.len() {
+        pairs.push((ordered_keys[i].clone(), ordered_vals[i].clone()))
+        i += 1
+    }
+    pi_tui.terminal.jobj([
+        ("config", pi_tui.terminal.jobj(pairs)),
+        pi_tui.terminal.jbool_field("migrated", migrated),
+    ])
+}
+
+priv fn obj_entries(v: std.json.Value) -> (Vec<str>, Vec<str>) {
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    match v {
+        .Object { keys: ks, values } => {
+            let i: u64 = 0
+            while i < ks.len() {
+                keys.push(ks[i].clone())
+                vals.push(values[i].encode())
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    (keys, vals)
+}
+
+/// Upstream `KeybindingsManager.getResolvedBindings()` + `getConflicts()`.
+/// Returns `{resolved:{...}, conflicts:[{key,keybindings:[...]}]}`.
+pub fn keybindings_resolve(user_json: str) -> str {
+    let user = pi_tui.terminal.jparse(user_json)
+    let (keys, vals) = obj_entries(user)
+    let defaults = pi_tui.terminal.jparse(keybindings_defaults_json())
+    let (def_keys, _) = obj_entries(defaults)
+    let resolved: Vec<(str, str)> = []
+    for dk in def_keys {
+        let found = false
+        let v = ""
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] == dk { found = true; v = vals[i].clone() }
+            i += 1
+        }
+        let raw = if found { v } else { pi_tui.terminal.jget(defaults, dk).encode() }
+        let list = normalize_key_list(pi_tui.terminal.jparse(raw))
+        let encoded = if list.len() == 1 { pi_tui.terminal.jquote(list[0]) } else { pi_tui.terminal.jstr_arr_encode(list) }
+        resolved.push((dk.clone(), encoded))
+    }
+    // Conflict detection over user claims across known definitions.
+    let conflicts: Vec<str> = []
+    let ci: u64 = 0
+    while ci < keys.len() {
+        let k = keys[ci]
+        let known = false
+        for dk in def_keys { if dk == k { known = true } }
+        if !known { ci += 1; continue }
+        let claimants: Vec<str> = []
+        let dup = false
+        for ck in normalize_key_list(pi_tui.terminal.jparse(vals[ci])) {
+            for cl in claimants { if cl == ck { dup = true } }
+            if !dup { claimants.push(ck.clone()) }
+            dup = false
+        }
+        let j: u64 = ci + 1
+        while j < keys.len() {
+            let kj = keys[j]
+            let knownj = false
+            for dk in def_keys { if dk == kj { knownj = true } }
+            if knownj {
+                for ck in normalize_key_list(pi_tui.terminal.jparse(vals[j])) {
+                    let exists = false
+                    for cl in claimants { if cl == ck { exists = true } }
+                    if !exists { claimants.push(ck.clone()) }
+                }
+            }
+            j += 1
+        }
+        for ck in claimants {
+            let owners: Vec<str> = []
+            let j: u64 = 0
+            while j < keys.len() {
+                let kj = keys[j]
+                let knownj = false
+                for dk in def_keys { if dk == kj { knownj = true } }
+                if knownj {
+                    let has = false
+                    for ckk in normalize_key_list(pi_tui.terminal.jparse(vals[j])) { if ckk == ck { has = true } }
+                    if has { owners.push(kj.clone()) }
+                }
+                j += 1
+            }
+            if owners.len() > 1 {
+                let seen = false
+                for c in conflicts { if pi_tui.terminal.jstr(pi_tui.terminal.jparse(c), "key") == ck { seen = true } }
+                if !seen {
+                    conflicts.push(pi_tui.terminal.jobj([
+                        pi_tui.terminal.jstr_field("key", ck),
+                        ("keybindings", pi_tui.terminal.jstr_arr_encode(owners)),
+                    ]))
+                }
+            }
+        }
+        ci += 1
+    }
+    pi_tui.terminal.jobj([
+        ("resolved", pi_tui.terminal.jobj(resolved)),
+        ("conflicts", pi_tui.terminal.jraw_arr_encode(conflicts)),
+    ])
+}
+
+priv fn normalize_key_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        let seen = false
+        for o in out { if o == s { seen = true } }
+        if !seen { out.push(s.clone()) }
+    }
+    if v.is_array() {
+        for item in pi_tui.terminal.jvalues(v) {
+            let s = item.as_str() ?? ""
+            let seen = false
+            for o in out { if o == s { seen = true } }
+            if !seen { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+/// Upstream `getSelectPageIndex` — `Option<i64>`; `None` when key is not a page key.
+pub fn get_select_page_index(
+    key_json: str, selected_index: i64, item_count: i64, page_size: i64, bindings_json: str,
+) -> Option<i64> {
+    let b = pi_tui.terminal.jparse(bindings_json)
+    let up = normalize_key_list(pi_tui.terminal.jget(b, "tui.select.pageUp"))
+    let down = normalize_key_list(pi_tui.terminal.jget(b, "tui.select.pageDown"))
+    let key = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "key")
+    let dir: i64 = 0
+    for k in up { if k == key { dir = -1 } }
+    for k in down { if k == key { dir = 1 } }
+    if dir == 0 { return .None }
+    .Some(std.num.max(0, std.num.min(item_count - 1, selected_index + dir * page_size)))
+}
+
+// ---------------------------------------------------------------------------
+// keybindings.ts — canonical KeybindingsManager + global registry runtime state
+// (upstream `packages/tui/src/keybindings.ts:63,68,212,220,311,315`)
+// ---------------------------------------------------------------------------
+
+/// Upstream `KeybindingDefinition` (`{defaultKeys, description?}`), JSON seam.
+pub struct KeybindingDefinition {
+    pub default_keys_json: str,
+    pub description: str,
+}
+
+/// Upstream `KeybindingDefinitions` (`Record<string, KeybindingDefinition>`), JSON seam.
+pub struct KeybindingDefinitions {
+    pub json: str,
+}
+
+/// Upstream `KeybindingConflict` (`{key, keybindings}`).
+pub struct KeybindingConflict {
+    pub key: str,
+    pub keybindings: Vec<str>,
+}
+
+/// Upstream `KeybindingsManager` state (JSON seam):
+/// `{"definitions":{...},"userBindings":{...},"keysById":{...},"conflicts":[...]}`, where
+/// `keysById` maps each definition id to its resolved `KeyId[]` and `conflicts` lists
+/// direct user-binding key collisions (`KeybindingConflict[]`).
+pub struct KeybindingsManager {
+    pub definitions_json: str,
+    pub user_bindings_json: str,
+    pub keys_by_id_json: str,
+    pub conflicts_json: str,
+}
+
+/// Upstream `new KeybindingsManager(definitions, userBindings = {})` + `rebuild()`.
+pub fn keybindings_manager_new(definitions_json: str, user_bindings_json: str) -> str {
+    let defs = pi_tui.terminal.jparse(definitions_json)
+    let user = pi_tui.terminal.jparse(user_bindings_json)
+    let (def_keys, _) = obj_entries(defs)
+    let (user_keys, user_vals) = obj_entries(user)
+
+    // userClaims: Map<KeyId, Set<Keybinding>> — only definitions known to this manager,
+    // preserving insertion order of keys and claimants exactly like upstream.
+    let claim_keys: Vec<str> = []
+    let claim_owners: Vec<Vec<str>> = []
+    let ui: u64 = 0
+    while ui < user_keys.len() {
+        let id = user_keys[ui]
+        let known = false
+        for dk in def_keys { if dk == id { known = true } }
+        if known {
+            for key in normalize_key_list(pi_tui.terminal.jparse(user_vals[ui])) {
+                let idx: i64 = -1
+                let ci: u64 = 0
+                while ci < claim_keys.len() {
+                    if claim_keys[ci] == key { idx = ci.to_i64() }
+                    ci += 1
+                }
+                if idx < 0 {
+                    claim_keys.push(key.clone())
+                    claim_owners.push([])
+                    idx = (claim_keys.len() - 1).to_i64()
+                }
+                let seen = false
+                for owner in claim_owners[idx.to_u64()] { if owner == id { seen = true } }
+                if !seen { claim_owners[idx.to_u64()].push(id.clone()) }
+            }
+        }
+        ui += 1
+    }
+    let conflicts: Vec<str> = []
+    let ci: u64 = 0
+    while ci < claim_keys.len() {
+        if claim_owners[ci].len() > 1 {
+            conflicts.push(pi_tui.terminal.jobj([
+                pi_tui.terminal.jstr_field("key", claim_keys[ci].clone()),
+                ("keybindings", pi_tui.terminal.jstr_arr_encode(claim_owners[ci].clone())),
+            ]))
+        }
+        ci += 1
+    }
+
+    let pairs: Vec<(str, str)> = []
+    for id in def_keys {
+        let found = false
+        let raw = ""
+        let j: u64 = 0
+        while j < user_keys.len() {
+            if user_keys[j] == id { found = true; raw = user_vals[j].clone() }
+            j += 1
+        }
+        if !found { raw = pi_tui.terminal.jget(defs, id).encode() }
+        let entry = pi_tui.terminal.jparse(raw)
+        let list = normalize_key_list(
+            if entry.is_object() { pi_tui.terminal.jget(entry, "defaultKeys") } else { entry },
+        )
+        pairs.push((id.clone(), pi_tui.terminal.jstr_arr_encode(list)))
+    }
+    pi_tui.terminal.jobj([
+        ("definitions", definitions_json.clone()),
+        ("userBindings", user_bindings_json.clone()),
+        ("keysById", pi_tui.terminal.jobj(pairs)),
+        ("conflicts", pi_tui.terminal.jraw_arr_encode(conflicts)),
+    ])
+}
+
+/// Upstream `KeybindingsManager.matches(data, keybinding)`.
+pub fn keybindings_matches(manager_json: str, data: str, keybinding: str) -> bool needs { std.sys.Env } {
+    let m = pi_tui.terminal.jparse(manager_json)
+    let keys = pi_tui.terminal.jstr_arr(pi_tui.terminal.jget(m, "keysById"), keybinding)
+    let kitty = pi_tui.tui_canonical_keys.state_new()
+    for key in keys {
+        if pi_tui.tui_canonical_keys.matches_key(kitty, data, key) { return true }
+    }
+    false
+}
+
+/// Upstream `KeybindingsManager.getKeys(keybinding)` — JSON array of `KeyId`.
+pub fn keybindings_get_keys(manager_json: str, keybinding: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    pi_tui.terminal.jstr_arr_encode(pi_tui.terminal.jstr_arr(pi_tui.terminal.jget(m, "keysById"), keybinding))
+}
+
+/// Upstream `KeybindingsManager.getDefinition(keybinding)` — `KeybindingDefinition` JSON.
+pub fn keybindings_get_definition(manager_json: str, keybinding: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    pi_tui.terminal.jget(pi_tui.terminal.jget(m, "definitions"), keybinding).encode()
+}
+
+/// Upstream `KeybindingsManager.getConflicts()` — `KeybindingConflict[]` JSON.
+pub fn keybindings_get_conflicts(manager_json: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    let c = pi_tui.terminal.jget(m, "conflicts")
+    if c.is_array() { c.encode() } else { "[]".clone() }
+}
+
+/// Upstream `KeybindingsManager.setUserBindings(userBindings)` — rebuilds `keysById` and `conflicts`.
+pub fn keybindings_set_user_bindings(manager_json: str, user_bindings_json: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    let defs = pi_tui.terminal.jget(m, "definitions").encode()
+    keybindings_manager_new(defs, user_bindings_json)
+}
+
+/// Upstream `KeybindingsManager.getUserBindings()`.
+pub fn keybindings_get_user_bindings(manager_json: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    let b = pi_tui.terminal.jget(m, "userBindings")
+    if b.is_object() { b.encode() } else { "{}".clone() }
+}
+
+/// Upstream `KeybindingsManager.getResolvedBindings()`.
+pub fn keybindings_get_resolved_bindings(manager_json: str) -> str {
+    let m = pi_tui.terminal.jparse(manager_json)
+    let (def_keys, _) = obj_entries(pi_tui.terminal.jget(m, "definitions"))
+    let by_id = pi_tui.terminal.jget(m, "keysById")
+    let pairs: Vec<(str, str)> = []
+    for id in def_keys {
+        let keys = pi_tui.terminal.jstr_arr(by_id.clone(), id.clone())
+        let v = if keys.len() == 1 { pi_tui.terminal.jquote(keys[0]) } else { pi_tui.terminal.jstr_arr_encode(keys) }
+        pairs.push((id.clone(), v))
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+/// Upstream module-level `globalKeybindings` registry state (JSON seam):
+/// `{"keybindings": <manager-json> | null}` (null = not installed yet).
+pub fn keybindings_state_new() -> str {
+    "{\"keybindings\":null}".clone()
+}
+
+/// Upstream `setKeybindings(keybindings)` — installs the global `KeybindingsManager`.
+pub fn set_keybindings(state_json: str, manager_json: str) -> str {
+    let installed = pi_tui.terminal.jget(pi_tui.terminal.jparse(manager_json), "keysById")
+    let canonical = if installed.is_object() {
+        manager_json.clone()
+    } else {
+        keybindings_manager_new(manager_json, "{}")
+    }
+    pi_tui.terminal.jobj([("keybindings", canonical)])
+}
+
+/// Exact upstream `packages/tui/src/keybindings.ts:TUI_KEYBINDINGS` definitions
+/// (`KeybindingDefinitions`: `{defaultKeys, description?}` for each keybinding id).
+pub fn tui_keybindings_definitions_json() -> str {
+    pi_tui.terminal.jobj([
+        ("tui.editor.cursorUp", "{\"defaultKeys\":\"up\",\"description\":\"Move cursor up\"}"),
+        ("tui.editor.cursorDown", "{\"defaultKeys\":\"down\",\"description\":\"Move cursor down\"}"),
+        ("tui.editor.historyPrevious", "{\"defaultKeys\":[],\"description\":\"Select previous prompt history entry\"}"),
+        ("tui.editor.historyNext", "{\"defaultKeys\":[],\"description\":\"Select next prompt history entry\"}"),
+        ("tui.editor.cursorLeft", "{\"defaultKeys\":[\"left\",\"ctrl+b\"],\"description\":\"Move cursor left\"}"),
+        ("tui.editor.cursorRight", "{\"defaultKeys\":[\"right\",\"ctrl+f\"],\"description\":\"Move cursor right\"}"),
+        ("tui.editor.cursorWordLeft", "{\"defaultKeys\":[\"alt+left\",\"ctrl+left\",\"alt+b\"],\"description\":\"Move cursor word left\"}"),
+        ("tui.editor.cursorWordRight", "{\"defaultKeys\":[\"alt+right\",\"ctrl+right\",\"alt+f\"],\"description\":\"Move cursor word right\"}"),
+        ("tui.editor.cursorLineStart", "{\"defaultKeys\":[\"home\",\"ctrl+a\"],\"description\":\"Move to line start\"}"),
+        ("tui.editor.cursorLineEnd", "{\"defaultKeys\":[\"end\",\"ctrl+e\"],\"description\":\"Move to line end\"}"),
+        ("tui.editor.jumpForward", "{\"defaultKeys\":\"ctrl+]\",\"description\":\"Jump forward to character\"}"),
+        ("tui.editor.jumpBackward", "{\"defaultKeys\":\"ctrl+alt+]\",\"description\":\"Jump backward to character\"}"),
+        ("tui.editor.pageUp", "{\"defaultKeys\":[\"pageUp\",\"ctrl+pageUp\"],\"description\":\"Page up\"}"),
+        ("tui.editor.pageDown", "{\"defaultKeys\":[\"pageDown\",\"ctrl+pageDown\"],\"description\":\"Page down\"}"),
+        ("tui.editor.deleteCharBackward", "{\"defaultKeys\":[\"backspace\",\"shift+backspace\"],\"description\":\"Delete character backward\"}"),
+        ("tui.editor.deleteCharForward", "{\"defaultKeys\":[\"delete\",\"shift+delete\",\"ctrl+d\"],\"description\":\"Delete character forward\"}"),
+        ("tui.editor.deleteWordBackward", "{\"defaultKeys\":[\"ctrl+w\",\"alt+backspace\"],\"description\":\"Delete word backward\"}"),
+        ("tui.editor.deleteWordForward", "{\"defaultKeys\":[\"alt+d\",\"alt+delete\"],\"description\":\"Delete word forward\"}"),
+        ("tui.editor.deleteToLineStart", "{\"defaultKeys\":\"ctrl+u\",\"description\":\"Delete to line start\"}"),
+        ("tui.editor.deleteToLineEnd", "{\"defaultKeys\":\"ctrl+k\",\"description\":\"Delete to line end\"}"),
+        ("tui.editor.yank", "{\"defaultKeys\":\"ctrl+y\",\"description\":\"Yank\"}"),
+        ("tui.editor.yankPop", "{\"defaultKeys\":\"alt+y\",\"description\":\"Yank pop\"}"),
+        ("tui.editor.undo", "{\"defaultKeys\":\"ctrl+-\",\"description\":\"Undo\"}"),
+        ("tui.input.newLine", "{\"defaultKeys\":[\"shift+enter\",\"ctrl+j\"],\"description\":\"Insert newline\"}"),
+        ("tui.input.submit", "{\"defaultKeys\":\"enter\",\"description\":\"Submit input\"}"),
+        ("tui.input.tab", "{\"defaultKeys\":\"tab\",\"description\":\"Tab / autocomplete\"}"),
+        ("tui.input.copy", "{\"defaultKeys\":\"ctrl+c\",\"description\":\"Copy selection\"}"),
+        ("tui.select.up", "{\"defaultKeys\":\"up\",\"description\":\"Move selection up\"}"),
+        ("tui.select.down", "{\"defaultKeys\":\"down\",\"description\":\"Move selection down\"}"),
+        ("tui.select.pageUp", "{\"defaultKeys\":\"pageUp\",\"description\":\"Selection page up\"}"),
+        ("tui.select.pageDown", "{\"defaultKeys\":\"pageDown\",\"description\":\"Selection page down\"}"),
+        ("tui.select.confirm", "{\"defaultKeys\":\"enter\",\"description\":\"Confirm selection\"}"),
+        ("tui.select.cancel", "{\"defaultKeys\":[\"escape\",\"ctrl+c\"],\"description\":\"Cancel selection\"}"),
+        ("tui.altScreen.pageUp", "{\"defaultKeys\":\"pageUp\",\"description\":\"Scroll viewport up one page\"}"),
+        ("tui.altScreen.pageDown", "{\"defaultKeys\":\"pageDown\",\"description\":\"Scroll viewport down one page\"}"),
+        ("tui.altScreen.halfPageUp", "{\"defaultKeys\":[],\"description\":\"Scroll viewport up half a page\"}"),
+        ("tui.altScreen.halfPageDown", "{\"defaultKeys\":[],\"description\":\"Scroll viewport down half a page\"}"),
+        ("tui.altScreen.lineUp", "{\"defaultKeys\":[],\"description\":\"Scroll viewport up one line\"}"),
+        ("tui.altScreen.lineDown", "{\"defaultKeys\":[],\"description\":\"Scroll viewport down one line\"}"),
+        ("tui.altScreen.previousPrompt", "{\"defaultKeys\":[\"ctrl+shift+up\",\"ctrl+up\"],\"description\":\"Jump to previous semantic prompt\"}"),
+        ("tui.altScreen.nextPrompt", "{\"defaultKeys\":[\"ctrl+shift+down\",\"ctrl+down\"],\"description\":\"Jump to next semantic prompt\"}"),
+        ("tui.altScreen.search", "{\"defaultKeys\":\"ctrl+shift+f\",\"description\":\"Search the primary scroll view\"}"),
+        ("tui.altScreen.searchNext", "{\"defaultKeys\":[\"enter\",\"ctrl+g\"],\"description\":\"Select the next search match\"}"),
+        ("tui.altScreen.searchPrevious", "{\"defaultKeys\":[\"shift+enter\",\"ctrl+shift+g\"],\"description\":\"Select the previous search match\"}"),
+        ("tui.altScreen.searchClose", "{\"defaultKeys\":\"escape\",\"description\":\"Close transcript search\"}"),
+        ("tui.altScreen.top", "{\"defaultKeys\":\"ctrl+home\",\"description\":\"Scroll viewport to top\"}"),
+        ("tui.altScreen.bottom", "{\"defaultKeys\":\"ctrl+end\",\"description\":\"Scroll viewport to bottom\"}"),
+    ])
+}
+
+/// Upstream `getKeybindings()` — returns the installed manager, lazily constructing
+/// `new KeybindingsManager(TUI_KEYBINDINGS)` when `globalKeybindings` is null.
+pub fn get_keybindings(state_json: str) -> str {
+    let st = pi_tui.terminal.jparse(state_json)
+    let installed = pi_tui.terminal.jget(st, "keybindings")
+    if installed.is_object() {
+        return installed.encode()
+    }
+    keybindings_manager_new(tui_keybindings_definitions_json(), "{}")
+}
+
+// =============================================================================
+// keybinding-hints.ts + provider-brand.ts
+// =============================================================================
+
+/// Upstream `formatKeyText` (Linux: alt is not renamed to option).
+pub fn format_key_text(key: str, capitalize: bool) -> str {
+    let alts: Vec<str> = []
+    for k in key.split("/") {
+        let parts = k.split("+")
+        let out: Vec<str> = []
+        for part in parts {
+            if capitalize && !part.is_empty() {
+                out.push("${ascii_upper(part[0..1])}${part[1..]}")
+            } else {
+                out.push(part.clone())
+            }
+        }
+        alts.push(std.text.join(out, "+"))
+    }
+    std.text.join(alts, "/")
+}
+
+/// Upstream `keyHint(keybinding, description)` with `theme` colors.
+pub fn key_hint(key_text_str: str, description: str, theme_json: str) -> str {
+    "${pi_tui.theme.fg(theme_json, "dim", key_text_str)}${pi_tui.theme.fg(theme_json, "muted", " ${description}")}"
+}
+
+const RADIUS_COLORS: [str; 4] = ["#4d9abf", "#83ccd2", "#f1be57", "#f09082"]
+const CHARS_PER_COLOR: u64 = 4
+const CHARS_PER_SECOND: f64 = 10.0
+const GLOW_PERIOD_MS: f64 = 2400.0
+
+/// Upstream `provider-brand.ts:radiusShimmer` in 256-color mode (system theme).
+pub fn radius_shimmer(text: str, elapsed_ms: f64, theme_json: str) -> str {
+    let mode = if pi_tui.terminal.jstr(pi_tui.terminal.jparse(theme_json), "name") == "system" || theme_json.len() < 10 {
+        "256color"
+    } else {
+        "256color"
+    }
+    let _ = mode
+    let cycle: f64 = 16.0
+    let offset = (elapsed_ms / 1000.0) * CHARS_PER_SECOND
+    let out = ""
+    let index: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let ch = text[i..i + d.len]
+        let position = ((((index.to_f64() - offset) % cycle) + cycle) % cycle)
+        let band = (position / CHARS_PER_COLOR.to_f64()).floor().to_u64() % 4
+        let t = position / CHARS_PER_COLOR.to_f64() - (position / CHARS_PER_COLOR.to_f64()).floor()
+        let amount = t * t * (3.0 - 2.0 * t)
+        let c1 = pi_tui.theme.hex_to_rgb(RADIUS_COLORS[band])
+        let c2 = pi_tui.theme.hex_to_rgb(RADIUS_COLORS[(band + 1) % 4])
+        let r = ((c1.0.to_f64() + (c2.0.to_f64() - c1.0.to_f64()) * amount).round().to_u64())
+        let g = ((c1.1.to_f64() + (c2.1.to_f64() - c1.1.to_f64()) * amount).round().to_u64())
+        let b = ((c1.2.to_f64() + (c2.2.to_f64() - c1.2.to_f64()) * amount).round().to_u64())
+        let idx = pi_tui.tty_render.rgb_to_ansi256(r, g, b)
+        out.push("\x1b[38;5;${idx}m${ch}")
+        index += 1
+        i += d.len
+    }
+    "${out}\x1b[39m"
+}
+
+/// Upstream `provider-brand.ts:openRouterGlow` in 256-color mode.
+pub fn open_router_glow(text: str, elapsed_ms: f64, appearance: str, theme_json: str) -> str {
+    let base = if appearance == "light" { "#5d32e1" } else { "#c6f243" }
+    let peak = if appearance == "light" { "#8f6bff" } else { "#efffb0" }
+    let amount = (1.0 - ((2.0 * 3.141592653589793 * elapsed_ms) / GLOW_PERIOD_MS).cos()) / 2.0
+    let c1 = pi_tui.theme.hex_to_rgb(base)
+    let c2 = pi_tui.theme.hex_to_rgb(peak)
+    let r = (c1.0.to_f64() + (c2.0.to_f64() - c1.0.to_f64()) * amount).round().to_u64()
+    let g = (c1.1.to_f64() + (c2.1.to_f64() - c1.1.to_f64()) * amount).round().to_u64()
+    let b = (c1.2.to_f64() + (c2.2.to_f64() - c1.2.to_f64()) * amount).round().to_u64()
+    let idx = pi_tui.tty_render.rgb_to_ansi256(r, g, b)
+    "\x1b[38;5;${idx}m${text}\x1b[39m"
+}
+
+pub fn get_provider_brand_style(provider_id: str) -> str {
+    if provider_id == "radius" { return "radiusShimmer" }
+    if provider_id == "openrouter" { return "openRouterGlow" }
+    ""
+}
+
+/// Upstream `core/experimental.ts:areExperimentalFeaturesEnabled`.
+pub fn are_experimental_features_enabled() -> bool needs { std.sys.Env } {
+    match pi_tui.terminal.jparse("{}") {
+        _ => (),
+    }
+    match std.sys.Env.var("PI_EXPERIMENTAL") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}

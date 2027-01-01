@@ -1,0 +1,1670 @@
+/// Durable JSONL storage, identifiers, blobs, locks and document/content helpers.
+/// Canonical Blood 0.0.28 port of packages/durable/src core storage semantics.
+namespace pi_sessions.durable
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    jget(v, key).as_str() ?? ""
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    jget(v, key).as_bool() ?? false
+}
+
+priv fn parse_json(s: str) -> Option<std.json.Value> {
+    try {
+        let v = std.json.Value.parse(s)?
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn is_safe_int(v: std.json.Value) -> bool {
+    let n = v.as_u64()
+    if n is .Some(x) { return x <= 9007199254740991 }
+    let i = v.as_i64()
+    if i is .Some(x) { return x >= 0 }
+    false
+}
+
+priv fn id_str_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if is_safe_int(v) { return "${safe_int(v)}" }
+    ""
+}
+
+priv fn jid(v: std.json.Value, key: str) -> str {
+    id_str_of(jget(v, key))
+}
+
+priv fn safe_int(v: std.json.Value) -> i64 {
+    if v.as_i64() is .Some(i) { return i }
+    if v.as_u64() is .Some(u) { return u.to_i64() }
+    if v.as_f64() is .Some(f) { return f.to_i64() }
+    -1
+}
+
+priv fn obj_set_val(v: std.json.Value, key: str, newv: std.json.Value) -> std.json.Value {
+    let vv = v.clone()
+    if vv is std.json.Value.Object { keys, values } {
+        let b = std.json.object()
+        let found = false
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == key {
+                b.push(k, newv.clone())
+                found = true
+            } else {
+                b.push(k, values[i].clone())
+            }
+        }
+        if !found { b.push(key.clone(), newv) }
+        return b.finish()
+    }
+    v.clone()
+}
+
+// ===========================================================================
+// CRC32C (Castagnoli, reflected polynomial 0x82F63B78)
+// ===========================================================================
+
+pub fn crc32c(data: str) -> u64 {
+    let crc: u32 = 0xFFFFFFFF
+    for i in 0..data.len() {
+        crc = crc ^ data.byte(i).to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F63B78
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    (crc ^ 0xFFFFFFFF).to_u64()
+}
+
+pub fn crc32c_hex(data: str) -> str {
+    let v = crc32c(data)
+    let out = ""
+    let shift: i64 = 28
+    while shift >= 0 {
+        let nib = (v >> shift.to_u64()) & 15
+        out.push_byte(std.enc.hex_digit_lower(nib))
+        shift -= 4
+    }
+    out
+}
+
+// ===========================================================================
+// JSONL storage line parsing and validation
+// ===========================================================================
+
+pub const FORMAT_VERSION: u64 = 1
+pub const MAIN_FILE: str = "main.jsonl"
+
+priv struct LinesOut {
+    pub values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    pub error: str = ""
+    pub repaired: bool = false
+}
+
+priv fn validate_main_write(value: std.json.Value, desc: str) -> str {
+    if !value.is_object() { return "Invalid write in ${desc}" }
+    let ty = jstr(value, "type")
+    if ty == "conversation" || ty == "entry" || ty == "submission" {
+        let inner = jget(value, "value")
+        if !inner.is_object() || !is_safe_int(jget(inner, "id")) {
+            return "Invalid ${ty} write in ${desc}"
+        }
+        return ""
+    }
+    if ty == "task" {
+        let inner = jget(value, "value")
+        if !inner.is_object() || !is_safe_int(jget(inner, "id")) {
+            return "Invalid terminal task write in ${desc}"
+        }
+        let st = jget(inner, "state")
+        if !st.is_object() || jstr(st, "status") != "terminal" {
+            return "Invalid terminal task write in ${desc}"
+        }
+        return ""
+    }
+    if ty == "document.retire" {
+        if !is_safe_int(jget(value, "id")) { return "Invalid document retirement in ${desc}" }
+        return ""
+    }
+    if ty == "task.sidecar" {
+        if !is_safe_int(jget(value, "id")) || !is_safe_int(jget(value, "ordinal")) {
+            return "Invalid task sidecar write in ${desc}"
+        }
+        if safe_int(jget(value, "ordinal")) < 0 { return "Invalid task sidecar write in ${desc}" }
+        return ""
+    }
+    if ty == "document.create" {
+        let rec = jget(value, "record")
+        if !rec.is_object() || !is_safe_int(jget(rec, "id")) || !is_safe_int(jget(value, "ordinal")) {
+            return "Invalid document creation in ${desc}"
+        }
+        if safe_int(jget(value, "ordinal")) < 0 { return "Invalid document creation in ${desc}" }
+        return ""
+    }
+    if ty == "document.change" {
+        if !is_safe_int(jget(value, "id")) || !is_safe_int(jget(value, "ordinal")) {
+            return "Invalid document change in ${desc}"
+        }
+        if safe_int(jget(value, "ordinal")) < 0 { return "Invalid document change in ${desc}" }
+        return ""
+    }
+    "Unknown write type in ${desc}"
+}
+
+priv fn validate_marker_line(text: str, line: u64) -> (std.json.Value, str) {
+    let desc = "${MAIN_FILE} line ${line}"
+    let parsed = parse_json(text)
+    let value = match parsed { .Some(v) => v, .None => return (std.json.Value.Null, "Malformed complete ${desc}") }
+    if !value.is_object() { return (std.json.Value.Null, "Invalid commit marker in ${desc}") }
+    let fmt = jget(value, "format")
+    if fmt.as_u64() != .Some(1) { return (std.json.Value.Null, "Invalid commit marker in ${desc}") }
+    if jstr(value, "type") != "commit" { return (std.json.Value.Null, "Invalid commit marker in ${desc}") }
+    let seq = jget(value, "seq")
+    if !is_safe_int(seq) || safe_int(seq) < 1 { return (std.json.Value.Null, "Invalid commit marker in ${desc}") }
+    let writes = jget(value, "writes")
+    if !writes.is_array() { return (std.json.Value.Null, "Invalid commit marker in ${desc}") }
+    for i in 0..writes.len() {
+        let w = writes.at(i) ?? std.json.Value.Null
+        let err = validate_main_write(w, desc.clone())
+        if !err.is_empty() { return (std.json.Value.Null, err) }
+    }
+    (value, "")
+}
+
+priv fn validate_content(content: std.json.Value, desc: str) -> str {
+    if !content.is_object() { return "Invalid document content in ${desc}" }
+    if !is_safe_int(jget(content, "version")) || safe_int(jget(content, "version")) < 1 {
+        return "Invalid document content in ${desc}"
+    }
+    let kind = jstr(content, "kind")
+    if kind == "base" {
+        if jget(content, "value").is_object() { return "" }
+    } else if kind == "delta" {
+        if jget(content, "ops").is_array() { return "" }
+    }
+    "Invalid document content in ${desc}"
+}
+
+priv fn validate_sidecar_line(text: str, file: str, line: u64) -> (std.json.Value, str) {
+    let desc = "${file} line ${line}"
+    let parsed = parse_json(text)
+    let value = match parsed { .Some(v) => v, .None => return (std.json.Value.Null, "Malformed complete ${desc}") }
+    if !value.is_object() { return (std.json.Value.Null, "Invalid sidecar record in ${file} line ${line}") }
+    if jget(value, "format").as_u64() != .Some(1) || jstr(value, "type") != "record" {
+        return (std.json.Value.Null, "Invalid sidecar record in ${file} line ${line}")
+    }
+    if !is_safe_int(jget(value, "seq")) || safe_int(jget(value, "seq")) < 1 {
+        return (std.json.Value.Null, "Invalid sidecar record in ${file} line ${line}")
+    }
+    if !is_safe_int(jget(value, "ordinal")) || safe_int(jget(value, "ordinal")) < 0 {
+        return (std.json.Value.Null, "Invalid sidecar record in ${file} line ${line}")
+    }
+    let payload = jget(value, "payload")
+    if !payload.is_object() || jget(payload, "type").as_str() is .None {
+        return (std.json.Value.Null, "Invalid sidecar record in ${file} line ${line}")
+    }
+    let ptype = jstr(payload, "type")
+    if ptype == "task" {
+        let tv = jget(payload, "value")
+        if !tv.is_object() || !is_safe_int(jget(tv, "id")) {
+            return (std.json.Value.Null, "Invalid live task record in ${desc}")
+        }
+        let st = jget(tv, "state")
+        if !st.is_object() || jstr(st, "status") == "terminal" {
+            return (std.json.Value.Null, "Invalid live task record in ${desc}")
+        }
+        return (value, "")
+    }
+    if ptype == "document" {
+        if !is_safe_int(jget(payload, "id")) {
+            return (std.json.Value.Null, "Invalid document record in ${desc}")
+        }
+        let cerr = validate_content(jget(payload, "content"), desc.clone())
+        if !cerr.is_empty() { return (std.json.Value.Null, cerr) }
+        return (value, "")
+    }
+    (std.json.Value.Null, "Unknown sidecar record type in ${desc}")
+}
+
+priv fn read_lines_validated(path: str, desc_name: str, writable: bool, is_marker: bool) -> LinesOut needs { std.sys.Fs } {
+    let out = LinesOut {}
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return out }
+    let text = std.sys.Fs.read_text(path.clone()) ?? ""
+    if text.is_empty() { return out }
+    let all_lines = text.lines()
+    let has_trailing_nl = text.ends_with("\n")
+    let total = all_lines.len()
+    let kept_text = ""
+    let skipped_torn = false
+    for idx in 0..total {
+        let raw = all_lines[idx].clone()
+        let t = raw.trim()
+        if t.is_empty() {
+            if idx + 1 < total || has_trailing_nl { continue }
+        }
+        let line_no = idx + 1
+        let is_last_no_nl = !has_trailing_nl && idx + 1 == total
+        // Validate JSON first for torn detection; validators also parse again (cheap).
+        let parsed_ok = parse_json(t.clone()) is .Some(_)
+        let (val, err) = if is_marker {
+            validate_marker_line(t.clone(), line_no)
+        } else {
+            validate_sidecar_line(t.clone(), desc_name.clone(), line_no)
+        }
+        if !err.is_empty() {
+            if is_last_no_nl && !parsed_ok {
+                if writable {
+                    skipped_torn = true
+                    out.repaired = true
+                    let _ = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(kept_text.clone()))?; true } catch { _ => false }
+                    return out
+                }
+                continue
+            }
+            out.error = err
+            return out
+        }
+        out.values.push(val)
+        kept_text.push(raw)
+        kept_text.push("\n")
+    }
+    if skipped_torn {
+        out.repaired = true
+    }
+    // A trailing valid complete line without newline is kept; normalize on writable.
+    out
+}
+
+priv fn sidecar_file_name(kind: str, id: str) -> str {
+    "${kind}-${id}.jsonl"
+}
+
+priv fn is_sidecar_name(name: str) -> bool {
+    if !name.ends_with(".jsonl") { return false }
+    let dash = name.find("-") catch { std.NotFound { .. } => return false }
+    if dash == 0 { return false }
+    let prefix = name[0..dash].clone()
+    if prefix != "doc" && prefix != "task" { return false }
+    let id_part = name[dash + 1..name.len() - 6].clone()
+    if id_part.is_empty() { return false }
+    for i in 0..id_part.len() {
+        let c = id_part.byte(i)
+        if c < '0' || c > '9' { return false }
+        if i == 0 && c == '0' && id_part.len() > 1 { return false }
+    }
+    true
+}
+
+priv fn is_reclaim_name(name: str) -> bool {
+    if !name.ends_with(".reclaim") { return false }
+    let base = name[0..name.len() - 8].clone()
+    is_sidecar_name(base)
+}
+
+priv fn sidecar_key(file: str, seq: u64, ordinal: u64) -> str {
+    "${file}\u{0}${seq}\u{0}${ordinal}"
+}
+
+priv struct Loaded {
+    pub state_json: str = ""
+    pub error: str = ""
+    pub seq: u64 = 0
+    pub markers: u64 = 0
+    pub sidecars: u64 = 0
+    pub repaired: bool = false
+}
+
+priv fn apply_delta_ops(base: std.json.Value, ops: std.json.Value) -> std.json.Value {
+    let cur = base.clone()
+    if !ops.is_array() { return cur }
+    for oi in 0..ops.len() {
+        let op = ops.at(oi) ?? std.json.Value.Null
+        if !op.is_array() || op.len() == 0 { continue }
+        let verb = (op.at(0) ?? std.json.Value.Null).as_str() ?? ""
+        if verb == "r" {
+            cur = op.at(1) ?? std.json.Value.Null
+        } else if verb == "s" {
+            let path = op.at(1) ?? std.json.Value.Null
+            let val = op.at(2) ?? std.json.Value.Null
+            cur = apply_path_set(cur, path, val)
+        } else if verb == "d" {
+            let path = op.at(1) ?? std.json.Value.Null
+            cur = apply_path_delete(cur, path)
+        } else if verb == "a" {
+            let path = op.at(1) ?? std.json.Value.Null
+            let val = op.at(2) ?? std.json.Value.Null
+            cur = apply_path_append(cur, path, val)
+        } else if verb == "t" {
+            let path = op.at(1) ?? std.json.Value.Null
+            let cnt = safe_int(op.at(2) ?? std.json.Value.Null)
+            cur = apply_path_truncate(cur, path, cnt)
+        }
+    }
+    cur
+}
+
+priv fn apply_path_set(root: std.json.Value, path: std.json.Value, val: std.json.Value) -> std.json.Value {
+    if !path.is_array() || path.len() == 0 { return root.clone() }
+    let seg = path.at(0) ?? std.json.Value.Null
+    if path.len() == 1 {
+        if seg.as_str() is .Some(key) { return obj_set_val(root.clone(), key, val) }
+        if is_safe_int(seg) && root.is_array() {
+            let idx = safe_int(seg).to_u64()
+            if idx < root.len() {
+                let items = std.buf.new<std.json.Value>()
+                for i in 0..root.len() {
+                    if i == idx { std.buf.push(mut items, val.clone()) }
+                    else { std.buf.push(mut items, root.at(i) ?? std.json.Value.Null) }
+                }
+                return std.json.Value.List { items: items }
+            }
+        }
+        return root.clone()
+    }
+    if seg.as_str() is .Some(key) {
+        let child = jget(root.clone(), key)
+        let updated = apply_path_set(child, path_slice(path, 1), val)
+        return obj_set_val(root.clone(), key, updated)
+    }
+    if is_safe_int(seg) && root.is_array() {
+        let idx = safe_int(seg).to_u64()
+        if idx < root.len() {
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..root.len() {
+                if i == idx {
+                    let child = root.at(i) ?? std.json.Value.Null
+                    std.buf.push(mut items, apply_path_set(child, path_slice(path, 1), val))
+                } else {
+                    std.buf.push(mut items, root.at(i) ?? std.json.Value.Null)
+                }
+            }
+            return std.json.Value.List { items: items }
+        }
+    }
+    root.clone()
+}
+
+priv fn path_slice(path: std.json.Value, from: u64) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    if path.is_array() {
+        for i in from..path.len() {
+            std.buf.push(mut items, path.at(i) ?? std.json.Value.Null)
+        }
+    }
+    std.json.Value.List { items: items }
+}
+
+priv fn apply_path_delete(root: std.json.Value, path: std.json.Value) -> std.json.Value {
+    if !path.is_array() || path.len() == 0 { return root.clone() }
+    if path.len() > 1 {
+        let seg = path.at(0) ?? std.json.Value.Null
+        if seg.as_str() is .Some(key) {
+            let child = jget(root.clone(), key)
+            let updated = apply_path_delete(child, path_slice(path, 1))
+            return obj_set_val(root.clone(), key, updated)
+        }
+        return root.clone()
+    }
+    let seg = path.at(0) ?? std.json.Value.Null
+    if seg.as_str() is .Some(key) {
+        if root is std.json.Value.Object { keys, values } {
+            let b = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] != key { b.push(keys[i].clone(), values[i].clone()) }
+            }
+            return b.finish()
+        }
+    }
+    if is_safe_int(seg) && root.is_array() {
+        let idx = safe_int(seg).to_u64()
+        let items = std.buf.new<std.json.Value>()
+        for i in 0..root.len() {
+            if i != idx { std.buf.push(mut items, root.at(i) ?? std.json.Value.Null) }
+        }
+        return std.json.Value.List { items: items }
+    }
+    root.clone()
+}
+
+priv fn apply_path_append(root: std.json.Value, path: std.json.Value, val: std.json.Value) -> std.json.Value {
+    if !path.is_array() || path.len() == 0 { return root.clone() }
+    if path.len() > 1 {
+        let seg = path.at(0) ?? std.json.Value.Null
+        if seg.as_str() is .Some(key) {
+            let child = jget(root.clone(), key)
+            return obj_set_val(root.clone(), key, apply_path_append(child, path_slice(path, 1), val))
+        }
+        return root.clone()
+    }
+    let seg = path.at(0) ?? std.json.Value.Null
+    if seg.as_str() is .Some(key) {
+        let child = jget(root.clone(), key)
+        if child.is_array() {
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..child.len() { std.buf.push(mut items, child.at(i) ?? std.json.Value.Null) }
+            std.buf.push(mut items, val.clone())
+            return obj_set_val(root.clone(), key, std.json.Value.List { items: items })
+        }
+    }
+    root.clone()
+}
+
+priv fn apply_path_truncate(root: std.json.Value, path: std.json.Value, count: i64) -> std.json.Value {
+    if !path.is_array() || path.len() == 0 || count < 0 { return root.clone() }
+    if path.len() > 1 {
+        let seg = path.at(0) ?? std.json.Value.Null
+        if seg.as_str() is .Some(key) {
+            let child = jget(root.clone(), key)
+            return obj_set_val(root.clone(), key, apply_path_truncate(child, path_slice(path, 1), count))
+        }
+        return root.clone()
+    }
+    let seg = path.at(0) ?? std.json.Value.Null
+    if seg.as_str() is .Some(key) {
+        let child = jget(root.clone(), key)
+        if child.is_array() {
+            let n = if count.to_u64() < child.len() { count.to_u64() } else { child.len() }
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..n { std.buf.push(mut items, child.at(i) ?? std.json.Value.Null) }
+            return obj_set_val(root.clone(), key, std.json.Value.List { items: items })
+        }
+    }
+    root.clone()
+}
+
+priv fn load_state(dir: str, writable: bool) -> Loaded needs { std.sys.Fs } {
+    let res = Loaded {}
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        if writable { std.sys.Fs.make_dir_all(dir.clone()) ?? () }
+        res.state_json = "{\"seq\":0,\"nextId\":2,\"conversations\":[],\"entries\":[],\"tasks\":[],\"submissions\":[],\"documents\":[]}"
+        return res
+    }
+    let entries_dir = std.sys.Fs.list(dir.clone()) ?? []
+    if writable {
+        for e in entries_dir {
+            if e.kind == .File && is_reclaim_name(e.name.clone()) {
+                let _ = std.sys.Fs.remove(std.path.join(dir.clone(), e.name.clone())) ?? ()
+            }
+        }
+    }
+    let main_path = std.path.join(dir.clone(), MAIN_FILE.clone())
+    let main_lines = read_lines_validated(main_path.clone(), MAIN_FILE.clone(), writable, true)
+    if !main_lines.error.is_empty() {
+        res.error = main_lines.error
+        return res
+    }
+    if main_lines.repaired { res.repaired = true }
+    res.markers = main_lines.values.len()
+    // Strictly increasing commit sequence.
+    let prev_seq: u64 = 0
+    for i in 0..main_lines.values.len() {
+        let seq = safe_int(jget(main_lines.values[i], "seq")).to_u64()
+        if seq <= prev_seq {
+            res.error = "Commit sequence does not strictly increase in ${MAIN_FILE}"
+            return res
+        }
+        prev_seq = seq
+        res.seq = seq
+    }
+    // Sidecar files sorted by name.
+    let sidecar_names: Vec<str> = Vec.new<str>()
+    for e in entries_dir {
+        if e.kind == .File && is_sidecar_name(e.name.clone()) { sidecar_names.push(e.name.clone()) }
+    }
+    sidecar_names.sort_by { a, b => a.cmp(b) }
+    res.sidecars = sidecar_names.len()
+    let record_by_key: Map<str, std.json.Value> = Map.new()
+    for file in sidecar_names {
+        let sp = std.path.join(dir.clone(), file.clone())
+        let lines = read_lines_validated(sp.clone(), file.clone(), writable, false)
+        if !lines.error.is_empty() {
+            res.error = lines.error
+            return res
+        }
+        if lines.repaired { res.repaired = true }
+        let prev_i: Option<u64> = .None
+        let prev_o: Option<u64> = .None
+        for li in 0..lines.values.len() {
+            let lv = lines.values[li]
+            let seq = safe_int(jget(lv, "seq")).to_u64()
+            let ord = safe_int(jget(lv, "ordinal")).to_u64()
+            if prev_i is .Some(ps) && prev_o is .Some(po) {
+                if seq < ps || (seq == ps && ord <= po) {
+                    res.error = "Sidecar records are out of order in ${file}"
+                    return res
+                }
+            }
+            prev_i = .Some(seq)
+            prev_o = .Some(ord)
+            record_by_key.insert(sidecar_key(file.clone(), seq, ord), lv.clone())
+        }
+    }
+    // Determine current-only documents and final task liveness for reclamation tolerance.
+    let current_only: Map<str, bool> = Map.new()
+    let retired_docs: Map<str, bool> = Map.new()
+    let final_task_live: Map<str, bool> = Map.new()
+    for mi in 0..main_lines.values.len() {
+        let writes = jget(main_lines.values[mi], "writes")
+        for wi in 0..writes.len() {
+            let w = writes.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            if ty == "document.create" {
+                let rec = jget(w, "record")
+                let scope = jget(rec, "scope")
+                let history = jstr(rec, "history")
+                let is_co = jstr(scope, "kind") != "conversation" || history == "latest"
+                if is_co { current_only.insert(jid(rec, "id"), true) }
+            } else if ty == "document.retire" {
+                retired_docs.insert(jid(w, "id"), true)
+            } else if ty == "task" {
+                final_task_live.insert(jid(jget(w, "value"), "id"), false)
+            } else if ty == "task.sidecar" {
+                final_task_live.insert(jid(w, "id"), true)
+            }
+        }
+    }
+    // Latest bases per current-only doc.
+    let latest_base_seq: Map<str, u64> = Map.new()
+    let latest_base_ord: Map<str, u64> = Map.new()
+    let latest_base_seq_set: Map<str, bool> = Map.new()
+    for mi in 0..main_lines.values.len() {
+        let mseq = safe_int(jget(main_lines.values[mi], "seq")).to_u64()
+        let writes = jget(main_lines.values[mi], "writes")
+        for wi in 0..writes.len() {
+            let w = writes.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            if ty != "document.create" && ty != "document.change" { continue }
+            let id = if ty == "document.create" { jid(jget(w, "record"), "id") } else { jid(w, "id") }
+            if !(current_only.lookup(id.clone()) ?? false) { continue }
+            let ord = safe_int(jget(w, "ordinal")).to_u64()
+            let key = sidecar_key(sidecar_file_name("doc".clone(), id.clone()), mseq, ord)
+            let rec = match record_by_key.lookup(key) { .Some(v) => v, .None => continue }
+            let payload = jget(rec, "payload")
+            let content = jget(payload, "content")
+            if !payload.is_object() || jstr(payload, "type") != "document" || jid(payload, "id") != id { continue }
+            if jstr(content, "kind") != "base" { continue }
+            let prev_s = match latest_base_seq.lookup(id.clone()) { .Some(s) => s, .None => 0 }
+            let prev_o = match latest_base_ord.lookup(id.clone()) { .Some(o) => o, .None => 0 }
+            if !latest_base_seq_set.contains(id.clone()) || mseq > prev_s || (mseq == prev_s && ord > prev_o) {
+                latest_base_seq.insert(id.clone(), mseq)
+                latest_base_ord.insert(id.clone(), ord)
+                latest_base_seq_set.insert(id.clone(), true)
+            }
+        }
+    }
+    // Apply markers to state maps.
+    let conversations: Map<str, std.json.Value> = Map.new()
+    let entries_map: Map<str, std.json.Value> = Map.new()
+    let tasks: Map<str, std.json.Value> = Map.new()
+    let submissions: Map<str, std.json.Value> = Map.new()
+    let documents: Map<str, std.json.Value> = Map.new()
+    let max_id: u64 = 1
+    let confirmed: Map<str, bool> = Map.new()
+    for mi in 0..main_lines.values.len() {
+        let marker = main_lines.values[mi]
+        let mseq = safe_int(jget(marker, "seq")).to_u64()
+        let writes = jget(marker, "writes")
+        for wi in 0..writes.len() {
+            let w = writes.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            if ty == "conversation" {
+                let val = jget(w, "value")
+                let id = jid(val, "id")
+                conversations.insert(id, val.clone())
+                let idn = safe_int(jget(val, "id")).to_u64()
+                if idn > max_id { max_id = idn }
+            } else if ty == "entry" {
+                let val = jget(w, "value")
+                let id = jid(val, "id")
+                let o = std.json.object()
+                o.push("entry", val.clone())
+                o.push("commitSeq", std.json.Value.from_u64(mseq))
+                entries_map.insert(id, o.finish())
+                let idn = safe_int(jget(val, "id")).to_u64()
+                if idn > max_id { max_id = idn }
+            } else if ty == "submission" {
+                let val = jget(w, "value")
+                submissions.insert(jid(val.clone(), "id"), val.clone())
+                let idn = safe_int(jget(val, "id")).to_u64()
+                if idn > max_id { max_id = idn }
+            } else if ty == "task" {
+                let val = jget(w, "value")
+                tasks.insert(jid(val.clone(), "id"), val.clone())
+                let idn = safe_int(jget(val, "id")).to_u64()
+                if idn > max_id { max_id = idn }
+            } else if ty == "task.sidecar" {
+                let id = jid(w, "id")
+                let ord = safe_int(jget(w, "ordinal")).to_u64()
+                let key = sidecar_key(sidecar_file_name("task".clone(), id.clone()), mseq, ord)
+                let live = final_task_live.lookup(id.clone()) ?? false
+                match record_by_key.lookup(key.clone()) {
+                    .Some(rec) => {
+                        confirmed.insert(key.clone(), true)
+                        let payload = jget(rec, "payload")
+                        if jstr(payload, "type") != "task" || jid(jget(payload, "value"), "id") != id {
+                            res.error = "Confirmed task sidecar data does not match commit ${mseq}"
+                            return res
+                        }
+                        if live { tasks.insert(id.clone(), jget(payload, "value")) }
+                    }
+                    .None => {
+                        if !live {
+                            res.error = "Missing confirmed sidecar record ${sidecar_file_name("task".clone(), id.clone())} at sequence ${mseq}"
+                            return res
+                        }
+                    }
+                }
+            } else if ty == "document.create" || ty == "document.change" {
+                let id = if ty == "document.create" { jid(jget(w, "record"), "id") } else { jid(w, "id") }
+                let ord = safe_int(jget(w, "ordinal")).to_u64()
+                let fname = sidecar_file_name("doc".clone(), id.clone())
+                let key = sidecar_key(fname.clone(), mseq, ord)
+                let is_co = current_only.lookup(id.clone()) ?? false
+                let retired_co = is_co && (retired_docs.lookup(id.clone()) ?? false)
+                let before_base = false
+                if is_co {
+                    if latest_base_seq_set.contains(id.clone()) {
+                        let bs = latest_base_seq.lookup(id.clone()) ?? 0
+                        let bo = latest_base_ord.lookup(id.clone()) ?? 0
+                        if mseq < bs || (mseq == bs && ord < bo) { before_base = true }
+                    }
+                }
+                let reclaimed = retired_co || before_base
+                match record_by_key.lookup(key.clone()) {
+                    .Some(rec) => {
+                        confirmed.insert(key.clone(), true)
+                        let payload = jget(rec, "payload")
+                        if jstr(payload, "type") != "document" || jid(payload, "id") != id {
+                            res.error = "Confirmed document sidecar data does not match commit ${mseq}"
+                            return res
+                        }
+                        let content = jget(payload, "content")
+                        if ty == "document.create" {
+                            let rec_create = jget(w, "record")
+                            let mut_rec = obj_set_val(rec_create.clone(), "createdAt", std.json.Value.from_u64(mseq))
+                            let rec_id = jid(rec_create, "id")
+                            let idn = safe_int(jget(rec_create, "id")).to_u64()
+                            if idn > max_id { max_id = idn }
+                            let rev = std.json.object()
+                            if content.is_object() && !reclaimed {
+                                if content is std.json.Value.Object { keys, values } {
+                                    for k in 0..keys.len() { rev.push(keys[k].clone(), values[k].clone()) }
+                                }
+                            } else {
+                                rev.push("version", std.json.Value.from_u64(1))
+                                rev.push("kind", std.json.Value.Str { value: "base".clone() })
+                                rev.push("value", std.json.object().finish())
+                            }
+                            rev.push("seq", std.json.Value.from_u64(mseq))
+                            let revs = std.buf.new<std.json.Value>()
+                            std.buf.push(mut revs, rev.finish())
+                            let doc = std.json.object()
+                            doc.push("record", mut_rec)
+                            doc.push("revisions", std.json.Value.List { items: revs })
+                            documents.insert(rec_id, doc.finish())
+                        } else if !reclaimed {
+                            // document.change
+                            match documents.lookup(id.clone()) {
+                                .Some(docv) => {
+                                    let revs = jget(docv.clone(), "revisions")
+                                    let arr = std.buf.new<std.json.Value>()
+                                    if revs.is_array() {
+                                        let record_clone = jget(docv.clone(), "record")
+                                        let scope = jget(record_clone, "scope")
+                                        let is_current_only = jstr(scope, "kind") != "conversation" || jstr(record_clone, "history") == "latest"
+                                        if !(content.is_object() && jstr(content, "kind") == "base" && is_current_only) {
+                                            for r in 0..revs.len() { std.buf.push(mut arr, revs.at(r) ?? std.json.Value.Null) }
+                                        }
+                                    }
+                                    let rev = std.json.object()
+                                    if content is std.json.Value.Object { keys, values } {
+                                        for k in 0..keys.len() { rev.push(keys[k].clone(), values[k].clone()) }
+                                    }
+                                    rev.push("seq", std.json.Value.from_u64(mseq))
+                                    std.buf.push(mut arr, rev.finish())
+                                    let doc2 = std.json.object()
+                                    doc2.push("record", jget(docv.clone(), "record"))
+                                    doc2.push("revisions", std.json.Value.List { items: arr })
+                                    documents.insert(id, doc2.finish())
+                                }
+                                .None => {
+                                    res.error = "Invalid committed state at sequence ${mseq}"
+                                    return res
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if !reclaimed {
+                            res.error = "Missing confirmed sidecar record ${fname} at sequence ${mseq}"
+                            return res
+                        }
+                        if ty == "document.create" {
+                            let rec_create = jget(w, "record")
+                            let idn = safe_int(jget(rec_create, "id")).to_u64()
+                            if idn > max_id { max_id = idn }
+                            let mut_rec = obj_set_val(rec_create.clone(), "createdAt", std.json.Value.from_u64(mseq))
+                            let rev = std.json.object()
+                            rev.push("version", std.json.Value.from_u64(1))
+                            rev.push("kind", std.json.Value.Str { value: "base".clone() })
+                            rev.push("value", std.json.object().finish())
+                            rev.push("seq", std.json.Value.from_u64(mseq))
+                            let revs = std.buf.new<std.json.Value>()
+                            std.buf.push(mut revs, rev.finish())
+                            let doc = std.json.object()
+                            doc.push("record", mut_rec)
+                            doc.push("revisions", std.json.Value.List { items: revs })
+                            documents.insert(id, doc.finish())
+                        }
+                    }
+                }
+            } else if ty == "document.retire" {
+                let id = jid(w, "id")
+                match documents.lookup(id.clone()) {
+                    .Some(docv) => {
+                        let rec2 = obj_set_val(jget(docv.clone(), "record"), "retiredAt", std.json.Value.from_u64(mseq))
+                        let is_co = current_only.lookup(id.clone()) ?? false
+                        let doc2 = std.json.object()
+                        doc2.push("record", rec2)
+                        if is_co {
+                            doc2.push("revisions", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+                        } else {
+                            doc2.push("revisions", jget(docv.clone(), "revisions"))
+                        }
+                        documents.insert(id, doc2.finish())
+                    }
+                    .None => {
+                        res.error = "Invalid committed state at sequence ${mseq}"
+                        return res
+                    }
+                }
+            }
+        }
+    }
+    // Validate confirmed sidecar record identities and duplicate confirmation.
+    // Recompute confirmation counts to detect duplicates across markers.
+    let confirm_count: Map<str, u64> = Map.new()
+    for mi in 0..main_lines.values.len() {
+        let marker = main_lines.values[mi]
+        let mseq = safe_int(jget(marker, "seq")).to_u64()
+        let writes = jget(marker, "writes")
+        for wi in 0..writes.len() {
+            let w = writes.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            let key = if ty == "task.sidecar" {
+                sidecar_key(sidecar_file_name("task".clone(), jid(w, "id")), mseq, safe_int(jget(w, "ordinal")).to_u64())
+            } else if ty == "document.create" {
+                sidecar_key(sidecar_file_name("doc".clone(), jid(jget(w, "record"), "id")), mseq, safe_int(jget(w, "ordinal")).to_u64())
+            } else if ty == "document.change" {
+                sidecar_key(sidecar_file_name("doc".clone(), jid(w, "id")), mseq, safe_int(jget(w, "ordinal")).to_u64())
+            } else { "".clone() }
+            if key.is_empty() { continue }
+            let old = confirm_count.lookup(key.clone()) ?? 0
+            if old > 0 {
+                res.error = "Sidecar record is confirmed more than once"
+                return res
+            }
+            confirm_count.insert(key, 1)
+        }
+    }
+    // Find unconfirmed sidecar tails and truncate (writable) or skip (readOnly); also validate confirmed-before-unconfirmed.
+    for file in sidecar_names {
+        let sp_path = std.path.join(dir.clone(), file.clone())
+        let vals_res = read_lines_validated(sp_path, file.clone(), false, false)
+        if !vals_res.error.is_empty() { res.error = vals_res.error; return res }
+        let vals = vals_res.values.clone()
+        let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let saw_unconfirmed = false
+        for i in 0..vals.len() {
+            let lv = vals[i]
+            let seq = safe_int(jget(lv, "seq")).to_u64()
+            let ord = safe_int(jget(lv, "ordinal")).to_u64()
+            let key = sidecar_key(file.clone(), seq, ord)
+            if confirmed.lookup(key.clone()) is .Some(true) {
+                if saw_unconfirmed {
+                    res.error = "Confirmed record follows an unconfirmed tail in ${file}"
+                    return res
+                }
+                kept.push(lv.clone())
+            } else {
+                saw_unconfirmed = true
+            }
+        }
+        if saw_unconfirmed && writable {
+            let out = ""
+            for i in 0..kept.len() { out.push(kept[i].encode()); out.push("\n") }
+            let sp = std.path.join(dir.clone(), file.clone())
+            let _ = try { std.sys.Fs.write_atomic(sp, std.bytes.of_str(out))?; true } catch { _ => false }
+            res.repaired = true
+        }
+    }
+    // Materialize document current values.
+    let docs_out = "["
+    let mut_first = true
+    for di in 0..documents.len() {
+        // Map not ordered; iterate keys? Map has keys_view maybe; use entries? We'll gather in sorted id order below.
+    }
+    // Collect ids sorted.
+    let doc_ids: Vec<str> = Vec.new<str>()
+    for mi in 0..main_lines.values.len() {
+        let writes = jget(main_lines.values[mi], "writes")
+        for wi in 0..writes.len() {
+            let w = writes.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            let id = if ty == "document.create" { jid(jget(w, "record"), "id") } else if ty == "document.change" || ty == "document.retire" { jid(w, "id") } else { "".clone() }
+            if id.is_empty() { continue }
+            let present = doc_ids.contains(id.clone())
+            if !present { doc_ids.push(id.clone()) }
+        }
+    }
+    doc_ids.sort_by { a, b => a.cmp(b) }
+    for di in 0..doc_ids.len() {
+        let id = doc_ids[di].clone()
+        match documents.lookup(id.clone()) {
+            .Some(docv) => {
+                if !mut_first { docs_out.push(",") }
+                mut_first = false
+                let revs = jget(docv.clone(), "revisions")
+                // materialize
+                let base_v: std.json.Value = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+                let version: u64 = 1
+                let have_base = false
+                let value_json = materialize_doc(docv.clone())
+                let o = std.json.object()
+                o.push("record", jget(docv.clone(), "record"))
+                o.push("version", std.json.Value.from_u64(value_json.0))
+                o.push("value", value_json.1)
+                o.push("revisionCount", std.json.Value.from_u64(if revs.is_array() { revs.len() } else { 0 }))
+                let o_deltas = value_json.2
+                o.push("deltasSinceBase", std.json.Value.from_u64(o_deltas))
+                docs_out.push(o.finish().encode())
+            }
+            .None => {}
+        }
+    }
+    docs_out.push("]")
+    // Build arrays sorted by id.
+    let conv_ids: Vec<str> = MapKeysSorted(conversations)
+    let entry_ids: Vec<str> = MapKeysSorted(entries_map)
+    let task_ids: Vec<str> = MapKeysSorted(tasks)
+    let sub_ids: Vec<str> = MapKeysSorted(submissions)
+    let state = std.json.object()
+    state.push("seq", std.json.Value.from_u64(res.seq))
+    state.push("nextId", std.json.Value.from_u64(if max_id + 1 < 2 { 2 } else { max_id + 1 }))
+    state.push("conversations", values_array(conversations, conv_ids))
+    state.push("entries", values_array(entries_map, entry_ids))
+    state.push("tasks", values_array(tasks, task_ids))
+    state.push("submissions", values_array(submissions, sub_ids))
+    state.push("documents", match parse_json(docs_out.clone()) { .Some(v) => v, .None => std.json.Value.List { items: std.buf.new<std.json.Value>() } })
+    res.state_json = state.finish().encode()
+    res
+}
+
+priv fn materialize_doc(docv: std.json.Value) -> (u64, std.json.Value, u64) {
+    let revs = jget(docv, "revisions")
+    if !revs.is_array() || revs.len() == 0 {
+        return (1, std.json.object().finish(), 0)
+    }
+    let mut_base_idx: i64 = -1
+    let i: i64 = revs.len().to_i64() - 1
+    while i >= 0 {
+        let r = revs.at(i.to_u64()) ?? std.json.Value.Null
+        if jstr(r, "kind") == "base" { mut_base_idx = i; break }
+        i -= 1
+    }
+    if mut_base_idx < 0 { return (1, std.json.object().finish(), 0) }
+    let base = revs.at(mut_base_idx.to_u64()) ?? std.json.Value.Null
+    let version = safe_int(jget(base, "version")).to_u64()
+    let mut_val = jget(base, "value")
+    let mut_deltas: u64 = 0
+    let k = mut_base_idx.to_u64() + 1
+    while k < revs.len() {
+        let r = revs.at(k) ?? std.json.Value.Null
+        if jstr(r, "kind") == "delta" {
+            if safe_int(jget(r, "version")).to_u64() != version { break }
+            mut_val = apply_delta_ops(mut_val, jget(r, "ops"))
+            mut_deltas += 1
+        }
+        k += 1
+    }
+    (version, mut_val, mut_deltas)
+}
+
+priv fn MapKeysSorted(m: Map<str, std.json.Value>) -> Vec<str> {
+    let ids: Vec<str> = Vec.new<str>()
+    // Map iteration via keys_view
+    let ks = m.keys_view()
+    for i in 0..ks.len() { ids.push(ks[i].clone()) }
+    ids.sort_by { a, b => {
+        let ai = std.num.parse_u64(a.clone()) catch { _ => 0 }
+        let bi = std.num.parse_u64(b.clone()) catch { _ => 0 }
+        ai.cmp(bi)
+    } }
+    ids
+}
+
+priv fn values_array(m: Map<str, std.json.Value>, ids: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        match m.lookup(ids[i].clone()) {
+            .Some(v) => std.buf.push(mut items, v),
+            .None => {}
+        }
+    }
+    std.json.Value.List { items: items }
+}
+
+// ===========================================================================
+// Public JSONL storage API
+// ===========================================================================
+
+pub fn jsonl_open(dir: str, read_only: bool) -> str needs { std.sys.Fs } {
+    let loaded = load_state(dir, !read_only)
+    if !loaded.error.is_empty() {
+        return pi_sessions.sessions.json_obj([
+            ("ok", "false"),
+            ("name", pi_sessions.sessions.json_quote("JsonlCorruptionError")),
+            ("error", pi_sessions.sessions.json_quote(loaded.error)),
+        ])
+    }
+    pi_sessions.sessions.json_obj([
+        ("ok", "true"),
+        ("seq", "${loaded.seq}"),
+        ("markers", "${loaded.markers}"),
+        ("sidecars", "${loaded.sidecars}"),
+        ("repaired", if loaded.repaired { "true" } else { "false" }),
+        ("readOnly", if read_only { "true" } else { "false" }),
+    ])
+}
+
+pub fn jsonl_recover(dir: str, read_only: bool) -> str needs { std.sys.Fs } {
+    jsonl_open(dir, read_only)
+}
+
+fn validate_write_object(w: std.json.Value) -> str {
+    if !w.is_object() { return "Storage write is not an object" }
+    let ty = jstr(w, "type")
+    if ty == "conversation" || ty == "entry" || ty == "task" || ty == "submission" {
+        let val = jget(w, "value")
+        if !val.is_object() || !is_safe_int(jget(val, "id")) { return "Invalid ${ty} write" }
+        if ty == "task" && !jget(val, "state").is_object() { return "Invalid task write" }
+        return ""
+    }
+    if ty == "document.create" || ty == "document.copy" {
+        let rec = jget(w, "record")
+        if !rec.is_object() || !is_safe_int(jget(rec, "id")) { return "Invalid document creation" }
+        if ty == "document.create" {
+            let content = jget(w, "content")
+            let cerr = validate_content(content, "write".clone())
+            if !cerr.is_empty() { return cerr }
+        } else if !jget(w, "source").is_object() { return "Invalid document copy" }
+        return ""
+    }
+    if ty == "document.change" {
+        if !is_safe_int(jget(w, "id")) { return "Invalid document change" }
+        return validate_content(jget(w, "content"), "write".clone())
+    }
+    if ty == "document.retire" {
+        if !is_safe_int(jget(w, "id")) { return "Invalid document retirement" }
+        return ""
+    }
+    "Unknown write type"
+}
+
+pub fn jsonl_commit(dir: str, batches_json: str) -> str needs { std.sys.Fs } {
+    let loaded = load_state(dir.clone(), true)
+    if !loaded.error.is_empty() {
+        return pi_sessions.sessions.json_obj([
+            ("ok", "false"),
+            ("name", pi_sessions.sessions.json_quote("JsonlCorruptionError")),
+            ("error", pi_sessions.sessions.json_quote(loaded.error)),
+        ])
+    }
+    let batches = match parse_json(batches_json.trim()) { .Some(v) => v, .None => return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("invalid batches JSON"))]) }
+    if !batches.is_array() { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("batches must be an array"))]) }
+    let stored: u64 = 0
+    let refused: str = ""
+    let markers_out = ""
+    let sidecars_out: Map<str, str> = Map.new()
+    let next_seq = loaded.seq + 1
+    let mut_seq = next_seq
+    for bi in 0..batches.len() {
+        let batch = batches.at(bi) ?? std.json.Value.Null
+        if !batch.is_array() {
+            refused = "Commit batch must be an array"
+            break
+        }
+        // Validate all writes first.
+        let batch_err = ""
+        for wi in 0..batch.len() {
+            let werr = validate_write_object(batch.at(wi) ?? std.json.Value.Null)
+            if !werr.is_empty() { batch_err = werr; break }
+        }
+        if !batch_err.is_empty() {
+            refused = batch_err
+            break
+        }
+        let stride: u64 = 0
+        let writes_arr = std.buf.new<std.json.Value>()
+        for wi in 0..batch.len() {
+            let w = batch.at(wi) ?? std.json.Value.Null
+            let ty = jstr(w, "type")
+            if ty == "task" {
+                let val = jget(w, "value")
+                if jstr(jget(val, "state"), "status") != "terminal" {
+                    let ordinal = stride
+                    stride += 1
+                    let file = sidecar_file_name("task".clone(), jid(val, "id"))
+                    let rec = std.json.object()
+                    rec.push("format", std.json.Value.from_u64(1))
+                    rec.push("type", std.json.Value.Str { value: "record".clone() })
+                    rec.push("seq", std.json.Value.from_u64(mut_seq))
+                    rec.push("ordinal", std.json.Value.from_u64(ordinal))
+                    let payload = std.json.object()
+                    payload.push("type", std.json.Value.Str { value: "task".clone() })
+                    payload.push("value", val)
+                    rec.push("payload", payload.finish())
+                    let line = "${rec.finish().encode()}\n"
+                    let prev = sidecars_out.lookup(file.clone()) ?? ""
+                    sidecars_out.insert(file, "${prev}${line}")
+                    let op = std.json.object()
+                    op.push("type", std.json.Value.Str { value: "task.sidecar".clone() })
+                    op.push("id", jget(val, "id"))
+                    op.push("ordinal", std.json.Value.from_u64(ordinal))
+                    std.buf.push(mut writes_arr, op.finish())
+                } else {
+                    std.buf.push(mut writes_arr, w)
+                }
+            } else if ty == "document.create" || ty == "document.change" {
+                let rec_create = jget(w, "record")
+                let id = if ty == "document.create" { jid(rec_create, "id") } else { jid(w, "id") }
+                let content = jget(w, "content")
+                let ordinal = stride
+                stride += 1
+                let file = sidecar_file_name("doc".clone(), id.clone())
+                let rec = std.json.object()
+                rec.push("format", std.json.Value.from_u64(1))
+                rec.push("type", std.json.Value.Str { value: "record".clone() })
+                rec.push("seq", std.json.Value.from_u64(mut_seq))
+                rec.push("ordinal", std.json.Value.from_u64(ordinal))
+                let payload = std.json.object()
+                payload.push("type", std.json.Value.Str { value: "document".clone() })
+                if ty == "document.create" {
+                    payload.push("id", jget(rec_create, "id"))
+                } else {
+                    payload.push("id", jget(w, "id"))
+                }
+                payload.push("content", content)
+                rec.push("payload", payload.finish())
+                let line = "${rec.finish().encode()}\n"
+                let prev = sidecars_out.lookup(file.clone()) ?? ""
+                sidecars_out.insert(file, "${prev}${line}")
+                let op = std.json.object()
+                op.push("type", std.json.Value.Str { value: ty.clone() })
+                op.push("ordinal", std.json.Value.from_u64(ordinal))
+                if ty == "document.create" {
+                    op.push("record", rec_create)
+                } else {
+                    op.push("id", jget(w, "id"))
+                }
+                std.buf.push(mut writes_arr, op.finish())
+            } else {
+                std.buf.push(mut writes_arr, w)
+            }
+        }
+        let marker = std.json.object()
+        marker.push("format", std.json.Value.from_u64(1))
+        marker.push("type", std.json.Value.Str { value: "commit".clone() })
+        marker.push("seq", std.json.Value.from_u64(mut_seq))
+        marker.push("writes", std.json.Value.List { items: writes_arr })
+        markers_out.push(marker.finish().encode())
+        markers_out.push("\n")
+        mut_seq += 1
+        stored += 1
+    }
+    // Write sidecars then markers in one write each (fsync omitted).
+    if !markers_out.is_empty() {
+        // Append sidecars.
+        for bi in 0..sidecars_out.len() {
+            // Map keys_view
+        }
+        let keys = sidecars_out.keys_view()
+        for ki in 0..keys.len() {
+            let file = keys[ki].clone()
+            let content = sidecars_out.lookup(file.clone()) ?? ""
+            let sp = std.path.join(dir.clone(), file.clone())
+            let existing = std.sys.Fs.read_text(sp.clone()) ?? ""
+            let _ = std.sys.Fs.write_atomic(sp, std.bytes.of_str("${existing}${content}")) ?? ()
+        }
+        let main_path = std.path.join(dir.clone(), MAIN_FILE.clone())
+        let existing_main = std.sys.Fs.read_text(main_path.clone()) ?? ""
+        let _ = std.sys.Fs.write_atomic(main_path, std.bytes.of_str("${existing_main}${markers_out}")) ?? ()
+    }
+    if refused.is_empty() {
+        pi_sessions.sessions.json_obj([("ok", "true"), ("kind", pi_sessions.sessions.json_quote("stored")), ("stored", "${stored}")])
+    } else {
+        pi_sessions.sessions.json_obj([
+            ("ok", "true"),
+            ("kind", pi_sessions.sessions.json_quote("refused")),
+            ("stored", "${stored}"),
+            ("refused", pi_sessions.sessions.json_quote(refused)),
+        ])
+    }
+}
+
+pub fn jsonl_state(dir: str) -> str needs { std.sys.Fs } {
+    let loaded = load_state(dir.clone(), false)
+    if !loaded.error.is_empty() {
+        return pi_sessions.sessions.json_obj([
+            ("ok", "false"),
+            ("name", pi_sessions.sessions.json_quote("JsonlCorruptionError")),
+            ("error", pi_sessions.sessions.json_quote(loaded.error)),
+        ])
+    }
+    loaded.state_json
+}
+
+priv fn state_find(dir: str, arr_key: str, id: str) -> str needs { std.sys.Fs } {
+    let st_s = jsonl_state(dir.clone())
+    let st = match parse_json(st_s) { .Some(v) => v, .None => return "null" }
+    if jbool(st.clone(), "ok") == false && jget(st.clone(), "error").is_null() == false { return "null" }
+    let arr = jget(st, arr_key)
+    if !arr.is_array() { return "null" }
+    let idn = std.num.parse_u64(id.trim()) catch { _ => return "null" }
+    for i in 0..arr.len() {
+        let item = arr.at(i) ?? std.json.Value.Null
+        let val = if arr_key == "entries" { jget(item.clone(), "entry") } else if arr_key == "documents" { jget(item.clone(), "record") } else { item.clone() }
+        let rid = jid(val.clone(), "id")
+        if rid == id.trim() { return item.encode() }
+        if jget(val.clone(), "id").as_u64() == .Some(idn) { return item.encode() }
+    }
+    "null"
+}
+
+pub fn jsonl_conversation(dir: str, id: str) -> str needs { std.sys.Fs } { state_find(dir, "conversations", id) }
+pub fn jsonl_entry(dir: str, id: str) -> str needs { std.sys.Fs } { state_find(dir, "entries", id) }
+pub fn jsonl_task(dir: str, id: str) -> str needs { std.sys.Fs } { state_find(dir, "tasks", id) }
+pub fn jsonl_submission(dir: str, id: str) -> str needs { std.sys.Fs } { state_find(dir, "submissions", id) }
+pub fn jsonl_document(dir: str, id: str) -> str needs { std.sys.Fs } { state_find(dir, "documents", id) }
+
+pub fn jsonl_find_document(dir: str, kind: str, scope_kind: str, key: str) -> str needs { std.sys.Fs } {
+    let st_s = jsonl_state(dir.clone())
+    let st = match parse_json(st_s) { .Some(v) => v, .None => return "null" }
+    let docs = jget(st, "documents")
+    if !docs.is_array() { return "null" }
+    for i in 0..docs.len() {
+        let d = docs.at(i) ?? std.json.Value.Null
+        let rec = jget(d.clone(), "record")
+        if jstr(rec.clone(), "kind") != kind { continue }
+        let scope = jget(rec.clone(), "scope")
+        if jstr(scope, "kind") != scope_kind { continue }
+        if !key.is_empty() && jstr(rec.clone(), "key") != key { continue }
+        if key.is_empty() && !jget(rec.clone(), "key").is_null() { continue }
+        if !jget(rec.clone(), "retiredAt").is_null() { continue }
+        return d.encode()
+    }
+    "null"
+}
+
+pub fn jsonl_mint_id(dir: str) -> str needs { std.sys.Fs } {
+    let loaded = load_state(dir.clone(), false)
+    if !loaded.error.is_empty() { return "null" }
+    let st = match parse_json(loaded.state_json) { .Some(v) => v, .None => return "null" }
+    jget(st, "nextId").encode()
+}
+
+// ===========================================================================
+// Durable store export/import bundle
+// ===========================================================================
+
+pub fn jsonl_export_bundle(dir: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("storage directory not found"))])
+    }
+    let entries = std.sys.Fs.list(dir.clone()) ?? []
+    let files = std.json.object()
+    for e in entries {
+        if e.kind != .File { continue }
+        if e.name == MAIN_FILE || is_sidecar_name(e.name.clone()) {
+            let content = std.sys.Fs.read_text(std.path.join(dir.clone(), e.name.clone())) ?? ""
+            files.push(e.name.clone(), std.json.Value.Str { value: content })
+        }
+    }
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("format", std.json.Value.from_u64(1))
+    o.push("files", files.finish())
+    o.finish().encode()
+}
+
+pub fn jsonl_import_bundle(dir: str, bundle_json: str) -> str needs { std.sys.Fs } {
+    let b = match parse_json(bundle_json.trim()) { .Some(v) => v, .None => return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("invalid bundle JSON"))]) }
+    if jget(b.clone(), "format").as_u64() != .Some(1) { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("unsupported bundle format"))]) }
+    let files = jget(b, "files")
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    if files is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            if name != MAIN_FILE && !is_sidecar_name(name.clone()) {
+                return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("invalid bundle file name: ${name}"))])
+            }
+            let content = values[i].as_str() ?? ""
+            let path = std.path.join(dir.clone(), name.clone())
+            let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?; true } catch { _ => false }
+            if !ok { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("failed to write ${name}"))]) }
+        }
+    }
+    let loaded = load_state(dir.clone(), true)
+    if !loaded.error.is_empty() {
+        return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote(loaded.error))])
+    }
+    pi_sessions.sessions.json_obj([("ok", "true"), ("seq", "${loaded.seq}"), ("markers", "${loaded.markers}")])
+}
+
+// ===========================================================================
+// Durable blobs and locks
+// ===========================================================================
+
+pub fn blob_put(dir: str, data: str) -> str needs { std.sys.Fs } {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(data.clone()).view_of())
+    let id = std.enc.hex_str(digest)
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let path = std.path.join(dir.clone(), id.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        let ok = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(data.clone()))?; true } catch { _ => false }
+        if !ok { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("failed to write blob"))]) }
+    }
+    pi_sessions.sessions.json_obj([("ok", "true"), ("id", pi_sessions.sessions.json_quote(id)), ("path", pi_sessions.sessions.json_quote(path)), ("size", "${data.len()}")])
+}
+
+pub fn blob_get(dir: str, id: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), id.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("blob not found"))]) }
+    let data = std.sys.Fs.read_text(path) ?? ""
+    pi_sessions.sessions.json_obj([("ok", "true"), ("id", pi_sessions.sessions.json_quote(id)), ("data", pi_sessions.sessions.json_quote(data))])
+}
+
+pub fn blob_delete(dir: str, id: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir.clone(), id.clone())
+    let ok = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    pi_sessions.sessions.json_obj([("ok", if ok { "true" } else { "false" }), ("id", pi_sessions.sessions.json_quote(id))])
+}
+
+pub fn lock_acquire(path: str, owner: str, ttl_ms: u64, now_ms: u64) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let existing = std.sys.Fs.read_text(path.clone()) ?? ""
+        let ev = match parse_json(existing.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+        let locked_at = safe_int(jget(ev, "acquiredAt"))
+        let exp = safe_int(jget(ev, "expiresAt"))
+        let expired = locked_at < 0 || exp < 0 || now_ms.to_i64() >= exp
+        if !expired {
+            return pi_sessions.sessions.json_obj([("ok", "false"), ("locked", "true"), ("owner", pi_sessions.sessions.json_quote(jstr(ev, "owner")))])
+        }
+    }
+    let o = std.json.object()
+    o.push("owner", std.json.Value.Str { value: owner.clone() })
+    o.push("acquiredAt", std.json.Value.from_u64(now_ms))
+    o.push("expiresAt", std.json.Value.from_u64(now_ms + ttl_ms))
+    if std.path.parent_view(path.clone()) is .Some(p) {
+        let parent = p.to_owned()
+        if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent) ?? () }
+    }
+    let ok = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str("${o.finish().encode()}\n"))?; true } catch { _ => false }
+    if !ok { return pi_sessions.sessions.json_obj([("ok", "false"), ("locked", "false"), ("error", pi_sessions.sessions.json_quote("failed to write lock"))]) }
+    pi_sessions.sessions.json_obj([("ok", "true"), ("owner", pi_sessions.sessions.json_quote(owner)), ("expiresAt", "${now_ms + ttl_ms}")])
+}
+
+pub fn lock_release(path: str, owner: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("lock not held"))]) }
+    let existing = std.sys.Fs.read_text(path.clone()) ?? ""
+    let ev = match parse_json(existing.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    if jstr(ev.clone(), "owner") != owner {
+        return pi_sessions.sessions.json_obj([("ok", "false"), ("error", pi_sessions.sessions.json_quote("lock owned by another"))])
+    }
+    let ok = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    pi_sessions.sessions.json_obj([("ok", if ok { "true" } else { "false" }), ("owner", pi_sessions.sessions.json_quote(owner))])
+}
+
+pub fn lock_status(path: str, now_ms: u64) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return pi_sessions.sessions.json_obj([("locked", "false")]) }
+    let existing = std.sys.Fs.read_text(path) ?? ""
+    let ev = match parse_json(existing.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let exp = safe_int(jget(ev.clone(), "expiresAt"))
+    let expired = exp < 0 || now_ms.to_i64() >= exp
+    pi_sessions.sessions.json_obj([
+        ("locked", if expired { "false" } else { "true" }),
+        ("owner", pi_sessions.sessions.json_quote(jstr(ev.clone(), "owner"))),
+        ("expiresAt", "${if exp < 0 { 0 } else { exp.to_u64() }}"),
+        ("expired", if expired { "true" } else { "false" }),
+    ])
+}
+
+// ===========================================================================
+// BM25 ranking over JSON documents (used by tool/session search)
+// ===========================================================================
+
+priv fn tokenize(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let low = std.text.ascii_lower_str(s)
+    let cur = ""
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        let alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if alnum {
+            cur.push_byte(c)
+        } else if !cur.is_empty() {
+            out.push(cur.clone())
+            cur = "".clone()
+        }
+    }
+    if !cur.is_empty() { out.push(cur.clone()) }
+    out
+}
+
+/// Rank JSON array of documents `{id?, text}` by BM25. Returns JSON array of
+/// `{index, id, score}` sorted descending (ties by original index).
+pub fn bm25_rank(docs_json: str, query: str, limit: u64) -> str {
+    let docs = match parse_json(docs_json.trim()) { .Some(v) => v, .None => return "[]" }
+    if !docs.is_array() { return "[]" }
+    let qterms = tokenize(query)
+    let n = docs.len()
+    if n == 0 || qterms.len() == 0 { return "[]" }
+    let doc_terms: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let total_len: u64 = 0
+    for i in 0..n {
+        let d = docs.at(i) ?? std.json.Value.Null
+        let text = if d.as_str() is .Some(s) { s } else { jstr(d.clone(), "text") }
+        let ts = tokenize(text)
+        total_len += ts.len()
+        doc_terms.push(ts)
+    }
+    let avgdl = total_len.to_f64() / n.to_f64()
+    if avgdl <= 0.0 { return "[]" }
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let rows: Vec<(f64, u64, str)> = Vec.new<(f64, u64, str)>()
+    for i in 0..n {
+        let ts = doc_terms[i].clone()
+        let dl = ts.len().to_f64()
+        let score: f64 = 0.0
+        for qt in qterms.clone() {
+            let mut_df: u64 = 0
+            for j in 0..n {
+                if doc_terms[j].contains(qt.clone()) { mut_df += 1 }
+            }
+            if mut_df == 0 { continue }
+            let mut_tf: u64 = 0
+            for t in ts.clone() { if t == qt { mut_tf += 1 } }
+            if mut_tf == 0 { continue }
+            let idf = (1.0 + (n.to_f64() - mut_df.to_f64() + 0.5) / (mut_df.to_f64() + 0.5)).ln()
+            let tf = mut_tf.to_f64()
+            let denom = tf + k1 * (1.0 - b + b * dl / avgdl)
+            score += idf * (tf * (k1 + 1.0)) / denom
+        }
+        if score > 0.0 {
+            let d = docs.at(i) ?? std.json.Value.Null
+            let did = if d.as_str() is .Some(_) { "".clone() } else { jid(d, "id") }
+            let o = std.json.object()
+            o.push("index", std.json.Value.from_u64(i))
+            o.push("id", std.json.Value.Str { value: did })
+            o.push("score", std.json.Value.from_f64(score))
+            rows.push((score, i, o.finish().encode()))
+        }
+    }
+    // Insertion sort score desc, index asc.
+    let len = rows.len()
+    let a: u64 = 1
+    while a < len {
+        let key = rows[a].clone()
+        let j = a
+        let go = true
+        while j > 0 && go {
+            let prev = rows[j - 1].clone()
+            if prev.0 < key.0 || (prev.0 == key.0 && prev.1 > key.1) {
+                rows[j] = prev
+                j -= 1
+            } else { go = false }
+        }
+        rows[j] = key
+        a += 1
+    }
+    let out = "["
+    let mut_count: u64 = 0
+    for i in 0..rows.len() {
+        if limit > 0 && mut_count >= limit { break }
+        if mut_count > 0 { out.push(",") }
+        out.push(rows[i].2.clone())
+        mut_count += 1
+    }
+    out.push("]")
+    out
+}
+
+// ===========================================================================
+// Ordered scans with cursor/filter (storage/scan.ts)
+// ===========================================================================
+
+priv fn scan_order(query: std.json.Value, cursor: std.json.Value, fallback: str) -> (str, i64, str) {
+    let req = jget(query.clone(), "order")
+    let req_s = if req.as_str() is .Some(s) { s.clone() } else { "".clone() }
+    if !req_s.is_empty() && req_s != "ascending" && req_s != "descending" {
+        return ("", -1, "Invalid scan order: ${req_s}")
+    }
+    if !cursor.is_object() {
+        let order = if req_s.is_empty() { fallback.clone() } else { req_s.clone() }
+        return (order.clone(), -1, "")
+    }
+    let after = jget(cursor.clone(), "after")
+    if !is_safe_int(after) { return ("", -1, "Invalid storage cursor") }
+    let stored = jstr(cursor.clone(), "order")
+    if !stored.is_empty() && stored != "ascending" && stored != "descending" {
+        return ("", -1, "Invalid storage cursor")
+    }
+    let order = if stored.is_empty() { if req_s.is_empty() { fallback.clone() } else { req_s.clone() } } else { stored.clone() }
+    if !req_s.is_empty() && req_s != order {
+        return ("", -1, "The cursor continues a ${order} scan; the query asks for ${req_s}")
+    }
+    (order, safe_int(after), "")
+}
+
+priv fn record_id_num(v: std.json.Value) -> i64 {
+    safe_int(jget(v, "id"))
+}
+
+priv fn scan_items(state: std.json.Value, arr_key: str, query: std.json.Value, limit: u64, cursor: std.json.Value, fallback: str, filter_kind: str) -> str {
+    let (order, after, err) = scan_order(query.clone(), cursor, fallback)
+    if !err.is_empty() {
+        return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err)), ("name", pi_sessions.sessions.json_quote("StorageRequestError"))])
+    }
+    let arr = jget(state, arr_key)
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if arr.is_array() {
+        for i in 0..arr.len() {
+            let raw = arr.at(i) ?? std.json.Value.Null
+            let item = if arr_key == "entries" { jget(raw.clone(), "entry") } else if arr_key == "documents" { jget(raw.clone(), "record") } else { raw.clone() }
+            // Filters
+            let keep = true
+            if filter_kind == "conversations" {
+                let owner = jget(item.clone(), "owner")
+                let qconv = jget(query.clone(), "ownerConversationId")
+                let qtask = jget(query.clone(), "ownerTaskId")
+                if !qconv.is_null() {
+                    if !owner.is_object() || jid(owner.clone(), "conversationId") != id_str_of(qconv) { keep = false }
+                }
+                if !qtask.is_null() {
+                    if !owner.is_object() || jid(owner.clone(), "taskId") != id_str_of(qtask) { keep = false }
+                }
+            } else if filter_kind == "entries" {
+                let qconv = jget(query.clone(), "conversationId")
+                if !qconv.is_null() && jid(item.clone(), "conversationId") != id_str_of(qconv) { keep = false }
+                let idn = record_id_num(item.clone())
+                let minv = jget(query.clone(), "minEntryId")
+                let maxv = jget(query.clone(), "maxEntryId")
+                if !minv.is_null() && idn < safe_int(minv) { keep = false }
+                if !maxv.is_null() && idn > safe_int(maxv) { keep = false }
+            } else if filter_kind == "tasks" {
+                let qstatus = jstr(query.clone(), "status")
+                if !qstatus.is_empty() && jstr(jget(item.clone(), "state"), "status") != qstatus { keep = false }
+                let qconv = jget(query.clone(), "conversationId")
+                if !qconv.is_null() && jid(item.clone(), "conversationId") != id_str_of(qconv) { keep = false }
+                let qkind = jstr(query.clone(), "kind")
+                if !qkind.is_empty() && jstr(item.clone(), "kind") != qkind { keep = false }
+                let qabort = jget(query.clone(), "abortRequested")
+                if !qabort.is_null() && jbool(item.clone(), "abortRequested") != (qabort.as_bool() ?? false) { keep = false }
+                let qbg = jget(query.clone(), "background")
+                if !qbg.is_null() && jbool(item.clone(), "background") != (qbg.as_bool() ?? false) { keep = false }
+            } else if filter_kind == "submissions" {
+                let qstatus = jstr(query.clone(), "status")
+                if !qstatus.is_empty() && jstr(item.clone(), "status") != qstatus { keep = false }
+                let qconv = jget(query.clone(), "conversationId")
+                if !qconv.is_null() && jid(item.clone(), "conversationId") != id_str_of(qconv) { keep = false }
+            } else if filter_kind == "documents" {
+                let qkind = jstr(query.clone(), "kind")
+                if !qkind.is_empty() && jstr(item.clone(), "kind") != qkind { keep = false }
+                let qscope = jget(query.clone(), "scope")
+                if qscope.is_object() {
+                    let sk = jstr(qscope.clone(), "kind")
+                    let isk = jstr(jget(item.clone(), "scope"), "kind")
+                    if sk != isk { keep = false }
+                }
+                if !(arr_key == "documents") { keep = true }
+            }
+            if keep { items.push(item) }
+        }
+    }
+    // Sort by numeric id according to order.
+    let n = items.len()
+    let a: u64 = 1
+    while a < n {
+        let key = items[a].clone()
+        let kid = record_id_num(key.clone())
+        let j = a
+        let go = true
+        while j > 0 && go {
+            let prev_id = record_id_num(items[j - 1].clone())
+            let swap = if order == "ascending" { prev_id > kid } else { prev_id < kid }
+            if swap {
+                items[j] = items[j - 1].clone()
+                j -= 1
+            } else { go = false }
+        }
+        items[j] = key
+        a += 1
+    }
+    // Cursor position.
+    let start: u64 = 0
+    if after >= 0 {
+        let mut_start: u64 = items.len()
+        for i in 0..items.len() {
+            let idn = record_id_num(items[i].clone())
+            if order == "ascending" {
+                if idn > after { mut_start = i; break }
+            } else {
+                if idn < after { mut_start = i; break }
+            }
+        }
+        start = mut_start
+    }
+    let out_items = "["
+    let count: u64 = 0
+    let last_id: i64 = -1
+    let i = start
+    let stop = false
+    while i < items.len() && !stop {
+        if count >= limit {
+            stop = true
+            continue
+        }
+        if count > 0 { out_items.push(",") }
+        out_items.push(items[i].encode())
+        last_id = record_id_num(items[i].clone())
+        count += 1
+        i += 1
+    }
+    out_items.push("]")
+    let has_more = i < items.len()
+    let res = std.json.object()
+    let parsed_items = match parse_json(out_items) { .Some(v) => v, .None => std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+    res.push("items", parsed_items)
+    if has_more && last_id >= 0 {
+        let cur = std.json.object()
+        cur.push("after", std.json.Value.from_i64(last_id))
+        cur.push("order", std.json.Value.Str { value: order })
+        res.push("next", cur.finish())
+    }
+    res.finish().encode()
+}
+
+priv fn scan_state_or_error(dir: str) -> (std.json.Value, str) needs { std.sys.Fs } {
+    let st_s = jsonl_state(dir.clone())
+    let st = match parse_json(st_s) { .Some(v) => v, .None => return (std.json.Value.Null, "invalid state") }
+    if jget(st.clone(), "ok").as_bool() == .Some(false) {
+        return (std.json.Value.Null, jstr(st, "error"))
+    }
+    (st, "")
+}
+
+pub fn jsonl_scan_conversations(dir: str, query_json: str, limit: u64, cursor_json: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err))]) }
+    let query = match parse_json(query_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let cursor = match parse_json(cursor_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    scan_items(st, "conversations", query, limit, cursor, "ascending", "conversations")
+}
+
+pub fn jsonl_scan_entries(dir: str, query_json: str, limit: u64, cursor_json: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err))]) }
+    let query = match parse_json(query_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let cursor = match parse_json(cursor_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    scan_items(st, "entries", query, limit, cursor, "descending", "entries")
+}
+
+pub fn jsonl_scan_tasks(dir: str, query_json: str, limit: u64, cursor_json: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err))]) }
+    let query = match parse_json(query_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let cursor = match parse_json(cursor_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    scan_items(st, "tasks", query, limit, cursor, "ascending", "tasks")
+}
+
+pub fn jsonl_scan_submissions(dir: str, query_json: str, limit: u64, cursor_json: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err))]) }
+    let query = match parse_json(query_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let cursor = match parse_json(cursor_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    scan_items(st, "submissions", query, limit, cursor, "ascending", "submissions")
+}
+
+pub fn jsonl_scan_documents(dir: str, query_json: str, limit: u64, cursor_json: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return pi_sessions.sessions.json_obj([("error", pi_sessions.sessions.json_quote(err))]) }
+    let query = match parse_json(query_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    let cursor = match parse_json(cursor_json.trim()) { .Some(v) => v, .None => std.json.Value.Null }
+    scan_items(st, "documents", query, limit, cursor, "ascending", "documents")
+}
+
+pub fn jsonl_submission_by_request(dir: str, conversation_id: str, request_id: str) -> str needs { std.sys.Fs } {
+    let (st, err) = scan_state_or_error(dir)
+    if !err.is_empty() { return "null" }
+    let arr = jget(st, "submissions")
+    if !arr.is_array() { return "null" }
+    for i in 0..arr.len() {
+        let item = arr.at(i) ?? std.json.Value.Null
+        if jid(item.clone(), "conversationId") == conversation_id && jstr(item.clone(), "requestId") == request_id {
+            return item.encode()
+        }
+    }
+    "null"
+}

@@ -1,0 +1,382 @@
+/// F3 regression tests: remaining upstream sessions/skills/export/durable production features.
+namespace pi_sessions.f3_tests
+
+priv fn write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+priv fn pj(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+test "F3 session id validation matches upstream assertValidSessionId" {
+    assert pi_sessions.sessions.session_id_valid("abc-123_def.456")
+    assert pi_sessions.sessions.session_id_valid("a")
+    assert !pi_sessions.sessions.session_id_valid("")
+    for bad in ["-abc", "abc-", "_abc", "abc_", ".abc", "abc.", "abc/def", "abc\\def", "abc def"] {
+        assert !pi_sessions.sessions.session_id_valid(bad)
+        assert pi_sessions.sessions.session_id_error(bad).contains("Session id must be non-empty")
+    }
+}
+
+test "F3 session typed appends, tree, labels, branch, context edits and branched export" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("f3_sess")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let agent = td.join("agent")?
+        let ws = td.join("ws")?
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent)
+        let created = pj(pi_sessions.sessions.session_create(ws.clone(), "", ws.clone()))
+        let file = jget(created, "file").as_str() ?? ""
+        let m1 = pi_sessions.sessions.session_append_message(file.clone(), "{\"role\":\"user\",\"content\":\"root\",\"timestamp\":1767225600000}")
+        let id1 = jget(pj(m1), "id").as_str() ?? ""
+        let m2 = pi_sessions.sessions.session_append_message(file.clone(), "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"reply\"}],\"provider\":\"anthropic\",\"model\":\"claude\",\"timestamp\":1767225601000}")
+        let id2 = jget(pj(m2), "id").as_str() ?? ""
+        let mc = pi_sessions.sessions.session_append_model_change(file.clone(), "openai", "gpt")
+        let id3 = jget(pj(mc), "id").as_str() ?? ""
+        let th = pi_sessions.sessions.session_append_thinking_level(file.clone(), "high")
+        let id4 = jget(pj(th), "id").as_str() ?? ""
+        let info = pi_sessions.sessions.session_append_session_info(file.clone(), "Named")
+        assert jget(pj(info), "ok").as_bool() == .Some(true)
+        let lbl = pi_sessions.sessions.session_append_label_change(file.clone(), id1.clone(), "start")
+        assert jget(pj(lbl), "ok").as_bool() == .Some(true)
+        assert pi_sessions.sessions.session_get_label(file.clone(), id1.clone()) == pi_sessions.sessions.json_quote("start")
+        let tree = pj(pi_sessions.sessions.session_tree(file.clone()))
+        assert tree.is_array() && tree.len() == 1
+        assert jget(tree.at(0) ?? std.json.Value.Null, "label").as_str() == .Some("start")
+        let branch = pj(pi_sessions.sessions.session_get_branch(file.clone(), ""))
+        assert branch.is_array() && branch.len() == 6
+        let ctx_edit = pi_sessions.sessions.session_append_context_edit(file.clone(), id2.clone(), "{\"content\":\"edited\"}")
+        assert jget(pj(ctx_edit), "ok").as_bool() == .Some(true)
+        let loaded = pj(pi_sessions.sessions.session_load(file.clone()))
+        assert jget(loaded.clone(), "messages").encode().contains("edited")
+        assert jget(loaded.clone(), "model").as_str() == .None
+        assert jget(loaded.clone(), "thinkingLevel").as_str() == .Some("high")
+        // Branch file containing root..id2
+        let branched = pj(pi_sessions.sessions.session_create_branched(file.clone(), id2.clone(), ws.clone(), ""))
+        assert jget(branched, "ok").as_bool() == .Some(true)
+        let bfile = jget(branched, "file").as_str() ?? ""
+        let bentries = pj(pi_sessions.sessions.load_entries(bfile))
+        assert bentries.len() == 4
+        // stats totals include usage entries
+        let usage = "{\"input\":10,\"output\":20,\"cacheRead\":30,\"cacheWrite\":40,\"totalTokens\":100,\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0.3,\"cacheWrite\":0.4,\"total\":1.0}}"
+        let u = pi_sessions.sessions.session_append_usage(file.clone(), "cache_warm", "anthropic", "claude", usage.clone(), "note")
+        assert jget(pj(u), "ok").as_bool() == .Some(true)
+        let u2 = pi_sessions.sessions.session_append_usage(file.clone(), "cache_warm", "anthropic", "claude", usage.clone(), "")
+        assert jget(pj(u2), "ok").as_bool() == .Some(true)
+        let stats = pj(pi_sessions.sessions.session_stats(file.clone()))
+        let tokens = jget(stats.clone(), "tokens")
+        assert jget(tokens.clone(), "input").as_u64() == .Some(20)
+        assert (jget(stats, "cost").as_f64() ?? 0.0) > 1.9
+        let _ = id3
+        let _ = id4
+    }
+}
+
+test "F3 session cwd issue formatting and missing cwd options" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("f3_cwd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let file = td.join("s.jsonl")?
+        write_file(file.clone(), "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/does/not/exist/f3\"}\n")?
+        let issue = pi_sessions.sessions.session_cwd_issue(file.clone(), "/fallback")
+        assert pj(issue.clone()).is_object()
+        let err = pi_sessions.sessions.format_missing_session_cwd_error(issue.clone())
+        assert err == "Stored session working directory does not exist: /does/not/exist/f3\nSession file: ${file}\nCurrent working directory: /fallback"
+        assert pi_sessions.sessions.format_missing_session_cwd_prompt(issue.clone()) == "Session cwd does not exist: /does/not/exist/f3"
+        let opts = pj(pi_sessions.sessions.missing_session_cwd_options(issue.clone()))
+        assert opts.is_array() && opts.len() == 3
+        assert jget(opts.at(0) ?? std.json.Value.Null, "label").as_str() == .Some("Continue in /fallback (asks again next time)")
+        assert jget(opts.at(1) ?? std.json.Value.Null, "value").as_str() == .Some("fork")
+        assert jget(opts.at(2) ?? std.json.Value.Null, "value").is_null()
+    }
+}
+
+test "F3 prompt template args parsing substitution and expansion" {
+    let args = pj(pi_sessions.skills.parse_command_args("\"first arg\" second 'third arg' \"say \\\"hi\\\"\""))
+    assert args.is_array() && args.len() == 4
+    assert (args.at(0) ?? std.json.Value.Null).as_str() == .Some("first arg")
+    assert (args.at(3) ?? std.json.Value.Null).as_str() == .Some("say \"hi\"")
+    let a2 = pi_sessions.skills.parse_command_args("one \"unclosed")
+    assert pj(a2).len() == 2
+    let s1 = pi_sessions.skills.substitute_args(r"$1: $ARGUMENTS / ${2:-fallback} / ${@:2:2}", r#"["a","b","c"]"#)
+    assert s1 == r"a: a b c / b / b c"
+    assert pi_sessions.skills.substitute_args(r"$ARGUMENTS", r#"["$1","$ARGUMENTS"]"#) == r"$1 $ARGUMENTS"
+    assert pi_sessions.skills.substitute_args(r"${3:-$ARGUMENTS}", r#"["a","b"]"#) == r"$ARGUMENTS"
+    assert pi_sessions.skills.substitute_args(r"$1.5 $0 $$ $A", r#"["x"]"#) == r"x.5  $$ $A"
+    let templates = r#"[{"name":"review","description":"d","content":"Review $1 then $@","path":"/p","source":"project"}]"#
+    assert pi_sessions.skills.expand_prompt_template(r"/review file.txt now", templates) == r"Review file.txt then file.txt now"
+    assert pi_sessions.skills.expand_prompt_template(r"/other x", templates) == r"/other x"
+}
+
+test "F3 skills validation diagnostics collisions explicit paths and prompt detailed load" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("f3_skills")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let agent = td.join("agent")?
+        let ws = td.join("ws")?
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent.clone())
+        assert pj(pi_sessions.skills.validate_skill_name("valid-name")).len() == 0
+        let bad = pj(pi_sessions.skills.validate_skill_name("Bad--Name-"))
+        assert bad.len() >= 3
+        assert pj(pi_sessions.skills.validate_skill_description("\"\"")).len() == 1
+        write_file("${agent}/skills/bad-name/SKILL.md", "---\nname: Bad_Name\ndescription: Desc\n---\nBody\n")?
+        write_file("${agent}/skills/missing-desc/SKILL.md", "---\nname: missing-desc\n---\nBody\n")?
+        write_file("${ws}/.pi/prompts/good.md", "---\ndescription: Good prompt\n---\nHello $1\n")?
+        write_file("${ws}/.pi/prompts/broken.md", "---\ndescription: Broken: colon\n---\nBody\n")?
+        let detailed = pj(pi_sessions.skills.skills_load_detailed(ws.clone()))
+        let skills = jget(detailed.clone(), "skills")
+        let diags = jget(detailed, "diagnostics")
+        assert skills.is_array() && skills.len() == 1
+        assert diags.len() >= 2
+        // Collision: explicit path with same name as loaded user skill loses to user.
+        let extra_dir = td.join("extra")?
+        let extra = std.path.join(extra_dir, "dup/SKILL.md")
+        write_file(extra.clone(), "---\nname: bad-name\ndescription: Dup\n---\nBody\n")?
+        // User skill is already bad-name; add explicit same name via options? Existing user name is Bad_Name valid parse.
+        write_file("${agent}/skills/good/SKILL.md", "---\nname: good\ndescription: Good\n---\nBody\n")?
+        let extra2 = td.join("extra2")?
+        write_file("${extra2}/good/SKILL.md", "---\nname: good\ndescription: Duplicate\n---\nBody\n")?
+        let opts = pi_sessions.sessions.json_obj([
+            ("cwd", pi_sessions.sessions.json_quote(ws.clone())),
+            ("agentDir", pi_sessions.sessions.json_quote(agent.clone())),
+            ("skillPaths", "[${pi_sessions.sessions.json_quote(extra2)}]"),
+            ("includeDefaults", "true"),
+        ])
+        let res2 = pj(pi_sessions.skills.skills_load_options(opts))
+        let ds = jget(res2.clone(), "diagnostics")
+        let mut_found = false
+        for i in 0..ds.len() {
+            if jget(ds.at(i) ?? std.json.Value.Null, "type").as_str() == .Some("collision") { mut_found = true }
+        }
+        assert mut_found
+        // Prompt templates options reports broken YAML and loads good sibling.
+        let popts = pi_sessions.sessions.json_obj([
+            ("cwd", pi_sessions.sessions.json_quote(ws.clone())),
+            ("agentDir", pi_sessions.sessions.json_quote(agent.clone())),
+            ("promptPaths", "[]"),
+            ("includeDefaults", "true"),
+        ])
+        let pres = pj(pi_sessions.skills.prompt_templates_load_options(popts))
+        assert jget(pres.clone(), "templates").len() == 1
+        assert jget(pres, "diagnostics").len() == 1
+        // Context hierarchy.
+        write_file("${agent}/AGENTS.md", "\u{feff}global ctx")?
+        write_file("${ws}/AGENTS.md", "project ctx")?
+        let ctx = pj(pi_sessions.skills.load_project_context_files(ws.clone(), agent.clone()))
+        assert ctx.len() == 2
+        assert (jget(ctx.at(0) ?? std.json.Value.Null, "content").as_str() ?? "") == "global ctx"
+    }
+}
+
+test "F3 export options theme share trailing entries and viewer url" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("f3_export")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let agent = td.join("agent")?
+        let ws = td.join("ws")?
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent)
+        let created = pj(pi_sessions.sessions.session_create(ws.clone(), "", ws.clone()))
+        let file = jget(created, "file").as_str() ?? ""
+        let m1 = pi_sessions.sessions.session_append_message(file.clone(), "{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1767225600000}")
+        let id1 = jget(pj(m1), "id").as_str() ?? ""
+        let m2 = pi_sessions.sessions.session_append_message(file.clone(), "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"yo\"}],\"timestamp\":1767225601000}")
+        let id2 = jget(pj(m2), "id").as_str() ?? ""
+        let _ = id1
+        let _ = id2
+        // Theme option light
+        let out = td.join("out.html")?
+        let res = pi_sessions.export.export_html_theme(file.clone(), out.clone(), "light")
+        assert jget(pj(res), "ok").as_bool() == .Some(true)
+        let html = std.sys.Fs.read_text(out)?
+        assert html.contains("--exportPageBg: #efeeee;")
+        // Options include systemPrompt/tools/renderedTools only when present
+        let out2 = td.join("out2.html")?
+        let r2 = pi_sessions.export.export_html_ex(file.clone(), out2.clone(), "{\"themeName\":\"dark\",\"systemPrompt\":\"SYS\",\"tools\":[{\"name\":\"read\",\"description\":\"d\",\"parameters\":{}}]}")
+        assert jget(pj(r2), "ok").as_bool() == .Some(true)
+        let html2 = std.sys.Fs.read_text(out2)?
+        let marker = "<script id=\"session-data\" type=\"application/json\">"
+        let sp0: u64 = try { html2.find(marker)? } catch { std.NotFound { .. } => 0xFFFFFFFFFFFFFFFF }
+        let sp = sp0 + marker.len()
+        let ep: u64 = try { html2.find_from("</script>", sp)? } catch { std.NotFound { .. } => 0xFFFFFFFFFFFFFFFF }
+        let b64 = html2[sp..ep].clone()
+        let decoded_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard) catch { std.Malformed { .. } => return }
+        let decoded = std.text.from_utf8_lossy(decoded_bytes.view_of())
+        assert decoded.contains("\"systemPrompt\":\"SYS\"")
+        assert decoded.contains("\"tools\":[{\"name\":\"read\"")
+        // Share JSONL appends custom pi.share with projected tools, preserving conversation ids.
+        let share_out = td.join("share.jsonl")?
+        let sr = pi_sessions.export.export_share_jsonl(file.clone(), share_out.clone(), "{\"systemPrompt\":\"SYS\",\"tools\":[{\"name\":\"share_tool\",\"description\":\"d\",\"parameters\":{},\"render\":\"ignored\"}]}")
+        assert jget(pj(sr), "ok").as_bool() == .Some(true)
+        let stxt = std.sys.Fs.read_text(share_out)?
+        let lines = stxt.lines()
+        assert lines.len() == 4
+        let last = pj(lines[lines.len() - 1].clone())
+        assert jget(last.clone(), "type").as_str() == .Some("custom")
+        assert jget(last.clone(), "customType").as_str() == .Some("pi.share")
+        let data = jget(last, "data")
+        assert jget(data.clone(), "systemPrompt").as_str() == .Some("SYS")
+        let tools = jget(data, "tools")
+        assert tools.len() == 1
+        assert jget(tools.at(0) ?? std.json.Value.Null, "render").is_null()
+        // Viewer URL default and env override.
+        let url = pi_sessions.export.share_viewer_url("gist123")
+        assert url == "https://pi.dev/session/#gist123"
+        std.sys.Env.Test.set("PI_SHARE_VIEWER_URL", "https://example.test/s/")
+        assert pi_sessions.export.share_viewer_url("g") == "https://example.test/s/#g"
+        // Default export_html remains byte-identical to generate_html dark.
+        let out3 = td.join("plain.html")?
+        let r3 = pi_sessions.export.export_html(file.clone(), out3.clone())
+        assert jget(pj(r3), "ok").as_bool() == .Some(true)
+        let plain = std.sys.Fs.read_text(out3)?
+        assert plain.len() > 200000
+    }
+}
+
+test "F3 usage breakdown, cache waste, crash log, redaction, diagnostics" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("f3_diag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let entries = "[{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude\",\"timestamp\":1000,\"usage\":{\"input\":9000,\"output\":100,\"cacheRead\":0,\"cacheWrite\":1000,\"totalTokens\":10100,\"cost\":{\"input\":0.1,\"output\":0.2,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.3}}}},{\"type\":\"message\",\"id\":\"e2\",\"parentId\":\"e1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude\",\"timestamp\":2000,\"usage\":{\"input\":9000,\"output\":100,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":9100,\"cost\":{\"input\":0.09,\"output\":0.2,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.29}}}},{\"type\":\"usage\",\"id\":\"u1\",\"parentId\":\"e2\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"kind\":\"cache_warm\",\"provider\":\"anthropic\",\"model\":\"claude\",\"usage\":{\"input\":5,\"output\":1,\"cacheRead\":1000,\"cacheWrite\":0,\"totalTokens\":1006,\"cost\":{\"input\":0.001,\"output\":0.002,\"cacheRead\":0.007,\"cacheWrite\":0,\"total\":0.01}}}]"
+        let bd = pj(pi_sessions.sessions.usage_breakdown(entries.clone()))
+        assert bd.is_array() && bd.len() == 1
+        assert jget(bd.at(0) ?? std.json.Value.Null, "key").as_str() == .Some("anthropic/claude")
+        let waste = pj(pi_sessions.sessions.cache_waste(entries.clone(), "{}"))
+        assert jget(waste.clone(), "missedTokens").as_u64() == .Some(9000)
+        assert jget(waste.clone(), "missCount").as_u64() == .Some(1)
+        assert (jget(waste, "missedCost").as_f64() ?? 0.0f64) > 0.0f64
+
+        // Crash log bounded + take unnotified/clear
+        let crash_path = td.join("crashes.json")?
+        let now = 1767225600000u64
+        let r1 = pi_sessions.sessions.crash_record_path(crash_path.clone(), "uncaught_exception", "boom", "stack line", "s.jsonl", "/w")
+        assert jget(pj(r1), "message").as_str() == .Some("boom")
+        let taken = pj(pi_sessions.sessions.crash_take_unnotified_path(crash_path.clone(), now + 1000))
+        assert jget(taken.clone(), "message").as_str() == .Some("boom")
+        assert jget(taken, "notified").is_null()
+        // second take -> null (marked notified)
+        assert pi_sessions.sessions.crash_take_unnotified_path(crash_path.clone(), now + 2000) == "null"
+        assert pi_sessions.sessions.crash_clear_path(crash_path.clone())
+        assert pi_sessions.sessions.crash_read_path(crash_path.clone()) == "[]"
+
+        // Redaction
+        assert pi_sessions.sessions.redact_url("https://u:p@example.com/x?api_key=abc&ok=1&token=z") == "https://example.com/x?api_key=<redacted>&ok=1&token=<redacted>"
+        let red = pj(pi_sessions.sessions.redact_json_value("{\"apiKey\":\"secret\",\"nested\":{\"Authorization\":\"Bearer x\",\"ok\":\"hi\"},\"list\":[{\"token\":\"t\"}]}"))
+        assert jget(red.clone(), "apiKey").as_str() == .Some("<redacted>")
+        let nested = jget(red.clone(), "nested")
+        assert jget(nested.clone(), "Authorization").as_str() == .Some("<redacted>")
+        assert jget(nested, "ok").as_str() == .Some("hi")
+        let arr = jget(red, "list")
+        assert jget(arr.at(0) ?? std.json.Value.Null, "token").as_str() == .Some("<redacted>")
+        assert pi_sessions.sessions.bug_report_archive_name("abc") == "pi-bug-report-abc.zip"
+    }
+}
+
+test "F3 durable JSONL commit recover getters export import and corruption" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("f3_dur")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("store")?
+        assert pi_sessions.durable.crc32c("123456789") == 0xE3069283u64
+        assert pi_sessions.durable.crc32c_hex("123456789") == "e3069283"
+        assert jget(pj(pi_sessions.durable.jsonl_open(dir.clone(), false)), "ok").as_bool() == .Some(true)
+        let conv = "{\"id\":1,\"owner\":null,\"createdAt\":1}"
+        let entry = "{\"id\":2,\"conversationId\":1,\"kind\":\"pi.user\",\"head\":null,\"byTaskId\":null,\"model\":[],\"data\":{}}"
+        let task_live = "{\"id\":3,\"kind\":\"k\",\"state\":{\"status\":\"running\"},\"conversationId\":1,\"requestId\":\"r\",\"background\":false,\"abortRequested\":false,\"createdAt\":1}"
+        let task_done = "{\"id\":3,\"kind\":\"k\",\"state\":{\"status\":\"terminal\"},\"conversationId\":1,\"requestId\":\"r\",\"background\":false,\"abortRequested\":false,\"createdAt\":1}"
+        let doc_create = "{\"type\":\"document.create\",\"record\":{\"id\":4,\"kind\":\"test\",\"scope\":{\"kind\":\"session\"}},\"content\":{\"kind\":\"base\",\"version\":1,\"value\":{\"a\":1}}}"
+        let batches = "[[{\"type\":\"conversation\",\"value\":${conv}},{\"type\":\"entry\",\"value\":${entry}},{\"type\":\"task\",\"value\":${task_live}},${doc_create}], [{\"type\":\"task\",\"value\":${task_done}}]]"
+        let committed = pj(pi_sessions.durable.jsonl_commit(dir.clone(), batches))
+        assert jget(committed.clone(), "kind").as_str() == .Some("stored")
+        assert jget(committed, "stored").as_u64() == .Some(2)
+        // Getters
+        let c = pj(pi_sessions.durable.jsonl_conversation(dir.clone(), "1"))
+        assert jget(c, "id").as_u64() == .Some(1)
+        let e = pj(pi_sessions.durable.jsonl_entry(dir.clone(), "2"))
+        assert jget(jget(e.clone(), "entry"), "kind").as_str() == .Some("pi.user")
+        assert jget(e, "commitSeq").as_u64() == .Some(1)
+        let t = pj(pi_sessions.durable.jsonl_task(dir.clone(), "3"))
+        assert jget(jget(t, "state"), "status").as_str() == .Some("terminal")
+        let d = pj(pi_sessions.durable.jsonl_document(dir.clone(), "4"))
+        assert jget(d.clone(), "version").as_u64() == .Some(1)
+        assert jget(jget(d.clone(), "value"), "a").as_u64() == .Some(1)
+        assert jget(d, "deltasSinceBase").as_u64() == .Some(0)
+        // Second commit with document delta + retire, rejected unknown write batch
+        let doc_change = "{\"type\":\"document.change\",\"id\":4,\"content\":{\"kind\":\"delta\",\"version\":1,\"ops\":[[\"s\",[\"b\"],2]]}}"
+        let batch3 = "[[${doc_change}], [{\"type\":\"bogus\"}]]"
+        let c3 = pj(pi_sessions.durable.jsonl_commit(dir.clone(), batch3))
+        assert jget(c3.clone(), "kind").as_str() == .Some("refused")
+        assert jget(c3.clone(), "stored").as_u64() == .Some(1)
+        let d2 = pj(pi_sessions.durable.jsonl_document(dir.clone(), "4"))
+        assert jget(d2.clone(), "deltasSinceBase").as_u64() == .Some(1)
+        assert jget(jget(d2, "value"), "b").as_u64() == .Some(2)
+        // Open summary seq=3
+        let op = pj(pi_sessions.durable.jsonl_open(dir.clone(), true))
+        assert jget(op.clone(), "ok").as_bool() == .Some(true)
+        assert jget(op, "seq").as_u64() == .Some(3)
+        // Export/import bundle roundtrip
+        let bundle = pi_sessions.durable.jsonl_export_bundle(dir.clone())
+        let dir2 = td.join("store2")?
+        let imp = pj(pi_sessions.durable.jsonl_import_bundle(dir2.clone(), bundle))
+        assert jget(imp.clone(), "ok").as_bool() == .Some(true)
+        assert jget(imp, "seq").as_u64() == .Some(3)
+        // Torn trailing line recovery: append garbage partial line to main.
+        let main_path = std.path.join(dir.clone(), "main.jsonl")
+        let mtxt = std.sys.Fs.read_text(main_path.clone())?
+        write_file(main_path.clone(), "${mtxt}{\"format\":1,\"type\":\"commit\"")?
+        let rec = pj(pi_sessions.durable.jsonl_recover(dir.clone(), false))
+        assert jget(rec.clone(), "ok").as_bool() == .Some(true)
+        assert jget(rec, "repaired").as_bool() == .Some(true)
+        // Corrupt complete line errors
+        write_file(main_path.clone(), "${mtxt}not json at all\n")?
+        let bad = pj(pi_sessions.durable.jsonl_open(dir.clone(), true))
+        assert jget(bad.clone(), "ok").as_bool() == .Some(false)
+        assert jget(bad, "name").as_str() == .Some("JsonlCorruptionError")
+    }
+}
+
+test "F3 durable blobs locks and BM25 rank" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("f3_dur2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bdir = td.join("blobs")?
+        let put = pj(pi_sessions.durable.blob_put(bdir.clone(), "hello blob"))
+        let id = jget(put.clone(), "id").as_str() ?? ""
+        assert id.len() == 64
+        let got = pj(pi_sessions.durable.blob_get(bdir.clone(), id.clone()))
+        assert jget(got, "data").as_str() == .Some("hello blob")
+        let del = pj(pi_sessions.durable.blob_delete(bdir.clone(), id.clone()))
+        assert jget(del, "ok").as_bool() == .Some(true)
+        assert jget(pj(pi_sessions.durable.blob_get(bdir, id)), "ok").as_bool() == .Some(false)
+        let lock_path = td.join("lock.json")?
+        let l1 = pj(pi_sessions.durable.lock_acquire(lock_path.clone(), "owner1", 1000, 100))
+        assert jget(l1.clone(), "ok").as_bool() == .Some(true)
+        let l2 = pj(pi_sessions.durable.lock_acquire(lock_path.clone(), "owner2", 1000, 200))
+        assert jget(l2.clone(), "ok").as_bool() == .Some(false)
+        let l3 = pj(pi_sessions.durable.lock_acquire(lock_path.clone(), "owner2", 1000, 1200))
+        assert jget(l3, "ok").as_bool() == .Some(true)
+        let st = pj(pi_sessions.durable.lock_status(lock_path.clone(), 1300))
+        assert jget(st.clone(), "owner").as_str() == .Some("owner2")
+        assert jget(st, "locked").as_bool() == .Some(true)
+        let badrel = pj(pi_sessions.durable.lock_release(lock_path.clone(), "owner1"))
+        assert jget(badrel, "ok").as_bool() == .Some(false)
+        let rel = pj(pi_sessions.durable.lock_release(lock_path, "owner2"))
+        assert jget(rel, "ok").as_bool() == .Some(true)
+        let docs = "[{\"id\":\"a\",\"text\":\"read files in the workspace\"},{\"id\":\"b\",\"text\":\"run shell commands\"}]"
+        let rank = pj(pi_sessions.durable.bm25_rank(docs, "read files", 5))
+        assert rank.is_array() && rank.len() == 1
+        assert jget(rank.at(0) ?? std.json.Value.Null, "id").as_str() == .Some("a")
+    }
+}

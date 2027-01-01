@@ -1,0 +1,1086 @@
+/// Port of packages/durable/src/harness pure modules: task graph, registry, task fit/blocked,
+/// prompt section planning, usage ledgers, parks, inbox helpers and assignJson.
+namespace pi_sessions.durable_harness
+
+pub const ROOT_CONVERSATION_ID: u64 = 1
+pub const BASE_PARKS_KEY: str = "pi.tool.baseParks"
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+fn vu64(v: std.json.Value, key: str) -> Option<u64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_u64(value.text.clone()) catch { _ => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+fn vf64(v: std.json.Value, key: str) -> Option<f64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_f64(value.text.clone()) catch { _ => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.clone()) catch { _ => return value.text.clone() }
+            if f == std.f64.floor(f) && f > -9_000_000_000_000_000.0 && f < 9_000_000_000_000_000.0 {
+                let out = std.text.with_capacity(24)
+                std.text.push_i64(mut out, f.to_i64())
+                out
+            } else {
+                value.text.clone()
+            }
+        },
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn value_id_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.clone()) catch { _ => return value.text.clone() }
+            if f == std.f64.floor(f) && f > -9_000_000_000_000_000.0 && f < 9_000_000_000_000_000.0 {
+                let out = std.text.with_capacity(24)
+                std.text.push_i64(mut out, f.to_i64())
+                out
+            } else {
+                value.text.clone()
+            }
+        },
+        _ => "".clone(),
+    }
+}
+
+fn obj_set(mut v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_set(v, key.clone(), val.clone())
+}
+
+fn value_clone(v: std.json.Value) -> std.json.Value { parse_opt(compact(v)) ?? .Null }
+
+// ---------------------------------------------------------------------------
+// task-graph.ts
+// ---------------------------------------------------------------------------
+
+fn graph_state_of(record: std.json.Value) -> std.json.Value {
+    let state = vget(record.clone(), "state") ?? .Null
+    let status = vstr(state.clone(), "status") ?? ""
+    let mut_out = std.json.object()
+    if status == "pending" || status == "running" {
+        mut_out.push("status", .Str { value: status })
+        let checkpoint = vget(state.clone(), "checkpoint") ?? .Null
+        mut_out.push("phase", .Str { value: vstr(checkpoint, "phase") ?? "" })
+        return mut_out.finish()
+    }
+    if status == "waiting" {
+        mut_out.push("status", .Str { value: "waiting" })
+        let checkpoint = vget(state.clone(), "checkpoint") ?? .Null
+        mut_out.push("phase", .Str { value: vstr(checkpoint, "phase") ?? "" })
+        mut_out.push("on", vget(state.clone(), "on") ?? pi_base.types.jlist_empty())
+        mut_out.push("policy", .Str { value: vstr(state, "policy") ?? "" })
+        return mut_out.finish()
+    }
+    if status == "sleeping" {
+        mut_out.push("status", .Str { value: "sleeping" })
+        let checkpoint = vget(state.clone(), "checkpoint") ?? .Null
+        mut_out.push("phase", .Str { value: vstr(checkpoint, "phase") ?? "" })
+        if vget(state.clone(), "until") is .Some(u) { mut_out.push("until", u) }
+        if vget(state.clone(), "signals") is .Some(.List { items }) {
+            let kept: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                let sig = items[i].clone()
+                let mut_o = std.json.object()
+                mut_o.push("signal", .Str { value: vstr(sig.clone(), "signal") ?? "" })
+                mut_o.push("key", .Str { value: vstr(sig, "key") ?? "" })
+                kept.push(compact(mut_o.finish()))
+            }
+            mut_out.push("signals", parse_opt("[${std.text.join(kept, ",")}]") ?? .Null)
+        }
+        return mut_out.finish()
+    }
+    // completing / terminal
+    let outcome = vget(state, "outcome") ?? .Null
+    mut_out.push("status", .Str { value: "completing" })
+    mut_out.push("outcome", .Str { value: vstr(outcome, "status") ?? "" })
+    mut_out.finish()
+}
+
+fn graph_node_of(record: std.json.Value, conversations_json: str, blocked_json: str) -> std.json.Value {
+    let out = std.json.object()
+    let idv = vget(record.clone(), "id") ?? .Null
+    out.push("id", idv)
+    out.push("kind", .Str { value: vstr(record.clone(), "kind") ?? "" })
+    let cid = vget(record.clone(), "conversationId") ?? .Null
+    out.push("conversationId", cid)
+    if vget(record.clone(), "owner") is .Some(own) { out.push("owner", own) }
+    out.push("background", .Bool { value: vbool(record.clone(), "background") ?? false })
+    out.push("abortRequested", .Bool { value: vbool(record.clone(), "abortRequested") ?? false })
+    out.push("state", graph_state_of(record))
+    if conversations_json.len() > 0 {
+        out.push("conversations", parse_opt(conversations_json) ?? .Null)
+    } else {
+        out.push("conversations", pi_base.types.jlist_empty())
+    }
+    if blocked_json.len() > 0 && blocked_json != "null" {
+        let bv = parse_opt(blocked_json) ?? .Null
+        if bv is .Str { value } { out.push("blocked", .Str { value: value.clone() }) }
+    }
+    out.finish()
+}
+
+fn scan_existing_graph(graph: std.json.Value) -> std.json.Value {
+    if graph is .Object { .. } { graph } else {
+        let o = std.json.object()
+        o.push("tasks", pi_base.types.empty_object())
+        o.finish()
+    }
+}
+
+/// `build(storage)`: tasks JSON list (live tasks, any order) and conversations JSON list.
+pub fn task_graph_build_json(tasks_json: str, conversations_json: str) -> str {
+    let tasks_v = parse_opt(tasks_json) ?? .Null
+    let convs_v = parse_opt(conversations_json) ?? .Null
+    let tasks_list = match tasks_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let convs_list = match convs_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    // sort tasks by numeric id
+    let sorted: Vec<std.json.Value> = Vec.new()
+    for i in 0..tasks_list.len() { sorted.push(tasks_list[i].clone()) }
+    let a: u64 = 1
+    while a < sorted.len() {
+        let key = sorted[a].clone()
+        let kid = vu64(key.clone(), "id") ?? 0u64
+        let j = a
+        let go = true
+        let mut_j = j
+        while mut_j > 0 && go {
+            let prev_id = vu64(sorted[mut_j - 1].clone(), "id") ?? 0u64
+            if prev_id > kid {
+                sorted[mut_j] = sorted[mut_j - 1].clone()
+                mut_j -= 1
+            } else { go = false }
+        }
+        sorted[mut_j] = key
+        a += 1
+    }
+    let out = std.json.object()
+    let tasks_obj = std.json.object()
+    for i in 0..sorted.len() {
+        let rec = sorted[i].clone()
+        let status = vstr(vget(rec.clone(), "state") ?? .Null, "status") ?? ""
+        if status == "terminal" { continue }
+        let rid = vu64(rec.clone(), "id") ?? 0u64
+        // owned conversations sorted
+        let owned: Vec<u64> = Vec.new()
+        for c in 0..convs_list.len() {
+            let conv = convs_list[c].clone()
+            if vget(conv.clone(), "owner") is .Some(.Object { .. }) {
+                let own = vget(conv.clone(), "owner") ?? .Null
+                if vu64(own, "taskId") is .Some(tid) && tid == rid {
+                    owned.push(vu64(conv, "id") ?? 0u64)
+                }
+            }
+        }
+        let b: u64 = 1
+        while b < owned.len() {
+            let key = owned[b]
+            let j = b
+            let go = true
+            let mut_j = j
+            while mut_j > 0 && go {
+                if owned[mut_j - 1] > key {
+                    owned[mut_j] = owned[mut_j - 1]
+                    mut_j -= 1
+                } else { go = false }
+            }
+            owned[mut_j] = key
+            b += 1
+        }
+        let conv_parts: Vec<str> = Vec.new()
+        for c in 0..owned.len() { conv_parts.push("${owned[c]}") }
+        let conv_json = "[${std.text.join(conv_parts, ",")}]"
+        tasks_obj.push("${rid}", graph_node_of(rec, conv_json, "null"))
+    }
+    out.push("tasks", tasks_obj.finish())
+    compact(out.finish())
+}
+
+/// `advance(mount, publication.changes)`: changes JSON array of `{type:"task",value}` and
+/// `{type:"conversation",value}` records.
+pub fn task_graph_advance_json(graph_json: str, changes_json: str) -> str {
+    let graph = scan_existing_graph(parse_opt(graph_json) ?? .Null)
+    let tasks_map = std.json.object()
+    if vget(graph.clone(), "tasks") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { tasks_map.push(keys[i].clone(), values[i].clone()) }
+    }
+    let mut_tasks = tasks_map.finish()
+    let changes_v = parse_opt(changes_json) ?? .Null
+    let changes = match changes_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    // tasks first
+    for i in 0..changes.len() {
+        let ch = changes[i].clone()
+        if vstr(ch.clone(), "type") is .Some("task") {
+            let rec = vget(ch, "value") ?? .Null
+            let rid = vu64(rec.clone(), "id") ?? 0u64
+            let key = "${rid}"
+            let status = vstr(vget(rec.clone(), "state") ?? .Null, "status") ?? ""
+            if status == "terminal" {
+                mut_tasks = pi_base.types.obj_remove(mut_tasks, key)
+            } else {
+                let previous_conv = match vget(mut_tasks.clone(), key.clone()) {
+                    .Some(prev) => vget(prev, "conversations") ?? pi_base.types.jlist_empty(),
+                    .None => pi_base.types.jlist_empty(),
+                }
+                let prev_json = compact(previous_conv)
+                let node = graph_node_of(rec, prev_json, "null")
+                mut_tasks = pi_base.types.obj_set(mut_tasks, key, node)
+            }
+        }
+    }
+    // conversations created with owner
+    let created_by: Vec<str> = Vec.new()
+    let created_vals: Vec<Vec<u64>> = Vec.new()
+    for i in 0..changes.len() {
+        let ch = changes[i].clone()
+        if vstr(ch.clone(), "type") is .Some("conversation") {
+            let conv = vget(ch, "value") ?? .Null
+            if vget(conv.clone(), "owner") is .Some(own) && is_obj(own.clone()) {
+                if vu64(own, "taskId") is .Some(tid) {
+                    let key = "${tid}"
+                    if vget(mut_tasks.clone(), key.clone()) is .Some(_) {
+                        let cid = vu64(conv, "id") ?? 0u64
+                        let mut_idx: i64 = -1
+                        for k in 0..created_by.len() { if created_by[k] == key { mut_idx = k.to_i64(); break } }
+                        if mut_idx < 0 {
+                            created_by.push(key.clone())
+                            let v: Vec<u64> = Vec.new()
+                            v.push(cid)
+                            created_vals.push(v)
+                        } else {
+                            created_vals[mut_idx.to_u64()].push(cid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..created_by.len() {
+        let key = created_by[i].clone()
+        let prev_node = vget(mut_tasks.clone(), key.clone()) ?? .Null
+        let mut_conv: Vec<u64> = Vec.new()
+        if vget(prev_node.clone(), "conversations") is .Some(.List { items }) {
+            for j in 0..items.len() {
+                if vu64(items[j].clone(), "id") is .None {
+                    if items[j] is .Number { value: nv } {
+                        let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0u64 }
+                        mut_conv.push(n)
+                    }
+                }
+            }
+        }
+        // Simpler: parse conversations numbers directly (they are numbers)
+        mut_conv.clear()
+        if vget(prev_node.clone(), "conversations") is .Some(.List { items }) {
+            for j in 0..items.len() {
+                match items[j] {
+                    .Number { value: nv } => {
+                        let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0u64 }
+                        mut_conv.push(n)
+                    },
+                    _ => (),
+                }
+            }
+        }
+        for j in 0..created_vals[i].len() { mut_conv.push(created_vals[i][j]) }
+        let b: u64 = 1
+        while b < mut_conv.len() {
+            let k = mut_conv[b]
+            let j = b
+            let go = true
+            let mut_j = j
+            while mut_j > 0 && go {
+                if mut_conv[mut_j - 1] > k { mut_conv[mut_j] = mut_conv[mut_j - 1]; mut_j -= 1 } else { go = false }
+            }
+            mut_conv[mut_j] = k
+            b += 1
+        }
+        let cparts: Vec<str> = Vec.new()
+        for j in 0..mut_conv.len() { cparts.push("${mut_conv[j]}") }
+        let conv_json = "[${std.text.join(cparts, ",")}]"
+        let next_node = pi_base.types.obj_set(prev_node, "conversations", parse_opt(conv_json) ?? .Null)
+        mut_tasks = pi_base.types.obj_set(mut_tasks, key, next_node)
+    }
+    let out = std.json.object()
+    out.push("tasks", mut_tasks)
+    compact(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// scheduler.ts fit / blockedReason
+// ---------------------------------------------------------------------------
+
+fn def_version(def: std.json.Value) -> u64 {
+    vu64(def.clone(), "version") ?? 1u64
+}
+fn def_has_migrate(def: std.json.Value) -> bool {
+    vget(def, "migrate") is .Some(v) && !(v is .Null)
+}
+
+/// `fit(record, definition_json)` -> `{kind:"fits",migrates} | {kind:"blocked",reason}`
+pub fn task_fit_json(record_json: str, definition_json: str) -> str {
+    let record = parse_opt(record_json) ?? .Null
+    let version = vu64(record.clone(), "version") ?? 1u64
+    let def = parse_opt(definition_json) ?? .Null
+    if def is .Null || !is_obj(def.clone()) {
+        return "{\"kind\":\"blocked\",\"reason\":\"missing_task\"}"
+    }
+    let dv = def_version(def.clone())
+    if dv == version { return "{\"kind\":\"fits\",\"migrates\":false}" }
+    if dv < version { return "{\"kind\":\"blocked\",\"reason\":\"task_too_old\"}" }
+    if !def_has_migrate(def.clone()) { return "{\"kind\":\"blocked\",\"reason\":\"migration_failed\"}" }
+    "{\"kind\":\"fits\",\"migrates\":true}"
+}
+
+/// `blockedReason(record, task_definition)` (null definition means missing registry task).
+pub fn task_blocked_reason_json(record_json: str, definition_json: str) -> str {
+    let record = parse_opt(record_json) ?? .Null
+    let state = vget(record.clone(), "state") ?? .Null
+    let status = vstr(state.clone(), "status") ?? ""
+    if status == "running" || status == "completing" || status == "terminal" { return "null" }
+    let abort_req = vbool(record.clone(), "abortRequested") ?? false
+    let has_reason = (vget(record.clone(), "abortReason") ?? .Null) != .Null
+    if abort_req && !has_reason { return "null" }
+    let fit = parse_opt(task_fit_json(compact(record), definition_json)) ?? .Null
+    let kind = vstr(fit.clone(), "kind") ?? ""
+    if kind == "blocked" { return jstr(vstr(fit, "reason") ?? "missing_task") }
+    if vbool(fit, "migrates") ?? false {
+        let def = parse_opt(definition_json) ?? .Null
+        if !def_has_migrate(def) { return jstr("migration_failed") }
+    }
+    "null"
+}
+
+/// Migration result or error: `{ok:true,record}` / `{ok:false,error}`. The definition carries
+/// `migrate` JSON transform object `{inputMap?,checkpointMap?}` (declarative representation of a migration).
+pub fn task_migrate_record_json(record_json: str, definition_json: str) -> str {
+    let record = parse_opt(record_json) ?? .Null
+    let def = parse_opt(definition_json) ?? .Null
+    if def is .Null || !is_obj(def.clone()) {
+        return "{\"ok\":false,\"error\":\"task has no definition\"}"
+    }
+    let rec_v = vu64(record.clone(), "version") ?? 1
+    let def_v = def_version(def.clone())
+    if def_v < rec_v {
+        return "{\"ok\":false,\"error\":\"task definition is older than the record\"}"
+    }
+    if def_v > rec_v && !def_has_migrate(def.clone()) {
+        let kind_s = vstr(record.clone(), "kind") ?? ""
+        return "{\"ok\":false,\"error\":${jstr("Task ${kind_s} version ${def_v} has no migration from ${rec_v}")}}"
+    }
+    if def_v == rec_v { return "{\"ok\":true,\"record\":${compact(record)}}" }
+    let mig = vget(def, "migrate") ?? .Null
+    let mut_rec = record.clone()
+    if vget(mig.clone(), "input") is .Some(iv) { mut_rec = pi_base.types.obj_set(mut_rec, "input", iv) }
+    if vget(mig.clone(), "checkpoint") is .Some(cv) {
+        let state = vget(mut_rec.clone(), "state") ?? .Null
+        let next_state = pi_base.types.obj_set(state, "checkpoint", cv)
+        mut_rec = pi_base.types.obj_set(mut_rec, "state", next_state)
+    }
+    mut_rec = pi_base.types.obj_set(mut_rec, "version", .Number { value: std.json.Number { text: "${def_version(def)}" } })
+    "{\"ok\":true,\"record\":${compact(mut_rec)}}"
+}
+
+// ---------------------------------------------------------------------------
+// registry.ts
+// ---------------------------------------------------------------------------
+
+fn task_def_name(task: std.json.Value) -> str {
+    match vget(task.clone(), "definition") {
+        .Some(d) => vstr(d, "name") ?? "",
+        .None => vstr(task, "name") ?? "",
+    }
+}
+
+fn registry_states_from(extensions: Vec<std.json.Value>) -> (Vec<str>, Vec<Vec<str>>, Vec<str>, Vec<str>) {
+    let names: Vec<str> = Vec.new()
+    let task_names: Vec<str> = Vec.new()
+    for builtin in ["pi.generation", "pi.tool", "pi.compaction"] { task_names.push(builtin.clone()) }
+    for i in 0..extensions.len() {
+        names.push(vstr(extensions[i].clone(), "name") ?? "")
+        if vget(extensions[i].clone(), "tasks") is .Some(.List { items }) {
+            for j in 0..items.len() { task_names.push(task_def_name(items[j].clone())) }
+        }
+    }
+    let seq_lists: Vec<Vec<str>> = Vec.new()
+    let _ = seq_lists
+    (names, Vec.new(), task_names, Vec.new())
+}
+
+fn validate_extension_json(ext: std.json.Value) -> str {
+    let name = vstr(ext.clone(), "name") ?? ""
+    let tools: Vec<str> = Vec.new()
+    if vget(ext.clone(), "tools") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let tname = vstr(items[i].clone(), "name") ?? ""
+            for j in 0..tools.len() {
+                if tools[j] == tname { return "Extension ${name} has two tools named ${tname}" }
+            }
+            tools.push(tname)
+        }
+    }
+    let sections: Vec<str> = Vec.new()
+    if vget(ext.clone(), "sections") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let sec = items[i].clone()
+            let key = vstr(sec.clone(), "key") ?? ""
+            let tag = if vget(sec.clone(), "tag") is .Some(.Bool { value: b }) { b } else { true }
+            if key.len() == 0 { return "Extension ${name} has a section with an empty key" }
+            if tag && !valid_tag_key(key.clone()) {
+                return "Tagged section key ${jstr(key)} must match /^[a-z][a-z0-9_-]*$/"
+            }
+            if key == "instructions" { return "Section key instructions is reserved for the agent's instructions" }
+            for j in 0..sections.len() {
+                if sections[j] == key { return "Extension ${name} has two sections with key ${key}" }
+            }
+            sections.push(key)
+        }
+    }
+    ""
+}
+
+fn valid_tag_key(key: str) -> bool {
+    if key.len() == 0 { return false }
+    let b0 = key.byte(0)
+    if !(b0 >= 'a' && b0 <= 'z') { return false }
+    let i: u64 = 1
+    while i < key.len() {
+        let b = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+        i += 1
+    }
+    true
+}
+
+/// `createRegistry()` -> `{extensions:[]}`
+pub fn registry_create_json() -> str { "{\"extensions\":[]}" }
+
+/// `install(extension)`: validates and replaces by name in place; returns `{ok,registry}` or `{ok:false,error}`.
+pub fn registry_install_json(registry_json: str, extension_json: str) -> str {
+    let reg = parse_opt(registry_json) ?? .Null
+    let ext = parse_opt(extension_json) ?? .Null
+    if !is_obj(ext.clone()) { return "{\"ok\":false,\"error\":\"Extension must be an object\"}" }
+    let err = validate_extension_json(ext.clone())
+    if err.len() > 0 { return "{\"ok\":false,\"error\":${jstr(err)}}" }
+    let ext_name = vstr(ext.clone(), "name") ?? ""
+    let prev: Vec<std.json.Value> = Vec.new()
+    if vget(reg.clone(), "extensions") is .Some(.List { items }) {
+        for i in 0..items.len() { prev.push(items[i].clone()) }
+    }
+    // Check task collisions against builtins and other extensions
+    let installed_tasks: Vec<str> = Vec.new()
+    for b in ["pi.generation", "pi.tool", "pi.compaction"] { installed_tasks.push(b.clone()) }
+    for i in 0..prev.len() {
+        let e = prev[i].clone()
+        if vstr(e.clone(), "name") == .Some(ext_name.clone()) { continue }
+        if vget(e.clone(), "tasks") is .Some(.List { items }) {
+            for j in 0..items.len() { installed_tasks.push(task_def_name(items[j].clone())) }
+        }
+    }
+    if vget(ext.clone(), "tasks") is .Some(.List { items }) {
+        for j in 0..items.len() {
+            let tn = task_def_name(items[j].clone())
+            for k in 0..installed_tasks.len() {
+                if installed_tasks[k] == tn { return "{\"ok\":false,\"error\":${jstr("Task ${tn} of extension ${ext_name} is already installed")}}" }
+            }
+            installed_tasks.push(tn)
+        }
+    }
+    // replace in place or append
+    let next: Vec<std.json.Value> = Vec.new()
+    let mut_replaced = false
+    for i in 0..prev.len() {
+        if vstr(prev[i].clone(), "name") == .Some(ext_name.clone()) {
+            if !mut_replaced { next.push(ext.clone()); mut_replaced = true }
+        } else {
+            next.push(prev[i].clone())
+        }
+    }
+    if !mut_replaced { next.push(ext) }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..next.len() { parts.push(compact(next[i].clone())) }
+    "{\"ok\":true,\"registry\":{\"extensions\":[${std.text.join(parts, ",")}]}}"
+}
+
+/// `uninstall(extension)`: removes by name; returns `{ok,registry}`.
+pub fn registry_uninstall_json(registry_json: str, extension_json: str) -> str {
+    let reg = parse_opt(registry_json) ?? .Null
+    let ext = parse_opt(extension_json) ?? .Null
+    let ext_name = vstr(ext, "name") ?? ""
+    let next: Vec<std.json.Value> = Vec.new()
+    if vget(reg, "extensions") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if vstr(items[i].clone(), "name") != .Some(ext_name.clone()) { next.push(items[i].clone()) }
+        }
+    }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..next.len() { parts.push(compact(next[i].clone())) }
+    "{\"ok\":true,\"registry\":{\"extensions\":[${std.text.join(parts, ",")}]}}"
+}
+
+/// Snapshot view: `{installed:[names], tools:[{name,extension}], tasks:[names], sections:[{key,extension}]}`.
+pub fn registry_snapshot_json(registry_json: str) -> str {
+    let reg = parse_opt(registry_json) ?? .Null
+    let installed_names: Vec<str> = Vec.new()
+    let tools: Vec<str> = Vec.new()
+    let tasks: Vec<str> = Vec.new()
+    for b in ["pi.generation", "pi.tool", "pi.compaction"] { tasks.push(jstr(b)) }
+    let sections: Vec<str> = Vec.new()
+    if vget(reg, "extensions") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let ext = items[i].clone()
+            let ename = vstr(ext.clone(), "name") ?? ""
+            installed_names.push(jstr(ename.clone()))
+            if vget(ext.clone(), "tools") is .Some(.List { items: ts }) {
+                for j in 0..ts.len() {
+                    let tname = vstr(ts[j].clone(), "name") ?? ""
+                    tools.push(compact(pi_base.types.obj_of([
+                        ("name", pi_base.types.jstr(tname)),
+                        ("extension", pi_base.types.jstr(ename.clone())),
+                    ])))
+                }
+            }
+            if vget(ext.clone(), "tasks") is .Some(.List { items: ts }) {
+                for j in 0..ts.len() { tasks.push(jstr(task_def_name(ts[j].clone()))) }
+            }
+            if vget(ext.clone(), "sections") is .Some(.List { items: ss }) {
+                for j in 0..ss.len() {
+                    let key = vstr(ss[j].clone(), "key") ?? ""
+                    sections.push(compact(pi_base.types.obj_of([
+                        ("key", pi_base.types.jstr(key)),
+                        ("extension", pi_base.types.jstr(ename.clone())),
+                    ])))
+                }
+            }
+        }
+    }
+    "{\"installed\":[${std.text.join(installed_names, ",")}],\"tools\":[${std.text.join(tools, ",")}],\"tasks\":[${std.text.join(tasks, ",")}],\"sections\":[${std.text.join(sections, ",")}]}"
+}
+
+// ---------------------------------------------------------------------------
+// prompt.ts
+// ---------------------------------------------------------------------------
+
+/// Replay system messages' sections in order. Messages JSON array.
+pub fn replay_sections_json(messages_json: str) -> str {
+    let msgs_v = parse_opt(messages_json) ?? .Null
+    let msgs = match msgs_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let keys: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    for i in 0..msgs.len() {
+        let m = msgs[i].clone()
+        if vstr(m.clone(), "role") != .Some("system") { continue }
+        if vget(m.clone(), "sections") is .Some(.Object { keys: sk, values: sv }) {
+            for j in 0..sk.len() {
+                let key = sk[j].clone()
+                let value = sv[j].clone()
+                // find existing key index
+                let mut_idx: i64 = -1
+                for k in 0..keys.len() { if keys[k] == key { mut_idx = k.to_i64(); break } }
+                if value is .Null {
+                    if mut_idx >= 0 {
+                        let idx = mut_idx.to_u64()
+                        // remove preserving order
+                        let nk: Vec<str> = Vec.new()
+                        let nv: Vec<str> = Vec.new()
+                        for k in 0..keys.len() {
+                            if k != idx { nk.push(keys[k].clone()); nv.push(vals[k].clone()) }
+                        }
+                        keys.clear(); vals.clear()
+                        for k in 0..nk.len() { keys.push(nk[k].clone()); vals.push(nv[k].clone()) }
+                    }
+                } else if value is .Str { value: text } {
+                    if mut_idx >= 0 {
+                        vals[mut_idx.to_u64()] = text.clone()
+                    } else {
+                        keys.push(key)
+                        vals.push(text.clone())
+                    }
+                }
+            }
+        }
+    }
+    let mut_obj = std.json.object()
+    for i in 0..keys.len() { mut_obj.push(keys[i].clone(), .Str { value: vals[i].clone() }) }
+    compact(mut_obj.finish())
+}
+
+/// Minimal patch from shown JSON object to desired JSON object: changed/new/additions, null for removals.
+/// Returns `null` when equal (no keys need change), else JSON object patch.
+pub fn plan_sections_json(shown_json: str, desired_json: str) -> str {
+    let shown = parse_opt(shown_json) ?? .Null
+    let desired = parse_opt(desired_json) ?? .Null
+    let out = std.json.object()
+    let mut_count: u64 = 0
+    if shown is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let cur = compact(values[i].clone())
+            match vget(desired.clone(), k.clone()) {
+                .Some(next) => {
+                    if compact(next.clone()) != cur {
+                        out.push(k, next)
+                        mut_count += 1
+                    }
+                },
+                .None => {
+                    out.push(k, .Null)
+                    mut_count += 1
+                },
+            }
+        }
+    }
+    if desired is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if vget(shown.clone(), keys[i].clone()) is .None {
+                out.push(keys[i].clone(), values[i].clone())
+                mut_count += 1
+            }
+        }
+    }
+    if mut_count == 0 { return "null" }
+    compact(out.finish())
+}
+
+/// `planSystemEntry(view, desiredMap, tools, timestamp)`.
+/// view JSON: `{head?:idOrNull, entries:[{id,type?/kind?,...}]}` where system entries have `kind:"pi.system"` or `type:"system"`.
+/// tools JSON array of declarations `{name,description,parameters}`. Returns null or `{model:[{role:"system",...}],edits?}`.
+pub fn plan_system_entry_json(view_json: str, desired_json: str, tools_json: str, timestamp: u64) -> str {
+    let view = parse_opt(view_json) ?? .Null
+    let desired = parse_opt(desired_json) ?? .Null
+    let head_v = vget(view.clone(), "head") ?? .Null
+    let entries_v = vget(view.clone(), "entries") ?? .Null
+    let entries = match entries_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    // rebaseline condition: head present and no system entry after head
+    let mut_rebaseline = !(head_v is .Null)
+    let head_id = match head_v { .Number { value: nv } => std.num.parse_u64(nv.text.clone()) catch { _ => 0u64 }, .Str { value } => std.num.parse_u64(value.clone()) catch { _ => 0u64 }, _ => 0u64 }
+    if mut_rebaseline {
+        for i in 0..entries.len() {
+            let e = entries[i].clone()
+            let is_system = vstr(e.clone(), "kind") == .Some("pi.system") || vstr(e.clone(), "type") == .Some("system")
+            if is_system {
+                let eid = match vget(e, "id") {
+                    .Some(.Number { value: nv }) => std.num.parse_u64(nv.text.clone()) catch { _ => 0u64 },
+                    .Some(.Str { value }) => std.num.parse_u64(value) catch { _ => 0u64 },
+                    _ => 0u64,
+                }
+                if eid > head_id { mut_rebaseline = false; break }
+            }
+        }
+    }
+    let msg = std.json.object()
+    msg.push("role", .Str { value: "system" })
+    msg.push("content", .Str { value: "" })
+    msg.push("timestamp", .Number { value: std.json.Number { text: "${timestamp}" } })
+    if mut_rebaseline {
+        msg.push("sections", desired.clone())
+        // omit previous system entries before head
+        let edits: Vec<str> = Vec.new()
+        for i in 0..entries.len() {
+            let e = entries[i].clone()
+            let is_system = vstr(e.clone(), "kind") == .Some("pi.system") || vstr(e.clone(), "type") == .Some("system")
+            if is_system {
+                let eid = match vget(e.clone(), "id") {
+                    .Some(.Number { value: nv }) => std.num.parse_u64(nv.text.clone()) catch { _ => 0u64 },
+                    .Some(.Str { value }) => std.num.parse_u64(value) catch { _ => 0u64 },
+                    _ => 0u64,
+                }
+                if eid <= head_id {
+                    edits.push(compact(pi_base.types.obj_of([
+                        ("target", vget(e, "id") ?? .Null),
+                        ("action", pi_base.types.jstr("omit")),
+                    ])))
+                }
+            }
+        }
+        let model = std.buf.new<std.json.Value>()
+        std.buf.push(mut model, msg.finish())
+        let out = std.json.object()
+        out.push("model", pi_base.types.jlist(model))
+        if edits.len() > 0 {
+            out.push("edits", parse_opt("[${std.text.join(edits, ",")}]") ?? .Null)
+        }
+        return compact(out.finish())
+    }
+    // normal patch path: replay sections from view messages (or from entries models)
+    let mut_messages: Vec<str> = Vec.new()
+    if vget(view.clone(), "messages") is .Some(.List { items }) {
+        for i in 0..items.len() { mut_messages.push(compact(items[i].clone())) }
+    }
+    let shown_json = replay_sections_json("[${std.text.join(mut_messages, ",")}]")
+    let patch = plan_sections_json(shown_json, compact(desired))
+    // tools changes: compare desired tool declarations to current tools from messages (simple: all added when current empty)
+    let tools_v = parse_opt(tools_json) ?? .Null
+    let tools_list = match tools_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let mut_current_tools: Vec<str> = Vec.new()
+    if vget(view.clone(), "currentTools") is .Some(.List { items }) {
+        for i in 0..items.len() { mut_current_tools.push(compact(items[i].clone())) }
+    }
+    let mut_removed: Vec<str> = Vec.new()
+    let mut_added: Vec<std.json.Value> = Vec.new()
+    for i in 0..mut_current_tools.len() {
+        let cur = mut_current_tools[i].clone()
+        let mut_found = false
+        for j in 0..tools_list.len() { if compact(tools_list[j].clone()) == cur { mut_found = true; break } }
+        if !mut_found { mut_removed.push(cur) }
+    }
+    for j in 0..tools_list.len() {
+        let ds = compact(tools_list[j].clone())
+        let mut_found = false
+        for i in 0..mut_current_tools.len() { if mut_current_tools[i] == ds { mut_found = true; break } }
+        if !mut_found { mut_added.push(tools_list[j].clone()) }
+    }
+    if patch == "null" && mut_removed.len() == 0 && mut_added.len() == 0 { return "null" }
+    if patch != "null" { msg.push("sections", parse_opt(patch) ?? .Null) }
+    if mut_removed.len() > 0 {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..mut_removed.len() { parts.push(mut_removed[i].clone()) }
+        msg.push("toolsRemoved", parse_opt("[${std.text.join(parts, ",")}]") ?? .Null)
+    }
+    if mut_added.len() > 0 {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..mut_added.len() { parts.push(compact(mut_added[i].clone())) }
+        msg.push("toolsAdded", parse_opt("[${std.text.join(parts, ",")}]") ?? .Null)
+    }
+    let model = std.buf.new<std.json.Value>()
+    std.buf.push(mut model, msg.finish())
+    let out = std.json.object()
+    out.push("model", pi_base.types.jlist(model))
+    compact(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// usage.ts
+// ---------------------------------------------------------------------------
+
+fn usage_add_into(total: std.json.Value, usage: std.json.Value) -> std.json.Value {
+    let out = total.clone()
+    for key in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
+        let a = vf64(out.clone(), key.clone()) ?? 0.0
+        let b = vf64(usage.clone(), key.clone()) ?? 0.0
+        out = pi_base.types.obj_set(out, key, pi_base.types.jf64(a + b))
+    }
+    for key in ["cacheWrite1h", "reasoning", "imageOutput"] {
+        if vget(usage.clone(), key.clone()) is .Some(.Number { value: bv }) {
+            let a = vf64(out.clone(), key.clone()) ?? 0.0
+            let b = std.num.parse_f64(bv.text.clone()) catch { _ => 0.0 }
+            out = pi_base.types.obj_set(out, key, pi_base.types.jf64(a + b))
+        }
+    }
+    let tcost = vget(out.clone(), "cost") ?? pi_base.types.empty_object()
+    let ucost = vget(usage.clone(), "cost") ?? pi_base.types.empty_object()
+    for key in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+        let a = vf64(tcost.clone(), key.clone()) ?? 0.0
+        let b = vf64(ucost.clone(), key.clone()) ?? 0.0
+        tcost = pi_base.types.obj_set(tcost, key, pi_base.types.jf64(a + b))
+    }
+    out = pi_base.types.obj_set(out, "cost", tcost)
+    out
+}
+
+/// `addUsage(total, usage)` JSON return.
+pub fn add_usage_json(total_json: str, usage_json: str) -> str {
+    let total = parse_opt(total_json) ?? .Null
+    let usage = parse_opt(usage_json) ?? .Null
+    compact(usage_add_into(total, usage))
+}
+
+/// `addUsageState(sum, state)` JSON return.
+pub fn add_usage_state_json(sum_json: str, state_json: str) -> str {
+    let sum = parse_opt(sum_json) ?? .Null
+    let state = parse_opt(state_json) ?? .Null
+    let mut_out = sum.clone()
+    for bucket in ["models", "tools"] {
+        let mut_b = vget(mut_out.clone(), bucket.clone()) ?? pi_base.types.empty_object()
+        if vget(state.clone(), bucket.clone()) is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let add = values[i].clone()
+                match vget(mut_b.clone(), key.clone()) {
+                    .Some(total) => mut_b = pi_base.types.obj_set(mut_b, key, usage_add_into(total, add)),
+                    .None => mut_b = pi_base.types.obj_set(mut_b, key, value_clone(add)),
+                }
+            }
+        }
+        mut_out = pi_base.types.obj_set(mut_out, bucket, mut_b)
+    }
+    compact(mut_out)
+}
+
+// ---------------------------------------------------------------------------
+// parks.ts
+// ---------------------------------------------------------------------------
+
+/// `parkError(tool, park, api)` -> null when valid, or message string.
+pub fn park_error_json(tool_json: str, park_json: str, api_json: str) -> str {
+    let park = parse_opt(park_json) ?? .Null
+    let kind = match vget(park.clone(), "kind") {
+        .Some(.Str { value }) => value,
+        .Some(other) => compact(other),
+        .None => "undefined".clone(),
+    }
+    if kind != "sleep" && kind != "wait" {
+        return jstr("a park's kind is sleep or wait, not ${kind}")
+    }
+    for field in ["output", "structuredOutput", "isError", "details", "diagnostics", "usage", "control"] {
+        if pi_base.types.obj_has(park.clone(), field.clone()) {
+            return jstr("a park has no result field, but this one has ${field}")
+        }
+    }
+    let tool = parse_opt(tool_json) ?? .Null
+    let composite = vbool(tool.clone(), "composite") ?? false
+    if composite {
+        let api = parse_opt(api_json) ?? .Null
+        let base_parks = vget(api, "baseParks") ?? .Null
+        let mut_has = false
+        if base_parks is .List { items } {
+            for i in 0..items.len() {
+                if compact(items[i].clone()) == compact(park) { mut_has = true; break }
+            }
+        }
+        if !mut_has { return jstr("a wrapper returned a park its base did not return") }
+    }
+    "null"
+}
+
+// ---------------------------------------------------------------------------
+// inbox.ts helpers
+// ---------------------------------------------------------------------------
+
+pub fn pick_input_entry_json(entry_json: str) -> str {
+    let entry = parse_opt(entry_json) ?? .Null
+    let out = std.json.object()
+    out.push("kind", vget(entry.clone(), "kind") ?? .Null)
+    if vget(entry.clone(), "data") is .Some(d) && !(d is .Null) { out.push("data", d) }
+    compact(out.finish())
+}
+
+pub fn is_display_only_json(entry_json: str) -> bool {
+    let entry = parse_opt(entry_json) ?? .Null
+    !pi_base.types.obj_has(entry.clone(), "model") && !pi_base.types.obj_has(entry.clone(), "head") && !pi_base.types.obj_has(entry, "edits")
+}
+
+pub fn has_queued_reset_json(items_json: str) -> bool {
+    let items_v = parse_opt(items_json) ?? .Null
+    let items = match items_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if vstr(item.clone(), "mode") != .Some("write") { continue }
+        let entry = vget(item, "entry") ?? .Null
+        if vstr(entry, "head") == .Some("self") { return true }
+    }
+    false
+}
+
+pub fn is_stale_json(boundary_json: str, entry_json: str) -> bool {
+    let boundary = parse_opt(boundary_json) ?? .Null
+    let entry = parse_opt(entry_json) ?? .Null
+    let bh = vget(boundary, "head") ?? .Null
+    if bh is .Null { return false }
+    let mut_eh: u64 = 0
+    if vget(entry, "head") is .Some(.Number { value: nv }) {
+        let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0 }
+        mut_eh = n
+    } else { return false }
+    let mut_bh: u64 = 0
+    if bh is .Number { value: bv } {
+        let n = std.num.parse_u64(bv.text.clone()) catch { _ => 0 }
+        mut_bh = n
+    } else if bh is .Str { value: bv } {
+        let n = std.num.parse_u64(bv.clone()) catch { _ => 0 }
+        mut_bh = n
+    }
+    mut_eh < mut_bh
+}
+
+/// `withdrawnInput(item, conversationId)` shape.
+pub fn withdrawn_input_json(item_json: str, conversation_id_json: str) -> str {
+    let item = parse_opt(item_json) ?? .Null
+    let out = std.json.object()
+    out.push("conversationId", parse_opt(conversation_id_json) ?? .Null)
+    out.push("type", .Str { value: "input".clone() })
+    out.push("content", vget(item.clone(), "content") ?? .Null)
+    if vget(item.clone(), "entry") is .Some(e) && !(e is .Null) {
+        let picked = parse_opt(pick_input_entry_json(compact(e))) ?? .Null
+        out.push("entry", picked)
+    }
+    if vget(item.clone(), "requestId") is .Some(r) && !(r is .Null) { out.push("requestId", r) }
+    if vget(item.clone(), "trace") is .Some(tr) && !(tr is .Null) { out.push("trace", tr) }
+    if vget(item, "notify") is .Some(n) && !(n is .Null) { out.push("notify", n) }
+    compact(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// assignJson (harness/json.ts)
+// ---------------------------------------------------------------------------
+
+fn assign_plan_is_keep(plan: std.json.Value) -> bool {
+    vstr(plan, "kind") == .Some("keep")
+}
+
+fn assign_plan_fields_get(plan: std.json.Value, key: str) -> Option<std.json.Value> {
+    if vstr(plan.clone(), "kind") != .Some("fields") { return .None }
+    vget(vget(plan, "fields") ?? .Null, key)
+}
+
+fn assign_value(current: std.json.Value, value: std.json.Value, plan: std.json.Value, key_str: str) -> std.json.Value {
+    if assign_plan_is_keep(plan.clone()) { return current.clone() }
+    if is_obj(current.clone()) && is_obj(value.clone()) {
+        let merged = std.json.object()
+        let mut_ckeys: Vec<str> = Vec.new()
+        let mut_cvals: Vec<std.json.Value> = Vec.new()
+        if current is .Object { keys, values } {
+            for i in 0..keys.len() { mut_ckeys.push(keys[i].clone()); mut_cvals.push(values[i].clone()) }
+        }
+        for i in 0..mut_ckeys.len() {
+            let ck = mut_ckeys[i].clone()
+            match vget(value.clone(), ck.clone()) {
+                .Some(vv) => {
+                    let sub_plan: std.json.Value = match assign_plan_fields_get(plan.clone(), ck.clone()) { .Some(p) => p, .None => pi_base.types.empty_object() }
+                    let next_val = assign_value(mut_cvals[i].clone(), vv, sub_plan, ck.clone())
+                    merged.push(ck, next_val)
+                },
+                .None => (),
+            }
+        }
+        if value is .Object { keys: vkeys, values: vvals } {
+            for i in 0..vkeys.len() {
+                if vget(current.clone(), vkeys[i].clone()) is .None {
+                    merged.push(vkeys[i].clone(), vvals[i].clone())
+                }
+            }
+        }
+        return merged.finish()
+    }
+    if current is .List { items: citems } && value is .List { items: vitems } && citems.len() <= vitems.len() {
+        let next_arr = std.buf.new<std.json.Value>()
+        for i in 0..vitems.len() {
+            if i < citems.len() {
+                let sub_plan: std.json.Value = match assign_plan_fields_get(plan.clone(), "${i}") { .Some(p) => p, .None => pi_base.types.empty_object() }
+                std.buf.push(mut next_arr, assign_value(citems[i].clone(), vitems[i].clone(), sub_plan, "${i}"))
+            } else {
+                std.buf.push(mut next_arr, vitems[i].clone())
+            }
+        }
+        return pi_base.types.jlist(next_arr)
+    }
+    if vstr(plan.clone(), "kind") == .Some("append") {
+        let append_text = vstr(plan.clone(), "text") ?? ""
+        if current is .Str { value: cs } && value is .Str { value: vs } {
+            if cs.len() + append_text.len() == vs.len() {
+                return .Str { value: "${cs}${append_text}" }
+            }
+        }
+    }
+    let _ = key_str
+    value.clone()
+}
+
+fn assign_json_internal(target: std.json.Value, key: std.json.Value, value: std.json.Value, plan: std.json.Value) -> std.json.Value {
+    if assign_plan_is_keep(plan.clone()) { return target.clone() }
+    let key_s = match key.clone() {
+        .Str { value } => value,
+        .Number { value: nv } => nv.text.clone(),
+        _ => "".clone(),
+    }
+    let current_opt: Option<std.json.Value> = match target.clone() {
+        .Object { keys, values } => {
+            let mut_i: i64 = -1
+            for i in 0..keys.len() { if keys[i] == key_s { mut_i = i.to_i64(); break } }
+            if mut_i >= 0 { .Some(values[mut_i.to_u64()].clone()) } else { .None }
+        },
+        .List { items } => {
+            let n = std.num.parse_u64(key_s.clone()) catch { _ => return target.clone() }
+            if n < items.len() { .Some(items[n].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+    let current: std.json.Value = match current_opt { .Some(v) => v, .None => std.json.Value.Null }
+    let next_val = assign_value(current, value, plan, key_s.clone())
+    set_member(target, key, next_val)
+}
+
+fn set_member(target: std.json.Value, key: std.json.Value, value: std.json.Value) -> std.json.Value {
+    match target.clone() {
+        .Object { keys, values } => {
+            let key_s = match key.clone() { .Str { value } => value, .Number { value: nv } => nv.text.clone(), _ => "".clone() }
+            let out = std.json.object()
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == key_s { out.push(keys[i].clone(), value.clone()); found = true }
+                else { out.push(keys[i].clone(), values[i].clone()) }
+            }
+            if !found { out.push(key_s, value) }
+            out.finish()
+        },
+        .List { items } => {
+            let key_s = match key { .Str { value } => value, .Number { value: nv } => nv.text.clone(), _ => "".clone() }
+            let idx = std.num.parse_u64(key_s) catch { _ => return target.clone() }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                if i == idx { std.buf.push(mut out, value.clone()) } else { std.buf.push(mut out, items[i].clone()) }
+            }
+            if idx >= items.len() { std.buf.push(mut out, value.clone()) }
+            pi_base.types.jlist(out)
+        },
+        _ => target.clone(),
+    }
+}
+
+/// `assignJson(target, key, value, plan)` JSON return: target with key assigned leaf-wise.
+pub fn assign_json_json(target_json: str, key_json: str, value_json: str, plan_json: str) -> str {
+    let mut_target = parse_opt(target_json) ?? .Null
+    let key = parse_opt(key_json) ?? .Null
+    let value = parse_opt(value_json) ?? .Null
+    let plan: std.json.Value = if plan_json.trim().len() == 0 { std.json.Value.Null } else { parse_opt(plan_json) ?? std.json.Value.Null }
+    let next = assign_json_internal(mut_target, key, value, plan)
+    compact(next)
+}
+
+/// Safe `__proto__` key merge: returns JSON object preserving own `__proto__` member, never mutating other objects
+/// (Blood has no prototype chain; test verifies the key is kept as ordinary data).
+pub fn assign_json_proto_safe_json(target_json: str, value_json: str) -> str {
+    assign_json_json(target_json, "\"__proto__\"", value_json, "{}")
+}

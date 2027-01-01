@@ -1,0 +1,405 @@
+/// pi_tui.selectors_runtime — exact runtime-coupled ports of
+/// packages/coding-agent/src/modes/interactive/components/{config-selector,settings-selector,
+/// session-selector,session-selector-search}.ts (pi v1.12.0, 145f6b3a):
+/// settings value cycles, config resource-list search/selection stability,
+/// session search query parser/tier scoring, rename and path-delete states.
+namespace pi_tui.selectors_runtime
+
+const TIER_NAME: i64 = 0
+const TIER_TEXT: i64 = 1
+const TIER_FUZZY: i64 = 2
+const TIER_WEIGHT: i64 = 1000000
+
+// =============================================================================
+// settings-selector.ts — exact value cycles
+// =============================================================================
+
+/// Upstream `getValues` for settings items; returns JSON array of string/bool values.
+pub fn settings_cycle(id: str, current: str, wheel_lines: u64) -> str {
+    match id {
+        "tui-mode" => "[\"regular\",\"fullscreen\"]",
+        "fullscreen-exit-output" => "[\"transcript\",\"resume-hint\"]",
+        "fullscreen-scrollbar" => "[\"auto\",\"always\",\"hidden\"]",
+        "fullscreen-copy-on-select" | "show-images" | "auto-resize-images" | "block-images" => "[\"true\",\"false\"]",
+        "fullscreen-wheel-scroll-lines" => settings_wheel_cycle(wheel_lines),
+        "session-share-destination" => "[\"auto\",\"gist\",\"radius\"]",
+        "image-width-cells" => "[\"60\",\"80\",\"120\"]",
+        _ => "[]",
+    }
+}
+
+/// Upstream `["auto", ...new Set([1,2,3,5,10,config.fullscreenWheelScrollLines]).filter(!=auto).sort()]`.
+pub fn settings_wheel_cycle(wheel_lines: u64) -> str {
+    let values: Vec<u64> = [1, 2, 3, 5, 10, wheel_lines]
+    values.sort_by({ a, b => a.cmp(b) })
+    let out: Vec<str> = ["\"auto\""]
+    let prev: u64 = u64.MAX
+    for v in values {
+        if v != prev { out.push("${v}"); prev = v }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Apply `Enter` on a settings list row: advances to the next cycle value.
+/// Returns `{"value":<encoded>,"changed":bool}`.
+pub fn settings_cycle_next(id: str, current: str, wheel_lines: u64) -> str {
+    let cycle = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(settings_cycle(id, current, wheel_lines)))
+    if cycle.is_empty() { return "{\"value\":${pi_tui.terminal.jquote(current)},\"changed\":false}" }
+    let idx: u64 = 0
+    while idx < cycle.len() {
+        if cycle[idx].encode() == current || (cycle[idx].as_str() ?? "") == current {
+            idx += 1
+            break
+        }
+        idx += 1
+    }
+    if idx >= cycle.len() { idx = 0 }
+    pi_tui.terminal.jobj([("value", cycle[idx].encode()), ("changed", "true")])
+}
+
+/// Upstream settings list search: substring match on label + description, case-insensitive.
+pub fn settings_filter(items_json: str, query: str) -> str {
+    let items = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(items_json))
+    let q = std.text.lower(query.trim())
+    let out: Vec<str> = []
+    for item in items {
+        let label = std.text.lower(pi_tui.terminal.jstr(item, "label"))
+        let desc = std.text.lower(pi_tui.terminal.jstr(item, "description"))
+        if q.is_empty() || label.contains(q.clone()) || desc.contains(q.clone()) { out.push(item.encode()) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// =============================================================================
+// config-selector.ts — resource list search & cursor-key selection stability
+// =============================================================================
+
+/// Upstream `ConfigSelectorComponent.getResourceList()` search + selection index.
+/// Cursor keys that leave the query unchanged keep the selected row.
+pub fn config_search(resources_json: str, query: str, selected: u64) -> str {
+    let items = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(resources_json))
+    let q = std.text.lower(query.trim())
+    let out: Vec<str> = []
+    for item in items {
+        let name = std.text.lower(pi_tui.terminal.jstr(item, "name"))
+        let scope = std.text.lower(pi_tui.terminal.jstr(item, "scope"))
+        if q.is_empty() || name.contains(q.clone()) || scope.contains(q.clone()) { out.push(item.encode()) }
+    }
+    let sel = if !out.is_empty() && selected < out.len() { selected } else { 0 }
+    pi_tui.terminal.jobj([
+        ("items", "[${std.text.join(out, ",")}]"),
+        ("selected", "${sel}"),
+    ])
+}
+
+// =============================================================================
+// session-selector-search.ts — exact query parser & tier scoring
+// =============================================================================
+
+pub fn normalize_whitespace_lower(text: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.split(std.text.lower(text), " ") {
+        if !w.trim().is_empty() { words.push(w.trim()) }
+    }
+    std.text.join(words, " ")
+}
+
+/// Upstream `parseSearchQuery(query)` as `{mode,tokens,regex,error}`.
+/// Regex mode is `re:<pattern>` (case-insensitive); quoted tokens are phrases.
+/// Unbalanced quotes fall back to plain whitespace tokenization.
+pub fn parse_search_query(query: str) -> str {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return "{\"mode\":\"tokens\",\"tokens\":[],\"regex\":null}" }
+    if trimmed.starts_with("re:") {
+        let pattern = trimmed[3..].trim()
+        if pattern.is_empty() { return "{\"mode\":\"regex\",\"tokens\":[],\"regex\":null,\"error\":\"Empty regex\"}" }
+        let ok = regex_compiles(pattern)
+        if !ok { return "{\"mode\":\"regex\",\"tokens\":[],\"regex\":null,\"error\":\"Invalid regex\"}" }
+        return pi_tui.terminal.jobj([
+            ("mode", "\"regex\""), ("tokens", "[]"),
+            ("regex", pi_tui.terminal.jquote(pattern)),
+        ])
+    }
+    let tokens: Vec<str> = []
+    let buf: str = ""
+    let in_quote = false
+    let had_unclosed_quote = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let ch = trimmed[i..i + 1].clone()
+        if ch == "\"" {
+            let kind = if in_quote { "phrase" } else { "fuzzy" }
+            let v = buf.trim()
+            if !v.is_empty() {
+                tokens.push(pi_tui.terminal.jobj([
+                    ("kind", pi_tui.terminal.jquote(kind)),
+                    ("value", pi_tui.terminal.jquote(v)),
+                ]))
+            }
+            buf = ""
+            in_quote = !in_quote
+            i += 1
+            continue
+        }
+        let is_space = ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+        if !in_quote && is_space {
+            let v = buf.trim()
+            if !v.is_empty() {
+                tokens.push(pi_tui.terminal.jobj([
+                    ("kind", "\"fuzzy\""),
+                    ("value", pi_tui.terminal.jquote(v)),
+                ]))
+            }
+            buf = ""
+        } else {
+            buf.push(ch)
+        }
+        i += 1
+    }
+    if in_quote { had_unclosed_quote = true }
+    if had_unclosed_quote {
+        tokens.clear()
+        for t in std.text.split(trimmed, " ") {
+            let v = t.trim()
+            if !v.is_empty() {
+                tokens.push(pi_tui.terminal.jobj([
+                    ("kind", "\"fuzzy\""),
+                    ("value", pi_tui.terminal.jquote(v)),
+                ]))
+            }
+        }
+    } else {
+        let v = buf.trim()
+        if !v.is_empty() {
+            tokens.push(pi_tui.terminal.jobj([
+                ("kind", if in_quote { "\"phrase\"" } else { "\"fuzzy\"" }),
+                ("value", pi_tui.terminal.jquote(v)),
+            ]))
+        }
+    }
+    pi_tui.terminal.jobj([("mode", "\"tokens\""), ("tokens", "[${std.text.join(tokens, ",")}]"), ("regex", "null")])
+}
+
+fn tier_score(tier: i64, score: f64) -> f64 {
+    (tier * TIER_WEIGHT).to_f64() + score
+}
+
+/// Upstream `matchLiteralToken` / `matchFuzzyToken` / `matchPhraseToken` / `matchRegex`.
+pub fn match_session(session_json: str, parsed_json: str) -> str {
+    let s = pi_tui.terminal.jparse(session_json)
+    let p = pi_tui.terminal.jparse(parsed_json)
+    let mode = pi_tui.terminal.jstr(p, "mode")
+    let name = std.text.lower(pi_tui.terminal.jstr(s, "name"))
+    let id = std.text.lower(pi_tui.terminal.jstr(s, "id"))
+    let cwd = std.text.lower(pi_tui.terminal.jstr(s, "cwd"))
+    let msg = std.text.lower(pi_tui.terminal.jstr(s, "allMessagesText"))
+    let msg_norm = normalize_whitespace_lower(pi_tui.terminal.jstr(s, "allMessagesText"))
+    if mode == "regex" {
+        let pattern = pi_tui.terminal.jstr(p, "regex")
+        if pattern.is_empty() { return "{\"matches\":false,\"score\":0}" }
+        let m = regex_match(pattern, name.clone())
+        let hit = m || regex_match(pattern, id.clone()) ||
+            regex_match(pattern, msg.clone()) || regex_match(pattern, cwd.clone())
+        if !hit { return "{\"matches\":false,\"score\":0}" }
+        let tier = if m { TIER_NAME } else { TIER_TEXT }
+        return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("matches", true), ("score", "${tier_score(tier, 0.0)}")])
+    }
+    let tokens = pi_tui.terminal.jvalues(pi_tui.terminal.jget(p, "tokens"))
+    let total: f64 = 0.0
+    for t in tokens {
+        let kind = pi_tui.terminal.jstr(t, "kind")
+        let value = std.text.lower(pi_tui.terminal.jstr(t, "value"))
+        let score: Option<f64> = .None
+        if kind == "phrase" {
+            let phrase = normalize_whitespace_lower(value.clone())
+            if !phrase.is_empty() {
+                if name.contains(phrase.clone()) {
+                    let f = pi_tui.editor.fuzzy_score(phrase.clone(), name.clone()) ?? 0.0
+                    score = .Some(tier_score(TIER_NAME, f))
+                } else if id.contains(phrase.clone()) || msg_norm.contains(phrase.clone()) ||
+                    normalize_whitespace_lower(cwd.clone()).contains(phrase.clone()) {
+                    score = .Some(tier_score(TIER_TEXT, 0.0))
+                }
+            }
+        } else {
+            if name.contains(value.clone()) {
+                let f = pi_tui.editor.fuzzy_score(value.clone(), name.clone()) ?? 0.0
+                score = .Some(tier_score(TIER_NAME, f))
+            } else if id.contains(value.clone()) || msg.contains(value.clone()) || cwd.contains(value.clone()) {
+                score = .Some(tier_score(TIER_TEXT, 0.0))
+            } else {
+                let f_name = pi_tui.editor.fuzzy_score(value.clone(), name.clone())
+                let f_cwd = pi_tui.editor.fuzzy_score(value.clone(), cwd.clone())
+                let best: f64 = 1e30
+                match (f_name, f_cwd) {
+                    (.Some(a), .Some(b)) => if a < b { best = a } else { best = b },
+                    (.Some(a), .None) => best = a,
+                    (.None, .Some(b)) => best = b,
+                    (.None, .None) => (),
+                }
+                if best < 1e29 { score = .Some(tier_score(TIER_FUZZY, best)) }
+            }
+        }
+        match score {
+            .Some(v) => total += v,
+            .None => return "{\"matches\":false,\"score\":0}",
+        }
+    }
+    pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("matches", true), ("score", "${total}")])
+}
+
+/// Upstream `filterAndSortSessions(sessions, query, sortMode, nameFilter)`.
+/// Returns JSON array of matching session objects; relevance sorts by score then modified desc.
+pub fn filter_and_sort_sessions(sessions_json: str, query: str, sort_mode: str, name_filter: str) -> str {
+    let sessions = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(sessions_json))
+    let named: Vec<std.json.Value> = []
+    for s in sessions {
+        if name_filter == "named" && pi_tui.terminal.jstr(s, "name").trim().is_empty() { continue }
+        named.push(s.clone())
+    }
+    let trimmed = query.trim()
+    if trimmed.is_empty() { let out: Vec<str> = []; for v in named { out.push(v.encode()) }; return "[${std.text.join(out, ",")}]" }
+    let parsed = parse_search_query(query)
+    let p = pi_tui.terminal.jparse(parsed)
+    if !pi_tui.terminal.jstr(p, "error").is_empty() { return "[]" }
+    if sort_mode == "recent" {
+        let out: Vec<str> = []
+        for s in named {
+            let m = pi_tui.terminal.jparse(match_session(s.encode(), parsed.clone()))
+            if pi_tui.terminal.jbool(m, "matches") { out.push(s.encode()) }
+        }
+        return "[${std.text.join(out, ",")}]"
+    }
+    let scored: Vec<(f64, i64, str)> = []
+    for s in named {
+        let m = pi_tui.terminal.jparse(match_session(s.encode(), parsed.clone()))
+        if !pi_tui.terminal.jbool(m, "matches") { continue }
+        scored.push((pi_tui.terminal.jf64(m, "score"), pi_tui.terminal.ju64(s, "modified").to_i64(), s.encode()))
+    }
+    scored.sort_by({ a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<str> = []
+    for e in scored { out.push(e.2.clone()) }
+    "[${std.text.join(out, ",")}]"
+}
+
+// =============================================================================
+// session-selector.ts — rename / delete-path key dispatch
+// =============================================================================
+
+pub fn session_selector_new(sessions_json: str, interactive: bool) -> str {
+    pi_tui.terminal.jobj([
+        ("sessions", sessions_json.clone()),
+        ("query", "\"\""),
+        ("selected", "0"),
+        ("sortMode", "\"recent\""),
+        ("nameFilter", "\"all\""),
+        ("mode", "\"select\""),
+        ("renameText", "\"\""),
+        ("deletePath", "\"\""),
+        pi_tui.terminal.jbool_field("interactive", interactive),
+        ("actions", "[]"),
+    ])
+}
+
+/// Upstream `SessionSelectorComponent` key dispatch (Ctrl+R rename, Ctrl+Backspace delete path,
+/// Enter submit, Escape cancel, arrows move selection).
+pub fn session_selector_key(move state_json: str, key_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let key = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "key")
+    let mode = pi_tui.terminal.jstr(v, "mode")
+    let acts = pi_tui.terminal.jstr_arr(v, "actions")
+    let s = state_json
+    if mode == "rename" {
+        if pi_tui.terminal.key_matches(key_json, "enter") {
+            let text = pi_tui.terminal.jstr(v, "renameText")
+            acts.push("rename:${text}")
+            s = with_fields(s, [("mode", "\"select\""), ("renameText", "\"\"")])
+            return with_fields(s, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+        }
+        if pi_tui.terminal.key_matches(key_json, "escape|ctrl+c") {
+            return with_fields(s, [("mode", "\"select\""), ("renameText", "\"\"")])
+        }
+        if pi_tui.terminal.key_matches(key_json, "backspace") {
+            let text = pi_tui.terminal.jstr(v, "renameText")
+            let cut = if text.is_empty() { 0 } else { text.len() - 1 }
+            return with_fields(s, [("renameText", pi_tui.terminal.jquote(text[0..cut].clone()))])
+        }
+        let seq = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "seq")
+        let text = pi_tui.terminal.jstr(v, "renameText")
+        if key == seq || key == "space" { text.push(seq.clone()) }
+        return with_fields(s, [("renameText", pi_tui.terminal.jquote(text))])
+    }
+    if mode == "delete" {
+        if pi_tui.terminal.key_matches(key_json, "y|enter") {
+            acts.push("delete:${pi_tui.terminal.jstr(v, "deletePath")}")
+            return with_fields(
+                with_fields(s, [("mode", "\"select\""), ("deletePath", "\"\"")]),
+                [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+        }
+        if pi_tui.terminal.key_matches(key_json, "n|escape|ctrl+c") {
+            return with_fields(s, [("mode", "\"select\""), ("deletePath", "\"\"")])
+        }
+        return s
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+r") && pi_tui.terminal.jbool(v, "interactive") {
+        return with_fields(s, [("mode", "\"rename\"")])
+    }
+    if pi_tui.terminal.key_matches(key_json, "ctrl+backspace") {
+        let query = pi_tui.terminal.jstr(v, "query")
+        acts.push("request_delete:${query}")
+        return with_fields(
+            with_fields(s, [("mode", "\"delete\"")]),
+            [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+    }
+    if pi_tui.terminal.key_matches(key_json, "enter") { acts.push("resume"); }
+    else if pi_tui.terminal.key_matches(key_json, "escape|ctrl+c") { acts.push("cancel") }
+    else if pi_tui.terminal.key_matches(key_json, "down") { acts.push("down") }
+    else if pi_tui.terminal.key_matches(key_json, "up") { acts.push("up") }
+    else if pi_tui.terminal.key_matches(key_json, "backspace") {
+        let query = pi_tui.terminal.jstr(v, "query")
+        let cut = if query.is_empty() { 0 } else { query.len() - 1 }
+        s = with_fields(s, [("query", pi_tui.terminal.jquote(query[0..cut].clone()))])
+    } else {
+        let seq = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "seq")
+        let query = pi_tui.terminal.jstr(pi_tui.terminal.jparse(s), "query")
+        if key == seq || key == "space" { query.push(seq.clone()) }
+        s = with_fields(s, [("query", pi_tui.terminal.jquote(query))])
+    }
+    with_fields(s, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+}
+
+/// Case-insensitive regex match (upstream `new RegExp(pattern, "i")`).
+pub fn regex_match(pattern: str, value: str) -> bool {
+    let m = try { regex.Matcher.compile("(?i)${pattern}", regex.CompileOptions {})? } catch { _ => return false }
+    regex.is_match(m, value)
+}
+
+priv fn with_fields(state_json: str, updates: Vec<(str, str)>) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pairs: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = values[i].encode()
+                for u in updates { if u.0 == k { val = u.1.clone() } }
+                pairs.push((k, val))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+pub fn regex_compiles(pattern: str) -> bool {
+    let _ = try { regex.Matcher.compile("(?i)${pattern}", regex.CompileOptions {})? } catch { _ => return false }
+    true
+}

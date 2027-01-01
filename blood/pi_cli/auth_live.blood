@@ -1,0 +1,1671 @@
+/// Live `pi auth login` / `pi auth logout` orchestration (cli/auth-login.ts,
+/// cli/auth-logout.ts, cli/auth-terminal.ts) wired into pi_providers OAuth callback
+/// server/token exchange/storage and the exact terminal interaction contract.
+namespace pi_cli.auth_live
+
+pub const APP_NAME: str = "pi"
+pub const AUTH_LOGIN_USAGE: str = "pi auth login <provider> [--api-key] [--no-browser]"
+pub const AUTH_LOGOUT_USAGE: str = "pi auth logout <provider>"
+
+/// Upstream login provider ids, sorted exactly like `runAuthLogin` lists them.
+pub const LOGIN_PROVIDER_IDS: [str; 44] = [
+    "amazon-bedrock", "ant-ling", "anthropic", "azure", "baseten", "cerebras",
+    "cloudflare-ai-gateway", "cloudflare-workers-ai", "deepseek", "fireworks",
+    "github-copilot", "google", "google-ai-ultra", "google-vertex", "groq",
+    "huggingface", "kimi-coding", "meta", "minimax", "minimax-cn", "mistral",
+    "moonshotai", "moonshotai-cn", "nvidia", "openai", "openai-codex", "opencode",
+    "opencode-go", "openrouter", "qwen-token-plan", "qwen-token-plan-cn",
+    "qwen-token-plan-individual", "qwen-token-plan-individual-cn", "radius",
+    "together", "typesafe", "vercel-ai-gateway", "xai", "xiaomi",
+    "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp",
+    "zai", "zai-coding-cn",
+]
+
+priv fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+
+fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if field_of(v, key) is .Some(x) { return x.as_bool() }
+    .None
+}
+
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+priv fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs { o.push(p.0, p.1) }
+    o.finish()
+}
+
+priv fn jobj2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let p = Vec.with_capacity(2)
+    p.push((k1.clone(), v1.clone()))
+    p.push((k2.clone(), v2.clone()))
+    obj(p)
+}
+
+priv fn cmd_result(handled: bool, exit_code: u64, stdout: str, stderr: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(stdout.len() + stderr.len() + 96)
+    b.push_str("{\"handled\":")
+    b.push_str(if handled { "true" } else { "false" })
+    b.push_str(",\"exitCode\":")
+    b.push_u64(exit_code)
+    b.push_str(",\"stdout\":")
+    b.push_str(pi_cli.args.json_escape(stdout))
+    b.push_str(",\"stderr\":")
+    b.push_str(pi_cli.args.json_escape(stderr))
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match env_opt("HOME") {
+        .Some(h) => if h.len() > 0 { h } else { "." },
+        .None => ".",
+    }
+}
+
+pub fn agent_dir() -> str needs { std.sys.Env } {
+    match env_opt("PI_CODING_AGENT_DIR") {
+        .Some(d) => if d.len() > 0 { pi_base.types.resolve_path(d) } else { std.path.join(home_dir(), ".pi/agent") },
+        .None => std.path.join(home_dir(), ".pi/agent"),
+    }
+}
+
+pub fn auth_file_path() -> str needs { std.sys.Env } {
+    std.path.join(agent_dir(), "auth.json")
+}
+
+pub fn auth_interactive() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+// ---------------------------------------------------------------------------
+// Pure provider metadata / request parsing / event formatting
+// ---------------------------------------------------------------------------
+
+pub fn login_provider_ids_text() -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < LOGIN_PROVIDER_IDS.len() {
+        if i > 0 { out.push(", ") }
+        out.push(LOGIN_PROVIDER_IDS[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn provider_is_login_id(id: str) -> bool {
+    let i: u64 = 0
+    while i < LOGIN_PROVIDER_IDS.len() {
+        if LOGIN_PROVIDER_IDS[i] == id { return true }
+        i += 1
+    }
+    false
+}
+
+fn provider_name_of(id: str) -> str {
+    let providers = jparse(pi_providers.providers.providers_json())
+    if providers.is_array() {
+        let i: u64 = 0
+        while i < providers.len() {
+            let p = providers.at(i) ?? std.json.Value.Null
+            if str_field(p.clone(), "id") == .Some(id.clone()) {
+                let name = str_field(p, "name") ?? ""
+                if name.len() > 0 { return name }
+            }
+            i += 1
+        }
+    }
+    match id {
+        "qwen-token-plan" => "Qwen Token Plan Team"
+        "qwen-token-plan-cn" => "Qwen Token Plan Team CN"
+        "qwen-token-plan-individual" => "Qwen Token Plan Individual"
+        "qwen-token-plan-individual-cn" => "Qwen Token Plan Individual CN"
+        "xiaomi-token-plan-ams" => "Xiaomi Token Plan AMS"
+        "xiaomi-token-plan-cn" => "Xiaomi Token Plan CN"
+        "xiaomi-token-plan-sgp" => "Xiaomi Token Plan SGP"
+        "typesafe" => "TypeSafe"
+        _ => id.clone(),
+    }
+}
+
+fn provider_display_name(id: str) -> str {
+    provider_name_of(id)
+}
+
+pub fn oauth_flow_for_provider(id: str) -> str {
+    match id {
+        "anthropic" => "anthropic"
+        "openai" => "openai-chatgpt"
+        "openai-codex" => "openai-codex"
+        "github-copilot" => "github-copilot"
+        "google-ai-ultra" => "google-ai-ultra"
+        "openrouter" => "openrouter"
+        "kimi-coding" => "kimi-coding"
+        "meta" => "meta"
+        "xai" => "xai"
+        "radius" => "radius"
+        _ => "",
+    }
+}
+
+pub fn provider_has_oauth(id: str) -> bool { oauth_flow_for_provider(id).len() > 0 }
+
+pub fn provider_has_api_key_login(id: str) -> bool {
+    if id == "openai-codex" || id == "google-ai-ultra" { return false }
+    provider_is_login_id(id)
+}
+
+fn oauth_flow_meta(flow: str) -> std.json.Value {
+    let flows = jparse(pi_providers.oauth.flows_json())
+    if flows.is_array() {
+        let i: u64 = 0
+        while i < flows.len() {
+            let f = flows.at(i) ?? std.json.Value.Null
+            if str_field(f.clone(), "id") == .Some(flow.clone()) { return f }
+            i += 1
+        }
+    }
+    std.json.Value.Null
+}
+
+pub fn oauth_signed_in_label(provider_id: str) -> str {
+    let flow = oauth_flow_for_provider(provider_id)
+    let meta = oauth_flow_meta(flow.clone())
+    let explicit = str_field(meta, "signedInLabel") ?? ""
+    if explicit.len() > 0 { return explicit }
+    "Logged in to ${provider_display_name(provider_id)}"
+}
+
+pub fn oauth_login_label(provider_id: str) -> str {
+    let flow = oauth_flow_for_provider(provider_id)
+    let meta = oauth_flow_meta(flow)
+    str_field(meta, "loginLabel") ?? ""
+}
+
+pub fn provider_login_info_json(provider_id: str) -> str {
+    let has_oauth = provider_has_oauth(provider_id)
+    let has_api = provider_has_api_key_login(provider_id)
+    let p = Vec.with_capacity(8)
+    p.push(("id", jstr(provider_id)))
+    p.push(("name", jstr(provider_display_name(provider_id))))
+    p.push(("hasOAuth", jbool(has_oauth)))
+    p.push(("hasApiKeyLogin", jbool(has_api)))
+    if has_oauth {
+        let flow = oauth_flow_for_provider(provider_id)
+        let meta = oauth_flow_meta(flow.clone())
+        let op = Vec.with_capacity(6)
+        op.push(("flow", jstr(flow)))
+        op.push(("name", jstr(str_field(meta.clone(), "name") ?? provider_display_name(provider_id))))
+        op.push(("loginLabel", jstr(str_field(meta.clone(), "loginLabel") ?? "")))
+        op.push(("signedInLabel", jstr(oauth_signed_in_label(provider_id))))
+        p.push(("oauth", obj(op)))
+    } else {
+        p.push(("oauth", std.json.Value.Null))
+    }
+    if has_api {
+        p.push(("apiKeyName", jstr(api_key_login_name(provider_id))))
+    } else {
+        p.push(("apiKeyName", std.json.Value.Null))
+    }
+    std.json.Value.encode(obj(p))
+}
+
+pub fn login_providers_json() -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < LOGIN_PROVIDER_IDS.len() {
+        if i > 0 { out.push(",") }
+        out.push(provider_login_info_json(LOGIN_PROVIDER_IDS[i].clone()))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn api_key_login_name(id: str) -> str {
+    match id {
+        "anthropic" => "Anthropic API key"
+        "amazon-bedrock" => "AWS credentials or bearer token"
+        "google-vertex" => "Google Cloud credentials"
+        _ => pi_providers.auth.api_key_name(id),
+    }
+}
+
+fn provider_match(provider_ref: str) -> str {
+    let providers = jparse(pi_providers.providers.providers_json())
+    let matches = jparse(pi_cli.upstream_core.find_matching_providers_json(std.json.Value.encode(providers), provider_ref.clone()))
+    if matches.is_array() && matches.len() > 0 {
+        let first = matches.at(0) ?? std.json.Value.Null
+        let id = str_field(first, "id") ?? ""
+        if provider_is_login_id(id.clone()) { return id }
+    }
+    // Also match login providers absent from the builtin provider list metadata.
+    let ref_low = std.text.ascii_lower_str(provider_ref.trim())
+    let i: u64 = 0
+    while i < LOGIN_PROVIDER_IDS.len() {
+        let id = LOGIN_PROVIDER_IDS[i].clone()
+        if std.text.ascii_lower_str(id.clone()) == ref_low { return id }
+        i += 1
+    }
+    ""
+}
+
+/// Parse `pi auth login` args (cli/auth-login.ts parseLoginRequest). Returns
+/// `{type:"valid", request:{providerRef,apiKey,browser}}` or `{type:"invalid", message}`.
+pub fn parse_login_request(args_json: str) -> str {
+    let args = jparse(args_json)
+    let mut_provider = ""
+    let mut_api_key = false
+    let mut_browser = true
+    let usage = "{\"type\":\"invalid\",\"message\":${std.json.encode("Usage: ${AUTH_LOGIN_USAGE}")}}"
+    if !args.is_array() {
+        return "{\"type\":\"invalid\",\"message\":${std.json.encode("Usage: ${AUTH_LOGIN_USAGE}")}}"
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = match (args.at(i) ?? std.json.Value.Null).as_str() { .Some(s) => s, .None => "" }
+        if arg == "--api-key" {
+            mut_api_key = true
+        } else if arg == "--no-browser" {
+            mut_browser = false
+        } else if arg.starts_with("-") || mut_provider.len() > 0 {
+            return usage
+        } else {
+            mut_provider = arg
+        }
+        i += 1
+    }
+    if mut_provider.len() == 0 { return usage }
+    if mut_api_key && !mut_browser {
+        return "{\"type\":\"invalid\",\"message\":${std.json.encode("--no-browser only applies to account sign-in; omit it with --api-key.")}}"
+    }
+    let req_pairs = Vec.with_capacity(3)
+    req_pairs.push(("providerRef", jstr(mut_provider)))
+    req_pairs.push(("apiKey", jbool(mut_api_key)))
+    req_pairs.push(("browser", jbool(mut_browser)))
+    let p = Vec.with_capacity(2)
+    p.push(("type", jstr("valid")))
+    p.push(("request", obj(req_pairs)))
+    std.json.Value.encode(obj(p))
+}
+
+/// Pure selectAuthType projection. Returns `{type:"oauth"}`, `{type:"api_key"}` or
+/// `{type:"unavailable", message}`.
+pub fn select_auth_type_json(provider_id: str, api_key: bool) -> str {
+    let has_api = provider_has_api_key_login(provider_id)
+    let has_oauth = provider_has_oauth(provider_id)
+    let name = provider_display_name(provider_id)
+    if !api_key && has_oauth {
+        return "{\"type\":\"oauth\"}"
+    }
+    if has_api {
+        return "{\"type\":\"api_key\"}"
+    }
+    if api_key && has_oauth {
+        return "{\"type\":\"unavailable\",\"message\":${std.json.encode("${name} has no API key login. Omit --api-key to sign in.")}}"
+    }
+    "{\"type\":\"unavailable\",\"message\":${std.json.encode("${name} is configured outside pi (ambient credentials).")}}"
+}
+
+/// Login method options for an OAuth provider: JSON array `{id,label,description?}`.
+pub fn oauth_method_options_json(provider_id: str) -> str {
+    match provider_id {
+        "anthropic" => "[{\"id\":\"browser\",\"label\":\"Browser login (default)\"},{\"id\":\"copy_code\",\"label\":\"Copy code login (headless)\"}]"
+        "openai-codex" => "[{\"id\":\"browser\",\"label\":\"Browser login (default)\"},{\"id\":\"device_code\",\"label\":\"Device code login (headless)\"}]"
+        "radius" => "[{\"id\":\"browser\",\"label\":\"Sign in with browser (recommended)\"},{\"id\":\"device_code\",\"label\":\"Sign in with device code (when signing in from another device)\"}]"
+        _ => "[]"
+    }
+}
+
+pub fn oauth_method_message(provider_id: str) -> str {
+    match provider_id {
+        "anthropic" => "Select Anthropic login method:"
+        "openai-codex" => "Select OpenAI Codex login method:"
+        "radius" => "Sign in to Radius:"
+        _ => "",
+    }
+}
+
+pub fn oauth_method_choice_json(provider_id: str, browser: bool) -> str {
+    // Mirrors createLoginInteraction's selectMethod for the built-in method choices.
+    let opts = jparse(oauth_method_options_json(provider_id))
+    let msg = oauth_method_message(provider_id)
+    if !opts.is_array() || opts.len() == 0 { return "{\"id\":\"\",\"line\":\"\",\"skipped\":[]}" }
+    let first = opts.at(0) ?? std.json.Value.Null
+    let first_id = str_field(first.clone(), "id") ?? ""
+    let mut_id = first_id
+    let mut_line = ""
+    let mut_skipped = "[]"
+    let mut_ask = false
+    if opts.len() == 1 {
+        // only one method: browser or not keeps it silently
+    } else if browser {
+        let labels = "["
+        let j: u64 = 1
+        while j < opts.len() {
+            if j > 1 { labels.push(",") }
+            labels.push(std.json.encode(str_field(opts.at(j) ?? std.json.Value.Null, "label") ?? ""))
+            j += 1
+        }
+        labels.push("]")
+        mut_skipped = labels
+    } else if opts.len() == 2 {
+        let other = opts.at(1) ?? std.json.Value.Null
+        mut_id = str_field(other.clone(), "id") ?? ""
+        mut_line = "${msg} ${str_field(other, "label") ?? ""}"
+    } else {
+        mut_ask = true
+    }
+    let p = Vec.with_capacity(4)
+    p.push(("id", jstr(mut_id)))
+    p.push(("line", jstr(mut_line)))
+    p.push(("skipped", jparse(mut_skipped)))
+    p.push(("ask", jbool(mut_ask)))
+    std.json.Value.encode(obj(p))
+}
+
+/// Format notification lines for terminal output: JSON array of strings.
+pub fn notification_lines_json(notif_json: str, provider_id: str, browser: bool, skipped_labels_json: str) -> str {
+    let arr = jparse(notif_json)
+    let out: Vec<str> = Vec.new()
+    if arr.is_array() {
+        let i: u64 = 0
+        while i < arr.len() {
+            let ev = arr.at(i) ?? std.json.Value.Null
+            let typ = str_field(ev.clone(), "type") ?? ""
+            if typ == "auth_url" {
+                let url = str_field(ev.clone(), "url") ?? ""
+                out.push("Open this URL to sign in:\n  ${display_url(url.clone())}")
+                let instructions = str_field(ev.clone(), "instructions") ?? ""
+                if instructions.len() > 0 { out.push(instructions) }
+                let skipped = jparse(skipped_labels_json)
+                if skipped.is_array() && skipped.len() > 0 {
+                    let rerun = "\"${APP_NAME} auth login ${provider_id} --no-browser\""
+                    if skipped.len() == 1 {
+                        let only = str_field(skipped.at(0) ?? std.json.Value.Null, "l") ?? (skipped.at(0) ?? std.json.Value.Null).as_str() ?? ""
+                        out.push("To use \"${only}\" instead, run ${rerun}")
+                    } else {
+                        let labels = ""
+                        let j: u64 = 0
+                        while j < skipped.len() {
+                            if j > 0 { labels.push(", ") }
+                            let lab = (skipped.at(j) ?? std.json.Value.Null).as_str() ?? ""
+                            labels.push("\"${lab}\"")
+                            j += 1
+                        }
+                        out.push("Other sign-in methods: ${labels}. Run ${rerun} to choose one.")
+                    }
+                }
+            } else if typ == "device_code" {
+                let code = str_field(ev.clone(), "userCode") ?? ""
+                let uri = str_field(ev.clone(), "verificationUri") ?? ""
+                out.push("Open ${display_url(uri)} and enter code: ${code}")
+                out.push("Waiting for authentication...")
+            } else if typ == "info" {
+                out.push(str_field(ev.clone(), "message") ?? "")
+                let links = field_of(ev, "links") ?? std.json.Value.Null
+                if links.is_array() {
+                    let j: u64 = 0
+                    while j < links.len() {
+                        let l = links.at(j) ?? std.json.Value.Null
+                        let label = str_field(l.clone(), "label") ?? ""
+                        let url = str_field(l, "url") ?? ""
+                        let prefix = if label.len() > 0 { "${label}: " } else { "" }
+                        out.push("  ${prefix}${display_url(url)}")
+                        j += 1
+                    }
+                }
+            } else {
+                out.push(str_field(ev, "message") ?? "")
+            }
+            i += 1
+        }
+    }
+    std.json.Value.encode(std.json.Value.List { items: to_buf(out) })
+}
+
+priv fn to_buf(xs: Vec<str>) -> buf<std.json.Value> {
+    let b = std.buf.new<std.json.Value>()
+    for x in xs { std.buf.push(mut b, jstr(x)) }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// URL + browser terminal helpers
+// ---------------------------------------------------------------------------
+
+fn is_control_byte(b: u8) -> bool { b < 0x20 || (b >= 0x7f && b <= 0x9f) }
+
+priv fn percent_encode_controls(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80 && is_control_byte(b) {
+            out.push("%")
+            let hex = "0123456789ABCDEF"
+            out.push(hex[(b >> 4)..(b >> 4) + 1].clone())
+            out.push(hex[(b & 15)..(b & 15) + 1].clone())
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// `webUrl(value)`: normalized http(s) URL, else None.
+pub fn web_url(value: str) -> Option<str> {
+    let normalized = pi_providers.oauth.trusted_http_url(percent_encode_controls(value.trim().clone()))
+    if normalized == "null" { return .None }
+    .Some(normalized)
+}
+
+/// `displayUrl(value)`: web URL normalized, else control characters replaced with spaces.
+pub fn display_url(value: str) -> str {
+    if web_url(value.clone()) is .Some(u) { return u }
+    pi_tui.upstream_features.replace_control_chars(value)
+}
+
+priv fn open_browser(token_url: str) needs { std.sys.Process } {
+    let _ = pi_providers.callback_server.open_browser(token_url)
+}
+
+// ---------------------------------------------------------------------------
+// Terminal input (raw line / secret prompts) and output accumulation
+// ---------------------------------------------------------------------------
+
+struct Terminal {
+    out: str = ""
+    err: str = ""
+    interactive: bool = false
+    direct: bool = false
+}
+
+priv fn term_write(mut t: Terminal, line: str) needs { std.sys.Stdio } {
+    let text = "${line}\n"
+    if t.direct {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () }
+    } else {
+        t.out.push(text)
+    }
+}
+
+priv fn term_error(mut t: Terminal, line: str) needs { std.sys.Stdio } {
+    let text = "${line}\n"
+    if t.direct {
+        let _ = std.sys.Stdio.write_err_bytes(text) catch { _ => () }
+    } else {
+        t.err.push(text)
+    }
+}
+
+priv fn term_prompt_write(mut t: Terminal, text: str) needs { std.sys.Stdio } {
+    if t.direct {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () }
+    } else {
+        t.out.push(text.clone())
+    }
+}
+
+priv fn read_byte() -> Option<u8> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(1)
+    let n = std.sys.Stdio.read_in(mut b) catch { _ => 0 }
+    if n == 0 { return .None }
+    let v = b.view_of()
+    if v.len() == 0 { return .None }
+    .Some(v[0])
+}
+
+priv fn delete_last_char(s: str) -> str {
+    if s.len() == 0 { return s.clone() }
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.is_char_boundary(i) { return s[0..i].clone() }
+    }
+    ""
+}
+
+/// Read one line in raw mode. `secret` suppresses echo. Returns "" plus ok false on
+/// Ctrl+C/EOF. `message` is written first (no newline).
+priv fn read_chunk() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let n = std.sys.Stdio.read_in(mut buf) catch { _ => 0 }
+    if n == 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn read_line(prompt: str, secret: bool) -> (bool, str, str) needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let fd = std.os.from_raw(0)
+    let mode_res: Option<std.sys.TtyMode> = try { Option.Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => Option.None }
+    let _ = std.os.into_raw(move fd)
+    let mode_ok = mode_res is .Some(_)
+    if !mode_ok {
+        if prompt.len() > 0 {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(prompt)) catch { _ => () }
+        }
+        let mut_value = ""
+        let mut_done = false
+        while !mut_done {
+            let chunk = read_chunk()
+            if chunk.len() == 0 { return (false, "", "Login cancelled") }
+            let i: u64 = 0
+            while i < chunk.len() && !mut_done {
+                let b = chunk.byte(i)
+                if b == 10 || b == 13 { mut_done = true }
+                else if b < 128 && b >= 32 { mut_value.push(std.text.from_scalar(b.to_u32())) }
+                i += 1
+            }
+        }
+        return (true, mut_value, "")
+    }
+    let mode = match mode_res {
+        .Some(m) => m,
+        .None => std.sys.TtyMode { words: [0u64; 9] },
+    }
+    let saved = std.hot.box_new<std.sys.TtyMode>(mode)
+    if prompt.len() > 0 {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(prompt)) catch { _ => () }
+    }
+    let mut_value = ""
+    let mut_ok = true
+    let mut_err = ""
+    let mut_done = false
+    let mut_esc = false
+    while !mut_done {
+        let chunk = read_chunk()
+        if chunk.len() == 0 {
+            mut_ok = false; mut_err = "Login cancelled"; mut_done = true
+        } else {
+            let i: u64 = 0
+            while i < chunk.len() && !mut_done {
+                let b = chunk.byte(i)
+                i += 1
+                if b == 3 {
+                    mut_ok = false; mut_err = "Login cancelled"; mut_done = true
+                } else if b == 27 {
+                    mut_esc = true
+                } else if mut_esc {
+                    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 126 { mut_esc = false }
+                } else if b == 13 || b == 10 {
+                    mut_done = true
+                } else if b == 127 || b == 8 {
+                    let before = mut_value.len()
+                    mut_value = delete_last_char(mut_value)
+                    if !secret && mut_value.len() < before {
+                        let _ = std.sys.Stdio.write_out(std.bytes.of_str("\x08 \x08")) catch { _ => () }
+                    }
+                } else if b >= 32 && b < 128 {
+                    let ch = std.text.from_scalar(b.to_u32())
+                    mut_value.push(ch.clone())
+                    if !secret { let _ = std.sys.Stdio.write_out(std.bytes.of_str(ch)) catch { _ => () } }
+                }
+            }
+        }
+    }
+    match std.hot.try_box_into_inner<std.sys.TtyMode>(saved) {
+        .Some(m) => {
+            let fd2 = std.os.from_raw(0)
+            let _ = std.sys.Tty.restore(fd2, m) catch { _ => () }
+            let _ = std.os.into_raw(move fd2)
+        },
+        .None => (),
+    }
+    if mut_ok {
+        if !secret { let _ = std.sys.Stdio.write_out(std.bytes.of_str("\r\n")) catch { _ => () } }
+        else { let _ = std.sys.Stdio.write_out(std.bytes.of_str("\n")) catch { _ => () } }
+    }
+    (mut_ok, mut_value, mut_err)
+}
+
+priv fn ask_line(mut t: Terminal, prompt: str, secret: bool) -> (bool, str) needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    // Direct terminal write so prompt is visible before blocking (after raw mode is active).
+    if t.direct {
+        let r = read_line(prompt, secret)
+        if !r.0 { return (false, r.2) }
+        (true, r.1)
+    } else {
+        let r = read_line(prompt.clone(), secret)
+        if r.0 {
+            // Capture mode: echo prompt + answer line in stdout.
+            term_write(mut t, "${prompt}${if secret { "" } else { r.1.clone() }}")
+            (true, r.1)
+        } else { (false, r.2) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// credential storage / auth root
+// ---------------------------------------------------------------------------
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn auth_root_read() -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = auth_file_path()
+    let text_opt = read_text_opt(path)
+    if text_opt is .None { return .Ok(pi_base.types.empty_object()) }
+    let text = text_opt ?? ""
+    let cleaned = pi_base.types.strip_bom(text)
+    let v = try { std.json.Value.parse(cleaned)? } catch { std.json.Bad { .. } => return .Err("Invalid auth.json: expected an object") }
+    if !v.is_object() { return .Err("Invalid auth.json: expected an object") }
+    .Ok(v)
+}
+
+pub fn auth_stored_providers_json() -> str needs { std.sys.Env, std.sys.Fs } {
+    match auth_root_read() {
+        .Ok(root) => {
+            let out = "["
+            if root is .Object { keys, .. } {
+                let sorted: Vec<str> = Vec.new()
+                for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+                sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                for i in 0..sorted.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(std.json.encode(sorted[i]))
+                }
+            }
+            out.push("]")
+            out
+        },
+        .Err(_) => "[]",
+    }
+}
+
+priv fn obj_set_preserve(root: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let mut_found = false
+    if root is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] == key {
+                o.push(keys[i].clone(), value.clone())
+                mut_found = true
+            } else {
+                o.push(keys[i].clone(), values[i].clone())
+            }
+            i += 1
+        }
+    }
+    if !mut_found { o.push(key, value) }
+    o.finish()
+}
+
+priv fn obj_delete_preserve(root: std.json.Value, key: str) -> std.json.Value {
+    let o = std.json.object()
+    if root is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != key { o.push(keys[i].clone(), values[i].clone()) }
+            i += 1
+        }
+    }
+    o.finish()
+}
+
+priv fn write_auth_root(root: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = auth_file_path()
+    let dir = pi_base.types.dirname(path.clone())
+    if dir.len() > 0 {
+        let mk = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if !mk { return .Some("Could not create directory ${dir}") }
+    }
+    let text = std.json.encode_pretty(root)
+    let ok = try { std.sys.Fs.write_atomic(path.clone(), text)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Some("Could not write ${path}") }
+    .None
+}
+
+/// Normalize provider-produced OAuth `expires` (providers compute against Blood's
+/// monotonic Clock.now) onto the wall-clock milliseconds stored by upstream.
+priv fn normalize_oauth_expiry(credential_json: str) -> str needs { std.sys.Clock } {
+    let v = jparse(credential_json)
+    if !v.is_object() { return credential_json.clone() }
+    let exp = field_of(v.clone(), "expires") ?? std.json.Value.Null
+    let mut_exp: u64 = 0
+    let mut_has = false
+    if exp.as_u64() is .Some(n) { mut_exp = n; mut_has = true }
+    else if exp.as_i64() is .Some(n) && n >= 0 { mut_exp = n.to_u64(); mut_has = true }
+    else if exp.as_f64() is .Some(f) && f >= 0.0 { mut_exp = f.to_u64(); mut_has = true }
+    if !mut_has || mut_exp >= 1_000_000_000_000u64 { return credential_json.clone() }
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let wall_u = if wall_ms > 0i64 { wall_ms.to_u64() } else { 0u64 }
+    let mono_ms = std.sys.Clock.now() / 1_000_000u64
+    let adjusted = if wall_u > mono_ms { mut_exp + (wall_u - mono_ms) } else { mut_exp }
+    let next = obj_set_preserve(v, "expires", std.json.Value.from_u64(adjusted))
+    std.json.Value.encode(next)
+}
+
+pub fn normalize_oauth_expiry_public(credential_json: str) -> str needs { std.sys.Clock } {
+    normalize_oauth_expiry(credential_json)
+}
+
+pub fn store_credential(provider_id: str, credential_json: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let root = match auth_root_read() { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let cred = jparse(credential_json)
+    if !cred.is_object() { return .Err("Invalid credential") }
+    let next = obj_set_preserve(root, provider_id, cred)
+    match write_auth_root(next) {
+        .Some(e) => .Err(e),
+        .None => .Ok(()),
+    }
+}
+
+priv fn remove_credential(provider_id: str) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs } {
+    let root = match auth_root_read() { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let mut_exists = false
+    if root is .Object { keys, .. } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] == provider_id { mut_exists = true }
+            i += 1
+        }
+    }
+    if !mut_exists { return .Ok(false) }
+    let next = obj_delete_preserve(root, provider_id)
+    match write_auth_root(next) {
+        .Some(e) => .Err(e),
+        .None => .Ok(true),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API key login flows
+// ---------------------------------------------------------------------------
+
+priv fn ask_select(mut t: Terminal, message: str, options: Vec<(str, str, str)>) -> Option<str> needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let mut_kind = "ask"
+    if !t.interactive { return .None }
+    term_write(mut t, message)
+    let i: u64 = 0
+    while i < options.len() {
+        let desc = options[i].2
+        let suffix = if desc.len() > 0 { " - ${desc}" } else { "" }
+        term_write(mut t, "  ${i + 1}. ${options[i].1}${suffix}")
+        i += 1
+    }
+    let n = options.len()
+    loop {
+        let r = ask_line(mut t, "Select 1-${n}: ", false)
+        if !r.0 { return .None }
+        let answer = r.1.trim()
+        let num = std.num.parse_u64(answer.clone()) catch { std.Malformed { .. } | std.Overflow {} => u64.MAX }
+        if num >= 1 && num <= n { return .Some(options[num - 1].0.clone()) }
+        term_write(mut t, "Enter a number from 1 to ${n}.")
+    }
+}
+
+priv fn env_pairs_json(pairs: Vec<(str, str)>) -> str {
+    let o = std.json.object()
+    for p in pairs {
+        if p.1.len() > 0 { o.push(p.0, jstr(p.1)) }
+    }
+    std.json.Value.encode(o.finish())
+}
+
+priv fn run_api_key_login(provider_id: str, mut t: Terminal) -> Result<str, str> needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    if provider_id == "amazon-bedrock" {
+        let method = match ask_select(mut t, "Select Amazon Bedrock authentication method:", [
+            ("bearer-token", "Bearer token", ""),
+            ("aws-profile", "AWS profile", ""),
+            ("credential-chain", "Existing AWS credential chain", ""),
+        ]) { .Some(m) => m, .None => return .Err("Login cancelled") }
+        if method == "bearer-token" {
+            let r = ask_line(mut t, "Enter Amazon Bedrock bearer token: ", true)
+            if !r.0 { return .Err("Login cancelled") }
+            return .Ok("{\"type\":\"api_key\",\"key\":${std.json.encode(r.1)}}")
+        }
+        term_write(mut t, "Amazon Bedrock supports AWS profiles, IAM credentials, and role-based credentials.")
+        term_write(mut t, "  AWS credential provider chain: https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html")
+        if method == "aws-profile" {
+            let r = ask_line(mut t, "Enter AWS profile name: ", false)
+            if !r.0 { return .Err("Login cancelled") }
+            return .Ok("{\"type\":\"api_key\",\"env\":{\"AWS_PROFILE\":${std.json.encode(r.1)}}}")
+        }
+        let r = ask_line(mut t, "Configure AWS credentials, then press Enter to continue: ", false)
+        if !r.0 { return .Err("Login cancelled") }
+        return .Ok("{\"type\":\"api_key\"}")
+    }
+    if provider_id == "google-vertex" {
+        let method = match ask_select(mut t, "Select Google Vertex AI authentication method:", [
+            ("api-key", "Google Cloud API key", ""),
+            ("adc", "Application Default Credentials", ""),
+            ("service-account", "Service account credentials file", ""),
+        ]) { .Some(m) => m, .None => return .Err("Login cancelled") }
+        if method == "api-key" {
+            let r = ask_line(mut t, "Enter Google Cloud API key: ", true)
+            if !r.0 { return .Err("Login cancelled") }
+            return .Ok("{\"type\":\"api_key\",\"key\":${std.json.encode(r.1)}}")
+        }
+        if method == "adc" {
+            term_write(mut t, "Run `gcloud auth application-default login`, then provide the project and location.")
+        } else {
+            term_write(mut t, "Provide a service account credentials file, project, and location.")
+        }
+        term_write(mut t, "  Application Default Credentials: https://cloud.google.com/docs/authentication/provide-credentials-adc")
+        let rp = ask_line(mut t, "Enter Google Cloud project ID: ", false)
+        if !rp.0 { return .Err("Login cancelled") }
+        let rl = ask_line(mut t, "Enter Google Cloud location: ", false)
+        if !rl.0 { return .Err("Login cancelled") }
+        let pairs = Vec.with_capacity(3)
+        pairs.push(("GOOGLE_CLOUD_PROJECT", rp.1))
+        pairs.push(("GOOGLE_CLOUD_LOCATION", rl.1))
+        if method == "service-account" {
+            let rc = ask_line(mut t, "Enter service account credentials file path: ", false)
+            if !rc.0 { return .Err("Login cancelled") }
+            pairs.push(("GOOGLE_APPLICATION_CREDENTIALS", rc.1))
+        }
+        return .Ok("{\"type\":\"api_key\",\"env\":${env_pairs_json(pairs)}}")
+    }
+    if provider_id == "cloudflare-workers-ai" || provider_id == "cloudflare-ai-gateway" {
+        let rk = ask_line(mut t, "Enter Cloudflare API key: ", true)
+        if !rk.0 { return .Err("Login cancelled") }
+        let ra = ask_line(mut t, "Enter Cloudflare account ID: ", false)
+        if !ra.0 { return .Err("Login cancelled") }
+        let pairs = Vec.with_capacity(2)
+        pairs.push(("CLOUDFLARE_ACCOUNT_ID", ra.1))
+        if provider_id == "cloudflare-ai-gateway" {
+            let rg = ask_line(mut t, "Enter Cloudflare AI Gateway ID: ", false)
+            if !rg.0 { return .Err("Login cancelled") }
+            pairs.push(("CLOUDFLARE_GATEWAY_ID", rg.1))
+        }
+        return .Ok("{\"type\":\"api_key\",\"key\":${std.json.encode(rk.1)},\"env\":${env_pairs_json(pairs)}}")
+    }
+    let name = api_key_login_name(provider_id)
+    let r = ask_line(mut t, "Enter ${name}: ", true)
+    if !r.0 { return .Err("Login cancelled") }
+    .Ok("{\"type\":\"api_key\",\"key\":${std.json.encode(r.1)}}")
+}
+
+// ---------------------------------------------------------------------------
+// OAuth login flows
+// ---------------------------------------------------------------------------
+
+priv fn agent_device_id(workspace: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let adir = agent_dir()
+    let path = std.path.join(adir, "settings.json")
+    let text_opt = read_text_opt(path.clone())
+    if text_opt is .Some(t) {
+        let v = jparse(t)
+        let existing = str_field(v.clone(), "deviceId") ?? ""
+        if existing.len() > 0 { return existing }
+    }
+    let raw = std.sys.Random.bytes(16u64) ?? []
+    let hex = std.enc.hex_str(raw)
+    let uuid = if hex.len() >= 32 {
+        "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+    } else { "00000000-0000-4000-a000-000000000000" }
+    let _ = workspace
+    // Persist deviceId in global settings preserving other fields.
+    let existing_obj = if text_opt is .Some(t) { jparse(t) } else { pi_base.types.empty_object() }
+    let next = if existing_obj.is_object() { obj_set_preserve(existing_obj, "deviceId", jstr(uuid.clone())) } else {
+        obj(vec_of_pairs1("deviceId", jstr(uuid.clone())))
+    }
+    let dir = pi_base.types.dirname(path.clone())
+    if dir.len() > 0 { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false } }
+    let _ = try { std.sys.Fs.write_atomic(path, std.json.encode_pretty(next))?; true } catch { _ => false }
+    uuid
+}
+
+priv fn vec_of_pairs1(k: str, v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let p = Vec.with_capacity(1)
+    p.push((k.clone(), v.clone()))
+    p
+}
+
+priv fn oauth_env_obj_json() -> str needs { std.sys.Env } {
+    let o = std.json.object()
+    for name in ["PI_OAUTH_CALLBACK_HOST", "KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST", "PI_RADIUS_GATEWAY"] {
+        if env_opt(name) is .Some(v) {
+            if v.len() > 0 { o.push(name, jstr(v)) }
+        }
+    }
+    let o2 = std.json.object()
+    o2.push("env", o.finish())
+    std.json.Value.encode(o2.finish())
+}
+
+priv fn build_login_opts(provider_id: str, method: str, extra_pairs: Vec<(str, std.json.Value)>) -> str needs { std.sys.Env } {
+    let flow = oauth_flow_for_provider(provider_id)
+    let o = std.json.object()
+    if method.len() > 0 { o.push("method", jstr(method)) }
+    for p in extra_pairs { o.push(p.0, p.1) }
+    // env object merged
+    let env_obj = std.json.object()
+    for name in ["PI_OAUTH_CALLBACK_HOST", "KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST", "PI_RADIUS_GATEWAY"] {
+        if env_opt(name) is .Some(v) {
+            if v.len() > 0 { env_obj.push(name, jstr(v)) }
+        }
+    }
+    o.push("env", env_obj.finish())
+    if flow == "radius" {
+        // Upstream radius gateway comes from PI_RADIUS_GATEWAY/default; pass it explicitly
+        // so oauth token/device endpoints target the configured gateway.
+        o.push("gateway", jstr(pi_base.core_extra.get_radius_gateway_url()))
+    }
+    std.json.Value.encode(o.finish())
+}
+
+/// Emit notifications from a JSON notification array, opening the browser for web URLs
+/// when `browser` is true. Returns false when terminal input was cancelled.
+priv fn emit_notifications(mut t: Terminal, notif_json: str, provider_id: str, browser: bool, skipped_json: str) -> () needs { std.sys.Stdio, std.sys.Process } {
+    let arr = jparse(notif_json)
+    if !arr.is_array() { return }
+    let i: u64 = 0
+    while i < arr.len() {
+        let ev = arr.at(i) ?? std.json.Value.Null
+        let typ = str_field(ev.clone(), "type") ?? ""
+        if typ == "auth_url" {
+            let url = str_field(ev.clone(), "url") ?? ""
+            term_write(mut t, "Open this URL to sign in:\n  ${display_url(url.clone())}")
+            let instructions = str_field(ev.clone(), "instructions") ?? ""
+            if instructions.len() > 0 { term_write(mut t, instructions) }
+            if browser {
+                if web_url(url.clone()) is .Some(target) { open_browser(target) }
+            }
+            let skipped = jparse(skipped_json)
+            if skipped.is_array() && skipped.len() > 0 {
+                let rerun = "\"${APP_NAME} auth login ${provider_id} --no-browser\""
+                if skipped.len() == 1 {
+                    let only = (skipped.at(0) ?? std.json.Value.Null).as_str() ?? ""
+                    term_write(mut t, "To use \"${only}\" instead, run ${rerun}")
+                } else {
+                    let labels = ""
+                    let j: u64 = 0
+                    while j < skipped.len() {
+                        if j > 0 { labels.push(", ") }
+                        labels.push("\"${(skipped.at(j) ?? std.json.Value.Null).as_str() ?? ""}\"")
+                        j += 1
+                    }
+                    term_write(mut t, "Other sign-in methods: ${labels}. Run ${rerun} to choose one.")
+                }
+            }
+        } else if typ == "device_code" {
+            let code = str_field(ev.clone(), "userCode") ?? ""
+            let uri = str_field(ev.clone(), "verificationUri") ?? ""
+            term_write(mut t, "Open ${display_url(uri.clone())} and enter code: ${code}")
+            if browser {
+                let flag = field_of(ev.clone(), "openBrowserOnConfirm")
+                let allow = if flag is .Some(v) { v.as_bool() ?? true } else { true }
+                if allow {
+                    if web_url(uri) is .Some(target) { open_browser(target) }
+                }
+            }
+            term_write(mut t, "Waiting for authentication...")
+        } else if typ == "info" {
+            term_write(mut t, str_field(ev.clone(), "message") ?? "")
+            let links = field_of(ev, "links") ?? std.json.Value.Null
+            if links.is_array() {
+                let j: u64 = 0
+                while j < links.len() {
+                    let l = links.at(j) ?? std.json.Value.Null
+                    let label = str_field(l.clone(), "label") ?? ""
+                    let url = str_field(l, "url") ?? ""
+                    let prefix = if label.len() > 0 { "${label}: " } else { "" }
+                    term_write(mut t, "  ${prefix}${display_url(url)}")
+                    j += 1
+                }
+            }
+        } else {
+            let msg = str_field(ev, "message") ?? ""
+            if msg.len() > 0 { term_write(mut t, msg) }
+        }
+        i += 1
+    }
+}
+
+priv fn method_for_provider(provider_id: str, browser: bool, mut t: Terminal) -> Result<(str, str), str> needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let choice = jparse(oauth_method_choice_json(provider_id, browser))
+    let line = str_field(choice.clone(), "line") ?? ""
+    if line.len() > 0 { term_write(mut t, line) }
+    let ask = bool_field(choice.clone(), "ask") ?? false
+    let mut_id = str_field(choice.clone(), "id") ?? ""
+    if ask {
+        let opts = jparse(oauth_method_options_json(provider_id))
+        let options: Vec<(str, str, str)> = Vec.new()
+        if opts.is_array() {
+            let j: u64 = 0
+            while j < opts.len() {
+                let o = opts.at(j) ?? std.json.Value.Null
+                options.push((str_field(o.clone(), "id") ?? "", str_field(o.clone(), "label") ?? "", str_field(o.clone(), "description") ?? ""))
+                j += 1
+            }
+        }
+        let picked = match ask_select(mut t, oauth_method_message(provider_id), options) { .Some(m) => m, .None => return .Err("Login cancelled") }
+        mut_id = picked
+    }
+    let skipped = std.json.Value.encode(field_of(choice.clone(), "skipped") ?? std.json.Value.Null)
+    .Ok((mut_id, skipped))
+}
+
+priv fn poll_device_flow(flow: str, dev_json: str, opts: std.json.Value) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    let dev = jparse(dev_json)
+    let mut_interval = match (field_of(dev.clone(), "intervalSeconds") ?? std.json.Value.Null).as_u64() {
+        .Some(n) => if n > 0 { n } else { 5u64 },
+        .None => 5u64,
+    }
+    let mut_expires = match (field_of(dev.clone(), "expiresInSeconds") ?? std.json.Value.Null).as_u64() {
+        .Some(n) => if n > 0 { n } else { 900u64 },
+        .None => 900u64,
+    }
+    let deadline = std.sys.Clock.now() / 1_000_000u64 + mut_expires * 1000u64
+    loop {
+        if std.sys.Clock.now() / 1_000_000u64 >= deadline {
+            return .Err("Device authorization expired.")
+        }
+        let step_text = pi_providers.oauth.poll_device_step(flow.clone(), dev_json.clone(), opts.clone())
+        let step = jparse(step_text.clone())
+        let status = str_field(step.clone(), "status") ?? ""
+        if status == "complete" {
+            let val = field_of(step, "value") ?? std.json.Value.Null
+            if val.as_str() is .Some(s) { return .Ok(std.json.encode(jstr(s))) }
+            return .Ok(std.json.Value.encode(val))
+        }
+        if status == "failed" {
+            return .Err(str_field(step, "message") ?? "Login failed")
+        }
+        if status == "slow_down" {
+            if (field_of(step.clone(), "intervalSeconds") ?? std.json.Value.Null).as_u64() is .Some(n) {
+                mut_interval = if n > 0 { n } else { mut_interval + 5 }
+            } else { mut_interval += 5 }
+        }
+        let sleep_ms = mut_interval * 1000u64
+        let remaining = if deadline > std.sys.Clock.now() / 1_000_000u64 { deadline - std.sys.Clock.now() / 1_000_000u64 } else { 0u64 }
+        let wait = if sleep_ms < remaining { sleep_ms } else { remaining }
+        if wait > 0 { std.time.sleep(std.time.millis(wait.to_i64())) }
+    }
+}
+
+priv fn radius_discover_authorization_endpoint() -> Result<str, str> needs { http.Client, std.sys.Env, std.sys.Clock } {
+    let gateway = pi_base.core_extra.get_radius_gateway_url()
+    let url = "${gateway}/v1/oauth"
+    let mut_req: http.ClientRequest = http.ClientRequest.get(url.clone())
+    let ct = http.ClientTimeout { connect_ms: 30000u64, headers_ms: 30000u64, total_ms: 30000u64, idle_ms: 30000u64 }
+    mut_req = mut_req.with_timeout(ct)
+    let h = try { mut_req.with_header("accept", "application/json")? } catch { _ => return .Err("Could not load Radius OAuth config from ${gateway}: 0 ") }
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some(http.Client.execute(h)?) } catch { _ => Option.None }
+    let resp = match resp_opt {
+        .Some(r) => r,
+        .None => return .Err("Could not load Radius OAuth config from ${gateway}: 0 "),
+    }
+    let status = resp.status.to_u64()
+    let body = std.text.from_utf8_lossy(resp.bytes())
+    if !(status >= 200u64 && status <= 299u64) {
+        return .Err("Could not load Radius OAuth config from ${gateway}: ${status} ${body}")
+    }
+    let disc = jparse(body)
+    let ep = pi_providers.oauth.trusted_http_url(str_field(disc, "authorizationEndpoint") ?? "")
+    if ep == "null" { return .Err("Invalid Radius OAuth config from ${gateway}") }
+    .Ok(ep)
+}
+
+priv fn run_oauth_login(provider_id: str, browser: bool, cwd: str, mut t: Terminal) -> Result<str, str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client, std.os.Libc } {
+    let flow = oauth_flow_for_provider(provider_id)
+    if flow.len() == 0 { return .Err("Provider has no account sign-in") }
+    let (method, skipped_json) = match method_for_provider(provider_id, browser, mut t) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if flow == "anthropic" {
+        let m = if method.len() == 0 { "browser" } else { method.clone() }
+        let mut_opts = build_login_opts(provider_id, m.clone(), Vec.new())
+        let sess = match pi_providers.callback_server.start_oauth_login("anthropic", mut_opts) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let notif = pi_providers.callback_server.oauth_login_notifications(sess)
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        if m == "copy_code" {
+            let prompt = jparse(pi_providers.callback_server.oauth_login_prompt_json(sess))
+            let msg = str_field(prompt.clone(), "message") ?? ""
+            let ph = str_field(prompt, "placeholder") ?? ""
+            let suffix = if ph.len() > 0 { " (${ph})" } else { "" }
+            let r = ask_line(mut t, "${msg}${suffix}: ", false)
+            if !r.0 { pi_providers.callback_server.close_oauth_login(move sess); return .Err("Login cancelled") }
+            let input = "{\"type\":\"manual\",\"input\":${std.json.encode(r.1)}}"
+            let res = jparse(pi_providers.callback_server.oauth_login_submit_input(move sess, input))
+            if bool_field(res.clone(), "ok") ?? false {
+                return .Ok(std.json.Value.encode(field_of(res, "credential") ?? std.json.Value.Null))
+            }
+            return .Err(str_field(res, "error") ?? "Login failed")
+        }
+        // Browser: wait for callback, then submit the callback code for token exchange.
+        let cb_wait = pi_providers.callback_server.oauth_login_wait_callback(mut sess, 300000u64)
+        match cb_wait {
+            .Ok(v) => {
+                if v is .Some(code) {
+                    let input = "{\"type\":\"callback\",\"value\":${std.json.encode(code)}}"
+                    let res = jparse(pi_providers.callback_server.oauth_login_submit_input(move sess, input))
+                    if bool_field(res.clone(), "ok") ?? false {
+                        return .Ok(std.json.Value.encode(field_of(res, "credential") ?? std.json.Value.Null))
+                    }
+                    return .Err(str_field(res, "error") ?? "Login failed")
+                }
+                pi_providers.callback_server.close_oauth_login(move sess)
+                return .Err("Login cancelled")
+            },
+            .Err(e) => { pi_providers.callback_server.close_oauth_login(move sess); return .Err(e) },
+        }
+    }
+    if flow == "openai-codex" {
+        let m = if method.len() == 0 { "browser" } else { method.clone() }
+        if m == "device_code" {
+            let opts = jparse(build_login_opts(provider_id, m.clone(), Vec.new()))
+            let dev_res = pi_providers.oauth.start_device_authorization("openai-codex", opts.clone())
+            let dev = jparse(dev_res.clone())
+            if field_of(dev.clone(), "error") is .Some(e) {
+                return .Err(e.as_str() ?? "Device authorization failed")
+            }
+            let code = str_field(dev.clone(), "userCode") ?? ""
+            let uri = "https://auth.openai.com/codex/device".clone()
+            let notif = "[{\"type\":\"device_code\",\"userCode\":${std.json.encode(code)},\"verificationUri\":${std.json.encode(uri)}}]"
+            emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+            let polled = match poll_device_flow("openai-codex", dev_res, opts.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let pv = jparse(polled.clone())
+            let ac = str_field(pv.clone(), "authorizationCode") ?? ""
+            let cv = str_field(pv, "codeVerifier") ?? ""
+            if ac.len() == 0 || cv.len() == 0 { return .Err("Invalid device login result") }
+            let cred = pi_providers.oauth.exchange_code("openai-codex", ac, cv, "".clone(), "https://auth.openai.com/deviceauth/callback".clone(), opts)
+            let cred_doc = jparse(cred.clone())
+            if field_of(cred_doc, "error") is .Some(e) { return .Err(e.as_str() ?? "Token exchange failed") }
+            return .Ok(cred)
+        }
+        let mut_opts = build_login_opts(provider_id, m.clone(), Vec.new())
+        let sess = match pi_providers.callback_server.start_oauth_login("openai-codex", mut_opts.clone()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let notif = pi_providers.callback_server.oauth_login_notifications(sess)
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        let prompt = jparse(pi_providers.callback_server.oauth_login_prompt_json(sess))
+        let msg = str_field(prompt.clone(), "message") ?? ""
+        let ph = str_field(prompt, "placeholder") ?? ""
+        let suffix = if ph.len() > 0 { " (${ph})" } else { "" }
+        let mut_waited = pi_providers.callback_server.oauth_login_wait_callback(mut sess, 2000u64)
+        let callback_val: Option<str> = match mut_waited {
+            .Ok(v) => v,
+            .Err(_) => Option.None,
+        }
+        let input = if callback_val is .Some(code) {
+            "{\"type\":\"callback\",\"value\":${std.json.encode(code)}}"
+        } else {
+            let r = ask_line(mut t, "${msg}${suffix}: ", false)
+            if !r.0 { pi_providers.callback_server.close_oauth_login(move sess); return .Err("Login cancelled") }
+            "{\"type\":\"manual\",\"input\":${std.json.encode(r.1)}}"
+        }
+        let res = jparse(pi_providers.callback_server.oauth_login_submit_input(move sess, input))
+        if bool_field(res.clone(), "ok") ?? false {
+            return .Ok(std.json.Value.encode(field_of(res, "credential") ?? std.json.Value.Null))
+        }
+        return .Err(str_field(res, "error") ?? "Login failed")
+    }
+    // Device flows implemented directly through oauth module.
+    if flow == "xai" || flow == "kimi-coding" || flow == "meta" || flow == "github-copilot" {
+        let opts = jparse(build_login_opts(provider_id, "", Vec.new()))
+        if flow == "github-copilot" {
+            let r = ask_line(mut t, "GitHub Enterprise URL/domain (blank for github.com) (company.ghe.com): ", false)
+            if !r.0 { return .Err("Login cancelled") }
+            let domain = r.1.trim()
+            let mut_opts = std.json.object()
+            if domain.len() > 0 {
+                let mut_o = jparse(build_login_opts(provider_id, "", Vec.new()))
+                let o = std.json.object()
+                if mut_o is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i].clone(), values[i].clone()) } }
+                o.push("enterpriseDomain", jstr(domain.clone()))
+                opts = jparse(std.json.Value.encode(o.finish()))
+            }
+        }
+        let dev_res = pi_providers.oauth.start_device_authorization(flow.clone(), opts.clone())
+        let dev = jparse(dev_res.clone())
+        if field_of(dev.clone(), "error") is .Some(e) {
+            return .Err(e.as_str() ?? "Device authorization failed")
+        }
+        let code = str_field(dev.clone(), "userCode") ?? ""
+        let uri = str_field(dev.clone(), "verificationUri") ?? ""
+        let notif = "[{\"type\":\"device_code\",\"userCode\":${std.json.encode(code)},\"verificationUri\":${std.json.encode(uri)}}]"
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        let val = match poll_device_flow(flow.clone(), dev_res, opts) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if flow == "meta" {
+            let identity = match jparse(val.clone()).as_str() { .Some(s) => s, .None => val.clone() }
+            term_write(mut t, "Enabling Meta Model API access...")
+            let cred = pi_providers.oauth.mint_meta_api_key(identity)
+            let cred_doc = jparse(cred.clone())
+            if field_of(cred_doc, "error") is .Some(e) { return .Err(e.as_str() ?? "Meta API key mint failed") }
+            return .Ok(cred)
+        }
+        if flow == "github-copilot" {
+            let token = match jparse(val.clone()).as_str() { .Some(s) => s, .None => val.clone() }
+            let enterprise = str_field(jparse(opts_text_placeholder()), "enterpriseDomain") ?? ""
+            let cred = pi_providers.copilot.finish_login(token, enterprise)
+            let cred_doc = jparse(cred.clone())
+            if field_of(cred_doc, "error") is .Some(e) { return .Err(e.as_str() ?? "GitHub Copilot login failed") }
+            return .Ok(cred)
+        }
+        return .Ok(val)
+    }
+    if flow == "openrouter" || flow == "radius" {
+        if flow == "radius" && method == "device_code" {
+            let opts = jparse(build_login_opts(provider_id, "", Vec.new()))
+            let dev_res = pi_providers.oauth.start_device_authorization("radius", opts.clone())
+            let dev = jparse(dev_res.clone())
+            if field_of(dev.clone(), "error") is .Some(e) { return .Err(e.as_str() ?? "Device authorization failed") }
+            let code = str_field(dev.clone(), "userCode") ?? ""
+            let uri = str_field(dev.clone(), "verificationUri") ?? ""
+            let notif = "[{\"type\":\"device_code\",\"userCode\":${std.json.encode(code)},\"verificationUri\":${std.json.encode(uri)}}]"
+            emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+            let val = match poll_device_flow("radius", dev_res, opts) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(val)
+        }
+        let pkc = jparse(pi_providers.oauth.generate_pkce())
+        let verifier = str_field(pkc.clone(), "verifier") ?? ""
+        let challenge = str_field(pkc, "challenge") ?? ""
+        let mut_state = if flow == "radius" { pi_providers.dpop.random_token(32u64) } else { pi_providers.dpop.random_token(16u64) }
+        let uuid = pi_providers.dpop.random_token(16u64)
+        let path = if flow == "radius" { "/oauth/callback".clone() } else { "/oauth/callback/${uuid}".clone() }
+        let server_name = provider_display_name(provider_id.clone())
+        let server_opts = if flow == "radius" {
+            "{\"providerName\":${std.json.encode(server_name)},\"host\":\"127.0.0.1\",\"port\":1456,\"path\":${std.json.encode(path.clone())},\"state\":${std.json.encode(mut_state.clone())}}"
+        } else {
+            "{\"providerName\":${std.json.encode(server_name)},\"host\":\"127.0.0.1\",\"port\":0,\"path\":${std.json.encode(path.clone())}}"
+        }
+        let server_res: Result<pi_providers.callback_server.CallbackServer, str> = match pi_providers.callback_server.start_oauth_callback_server(server_opts.clone()) {
+            .Ok(s) => Result.Ok(s),
+            .Err(_) => if flow == "radius" {
+                let zero_opts = "{\"providerName\":${std.json.encode(server_name)},\"host\":\"127.0.0.1\",\"port\":0,\"path\":${std.json.encode(path.clone())},\"state\":${std.json.encode(mut_state.clone())}}"
+                pi_providers.callback_server.start_oauth_callback_server(zero_opts)
+            } else { Result.Err("OAuth callback server failed".clone()) },
+        }
+        let srv = match server_res { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let redirect_uri = pi_providers.callback_server.CallbackServer.redirect_uri(srv)
+        let extra = Vec.with_capacity(2)
+        if flow == "openrouter" { extra.push(("callbackUrl", jstr(redirect_uri.clone()))) }
+        if flow == "radius" {
+            match radius_discover_authorization_endpoint() {
+                .Ok(ep) => extra.push(("authorizationEndpoint", jstr(ep))),
+                .Err(e) => { pi_providers.callback_server.CallbackServer.close(move srv); return .Err(e) },
+            }
+        }
+        let opts = jparse(build_login_opts(provider_id, "", extra))
+        let url_info = jparse(pi_providers.oauth.build_authorization_url(flow.clone(), mut_state.clone(), challenge, redirect_uri.clone(), opts.clone()))
+        if field_of(url_info.clone(), "error") is .Some(e) {
+            pi_providers.callback_server.CallbackServer.close(move srv)
+            return .Err(e.as_str() ?? "Failed to build login URL")
+        }
+        let auth_url = str_field(url_info.clone(), "url") ?? ""
+        let instructions = str_field(url_info, "instructions") ?? ""
+        if flow == "radius" { term_write(mut t, "Listening for OAuth callback on ${redirect_uri}") }
+        let instr_part = if instructions.len() > 0 { ",\"instructions\":${std.json.encode(instructions)}" } else { "" }
+        let notif = "[{\"type\":\"auth_url\",\"url\":${std.json.encode(auth_url.clone())}${instr_part}}]"
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        let sess_wait = false
+        let _ = sess_wait
+        let wait_srv = srv
+        let wait_short = pi_providers.callback_server.CallbackServer.wait(mut wait_srv, pi_providers.callback_server.complete_passthrough, 2000u64)
+        let callback_code: Option<str> = match wait_short { .Ok(v) => v, .Err(_) => Option.None }
+        let code_final = if callback_code is .Some(c) {
+            pi_providers.callback_server.CallbackServer.close(move wait_srv)
+            c
+        } else {
+            let prompt_ph = if flow == "radius" {
+                "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:"
+            } else {
+                "Complete sign-in in your browser, or paste the authorization code / redirect URL here:"
+            }
+            let r = ask_line(mut t, "${prompt_ph} (${redirect_uri}): ", false)
+            if !r.0 { pi_providers.callback_server.CallbackServer.close(move wait_srv); return .Err("Login cancelled") }
+            if flow == "radius" {
+                match pi_providers.callback_server.authorization_code_from_redirect(r.1, "Radius", .Some(mut_state.clone())) {
+                    .Ok(c) => { pi_providers.callback_server.CallbackServer.close(move wait_srv); c },
+                    .Err(e) => { pi_providers.callback_server.CallbackServer.close(move wait_srv); return .Err(e) },
+                }
+            } else {
+                pi_providers.callback_server.CallbackServer.close(move wait_srv)
+                let parsed = jparse(pi_providers.oauth.parse_openrouter_authorization_input(r.1))
+                let _ = parsed
+                let code_in = pi_providers.oauth.parse_openrouter_authorization_input(r.1)
+                if code_in.len() == 0 { return .Err("Missing authorization code") }
+                code_in
+            }
+        }
+        let cred = pi_providers.oauth.exchange_code(flow.clone(), code_final, verifier, mut_state, redirect_uri, opts)
+        let cred_doc = jparse(cred.clone())
+        if field_of(cred_doc, "error") is .Some(e) { return .Err(e.as_str() ?? "Token exchange failed") }
+        return .Ok(cred)
+    }
+    if flow == "google-ai-ultra" {
+        let extra = Vec.with_capacity(2)
+        extra.push(("clientId", jstr("1023131902207-\u{71}ip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com")))
+        extra.push(("clientSecret", jstr("\u{47}OCSPX-ZrksBvSxVcUhEwSb25Pz-wh6Qvwo")))
+        let opts_text = build_login_opts(provider_id, "browser", extra)
+        let sess = match pi_providers.callback_server.start_oauth_login("google-ai-ultra", opts_text) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let notif = pi_providers.callback_server.oauth_login_notifications(sess)
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        let prompt = jparse(pi_providers.callback_server.oauth_login_prompt_json(sess))
+        let msg = str_field(prompt.clone(), "message") ?? ""
+        let ph = str_field(prompt, "placeholder") ?? ""
+        let suffix = if ph.len() > 0 { " (${ph})" } else { "" }
+        let r = ask_line(mut t, "${msg}${suffix}: ", false)
+        if !r.0 { pi_providers.callback_server.close_oauth_login(move sess); return .Err("Login cancelled") }
+        let input = "{\"type\":\"manual\",\"input\":${std.json.encode(r.1)}}"
+        let res = jparse(pi_providers.callback_server.oauth_login_submit_input(move sess, input))
+        if bool_field(res.clone(), "ok") ?? false {
+            return .Ok(std.json.Value.encode(field_of(res, "credential") ?? std.json.Value.Null))
+        }
+        return .Err(str_field(res, "error") ?? "Login failed")
+    }
+    if flow == "openai-chatgpt" {
+        let device_id = agent_device_id(cwd)
+        let extra = Vec.with_capacity(1)
+        extra.push(("deviceId", jstr(device_id)))
+        let opts_text = build_login_opts(provider_id, "browser", extra)
+        let sess = match pi_providers.callback_server.start_oauth_login("openai-chatgpt", opts_text) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let notif = pi_providers.callback_server.oauth_login_notifications(sess)
+        emit_notifications(mut t, notif, provider_id.clone(), browser, skipped_json.clone())
+        let prompt = jparse(pi_providers.callback_server.oauth_login_prompt_json(sess))
+        let msg = str_field(prompt.clone(), "message") ?? ""
+        let ph = str_field(prompt, "placeholder") ?? ""
+        let suffix = if ph.len() > 0 { " (${ph})" } else { "" }
+        let mut_waited = pi_providers.callback_server.oauth_login_wait_callback(mut sess, 2000u64)
+        let callback_val: Option<str> = match mut_waited { .Ok(v) => v, .Err(_) => Option.None }
+        let input = if callback_val is .Some(code) {
+            "{\"type\":\"callback\",\"value\":${std.json.encode(code)}}"
+        } else {
+            let r = ask_line(mut t, "${msg}${suffix}: ", false)
+            if !r.0 { pi_providers.callback_server.close_oauth_login(move sess); return .Err("Login cancelled") }
+            "{\"type\":\"manual\",\"input\":${std.json.encode(r.1)}}"
+        }
+        let res = jparse(pi_providers.callback_server.oauth_login_submit_input(move sess, input))
+        if bool_field(res.clone(), "ok") ?? false {
+            return .Ok(std.json.Value.encode(field_of(res, "credential") ?? std.json.Value.Null))
+        }
+        return .Err(str_field(res, "error") ?? "Login failed")
+    }
+    .Err("Unknown OAuth login flow: ${flow}")
+}
+
+priv fn opts_text_placeholder() -> str { "{}" }
+
+// ---------------------------------------------------------------------------
+// Radius MCP server configuration after successful login
+// ---------------------------------------------------------------------------
+
+fn normalize_url_trim(url: str) -> str {
+    let u = url.clone()
+    while u.ends_with("/") { u = u[0..u.len() - 1].clone() }
+    u
+}
+
+fn mcp_namespace(name: str) -> str {
+    "mcp__${name.replace("-", "_")}"
+}
+
+priv fn configure_radius_mcp(provider_id: str, mut t: Terminal) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let adir = agent_dir()
+    let mcp_path = std.path.join(adir, "mcp.json")
+    let gateway = pi_base.core_extra.get_radius_gateway_url()
+    let radius_url = pi_base.core_extra.radius_mcp_url_for_gateway(gateway)
+    let text_opt = read_text_opt(mcp_path.clone())
+    let root = if text_opt is .Some(tx) { jparse(tx) } else { pi_base.types.empty_object() }
+    let servers = if root.is_object() {
+        match field_of(root.clone(), "mcpServers") { .Some(v) => if v.is_object() { v } else { pi_base.types.empty_object() }, .None => pi_base.types.empty_object() }
+    } else { pi_base.types.empty_object() }
+    let mut_existing_name = ""
+    let mut_existing_cfg = std.json.Value.Null
+    let mut_names: Vec<str> = Vec.new()
+    if servers is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i].clone()
+            let cfg = values[i].clone()
+            mut_names.push(name.clone())
+            if field_of(cfg.clone(), "url") is .Some(.Str { value }) {
+                if normalize_url_trim(value) == normalize_url_trim(radius_url.clone()) {
+                    mut_existing_name = name
+                    mut_existing_cfg = cfg
+                }
+            }
+            i += 1
+        }
+    }
+    if mut_existing_name.len() > 0 {
+        let cfg = mut_existing_cfg.clone()
+        let provider = if field_of(cfg.clone(), "auth") is .Some(a) { str_field(a, "provider") ?? "" } else { "" }
+        if provider == provider_id { return }
+    }
+    let mut_name = if mut_existing_name.len() > 0 { mut_existing_name.clone() } else {
+        let mut_name0 = "radius".clone()
+        let mut_suffix = 1u64
+        loop {
+            let mut_taken = false
+            let ns = mcp_namespace(mut_name0.clone())
+            for n in mut_names.clone() {
+                if mcp_namespace(n) == ns { mut_taken = true; break }
+            }
+            if !mut_taken { break }
+            mut_name0 = if mut_suffix == 1 { "radius-mcp".clone() } else { "radius-mcp-${mut_suffix}" }
+            mut_suffix += 1
+        }
+        mut_name0
+    }
+    let cfg = if mut_existing_name.len() > 0 {
+        // Merge auth provider and delete oauth.
+        let o = std.json.object()
+        if mut_existing_cfg is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != "oauth" && keys[i] != "auth" { o.push(keys[i].clone(), values[i].clone()) }
+                i += 1
+            }
+        }
+        let auth = obj(vec_of_pairs1("provider", jstr(provider_id)))
+        o.push("auth", auth)
+        o.finish()
+    } else {
+        let o = std.json.object()
+        o.push("url", jstr(radius_url))
+        o.push("auth", obj(vec_of_pairs1("provider", jstr(provider_id))))
+        o.finish()
+    }
+    let next_servers = obj_set_preserve(servers, mut_name.clone(), cfg)
+    let next_root = if root.is_object() { obj_set_preserve(root, "mcpServers", next_servers) } else {
+        let o = std.json.object(); o.push("mcpServers", next_servers); o.finish()
+    }
+    let dir = pi_base.types.dirname(mcp_path.clone())
+    if dir.len() > 0 { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false } }
+    let wrote = try { std.sys.Fs.write_atomic(mcp_path.clone(), std.json.encode_pretty(next_root))?; true } catch { _ => false }
+    if !wrote {
+        term_error(mut t, "Could not update ${mcp_path}: EACCES")
+        return
+    }
+    let verb = if mut_existing_name.len() > 0 { "Updated" } else { "Added" }
+    term_write(mut t, "${verb} MCP server \"${mut_name}\" in ${mcp_path} using the ${provider_display_name(provider_id)} login.")
+}
+
+// ---------------------------------------------------------------------------
+// Public live entry points
+// ---------------------------------------------------------------------------
+
+/// Live `pi auth login` writing directly to stdio (used by CLI main and tests with a TTY).
+pub fn run_auth_login_stdio(args: Vec<str>, cwd: str, direct: bool) -> str needs { std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, http.Client, std.os.Libc } {
+    let mut_t = Terminal { out: "", err: "", interactive: auth_interactive(), direct: direct }
+    let clean_args: Vec<str> = Vec.new()
+    for a in args { if a != "--offline" { clean_args.push(a.clone()) } }
+    let parsed = jparse(parse_login_request(std.json.Value.encode(std.json.Value.List { items: { let b = std.buf.new<std.json.Value>(); for a in clean_args.clone() { std.buf.push(mut b, jstr(a)) }; b } })))
+    if str_field(parsed.clone(), "type") == .Some("invalid".clone()) {
+        term_error(mut mut_t, str_field(parsed, "message") ?? "Usage: ${AUTH_LOGIN_USAGE}")
+        return finalize(mut mut_t, 1)
+    }
+    let req = field_of(parsed, "request") ?? std.json.Value.Null
+    let provider_ref = str_field(req.clone(), "providerRef") ?? ""
+    let api_key_flag = bool_field(req.clone(), "apiKey") ?? false
+    let browser = bool_field(req.clone(), "browser") ?? true
+    let provider_id = provider_match(provider_ref.clone())
+    if provider_id.len() == 0 {
+        term_error(mut mut_t, "Unknown provider \"${pi_tui.upstream_features.replace_control_chars(provider_ref.clone())}\".")
+        term_error(mut mut_t, "Providers: ${login_provider_ids_text()}")
+        return finalize(mut mut_t, 1)
+    }
+    if !auth_interactive() {
+        term_error(mut mut_t, "\"${AUTH_LOGIN_USAGE}\" requires an interactive terminal")
+        return finalize(mut mut_t, 1)
+    }
+    let auth_sel = jparse(select_auth_type_json(provider_id.clone(), api_key_flag))
+    let auth_type = str_field(auth_sel.clone(), "type") ?? ""
+    if auth_type == "unavailable" {
+        term_error(mut mut_t, str_field(auth_sel, "message") ?? "Login unavailable")
+        return finalize(mut mut_t, 1)
+    }
+    let pname = provider_display_name(provider_id.clone())
+    if auth_type == "api_key" {
+        let cred = match run_api_key_login(provider_id.clone(), mut mut_t) {
+            .Ok(c) => c,
+            .Err(e) => {
+                term_error(mut mut_t, "Failed to log in to ${pname}: ${e}")
+                return finalize(mut mut_t, 1)
+            },
+        }
+        match store_credential(provider_id.clone(), cred) {
+            .Err(e) => { term_error(mut mut_t, "Failed to log in to ${pname}: ${e}"); return finalize(mut mut_t, 1) },
+            .Ok(_) => (),
+        }
+        term_write(mut mut_t, "Saved API key for ${pname}. Credentials saved to ${auth_file_path()}")
+        let msg = refresh_catalog_message(provider_id.clone(), cred)
+        if msg.len() > 0 { term_write(mut mut_t, msg) }
+        if provider_id == "radius" { configure_radius_mcp(provider_id.clone(), mut mut_t) }
+        return finalize(mut mut_t, 0)
+    }
+    let cred = match run_oauth_login(provider_id.clone(), browser, cwd, mut mut_t) {
+        .Ok(c) => normalize_oauth_expiry(c),
+        .Err(e) => {
+            if e == "Login cancelled" {
+                term_error(mut mut_t, "Login cancelled.")
+            } else {
+                term_error(mut mut_t, "Failed to log in to ${pname}: ${e}")
+            }
+            return finalize(mut mut_t, 1)
+        },
+    }
+    match store_credential(provider_id.clone(), cred) {
+        .Err(e) => { term_error(mut mut_t, "Failed to log in to ${pname}: ${e}"); return finalize(mut mut_t, 1) },
+        .Ok(_) => (),
+    }
+    let signed = oauth_signed_in_label(provider_id.clone())
+    term_write(mut mut_t, "${signed}. Credentials saved to ${auth_file_path()}")
+    let msg = refresh_catalog_message(provider_id.clone(), cred)
+    if msg.len() > 0 { term_write(mut mut_t, msg) }
+    if provider_id == "radius" { configure_radius_mcp(provider_id.clone(), mut mut_t) }
+    finalize(mut mut_t, 0)
+}
+
+priv fn refresh_catalog_message(provider_id: str, cred_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env } {
+    if pi_cli.upstream_core.is_offline_mode_enabled() { return "" }
+    let pname = provider_display_name(provider_id.clone())
+    if provider_id == "radius" {
+        let cred = jparse(cred_json)
+        let token = str_field(cred.clone(), "key") ?? str_field(cred, "access") ?? ""
+        let gateway = pi_base.core_extra.get_radius_gateway_url()
+        let cfg = pi_providers.support.load_radius_gateway_config(gateway, token)
+        let doc = jparse(cfg)
+        if field_of(doc, "error") is .Some(_) {
+            return "The ${pname} model catalog could not be refreshed; pi retries on next start."
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn finalize(mut t: Terminal, code: u64) -> str {
+    if t.direct { return cmd_result(true, code, "", "") }
+    cmd_result(true, code, t.out.clone(), t.err.clone())
+}
+
+/// Live `pi auth logout`; writes to terminal capture and returns cmd_result JSON.
+pub fn run_auth_logout_live(args: Vec<str>, mut t: Terminal) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let clean_args: Vec<str> = Vec.new()
+    for a in args { if a != "--offline" { clean_args.push(a.clone()) } }
+    if clean_args.len() != 1 || clean_args[0].starts_with("-") {
+        term_error(mut t, "Usage: ${AUTH_LOGOUT_USAGE}")
+        return finalize(mut t, 1)
+    }
+    let provider_ref = clean_args[0].clone()
+    let root = match auth_root_read() {
+        .Ok(r) => r,
+        .Err(e) => { term_error(mut t, "Could not read stored credentials: ${e}"); return finalize(mut t, 1) },
+    }
+    let stored_ids: Vec<str> = Vec.new()
+    if root is .Object { keys, .. } {
+        for i in 0..keys.len() { stored_ids.push(keys[i].clone()) }
+    }
+    stored_ids.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let provider_id = provider_match(provider_ref.clone())
+    let stored_id = if provider_id.len() > 0 {
+        // credential for provider id
+        if field_of(root.clone(), provider_id.clone()) is .Some(_) { provider_id.clone() } else { "" }
+    } else if field_of(root.clone(), provider_ref.clone()) is .Some(_) { provider_ref.clone() } else { "" }
+    if provider_id.len() == 0 && stored_id.len() == 0 {
+        term_error(mut t, "Unknown provider \"${pi_tui.upstream_features.replace_control_chars(provider_ref)}\".")
+        let list_text = if stored_ids.len() > 0 { std.text.join(stored_ids, ", ") } else { "none".clone() }
+        term_error(mut t, "Stored credentials: ${list_text}")
+        return finalize(mut t, 1)
+    }
+    let provider_name = if provider_id.len() > 0 { provider_display_name(provider_id) } else { stored_id.clone() }
+    if stored_id.len() == 0 {
+        term_write(mut t, "No stored credentials for ${provider_name}. Environment variables and models.json config are unchanged.")
+        return finalize(mut t, 0)
+    }
+    let entry = field_of(root, stored_id.clone()) ?? std.json.Value.Null
+    let cred_type = str_field(entry, "type") ?? ""
+    match remove_credential(stored_id.clone()) {
+        .Err(e) => { term_error(mut t, "Logout failed: ${e}"); return finalize(mut t, 1) },
+        .Ok(_) => (),
+    }
+    if cred_type == "oauth" {
+        term_write(mut t, "Logged out of ${provider_name}.")
+    } else {
+        term_write(mut t, "Removed stored API key for ${provider_name}. Environment variables and models.json config are unchanged.")
+    }
+    finalize(mut t, 0)
+}
+
+
+/// Live `pi auth logout` writing directly to stdio.
+pub fn run_auth_logout_stdio(args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let t = Terminal { out: "", err: "", interactive: false, direct: true }
+    run_auth_logout_live(args, mut t)
+}

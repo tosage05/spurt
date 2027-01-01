@@ -1,0 +1,877 @@
+/// Port of core/model-resolver.ts pure model reference/scope resolution over
+/// catalog JSON arrays (supports provider/id, :thinking suffix, fuzzy matches,
+/// ambiguity reporting and custom-model fallback).
+namespace pi_cli.model_resolver
+
+pub fn json_escape(s: str) -> str { pi_cli.args.json_escape(s) }
+
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+priv fn elem_of(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try { std.json.Value.at(v, i)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if field_of(v, key) is .Some(x) { return x.as_bool() }
+    .None
+}
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn ju64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn parse(t: str) -> std.json.Value {
+    try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => .Null }
+}
+priv fn encode(v: std.json.Value) -> str { std.json.Value.encode(v) }
+
+priv fn jarr(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    .List { items: b }
+}
+priv fn jstr_arr(items: Vec<str>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, jstr(items[i].clone())) }
+    .List { items: b }
+}
+priv fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let k = std.buf.new<str>()
+    let v = std.buf.new<std.json.Value>()
+    for p in pairs {
+        std.buf.push(mut k, p.0.clone())
+        std.buf.push(mut v, p.1.clone())
+    }
+    .Object { keys: k, values: v }
+}
+
+priv fn valid_thinking(s: str) -> bool {
+    pi_cli.args.is_valid_thinking_level(s)
+}
+
+priv fn models_list(models_json: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    if models_json.is_array() {
+        let n = models_json.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(models_json, i) is .Some(m) { out.push(m.clone()) }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn split_thinking_suffix(text: str) -> Option<(str, str)> {
+    let last = last_colon(text.clone())
+    if last is .None { return .None }
+    let ci = last.unwrap_or(0)
+    let suffix = text[ci + 1..].clone()
+    if !valid_thinking(suffix.clone()) { return .None }
+    .Some((text[0..ci].clone(), suffix))
+}
+
+priv fn last_colon(s: str) -> Option<u64> {
+    let i = s.len()
+    let found: Option<u64> = .None
+    while i > 0 {
+        if s.byte(i - 1) == ':' { return .Some(i - 1) }
+        i -= 1
+    }
+    .None
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn starts_with(s: str, p: str) -> bool { s.starts_with(p.clone()) }
+
+priv fn split_provider_prefix(text: str, pool: Vec<std.json.Value>) -> Option<(str, str)> {
+    let lower_text = lower(text.clone())
+    let mut_best: Option<(str, str)> = .None
+    let mut_best_len: u64 = 0
+    for m in pool {
+        let prov = str_field(m, "provider") ?? ""
+        let prefix = lower(prov.trim())
+        if prefix.len() == 0 { continue }
+        if mut_best is .Some(_) && mut_best_len >= prov.len() { continue }
+        // indexOf("/", prefix.length)
+        let slash_opt = find_slash_from(lower_text.clone(), prefix.len())
+        if slash_opt is .None { continue }
+        let slash = slash_opt.unwrap_or(0)
+        if lower(lower_text[0..slash].trim()) != prefix { continue }
+        let model_text = text[slash + 1..].trim()
+        if model_text.len() > 0 {
+            mut_best = .Some((prov.clone(), model_text.clone()))
+            mut_best_len = prov.len()
+        }
+    }
+    mut_best
+}
+
+priv fn find_slash_from(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == '/' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_usable(usable: Vec<str>, provider: str) -> bool {
+    for u in usable { if u == provider { return true } }
+    false
+}
+
+priv fn filtered_pool(models: Vec<std.json.Value>, provider_constraint: Option<str>) -> Vec<std.json.Value> {
+    if provider_constraint is .Some(c) {
+        let lc = lower(c)
+        let out: Vec<std.json.Value> = Vec.new()
+        for m in models {
+            if lower(str_field(m.clone(), "provider") ?? "") == lc { out.push(m.clone()) }
+        }
+        return out
+    }
+    models.clone()
+}
+
+priv fn model_matches_text(m: std.json.Value, text_lower: str, exact: bool) -> bool {
+    let id = str_field(m.clone(), "id") ?? ""
+    if exact { return lower(id) == text_lower }
+    lower(id) == text_lower || lower(str_field(m, "name") ?? "") == text_lower
+}
+
+priv fn fuzzy_matches(text: str, pool: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let lt = lower(text)
+    let out: Vec<std.json.Value> = Vec.new()
+    for m in pool {
+        let id = lower(str_field(m.clone(), "id") ?? "")
+        let nm = lower(str_field(m.clone(), "name") ?? "")
+        if contains_sub(id, lt.clone()) || (nm.len() > 0 && contains_sub(nm, lt.clone())) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn contains_sub(hay: str, needle: str) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let i: u64 = 0
+    while i + nn <= hn {
+        if hay[i..i + nn] == needle { return true }
+        i += 1
+    }
+    false
+}
+
+fn best_fuzzy_match(matches: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if matches.len() == 0 { return .None }
+    let mut_lowest: i64 = 0x7FFFFFFFFFFFFFFF
+    for m in matches {
+        let r = rank_of(m.clone())
+        if r < mut_lowest { mut_lowest = r }
+    }
+    let mut_ranked: Vec<std.json.Value> = Vec.new()
+    for m in matches {
+        if rank_of(m.clone()) == mut_lowest { mut_ranked.push(m.clone()) }
+    }
+    let mut_aliases: Vec<std.json.Value> = Vec.new()
+    for m in mut_ranked {
+        let id = str_field(m.clone(), "id") ?? ""
+        if is_alias(id) { mut_aliases.push(m.clone()) }
+    }
+    let mut_pool = if mut_aliases.len() > 0 { mut_aliases } else { mut_ranked }
+    if mut_pool.len() == 0 { return .None }
+    // sort by id localeCompare descending (Node default en-US ICU collation)
+    let mut_best = mut_pool[0].clone()
+    for i in 0..mut_pool.len() {
+        let idb = str_field(mut_best.clone(), "id") ?? ""
+        let idc = str_field(mut_pool[i].clone(), "id") ?? ""
+        if pi_cli.commands.locale_cmp(idc.clone(), idb.clone()) > 0 { mut_best = mut_pool[i].clone() }
+    }
+    .Some(mut_best)
+}
+
+priv fn rank_of(m: std.json.Value) -> i64 {
+    if field_of(m, "rank") is .Some(x) {
+        if x.as_i64() is .Some(n) { return n }
+        if x.as_u64() is .Some(n) { return n.to_i64() }
+        if x.as_f64() is .Some(f) { return f.to_i64() }
+    }
+    0
+}
+
+priv fn is_alias(id: str) -> bool {
+    if id.ends_with("-latest") { return true }
+    if id.len() >= 9 && id.byte(id.len() - 9) == '-' {
+        let mut_i = id.len() - 8
+        let mut_all_digits = true
+        while mut_i < id.len() {
+            let b = id.byte(mut_i)
+            if b < '0' || b > '9' { mut_all_digits = false }
+            mut_i += 1
+        }
+        if mut_all_digits { return false }
+    }
+    true
+}
+
+priv fn unique_provider_count(models: Vec<std.json.Value>) -> u64 {
+    let provs: Vec<str> = Vec.new()
+    for m in models {
+        let p = str_field(m, "provider") ?? ""
+        let mut_seen = false
+        for q in provs { if q == p { mut_seen = true } }
+        if !mut_seen { provs.push(p) }
+    }
+    provs.len()
+}
+
+priv fn select_reference(text: str, pool: Vec<std.json.Value>, fuzzy: bool, usable: Vec<str>) -> Option<std.json.Value> {
+    // Returns tagged JSON object {kind:"resolved"|"ambiguous", ...}
+    let lower_text = lower(text.clone())
+    let mut_raw: Vec<std.json.Value> = Vec.new()
+    for m in pool {
+        if lower(str_field(m.clone(), "id") ?? "") == lower_text { mut_raw.push(m.clone()) }
+    }
+    let split_opt = split_provider_prefix(text.clone(), pool.clone())
+    let mut_named: Option<std.json.Value> = .None
+    if split_opt is .Some(split) {
+        let split_provider = split.0
+        let split_model_text = split.1
+        let mut_provider_models: Vec<std.json.Value> = Vec.new()
+        for m in pool {
+            if str_field(m.clone(), "provider") == .Some(split_provider.clone()) { mut_provider_models.push(m.clone()) }
+        }
+        let lower_model_text = lower(split_model_text.clone())
+        // exact id on provider
+        for m in mut_provider_models {
+            if lower(str_field(m.clone(), "id") ?? "") == lower_model_text {
+                mut_named = .Some(m.clone())
+                break
+            }
+        }
+        if mut_named is .None {
+            for m in mut_raw {
+                if str_field(m.clone(), "provider") == .Some(split_provider.clone()) {
+                    mut_named = .Some(m.clone())
+                    break
+                }
+            }
+        }
+        if mut_named is .None && fuzzy {
+            mut_named = best_fuzzy_match(fuzzy_matches(split_model_text, mut_provider_models))
+        }
+    }
+    let mut_others: Vec<std.json.Value> = Vec.new()
+    for m in mut_raw {
+        if mut_named is .Some(nm) {
+            let same = str_field(m.clone(), "provider") == str_field(nm.clone(), "provider") &&
+                str_field(m.clone(), "id") == str_field(nm, "id")
+            if !same { mut_others.push(m.clone()) }
+        } else {
+            mut_others.push(m.clone())
+        }
+    }
+    let mut_candidates: Vec<std.json.Value> = Vec.new()
+    if mut_named is .Some(nm) { mut_candidates.push(nm.clone()) }
+    for m in mut_others { mut_candidates.push(m.clone()) }
+    if mut_candidates.len() == 0 { return .None }
+    if unique_provider_count(mut_candidates.clone()) == 1 {
+        return .Some(resolved_tag(mut_candidates[0].clone(), ""))
+    }
+    if mut_named is .Some(nm) && has_usable(usable.clone(), str_field(nm.clone(), "provider") ?? "") {
+        return .Some(resolved_tag(nm.clone(), ""))
+    }
+    let mut_usable_others: Vec<std.json.Value> = Vec.new()
+    for m in mut_others {
+        if has_usable(usable.clone(), str_field(m.clone(), "provider") ?? "") { mut_usable_others.push(m.clone()) }
+    }
+    if mut_usable_others.len() == 1 { return .Some(resolved_tag(mut_usable_others[0].clone(), "")) }
+    if mut_usable_others.len() == 0 {
+        if mut_named is .Some(nm) { return .Some(resolved_tag(nm.clone(), "")) }
+    }
+    let mut_pairs = Vec.new()
+    mut_pairs.push(("status", jstr("ambiguous")))
+    mut_pairs.push(("candidates", jarr(mut_candidates)))
+    mut_pairs.push(("usableCount", ju64(mut_usable_others.len())))
+    .Some(obj(mut_pairs))
+}
+
+priv fn resolved_tag(m: std.json.Value, warning: str) -> std.json.Value {
+    let pairs = Vec.new()
+    pairs.push(("status", jstr("resolved")))
+    pairs.push(("model", m.clone()))
+    if warning.len() > 0 { pairs.push(("warning", jstr(warning))) }
+    obj(pairs)
+}
+
+priv fn resolve_text(text: str, provider_constraint: Option<str>, thinking_mode: str, fuzzy: bool, pool: Vec<std.json.Value>, usable: Vec<str>) -> std.json.Value {
+    let reference = select_reference(text.clone(), pool.clone(), fuzzy, usable.clone())
+    if reference is .Some(r) { return r }
+    if fuzzy {
+        let fm = best_fuzzy_match(fuzzy_matches(text.clone(), pool.clone()))
+        if fm is .Some(m) {
+            let task = select_fuzzy_result(m, fuzzy_matches(text.clone(), pool.clone()), usable)
+            return task
+        }
+    }
+    if thinking_mode == "none" { return not_found() }
+    if split_thinking_suffix(text.clone()) is .Some(sp) {
+        let inner = resolve_text(sp.0, provider_constraint, thinking_mode.clone(), fuzzy, pool, usable)
+        let st = str_field(inner.clone(), "status") ?? ""
+        if st == "not-found" { return inner }
+        let warn = str_field(inner.clone(), "warning") ?? ""
+        let out = inner.clone()
+        if warn.len() > 0 { pi_base.types.obj_put(mut out, "thinkingLevel", .Null) }
+        else { pi_base.types.obj_put(mut out, "thinkingLevel", jstr(sp.1)) }
+        return out
+    }
+    if thinking_mode == "strict" { return not_found() }
+    let ci = last_colon(text.clone())
+    if ci is .None { return not_found() }
+    let ciu = ci.unwrap_or(0)
+    let suffix = text[ciu + 1..].clone()
+    let inner = resolve_text(text[0..ciu].clone(), provider_constraint, thinking_mode.clone(), fuzzy, pool, usable)
+    if str_field(inner.clone(), "status") == .Some("not-found") { return inner }
+    let out = inner
+    pi_base.types.obj_put(mut out, "thinkingLevel", .Null)
+    pi_base.types.obj_put(mut out, "warning", jstr("Invalid thinking level \"$suffix\" in pattern \"$text\". Using default instead."))
+    out
+}
+
+priv fn select_fuzzy_result(best: std.json.Value, matches: Vec<std.json.Value>, usable: Vec<str>) -> std.json.Value {
+    if matches.len() == 0 { return not_found() }
+    let multiple_providers = unique_provider_count(matches.clone()) > 1
+    let mut_usable_matches: Vec<std.json.Value> = Vec.new()
+    if multiple_providers {
+        for m in matches.clone() {
+            if has_usable(usable.clone(), str_field(m.clone(), "provider") ?? "") { mut_usable_matches.push(m.clone()) }
+        }
+    }
+    let pool = if mut_usable_matches.len() > 0 { mut_usable_matches.clone() } else { matches.clone() }
+    let best2 = best_fuzzy_match(pool.clone())
+    if best2 is .None { return not_found() }
+    let b = best2.unwrap_or(.Null)
+    let bid = str_field(b.clone(), "id") ?? ""
+    let mut_tied: Vec<std.json.Value> = Vec.new()
+    for m in pool {
+        if str_field(m.clone(), "id") == .Some(bid.clone()) { mut_tied.push(m.clone()) }
+    }
+    if unique_provider_count(mut_tied.clone()) == 1 {
+        return resolved_tag(b, "")
+    }
+    let mut_pairs = Vec.new()
+    mut_pairs.push(("status", jstr("ambiguous")))
+    mut_pairs.push(("candidates", jarr(mut_tied)))
+    let uc = if mut_usable_matches.len() > 0 { mut_usable_matches.len() } else { 0 }
+    mut_pairs.push(("usableCount", ju64(uc)))
+    obj(mut_pairs)
+}
+
+priv fn not_found() -> std.json.Value {
+    let pairs = Vec.new()
+    pairs.push(("status", jstr("not-found")))
+    obj(pairs)
+}
+
+pub fn find_exact_model_reference_match_json(model_reference: str, models_json: str) -> str {
+    let models = models_list(parse(models_json))
+    let rp = Vec.with_capacity(3)
+    rp.push(("text", jstr(model_reference)))
+    rp.push(("thinkingSuffix", jstr("none")))
+    rp.push(("fuzzy", jbool(false)))
+    let req = obj(rp)
+    let res = resolve_model_reference_value(req, models, Vec.new())
+    if str_field(res.clone(), "status") == .Some("resolved") {
+        return encode(field_of(res, "model") ?? .Null)
+    }
+    "null"
+}
+
+priv fn request_field(req: std.json.Value, key: str) -> Option<str> {
+    str_field(req, key)
+}
+
+pub fn resolve_model_reference_value(req: std.json.Value, models: Vec<std.json.Value>, usable: Vec<str>) -> std.json.Value {
+    let text = (str_field(req.clone(), "text") ?? "").trim()
+    if text.len() == 0 {
+        let np = Vec.with_capacity(1)
+        np.push(("status", jstr("not-found")))
+        return obj(np)
+    }
+    let constraint_opt = str_field(req.clone(), "provider")
+    let mut_constraint: Option<str> = .None
+    if constraint_opt is .Some(c) {
+        if c.len() > 0 { mut_constraint = .Some(lower(c)) }
+    }
+    let pool = filtered_pool(models.clone(), mut_constraint.clone())
+    let thinking_mode = str_field(req.clone(), "thinkingSuffix") ?? "strict"
+    let fuzzy = bool_field(req, "fuzzy") ?? false
+    let result = resolve_text(text.clone(), mut_constraint.clone(), thinking_mode.clone(), fuzzy, pool.clone(), usable.clone())
+    if str_field(result.clone(), "status") != .Some("not-found") { return result }
+    let split_opt = split_provider_prefix(text.clone(), pool.clone())
+    let mut_anchor: Option<std.json.Value> = .None
+    if mut_constraint is .Some(c) {
+        if pool.len() > 0 { mut_anchor = .Some(pool[0].clone()) }
+        let _ = c
+    } else if split_opt is .Some(sp) {
+        for m in pool.clone() {
+            if str_field(m.clone(), "provider") == .Some(sp.0.clone()) { mut_anchor = .Some(m.clone()); break }
+        }
+    }
+    if mut_anchor is .None { return result }
+    let anchor = match mut_anchor { .Some(v) => v, .None => std.json.Value.Null }
+    let mut_model_text = text.clone()
+    if split_opt is .Some(sp) { mut_model_text = sp.1.clone() }
+    let mut_base = mut_model_text.clone()
+    let mut_thinking = ""
+    if thinking_mode != "none" {
+        if split_thinking_suffix(mut_model_text.clone()) is .Some(sp2) {
+            mut_base = sp2.0
+            mut_thinking = sp2.1
+        }
+    }
+    let provider = str_field(anchor.clone(), "provider") ?? ""
+    let mut_pm: Vec<std.json.Value> = Vec.new()
+    mut_pm.push(anchor.clone())
+    for m in pool {
+        if str_field(m.clone(), "provider") == .Some(provider.clone()) {
+            let same = str_field(m.clone(), "id") == str_field(anchor.clone(), "id")
+            if !same { mut_pm.push(m.clone()) }
+        }
+    }
+    let mut_target = Vec.new()
+    mut_target.push(("provider", jstr(provider)))
+    mut_target.push(("providerModels", jarr(mut_pm)))
+    mut_target.push(("modelText", jstr(mut_model_text)))
+    mut_target.push(("modelId", jstr(mut_base)))
+    if mut_thinking.len() > 0 { mut_target.push(("thinkingLevel", jstr(mut_thinking))) }
+    let out = Vec.new()
+    out.push(("status", jstr("not-found")))
+    out.push(("target", obj(mut_target)))
+    obj(out)
+}
+
+pub fn resolve_model_reference_json(request_json: str, models_json: str, usable_json: str) -> str {
+    let req = parse(request_json)
+    let models = models_list(parse(models_json))
+    let usable = model_name_list(parse(usable_json))
+    encode(resolve_model_reference_value(req, models, usable))
+}
+
+priv fn model_name_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if v.is_array() {
+        let n = v.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(v, i) is .Some(x) {
+                if x.as_str() is .Some(s) { out.push(s.clone()) }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn default_model_for_provider(provider: str) -> str {
+    let map: [(str, str); 44] = [
+        ("amazon-bedrock", "us.anthropic.claude-opus-5-5"), ("ant-ling", "Ling-3.1-flash"),
+        ("anthropic", "claude-opus-5-5"), ("openai", "gpt-6.2-sol"), ("azure", "gpt-6.2-sol"),
+        ("openai-codex", "gpt-6.2-sol"), ("radius", "deepseek-v4.1-flash"),
+        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"), ("deepseek", "deepseek-v4-pro"),
+        ("google", "gemini-4-argon"), ("google-vertex", "gemini-4-argon"), ("google-ai-ultra", "gemini-helium"),
+        ("github-copilot", "gpt-6.1-sol"), ("openrouter", "moonshotai/kimi-k2.7-code"),
+        ("vercel-ai-gateway", "zai/glm-5.3"), ("xai", "grok-4.7"), ("groq", "openai/gpt-oss-120b"),
+        ("cerebras", "gpt-oss-120b"), ("zai", "glm-5.3"), ("zai-coding-cn", "glm-5.3"),
+        ("mistral", "mistral-medium-latest"), ("minimax", "MiniMax-M3"), ("minimax-cn", "MiniMax-M3"),
+        ("moonshotai", "kimi-k2.7-code"), ("moonshotai-cn", "kimi-k2.7-code"),
+        ("huggingface", "moonshotai/Kimi-K2.7-Code"), ("fireworks", "accounts/fireworks/models/kimi-k3"),
+        ("together", "moonshotai/Kimi-K3"), ("baseten", "zai-org/GLM-5.3"), ("opencode", "kimi-k3.1-pro"),
+        ("opencode-go", "kimi-k3.1-pro"), ("kimi-coding", "kimi-for-coding"), ("meta", "muse-spark-1.3"),
+        ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"), ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+        ("qwen-token-plan", "qwen3.8-max"), ("qwen-token-plan-cn", "qwen3.8-max"),
+        ("qwen-token-plan-individual", "qwen3.8-max"), ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+        ("xiaomi", "mimo-v2.6-pro"), ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+        ("xiaomi-token-plan-ams", "mimo-v2.6-pro"), ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+        ("", ""),
+    ]
+    for p in map {
+        if p.0 == provider { return p.1.clone() }
+    }
+    ""
+}
+
+/// Upstream initial-model selection (model-resolver.ts:631-646): iterate providers in
+/// defaultModelPerProvider order over the available model snapshot, pick each
+/// provider's default model id, else its first model; fall back to snapshot[0].
+pub fn pick_default_model_json(models_json: str) -> str {
+    let models = models_list(parse(models_json))
+    if models.len() == 0 { return "null".clone() }
+    let order = "amazon-bedrock,ant-ling,anthropic,openai,azure,openai-codex,radius,nvidia,deepseek,google,google-vertex,google-ai-ultra,github-copilot,openrouter,vercel-ai-gateway,xai,groq,cerebras,zai,zai-coding-cn,mistral,minimax,minimax-cn,moonshotai,moonshotai-cn,huggingface,fireworks,together,baseten,opencode,opencode-go,kimi-coding,meta,cloudflare-workers-ai,cloudflare-ai-gateway,qwen-token-plan,qwen-token-plan-cn,qwen-token-plan-individual,qwen-token-plan-individual-cn,xiaomi,xiaomi-token-plan-cn,xiaomi-token-plan-ams,xiaomi-token-plan-sgp"
+    for pid in order.split(",") {
+        let prov_models: Vec<std.json.Value> = Vec.new()
+        for m in models.clone() {
+            if str_field(m.clone(), "provider") == .Some(pid.clone()) { prov_models.push(m.clone()) }
+        }
+        if prov_models.len() == 0 { continue }
+        let default_id = default_model_for_provider(pid.clone())
+        if default_id.len() > 0 {
+            for m in prov_models.clone() {
+                if str_field(m.clone(), "id") == .Some(default_id.clone()) { return std.json.Value.encode(m) }
+            }
+        }
+        return std.json.Value.encode(prov_models[0])
+    }
+    std.json.Value.encode(models[0].clone())
+}
+
+priv fn build_fallback_model(provider_models: Vec<std.json.Value>, model_id: str) -> std.json.Value {
+    if provider_models.len() == 0 { return .Null }
+    let first = provider_models[0].clone()
+    let provider = str_field(first.clone(), "provider") ?? ""
+    let default_id = default_model_for_provider(provider)
+    let mut_base = first.clone()
+    if default_id.len() > 0 {
+        for m in provider_models.clone() {
+            if str_field(m.clone(), "id") == .Some(default_id.clone()) { mut_base = m.clone(); break }
+        }
+    }
+    let out = mut_base.clone()
+    pi_base.types.obj_put(mut out, "id", jstr(model_id.clone()))
+    pi_base.types.obj_put(mut out, "name", jstr(model_id))
+    out
+}
+
+/// Input: {cliProvider?, cliModel?, cliThinking?, inlineApiKey?, models?: array,
+/// usableProviders?: array}. Models default to pi_providers catalog? No—caller passes.
+pub fn resolve_cli_model_value(input: std.json.Value, models_opt: std.json.Value) -> std.json.Value {
+    let cli_model = str_field(input.clone(), "cliModel") ?? ""
+    if cli_model.len() == 0 {
+        let p = Vec.new()
+        p.push(("model", std.json.Value.Null))
+        p.push(("warning", std.json.Value.Null))
+        p.push(("error", std.json.Value.Null))
+        return obj(p)
+    }
+    let models = models_list(models_opt)
+    if models.len() == 0 {
+        let p = Vec.new()
+        p.push(("model", std.json.Value.Null))
+        p.push(("warning", std.json.Value.Null))
+        p.push(("error", jstr("No models available. Check your installation or add models to models.json.")))
+        return obj(p)
+    }
+    let cli_provider = str_field(input.clone(), "cliProvider") ?? ""
+    let mut_provider: Option<str> = .None
+    if cli_provider.len() > 0 {
+        let lc = lower(cli_provider.clone())
+        for m in models.clone() {
+            let p = str_field(m, "provider") ?? ""
+            if lower(p.clone()) == lc { mut_provider = .Some(p); break }
+        }
+        if mut_provider is .None {
+            let p = Vec.new()
+            p.push(("model", std.json.Value.Null))
+            p.push(("warning", std.json.Value.Null))
+            p.push(("error", jstr("Unknown provider \"$cli_provider\". Use --list-models to see available providers/models.")))
+            return obj(p)
+        }
+    }
+    let cli_thinking = str_field(input.clone(), "cliThinking") ?? ""
+    let inline_api_key = bool_field(input.clone(), "inlineApiKey") ?? false
+    let usable = model_name_list(field_of(input.clone(), "usableProviders") ?? jstr_arr(Vec.new()))
+    let req_pairs = Vec.new()
+    req_pairs.push(("text", jstr(cli_model.clone())))
+    if mut_provider is .Some(p) { req_pairs.push(("provider", jstr(p))) }
+    req_pairs.push(("thinkingSuffix", jstr("strict")))
+    req_pairs.push(("fuzzy", jbool(true)))
+    let req = obj(req_pairs)
+    let usable_for = if inline_api_key { Vec.new() } else { usable }
+    let result = resolve_model_reference_value(req, models, usable_for)
+    let status = str_field(result.clone(), "status") ?? ""
+    if status == "resolved" {
+        let p = Vec.new()
+        p.push(("model", field_of(result.clone(), "model") ?? .Null))
+        let tl = field_of(result.clone(), "thinkingLevel") ?? .Null
+        p.push(("thinkingLevel", tl))
+        p.push(("warning", field_of(result.clone(), "warning") ?? .Null))
+        p.push(("error", std.json.Value.Null))
+        return obj(p)
+    }
+    if status == "ambiguous" {
+        let cands = field_of(result.clone(), "candidates") ?? jarr(Vec.new())
+        let mut_names: Vec<str> = Vec.new()
+        let cn = cands.len()
+        let ci: u64 = 0
+        while ci < cn {
+            if elem_of(cands, ci) is .Some(m) {
+                mut_names.push("${str_field(m.clone(), "provider") ?? ""}/${str_field(m, "id") ?? ""}")
+            }
+            ci += 1
+        }
+        sort_strings(mut mut_names)
+        let joined = std.text.join(mut_names.clone(), ", ")
+        let uc = field_of(result, "usableCount").map { move x => x.as_u64() ?? 0 } ?? 0
+        let auth_hint = if inline_api_key {
+            "\\--api-key does not choose a provider."
+        } else if uc == 0 {
+            "No matching provider is authenticated."
+        } else {
+            "More than one matching provider is authenticated."
+        }
+        let p = Vec.new()
+        p.push(("model", std.json.Value.Null))
+        p.push(("warning", std.json.Value.Null))
+        p.push(("error", jstr("Model \"$cli_model\" is ambiguous across providers: $joined. $auth_hint Use --provider or provider/model.")))
+        return obj(p)
+    }
+    // not found
+    let target_present = field_of(result.clone(), "target").is_some()
+    if !target_present {
+        let p = Vec.new()
+        p.push(("model", std.json.Value.Null))
+        p.push(("warning", std.json.Value.Null))
+        p.push(("error", jstr("Model \"$cli_model\" not found. Use --list-models to see available models.")))
+        return obj(p)
+    }
+    let target = field_of(result, "target") ?? .Null
+    let provider = str_field(target.clone(), "provider") ?? ""
+    let provider_models = models_list(field_of(target.clone(), "providerModels") ?? .Null)
+    let model_text = str_field(target.clone(), "modelText") ?? cli_model.clone()
+    let target_model_id = str_field(target.clone(), "modelId") ?? model_text.clone()
+    let target_thinking = str_field(target.clone(), "thinkingLevel") ?? ""
+    let use_model_id = if cli_thinking.len() > 0 { model_text.clone() } else { target_model_id.clone() }
+    let fallback_thinking = if cli_thinking.len() > 0 { "" } else { target_thinking.clone() }
+    let mut_fallback = build_fallback_model(provider_models, use_model_id.clone())
+    let mut_requested = cli_thinking.clone()
+    if mut_requested.len() == 0 { mut_requested = fallback_thinking.clone() }
+    if mut_requested.len() > 0 && mut_requested != "off" {
+        pi_base.types.obj_put(mut mut_fallback, "reasoning", jbool(true))
+    }
+    let p = Vec.new()
+    p.push(("model", mut_fallback))
+    if fallback_thinking.len() > 0 { p.push(("thinkingLevel", jstr(fallback_thinking.clone()))) } else { p.push(("thinkingLevel", std.json.Value.Null)) }
+    p.push(("warning", jstr("Model \"$use_model_id\" not found for provider \"$provider\". Using custom model id.")))
+    p.push(("error", std.json.Value.Null))
+    obj(p)
+}
+
+priv fn sort_strings(mut v: Vec<str>) {
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+pub fn resolve_cli_model_json(input_json: str) -> str {
+    encode(resolve_cli_model_value(parse(input_json), .Null))
+}
+
+pub fn resolve_cli_model_with_catalog_json(input_json: str, models_json: str) -> str {
+    encode(resolve_cli_model_value(parse(input_json), parse(models_json)))
+}
+
+// ---------------------------------------------------------------------------
+// resolveModelScopeFromModels
+// ---------------------------------------------------------------------------
+
+pub fn resolve_model_scope_json(patterns_json: str, models_json: str) -> str {
+    let patterns = model_name_list(parse(patterns_json))
+    let models = models_list(parse(models_json))
+    let mut_scoped: Vec<std.json.Value> = Vec.new()
+    let mut_diags: Vec<std.json.Value> = Vec.new()
+    for pattern in patterns {
+        let has_glob = contains_any(pattern.clone(), "*") || contains_any(pattern.clone(), "?") || contains_any(pattern.clone(), "[")
+        if has_glob {
+            let mut_thinking = ""
+            let mut_glob = pattern.clone()
+            if split_thinking_suffix(pattern.clone()) is .Some(sp) {
+                mut_glob = sp.0
+                mut_thinking = sp.1
+            }
+            let erp = Vec.with_capacity(3)
+            erp.push(("text", jstr(mut_glob.clone())))
+            erp.push(("thinkingSuffix", jstr("none")))
+            erp.push(("fuzzy", jbool(false)))
+            let exact_req = obj(erp)
+            let exact = resolve_model_reference_value(exact_req, models.clone(), Vec.new())
+            let mut_matches: Vec<std.json.Value> = Vec.new()
+            let est = str_field(exact.clone(), "status") ?? ""
+            if est == "resolved" {
+                mut_matches.push(field_of(exact, "model") ?? .Null)
+            } else if est == "ambiguous" {
+                let cands = field_of(exact, "candidates") ?? jarr(Vec.new())
+                let cn = cands.len()
+                let ci: u64 = 0
+                while ci < cn { if elem_of(cands, ci) is .Some(m) { mut_matches.push(m.clone()) }; ci += 1 }
+                diags_ambiguous(mut mut_diags, pattern.clone(), mut_matches.clone())
+            } else {
+                for m in models.clone() {
+                    let pid = "${str_field(m.clone(), "provider") ?? ""}/${str_field(m.clone(), "id") ?? ""}"
+                    let mid = str_field(m.clone(), "id") ?? ""
+                    if glob_match(mut_glob.clone(), pid) || glob_match(mut_glob.clone(), mid) {
+                        mut_matches.push(m.clone())
+                    }
+                }
+            }
+            if mut_matches.len() == 0 {
+                diags_no_match(mut mut_diags, pattern.clone())
+            }
+            for m in mut_matches { add_scoped(mut mut_scoped, m, mut_thinking.clone()) }
+            continue
+        }
+        let srp = Vec.with_capacity(3)
+        srp.push(("text", jstr(pattern.clone())))
+        srp.push(("thinkingSuffix", jstr("lenient")))
+        srp.push(("fuzzy", jbool(true)))
+        let req = obj(srp)
+        let result = resolve_model_reference_value(req, models.clone(), model_providers(models.clone()))
+        let st = str_field(result.clone(), "status") ?? ""
+        if st == "not-found" {
+            diags_no_match(mut mut_diags, pattern.clone())
+            continue
+        }
+        let warn = str_field(result.clone(), "warning") ?? ""
+        let tl = str_field(result.clone(), "thinkingLevel") ?? ""
+        if warn.len() > 0 {
+            let d = Vec.new()
+            d.push(("type", jstr("warning")))
+            d.push(("code", jstr("invalid-thinking-level")))
+            d.push(("message", jstr(warn)))
+            d.push(("pattern", jstr(pattern.clone())))
+            mut_diags.push(obj(d))
+        }
+        if st == "ambiguous" {
+            let cands = field_of(result.clone(), "candidates") ?? jarr(Vec.new())
+            let mut_c: Vec<std.json.Value> = Vec.new()
+            let cn = cands.len()
+            let ci: u64 = 0
+            while ci < cn { if elem_of(cands, ci) is .Some(m) { mut_c.push(m.clone()) }; ci += 1 }
+            diags_ambiguous(mut mut_diags, pattern.clone(), mut_c.clone())
+            for m in mut_c { add_scoped(mut mut_scoped, m, tl.clone()) }
+        } else {
+            add_scoped(mut mut_scoped, field_of(result, "model") ?? .Null, tl)
+        }
+    }
+    let out = Vec.new()
+    out.push(("scopedModels", jarr(mut_scoped)))
+    out.push(("diagnostics", jarr(mut_diags)))
+    encode(obj(out))
+}
+
+priv fn model_providers(models: Vec<std.json.Value>) -> Vec<str> {
+    let provs: Vec<str> = Vec.new()
+    for m in models {
+        let p = str_field(m, "provider") ?? ""
+        let mut_seen = false
+        for q in provs.clone() { if q == p { mut_seen = true } }
+        if !mut_seen { provs.push(p) }
+    }
+    provs
+}
+
+priv fn contains_any(s: str, needle: str) -> bool { contains_sub(s, needle) }
+
+priv fn add_scoped(mut scoped: Vec<std.json.Value>, model: std.json.Value, thinking: str) {
+    if model is .Null { return }
+    let pid = str_field(model.clone(), "provider") ?? ""
+    let mid = str_field(model.clone(), "id") ?? ""
+    for s in scoped.clone() {
+        let sm = field_of(s.clone(), "model") ?? .Null
+        if str_field(sm.clone(), "provider") == .Some(pid.clone()) && str_field(sm, "id") == .Some(mid.clone()) {
+            return
+        }
+    }
+    let p = Vec.new()
+    p.push(("model", model.clone()))
+    if thinking.len() > 0 { p.push(("thinkingLevel", jstr(thinking))) }
+    scoped.push(obj(p))
+}
+
+priv fn diags_no_match(mut diags: Vec<std.json.Value>, pattern: str) {
+    let d = Vec.new()
+    d.push(("type", jstr("warning")))
+    d.push(("code", jstr("no-match")))
+    d.push(("message", jstr("No models match pattern \"$pattern\"")))
+    d.push(("pattern", jstr(pattern)))
+    diags.push(obj(d))
+}
+
+priv fn diags_ambiguous(mut diags: Vec<std.json.Value>, pattern: str, candidates: Vec<std.json.Value>) {
+    let provs: Vec<str> = Vec.new()
+    for m in candidates {
+        let p = str_field(m, "provider") ?? ""
+        let mut_seen = false
+        for q in provs.clone() { if q == p { mut_seen = true } }
+        if !mut_seen { provs.push(p) }
+    }
+    sort_strings(mut provs)
+    let joined = std.text.join(provs, ", ")
+    let d = Vec.new()
+    d.push(("type", jstr("warning")))
+    d.push(("code", jstr("ambiguous")))
+    d.push(("message", jstr("Pattern \"$pattern\" matches several providers: $joined. Use provider/id to choose one.")))
+    d.push(("pattern", jstr(pattern)))
+    diags.push(obj(d))
+}
+
+priv fn glob_match(pattern: str, text: str) -> bool {
+    // Case-insensitive simple glob: * matches any chars, ? one char, [..] char class.
+    let p = lower(pattern)
+    let t = lower(text)
+    return glob_rec(p, 0, t, 0)
+}
+
+priv fn glob_rec(p: str, pi: u64, t: str, ti: u64) -> bool {
+    if pi >= p.len() { return ti >= t.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        let mut_k = ti
+        while mut_k <= t.len() {
+            if glob_rec(p.clone(), pi + 1, t.clone(), mut_k) { return true }
+            mut_k += 1
+        }
+        return false
+    }
+    if ti >= t.len() { return false }
+    if c == '?' { return glob_rec(p.clone(), pi + 1, t.clone(), ti + 1) }
+    if c == '[' {
+        let close = find_byte(p.clone(), ']', pi + 1)
+        if close is .Some(ci) {
+            let cls = p[pi + 1..ci].clone()
+            let tc = t.byte(ti)
+            let mut_neg = false
+            let mut_c = cls.clone()
+            if mut_c.starts_with("!") || mut_c.starts_with("^") { mut_neg = true; mut_c = mut_c[1..].clone() }
+            let mut_hit = false
+            let mut_j: u64 = 0
+            while mut_j < mut_c.len() {
+                if mut_j + 2 < mut_c.len() && mut_c.byte(mut_j + 1) == '-' {
+                    if tc >= mut_c.byte(mut_j) && tc <= mut_c.byte(mut_j + 2) { mut_hit = true }
+                    mut_j += 3
+                } else {
+                    if tc == mut_c.byte(mut_j) { mut_hit = true }
+                    mut_j += 1
+                }
+            }
+            if mut_hit != mut_neg { return glob_rec(p.clone(), ci + 1, t.clone(), ti + 1) }
+            return false
+        }
+    }
+    if t.byte(ti) == c { return glob_rec(p.clone(), pi + 1, t.clone(), ti + 1) }
+    false
+}
+
+priv fn find_byte(s: str, c: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}

@@ -1,0 +1,2039 @@
+namespace pi_chord.documents
+
+// Documents port of packages/chord/src/documents/* at 145f6b3a.
+// The document layer is a JSON state seam over the store's document engine:
+// definitions, seal tokens, singleton/keyed handles and slots, persistence,
+// residency, transactions, address sources and the documents line manager.
+
+pub const RETENTION_MS: u64 = 600000
+pub const GRANULE_MS: u64 = 1000
+pub const KEYS_PAGE: u64 = 100
+
+priv fn J() -> std.json.Value { pi_chord.json.empty_obj() }
+priv fn jstr(s: str) -> std.json.Value { pi_chord.json.jstr(s) }
+priv fn jnum(v: u64) -> std.json.Value { pi_chord.json.numu(v) }
+priv fn jget(v: std.json.Value, k: str) -> std.json.Value { pi_chord.json.get(v, k) }
+priv fn jhas(v: std.json.Value, k: str) -> bool { pi_chord.json.has(v, k) }
+priv fn jstr_of(v: std.json.Value, k: str) -> str { pi_chord.json.get_str(v, k) }
+priv fn jbool(v: std.json.Value, k: str, f: bool) -> bool { pi_chord.json.get_bool(v, k, f) }
+priv fn jnum_of(v: std.json.Value, k: str, f: u64) -> u64 { pi_chord.json.get_u64(v, k, f) }
+priv fn parse(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+priv fn enc(v: std.json.Value) -> str { pi_chord.json.encode(v) }
+priv fn err(message: str) -> str { enc(pi_chord.json.obj([("error", jstr(message))])) }
+priv fn chord_error(code: str, reason: str, message: str) -> std.json.Value {
+    let o = pi_chord.json.obj([
+        ("error", jstr(message)),
+        ("code", jstr(code)),
+        ("message", jstr(message)),
+    ])
+    if reason != "" { o = pi_chord.json.set(o, "reason", jstr(reason)) }
+    o
+}
+priv fn err_code(code: str, reason: str, message: str) -> str { enc(chord_error(code, reason, message)) }
+pub fn is_error(text: str) -> bool {
+    let v = parse(text)
+    jhas(v.clone(), "error") || jhas(v, "code")
+}
+
+// ---------------------------------------------------------------- definitions
+
+pub fn define_document(name: str, options_json: str) -> str {
+    if !pi_chord.contracts.check_name(name.clone(), "A document name") {
+        return err("A document name \"${name}\": expected lowercase [a-z0-9@/._-]")
+    }
+    let o = parse(options_json)
+    let schema = jget(o.clone(), "schema")
+    let version = jnum_of(o.clone(), "version", 0)
+    if version < 1 { return err("${name}: version ${version} is not a positive integer") }
+    let keyed_raw = jget(o.clone(), "keyed")
+    let mut_keyed = false
+    let mut_host = pi_chord.json.null()
+    if keyed_raw is .Bool { value: b } {
+        mut_keyed = b
+    } else if keyed_raw is .Object { .. } {
+        // host kind: must be declared with fields/params (contracts host_kind)
+        if !jhas(keyed_raw.clone(), "fields") && !jhas(keyed_raw.clone(), "params") {
+            let k = jstr_of(keyed_raw.clone(), "kind")
+            return err("${k}: not a declared host kind")
+        }
+        mut_keyed = true
+        mut_host = keyed_raw.clone()
+    } else if !(keyed_raw is .Null) {
+        return err("${name}: keyed must be true or a host kind")
+    }
+    let persist = jbool(o.clone(), "persist", false)
+    if persist {
+        if !jhas(o.clone(), "checkpointWhen") { return err("${name}: persist: true requires checkpointWhen") }
+    }
+    let fp = pi_chord.contracts.schema_fingerprint(enc(schema.clone()), name.clone())
+    let def = pi_chord.json.obj([
+        ("name", jstr(name.clone())),
+        ("schema", schema),
+        ("version", jnum(version)),
+        ("initial", jget(o.clone(), "initial")),
+        ("keyed", pi_chord.json.bool(mut_keyed)),
+        ("host", mut_host),
+        ("persist", pi_chord.json.bool(persist)),
+        ("checkpointWhen", jget(o.clone(), "checkpointWhen")),
+        ("migrate", jget(o, "migrate")),
+        ("fingerprint", jstr(fp)),
+        ("checked", pi_chord.json.bool(false)),
+    ])
+    enc(def)
+}
+
+pub fn definition_name(def_json: str) -> str { jstr_of(parse(def_json), "name") }
+pub fn definition_version(def_json: str) -> u64 { jnum_of(parse(def_json), "version", 1) }
+pub fn definition_keyed(def_json: str) -> bool { jbool(parse(def_json), "keyed", false) }
+pub fn definition_persist(def_json: str) -> bool { jbool(parse(def_json), "persist", false) }
+pub fn definition_fingerprint(def_json: str) -> str { jstr_of(parse(def_json), "fingerprint") }
+pub fn definition_host(def_json: str) -> str { enc(jget(parse(def_json), "host")) }
+
+pub fn initial_value(def_json: str) -> str {
+    let def = parse(def_json)
+    let name = jstr_of(def.clone(), "name")
+    let value = jget(def.clone(), "initial")
+    if jhas(def.clone(), "initial") && !(value is .Null) {
+        if pi_chord.data.validator_check(enc(jget(def, "schema")), enc(value.clone())) != "true" {
+            return err("${name}: initial() does not match the schema")
+        }
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("value", value)]))
+    }
+    // an explicit null initial is valid only if schema allows it
+    if pi_chord.data.validator_check(enc(jget(def, "schema")), "null") == "true" {
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("value", pi_chord.json.null())]))
+    }
+    err("${name}: initial() does not match the schema")
+}
+
+pub fn migrate_value(def_json: str, old_json: str, from: u64) -> str {
+    let def = parse(def_json)
+    let name = jstr_of(def.clone(), "name")
+    let version = jnum_of(def.clone(), "version", 1)
+    let old = parse(old_json)
+    let spec = jget(def.clone(), "migrate")
+    if spec is .Null { return err("${name}: no migrate from version ${from} to ${version}") }
+    let mut_out = pi_chord.json.null()
+    if spec is .Object { .. } && jhas(spec.clone(), "from") {
+        let fm = jget(spec.clone(), "from")
+        let key = "${from}"
+        if !jhas(fm.clone(), key.clone()) { return err("${name}: no migrate from version ${from} to ${version}") }
+        mut_out = jget(fm, key)
+    } else if spec is .Object { .. } && jhas(spec.clone(), "rename") {
+        let renames = jget(spec.clone(), "rename")
+        let rk = pi_chord.json.keys(renames.clone())
+        let base = old.clone()
+        let mut_next = old.clone()
+        for i in 0..rk.len() {
+            let fromk = rk[i].clone()
+            let tok = jstr_of(renames.clone(), fromk.clone())
+            if jhas(base.clone(), fromk.clone()) {
+                let v = jget(base.clone(), fromk.clone())
+                mut_next = pi_chord.json.set(pi_chord.json.remove(mut_next, fromk.clone()), tok.clone(), v)
+            }
+        }
+        mut_out = mut_next
+    } else if spec is .Object { .. } && jhas(spec.clone(), "multiply") {
+        // {"multiply":[{"target":"n","source":"count","factor":"from"}]}
+        let rules = jget(spec.clone(), "multiply")
+        let mut_next = old.clone()
+        for i in 0..pi_chord.json.arr_len(rules.clone()) {
+            let r = pi_chord.json.arr_get(rules.clone(), i)
+            let target = jstr_of(r.clone(), "target")
+            let source = jstr_of(r.clone(), "source")
+            let factor = jget(r.clone(), "factor")
+            let sv = jget(old.clone(), source)
+            if sv is .Number { value: n } {
+                let x = std.num.parse_i64(n.text.clone()) ?? 0
+                let f = if factor is .Str { value: fs } {
+                    if fs == "from" { from.to_i64() } else { std.num.parse_i64(fs.clone()) ?? 1 }
+                } else if factor is .Number { value: fn_ } { std.num.parse_i64(fn_.text.clone()) ?? 1 } else { 1 }
+                mut_next = pi_chord.json.set(mut_next, target, pi_chord.json.num(x * f))
+            }
+        }
+        mut_out = mut_next
+    } else if spec is .Object { .. } && jhas(spec.clone(), "set") {
+        let sets = jget(spec.clone(), "set")
+        let ks = pi_chord.json.keys(sets.clone())
+        let mut_next = old.clone()
+        for i in 0..ks.len() { mut_next = pi_chord.json.set(mut_next, ks[i].clone(), jget(sets.clone(), ks[i].clone())) }
+        mut_out = mut_next
+    } else {
+        return err("${name}: migrate from version ${from} threw")
+    }
+    if pi_chord.data.validator_check(enc(jget(def, "schema")), enc(mut_out.clone())) != "true" {
+        return err("${name}: migrate() from version ${from} does not match the schema")
+    }
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("value", mut_out)]))
+}
+
+pub fn definition_checkpoint_when(def_json: str, value_json: str, ops_json: str, info_json: str) -> bool {
+    let def = parse(def_json)
+    let spec = jget(def, "checkpointWhen")
+    let _ = value_json
+    let _ = ops_json
+    if spec is .Null { return false }
+    let info = parse(info_json)
+    let deltas = jnum_of(info, "deltasSinceBase", 0)
+    if spec is .Object { .. } {
+        if jhas(spec.clone(), "gteDeltas") { return deltas >= jnum_of(spec.clone(), "gteDeltas", 0) }
+        if jhas(spec.clone(), "limit") { return deltas >= jnum_of(spec, "limit", 0) }
+    }
+    if spec is .Bool { value: b } { return b }
+    false
+}
+
+// ---------------------------------------------------------------- seal token / address source
+
+pub fn seal_token_new() -> str {
+    enc(pi_chord.json.obj([("sealed", pi_chord.json.bool(false)), ("ends", pi_chord.json.empty_arr())]))
+}
+pub fn seal_token_seal(token_json: str) -> str {
+    enc(pi_chord.json.set(parse(token_json), "sealed", pi_chord.json.bool(true)))
+}
+pub fn seal_token_sealed(token_json: str) -> bool { jbool(parse(token_json), "sealed", false) }
+pub fn seal_token_ends_with(token_json: str, signal: str) -> str {
+    let t = parse(token_json)
+    let ends = jget(t.clone(), "ends")
+    enc(pi_chord.json.set(t, "ends", pi_chord.json.arr_push(ends, jstr(signal))))
+}
+pub fn seal_token_ended_by(token_json: str, signal: str) -> bool {
+    let ends = jget(parse(token_json), "ends")
+    for i in 0..pi_chord.json.arr_len(ends.clone()) {
+        if pi_chord.json.as_str(pi_chord.json.arr_get(ends.clone(), i)) == signal { return true }
+    }
+    false
+}
+
+pub fn address_source_new(initial_json: str) -> str {
+    enc(pi_chord.json.obj([
+        ("value", parse(initial_json.clone())),
+        ("ops", pi_chord.json.empty_arr()),
+        ("retired", pi_chord.json.bool(false)),
+        ("watched", pi_chord.json.bool(false)),
+        ("changed", pi_chord.json.bool(false)),
+        ("frames", pi_chord.json.empty_arr()),
+    ]))
+}
+pub fn address_source_deliver(source_json: str) -> str {
+    let s = parse(source_json)
+    let frame = pi_chord.json.obj([
+        ("value", jget(s.clone(), "value")),
+        ("ops", jget(s.clone(), "ops")),
+        ("retired", jget(s.clone(), "retired")),
+    ])
+    let frames = jget(s.clone(), "frames")
+    let out = pi_chord.json.set(s.clone(), "frames", pi_chord.json.arr_push(frames, frame))
+    let out = pi_chord.json.set(out, "ops", pi_chord.json.empty_arr())
+    enc(pi_chord.json.set(out, "retired", pi_chord.json.bool(false)))
+}
+pub fn address_source_written(source_json: str, before_json: str, prepared_json: str) -> str {
+    let s = parse(source_json)
+    let prep = parse(prepared_json)
+    let before = parse(before_json)
+    let base = jget(prep.clone(), "base")
+    let ops = jget(prep.clone(), "ops")
+    let same_base = pi_chord.json.equal(base, before) && !jbool(s.clone(), "retired", false)
+    let new_ops = if jbool(s.clone(), "watched", false) {
+        if same_base { ops } else { pi_chord.json.arr([pi_chord.json.arr([jstr("r"), jget(prep.clone(), "value")])]) }
+    } else { pi_chord.json.empty_arr() }
+    let out = pi_chord.json.set(s, "value", jget(prep.clone(), "value"))
+    let out = pi_chord.json.set(out, "ops", new_ops)
+    enc(pi_chord.json.set(out, "changed", pi_chord.json.bool(true)))
+}
+pub fn address_source_retired(source_json: str, initial_json: str) -> str {
+    let s = parse(source_json)
+    let init = parse(initial_json)
+    let out = pi_chord.json.set(s, "value", init.clone())
+    let out = if jbool(out.clone(), "watched", false) {
+        pi_chord.json.set(pi_chord.json.set(out, "ops", pi_chord.json.arr([pi_chord.json.arr([jstr("r"), init])])), "retired", pi_chord.json.bool(true))
+    } else { out }
+    enc(pi_chord.json.set(out, "changed", pi_chord.json.bool(true)))
+}
+pub fn address_source_replaced(source_json: str) -> str {
+    let s = parse(source_json)
+    let out = if jbool(s.clone(), "watched", false) {
+        pi_chord.json.set(s.clone(), "ops", pi_chord.json.arr([pi_chord.json.arr([jstr("r"), jget(s.clone(), "value")])]))
+    } else { s }
+    enc(pi_chord.json.set(out, "changed", pi_chord.json.bool(true)))
+}
+
+// ---------------------------------------------------------------- line / residency / slot definition
+
+pub fn line_new() -> str {
+    enc(pi_chord.json.obj([("tail", jnum(0)), ("holders", pi_chord.json.empty_arr())]))
+}
+pub fn line_acquire(line_json: str) -> str {
+    let l = parse(line_json)
+    let id = jnum_of(l.clone(), "tail", 0)
+    let holders = jget(l.clone(), "holders")
+    let out = pi_chord.json.set(l.clone(), "holders", pi_chord.json.arr_push(holders, jnum(id)))
+    enc(pi_chord.json.obj([("line", pi_chord.json.set(out, "tail", jnum(id + 1))), ("holder", jnum(id))]))
+}
+pub fn line_release(line_json: str, holder: u64) -> str {
+    let l = parse(line_json)
+    let hs = jget(l.clone(), "holders")
+    let kept = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(hs.clone()) {
+        if pi_chord.json.get_u64(pi_chord.json.arr_get(hs.clone(), i), "value", 0) != holder && pi_chord.json.as_u64(pi_chord.json.arr_get(hs.clone(), i)) != holder {
+            kept = pi_chord.json.arr_push(kept, pi_chord.json.arr_get(hs.clone(), i))
+        }
+    }
+    enc(pi_chord.json.set(l, "holders", kept))
+}
+
+pub fn resident_new(key: str, tracker_json: str, stored_json: str, version: u64) -> str {
+    enc(pi_chord.json.obj([
+        ("key", jstr(key)),
+        ("tracker", parse(tracker_json)),
+        ("stored", parse(stored_json)),
+        ("version", jnum(version)),
+    ]))
+}
+pub fn resident_key(resident_json: str) -> str { jstr_of(parse(resident_json), "key") }
+pub fn resident_tracker(resident_json: str) -> str { enc(jget(parse(resident_json), "tracker")) }
+pub fn resident_stored(resident_json: str) -> str { enc(jget(parse(resident_json), "stored")) }
+pub fn resident_version(resident_json: str) -> u64 { jnum_of(parse(resident_json), "version", 1) }
+
+pub fn residency_new() -> str {
+    enc(pi_chord.json.obj([("idle", pi_chord.json.empty_obj()), ("ended", pi_chord.json.bool(false)), ("sweepAt", pi_chord.json.null())]))
+}
+pub fn residency_touch(r_json: str, resident_key: str, now_ms: u64) -> str {
+    let r = parse(r_json)
+    if jbool(r.clone(), "ended", false) { return r_json.clone() }
+    let idle = jget(r.clone(), "idle")
+    let prev = jget(idle.clone(), resident_key.clone())
+    if !(prev is .Null) && now_ms >= jnum_of(prev.clone(), "since", 0) {
+        let since = jnum_of(prev.clone(), "since", 0)
+        if now_ms - since < GRANULE_MS { return r_json.clone() }
+    }
+    let next = pi_chord.json.set(idle, resident_key, pi_chord.json.obj([("since", jnum(now_ms))]))
+    enc(pi_chord.json.set(r, "idle", next))
+}
+pub fn residency_forget(r_json: str, resident_key: str) -> str {
+    let r = parse(r_json)
+    enc(pi_chord.json.set(r, "idle", pi_chord.json.remove(jget(r.clone(), "idle"), resident_key)))
+}
+pub fn residency_end(r_json: str) -> str {
+    let r = parse(r_json)
+    enc(pi_chord.json.set(pi_chord.json.set(r, "ended", pi_chord.json.bool(true)), "idle", pi_chord.json.empty_obj()))
+}
+pub fn residency_sweep(r_json: str, now_ms: u64) -> str {
+    let r = parse(r_json)
+    if jbool(r.clone(), "ended", false) { return r_json.clone() }
+    let idle = jget(r.clone(), "idle")
+    let ks = pi_chord.json.keys(idle.clone())
+    let mut_next = idle.clone()
+    for i in 0..ks.len() {
+        let since = jnum_of(jget(idle.clone(), ks[i].clone()), "since", 0)
+        if now_ms >= since && now_ms - since >= RETENTION_MS {
+            mut_next = pi_chord.json.remove(mut_next, ks[i].clone())
+        }
+    }
+    enc(pi_chord.json.set(r, "idle", mut_next))
+}
+
+pub fn slot_definition_new(def_json: str) -> str {
+    enc(pi_chord.json.obj([("current", parse(def_json)), ("hydrated", pi_chord.json.null())]))
+}
+pub fn slot_definition_current(sd_json: str) -> str { enc(jget(parse(sd_json), "current")) }
+pub fn slot_definition_hydrated(sd_json: str) -> str {
+    let sd = parse(sd_json)
+    if jget(sd.clone(), "hydrated") is .Null { "null" } else { enc(jget(sd, "current")) }
+}
+pub fn slot_definition_check(sd_json: str, def_json: str) -> str {
+    let cur = jget(parse(sd_json), "current")
+    let d = parse(def_json)
+    let name = jstr_of(cur.clone(), "name")
+    if jbool(d.clone(), "keyed", false) != jbool(cur.clone(), "keyed", false) {
+        return err("${name}: declared ${if jbool(d.clone(), "keyed", false) { "keyed" } else { "singleton" }}, its documents are not")
+    }
+    if jstr_of(jget(cur.clone(), "host"), "kind") != jstr_of(jget(d.clone(), "host"), "kind") {
+        let ck = jstr_of(jget(cur.clone(), "host"), "kind")
+        let dk = jstr_of(jget(d.clone(), "host"), "kind")
+        let ks = { if ck == "" { "string keys" } else { "addresses of ${ck}" } }
+        let ds = { if dk == "" { "string keys" } else { "addresses of ${dk}" } }
+        return err("${name}: declared with ${ds}, its documents have ${ks}")
+    }
+    if jbool(d.clone(), "persist", false) != jbool(cur.clone(), "persist", false) {
+        return err("${name}: declared ${if jbool(d.clone(), "persist", false) { "persisted" } else { "in memory" }}, its documents are not")
+    }
+    if jnum_of(d.clone(), "version", 1) < jnum_of(cur.clone(), "version", 1) {
+        return err("${name}: version ${jnum_of(d.clone(), "version", 1)} is older than its documents' (${jnum_of(cur.clone(), "version", 1)})")
+    }
+    if jnum_of(d.clone(), "version", 1) == jnum_of(cur.clone(), "version", 1) && jstr_of(d.clone(), "fingerprint") != jstr_of(cur.clone(), "fingerprint") {
+        return err("${name}: the schema changed without a version bump (version ${jnum_of(cur.clone(), "version", 1)})")
+    }
+    "{\"ok\":true}"
+}
+pub fn slot_definition_hydrate(sd_json: str, def_json: str) -> str {
+    let sd = parse(sd_json)
+    let d = parse(def_json)
+    enc(pi_chord.json.set(pi_chord.json.set(sd, "current", d), "hydrated", pi_chord.json.bool(true)))
+}
+pub fn slot_definition_assert_version(sd_json: str, version: u64) -> str {
+    let cur = jget(parse(sd_json), "current")
+    let cv = jnum_of(cur.clone(), "version", 1)
+    if version == cv { return "{\"ok\":true}" }
+    let message = "${jstr_of(cur.clone(), "name")}: a handle of version ${version}; the documents are at version ${cv}"
+    if version < cv { return err_code("released", "version", message) }
+    err_code("not_ready", "", "${message} until the activation migrates them")
+}
+
+// ---------------------------------------------------------------- persistence
+
+pub fn persistence_new(store_state_json: str, owner: str, ns: str, kind: str, host_json: str) -> str {
+    let host = parse(host_json)
+    enc(pi_chord.json.obj([
+        ("store", if store_state_json == "" { pi_chord.json.null() } else { parse(store_state_json) }),
+        ("owner", jstr(owner)),
+        ("namespace", jstr(ns)),
+        ("kind", jstr(kind)),
+        ("host", host),
+    ]))
+}
+pub fn persistence_at(p_json: str, key: str) -> str {
+    let p = parse(p_json)
+    let addr = pi_chord.json.obj([
+        ("owner", jget(p.clone(), "owner")),
+        ("namespace", jget(p.clone(), "namespace")),
+        ("kind", jget(p.clone(), "kind")),
+    ])
+    if key != "" { addr = pi_chord.json.set(addr, "key", jstr(key)) }
+    let host = jget(p, "host")
+    if !(host is .Null) && key != "" { addr = pi_chord.json.set(addr, "host", jstr(key)) }
+    enc(addr)
+}
+pub fn persistence_read(p_json: str, key: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let p = parse(p_json)
+    let store = jget(p.clone(), "store")
+    if store is .Null { return "null" }
+    let addr = persistence_at(p_json, key)
+    let rec = parse(pi_chord.store.find_document(enc(store.clone()), addr, "current"))
+    if rec is .Null { return "null" }
+    let loaded = parse(pi_chord.store.load_document(enc(store), enc(rec.clone()), "current"))
+    if is_error(enc(loaded.clone())) { return enc(loaded) }
+    enc(loaded)
+}
+pub fn persistence_check_host(p_json: str, host: str, def_json: str) -> str {
+    let p = parse(p_json)
+    let def = parse(def_json)
+    let hk = jget(p.clone(), "host")
+    let keyed_by = if hk is .Null { "" } else { jstr_of(hk.clone(), "kind") }
+    if keyed_by == "" && host == "" { return "{\"ok\":true}" }
+    if keyed_by != "" && host != "" { return "{\"ok\":true}" }
+    let stored = if host == "" { "string keys" } else { "addresses of ${pi_chord.contracts.kind_of_key(host.clone())}" }
+    let declared = if keyed_by == "" { "string keys" } else { "addresses of ${keyed_by}" }
+    err("${jstr_of(def, "name")}: stored with ${stored}, declared with ${declared} (convert it explicitly)")
+}
+pub fn check_readable(stored_json: str, def_json: str) -> str {
+    let s = parse(stored_json)
+    let d = parse(def_json)
+    let name = jstr_of(d.clone(), "name")
+    let sv = jnum_of(s.clone(), "version", 1)
+    let dv = jnum_of(d.clone(), "version", 1)
+    if sv > dv { return err("${name}: stored at version ${sv}, newer than the code's ${dv}") }
+    if sv == dv && jstr_of(s.clone(), "fingerprint") != jstr_of(d.clone(), "fingerprint") {
+        return err("${name}: stored with another schema at version ${dv} (a schema changed without a bump)")
+    }
+    "{\"ok\":true}"
+}
+pub fn persistence_decode(p_json: str, document_json: str, def_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let doc = parse(document_json)
+    let rec = jget(doc.clone(), "record")
+    let h = jstr_of(rec.clone(), "host")
+    let host = jget(parse(p_json), "host")
+    let host_key = if host is .Null { "" } else { jstr_of(host.clone(), "kind") }
+    if host_key == "" && h != "" { return err("host mismatch") }
+    if host_key != "" && h == "" { return err("host mismatch") }
+    let rr = check_readable(enc(rec.clone()), def_json.clone())
+    if is_error(rr) && rr != "{\"ok\":true}" { return rr }
+    let def = parse(def_json)
+    let stored_value = jget(doc.clone(), "value")
+    let rv = jnum_of(rec.clone(), "version", 1)
+    let dv = jnum_of(def.clone(), "version", 1)
+    let mut_value = stored_value.clone()
+    if rv != dv {
+        let mv = parse(migrate_value(def_json, enc(stored_value), rv))
+        if is_error(enc(mv.clone())) { return enc(mv) }
+        mut_value = jget(mv, "value")
+    }
+    let stored = pi_chord.json.obj([
+        ("id", jget(rec.clone(), "id")),
+        ("revision", jget(rec.clone(), "revision")),
+        ("version", jnum(rv)),
+        ("deltasSinceBase", jget(doc, "deltasSinceBase")),
+    ])
+    enc(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)),
+        ("value", mut_value),
+        ("stored", stored),
+    ]))
+}
+pub fn persistence_find(p_json: str, key: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let p = parse(p_json)
+    let store = jget(p.clone(), "store")
+    let addr = persistence_at(p_json, key)
+    let rec = parse(pi_chord.store.find_document(enc(store), addr, "current"))
+    if rec is .Null { return "null" }
+    let stored = pi_chord.json.obj([
+        ("id", jget(rec.clone(), "id")),
+        ("revision", jget(rec.clone(), "revision")),
+        ("version", jget(rec.clone(), "version")),
+        ("deltasSinceBase", jnum(0)),
+    ])
+    enc(pi_chord.json.obj([
+        ("stored", stored),
+        ("fingerprint", jget(rec.clone(), "fingerprint")),
+        ("host", jstr(jstr_of(rec, "host"))),
+    ]))
+}
+pub fn persistence_keys(p_json: str, after: str, limit: u64, ctx_json: str) -> str {
+    let _ = ctx_json
+    let p = parse(p_json)
+    let store = jget(p.clone(), "store")
+    let addr = persistence_at(p_json, "")
+    pi_chord.store.list_document_keys(enc(store), addr, after, limit)
+}
+pub fn persistence_stage(p_json: str, key: str, def_json: str, stored_json: str, retirement: bool, base_json: str, ops_json: str, held_json: str) -> str {
+    // Stages writes into the persistence's store state when present.
+    let p = parse(p_json)
+    let store = jget(p.clone(), "store")
+    if store is .Null { return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("stored", jget(parse(stored_json), "stored")), ("writes", pi_chord.json.empty_arr())])) }
+    let def = parse(def_json)
+    let stored = parse(stored_json)
+    let retires = retirement
+    let has_base = base_json != ""
+    let mut_cur = store.clone()
+    let mut_writes = pi_chord.json.empty_arr()
+    if retires {
+        let st = jget(stored.clone(), "stored")
+        if !(st is .Null) {
+            let id = jnum_of(st.clone(), "id", 0)
+            let rev = jnum_of(st.clone(), "revision", 1)
+            let r = pi_chord.store.retire_document(enc(mut_cur.clone()), id, rev)
+            if is_error(r.clone()) { return r }
+            mut_cur = parse(r)
+            mut_writes = pi_chord.json.arr_push(mut_writes, pi_chord.json.obj([("kind", jstr("document.retire")), ("id", jnum(id)), ("revision", jnum(rev))]))
+        }
+    }
+    if has_base {
+        let base = parse(base_json)
+        let version = jnum_of(def.clone(), "version", 1)
+        let fp = jstr_of(def.clone(), "fingerprint")
+        let val = jget(base.clone(), "value")
+        let st = jget(stored.clone(), "stored")
+        if retires || st is .Null {
+            let addr = persistence_at(p_json, key)
+            let created = parse(pi_chord.store.create_document(enc(mut_cur.clone()), addr, enc(pi_chord.json.obj([("version", jnum(version)), ("fingerprint", jstr(fp.clone())), ("value", val.clone())]))))
+            if is_error(enc(created.clone())) { return enc(created) }
+            mut_cur = jget(created.clone(), "state")
+            let rec = jget(created.clone(), "record")
+            mut_writes = pi_chord.json.arr_push(mut_writes, pi_chord.json.obj([("kind", jstr("document.create")), ("record", rec)]))
+            let new_stored = pi_chord.json.obj([("id", jget(created, "id")), ("revision", jnum(1)), ("version", jnum(version)), ("deltasSinceBase", jnum(0))])
+            return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("store", mut_cur), ("stored", new_stored), ("writes", mut_writes)]))
+        }
+        let id = jnum_of(st.clone(), "id", 0)
+        let rev = jnum_of(st.clone(), "revision", 1)
+        let old_ver = jnum_of(st.clone(), "version", 1)
+        let deltas = jnum_of(st.clone(), "deltasSinceBase", 0)
+        let is_base = old_ver != version || definition_checkpoint_when(def_json.clone(), enc(val.clone()), ops_json.clone(), enc(pi_chord.json.obj([("deltasSinceBase", jnum(deltas))])))
+        let content = if is_base {
+            pi_chord.json.obj([("kind", jstr("base")), ("version", jnum(version)), ("fingerprint", jstr(fp)), ("value", val.clone())])
+        } else {
+            pi_chord.json.obj([("kind", jstr("delta")), ("version", jnum(version)), ("ops", parse(ops_json))])
+        }
+        let seq = jnum_of(mut_cur.clone(), "lastSeq", 0) + 1
+        let r = pi_chord.store.write_content(enc(mut_cur.clone()), id, "none", rev, enc(content), seq)
+        if is_error(r.clone()) { return r }
+        mut_cur = parse(r)
+        mut_cur = pi_chord.json.set(mut_cur, "lastSeq", jnum(seq))
+        mut_writes = pi_chord.json.arr_push(mut_writes, pi_chord.json.obj([
+            ("kind", jstr("document.change")), ("id", jnum(id)), ("revision", jnum(rev)), ("content", content),
+        ]))
+        let new_stored = pi_chord.json.obj([
+            ("id", jnum(id)), ("revision", jnum(rev + 1)), ("version", jnum(version)),
+            ("deltasSinceBase", jnum(if is_base { 0 } else { deltas + 1 })),
+        ])
+        enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("store", mut_cur), ("stored", new_stored), ("writes", mut_writes)]))
+    } else {
+        enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("store", mut_cur), ("stored", pi_chord.json.null()), ("writes", mut_writes)]))
+    }
+}
+pub fn stored_after(change_json: str) -> str {
+    let c = parse(change_json)
+    let kind = jstr_of(c.clone(), "kind")
+    if kind == "retire" { return "null" }
+    if kind == "create" {
+        let created = jget(c.clone(), "created")
+        return enc(pi_chord.json.obj([
+            ("id", jget(created, "id")),
+            ("revision", jnum(1)),
+            ("version", jget(c, "version")),
+            ("deltasSinceBase", jnum(0)),
+        ]))
+    }
+    enc(jget(c, "stored"))
+}
+
+// ---------------------------------------------------------------- singleton slot
+
+pub fn singleton_slot_new(def_json: str, persistence_json: str) -> str {
+    let def = parse(def_json)
+    let has_persist = persistence_json != "" && persistence_json != "null" && jbool(parse(def_json), "persist", false)
+    let persistence = if has_persist { parse(persistence_json) } else { pi_chord.json.null() }
+    let persisted = has_persist
+    enc(pi_chord.json.obj([
+        ("kind", jstr("singleton")),
+        ("slot_def", pi_chord.json.obj([("current", def.clone()), ("hydrated", pi_chord.json.null())])),
+        ("definition", def),
+        ("persistence", persistence),
+        ("persisted", pi_chord.json.bool(persisted)),
+        ("initial", pi_chord.json.null()),
+        ("tracker", pi_chord.json.null()),
+        ("stored", pi_chord.json.null()),
+        ("loaded", pi_chord.json.bool(!persisted)),
+        ("ended", pi_chord.json.bool(false)),
+    ]))
+}
+pub fn singleton_slot_persistence(slot_json: str) -> str { enc(jget(parse(slot_json), "persistence")) }
+pub fn singleton_slot_value(slot_json: str, owner_ended: bool) -> str {
+    let s = parse(slot_json)
+    if owner_ended || jbool(s.clone(), "ended", false) { return err_code("released", "ended", "documents: ended") }
+    if !jbool(s.clone(), "loaded", false) { return err_code("not_ready", "", "${jstr_of(jget(s.clone(), "definition"), "name")}: read before activation") }
+    let tr = jget(s.clone(), "tracker")
+    if !(tr is .Null) { return enc(jget(tr, "value")) }
+    enc(jget(s, "initial"))
+}
+pub fn singleton_slot_hydrate(slot_json: str, def_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    let sd = jget(s.clone(), "slot_def")
+    let from = jget(sd.clone(), "hydrated")
+    let d = parse(def_json)
+    let mut_s = s.clone()
+    if !(from is .Null) && jnum_of(from.clone(), "version", 1) == jnum_of(d.clone(), "version", 1) {
+        mut_s = pi_chord.json.set(mut_s, "slot_def", pi_chord.json.set(sd, "current", d))
+        mut_s = pi_chord.json.set(mut_s, "definition", d)
+        return enc(mut_s)
+    }
+    let init_r = parse(initial_value(def_json))
+    if is_error(enc(init_r.clone())) { return enc(init_r) }
+    let mut_init = jget(init_r, "value")
+    let mut_tracker = jget(s.clone(), "tracker")
+    if !(from is .Null) && !(mut_tracker is .Null) {
+        let oldv = jget(mut_tracker, "value")
+        let mv = parse(migrate_value(def_json, enc(oldv), jnum_of(from, "version", 1)))
+        if is_error(enc(mv.clone())) { return enc(mv) }
+        let new_tr = parse(pi_chord.delta.track_json(enc(jget(mv, "value"))))
+        // keep identity/version progression simple: new tracker
+        mut_tracker = new_tr
+    }
+    mut_s = pi_chord.json.set(mut_s, "initial", mut_init)
+    mut_s = pi_chord.json.set(mut_s, "tracker", mut_tracker)
+    mut_s = pi_chord.json.set(mut_s, "slot_def", pi_chord.json.obj([("current", d.clone()), ("hydrated", pi_chord.json.bool(true))]))
+    mut_s = pi_chord.json.set(mut_s, "definition", d)
+    enc(mut_s)
+}
+pub fn singleton_slot_load(slot_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    if jbool(s.clone(), "loaded", false) { return slot_json.clone() }
+    let p = jget(s.clone(), "persistence")
+    let doc = parse(persistence_read(enc(p), "", "{}"))
+    if is_error(enc(doc.clone())) { return enc(doc) }
+    let mut_s = s.clone()
+    if !(doc is .Null) {
+        let dec = parse(persistence_decode(enc(p), enc(doc), enc(jget(s.clone(), "definition")), "{}"))
+        if is_error(enc(dec.clone())) { return enc(dec) }
+        mut_s = pi_chord.json.set(mut_s, "tracker", parse(pi_chord.delta.track_json(enc(jget(dec.clone(), "value")))))
+        mut_s = pi_chord.json.set(mut_s, "stored", jget(dec, "stored"))
+    }
+    enc(pi_chord.json.set(mut_s, "loaded", pi_chord.json.bool(true)))
+}
+pub fn singleton_slot_load_declared(slot_json: str, ctx_json: str) -> str { singleton_slot_load(slot_json, ctx_json) }
+pub fn singleton_slot_key() -> str { "" }
+pub fn singleton_slot_key_of() -> str { "" }
+pub fn singleton_slot_cold() -> bool { false }
+pub fn singleton_slot_stored(slot_json: str) -> str { enc(jget(parse(slot_json), "stored")) }
+pub fn singleton_slot_current(slot_json: str) -> str { enc(jget(parse(slot_json), "tracker")) }
+pub fn singleton_slot_initial(slot_json: str) -> str { enc(jget(parse(slot_json), "initial")) }
+pub fn singleton_slot_retire(slot_json: str) -> str {
+    let s = parse(slot_json)
+    let out = pi_chord.json.set(pi_chord.json.set(s, "tracker", pi_chord.json.null()), "stored", pi_chord.json.null())
+    enc(out)
+}
+pub fn singleton_slot_drop(slot_json: str) -> str {
+    let s = parse(slot_json)
+    let out = pi_chord.json.set(pi_chord.json.set(s, "tracker", pi_chord.json.null()), "stored", pi_chord.json.null())
+    enc(pi_chord.json.set(out, "diff", pi_chord.json.null()))
+}
+pub fn singleton_slot_adopt(slot_json: str, tracker_json: str, prepared_json: str, stored_json: str) -> str {
+    let _ = prepared_json
+    let s = parse(slot_json)
+    let out = pi_chord.json.set(s, "tracker", parse(tracker_json))
+    let out = pi_chord.json.set(out, "stored", parse(stored_json))
+    enc(out)
+}
+pub fn singleton_slot_apply_change(slot_json: str, value_json: str) -> str {
+    let base = singleton_slot_value(slot_json, false)
+    let _ = base
+    let s = parse(slot_json)
+    let out = pi_chord.json.set(s, "tracker", parse(pi_chord.delta.track_json(value_json)))
+    enc(out)
+}
+
+// ---------------------------------------------------------------- keyed slot
+
+pub fn keyed_slot_new(def_json: str, persistence_json: str) -> str {
+    let def = parse(def_json)
+    let has_persist = persistence_json != "" && persistence_json != "null" && jbool(parse(def_json), "persist", false)
+    enc(pi_chord.json.obj([
+        ("kind", jstr("keyed")),
+        ("slot_def", pi_chord.json.obj([("current", def.clone()), ("hydrated", pi_chord.json.null())])),
+        ("definition", def),
+        ("persistence", if has_persist { parse(persistence_json) } else { pi_chord.json.null() }),
+        ("persisted", pi_chord.json.bool(has_persist)),
+        ("residents", pi_chord.json.empty_obj()),
+        ("sources", pi_chord.json.empty_obj()),
+        ("loads", pi_chord.json.empty_obj()),
+        ("ended", pi_chord.json.bool(false)),
+    ]))
+}
+pub fn keyed_slot_key_of(slot_json: str, key_json: str) -> str {
+    let s = parse(slot_json)
+    let d = jget(s, "definition")
+    let host = jget(d, "host")
+    if host is .Null {
+        let kv = parse(key_json.clone())
+        if kv is .Str { value: kv_str } { return kv_str.clone() }
+        return key_json.clone()
+    }
+    let k = pi_chord.contracts.key_of_address(enc(host), key_json.clone())
+    if pi_chord.json.as_str(parse(k)) == "null" { return err("${jstr_of(d, "name")}: key: expected an address") }
+    pi_chord.json.as_str(parse(k))
+}
+pub fn keyed_slot_key(key: str) -> str { key.clone() }
+pub fn keyed_slot_initial(slot_json: str) -> str {
+    let s = parse(slot_json)
+    initial_value(enc(jget(s, "definition")))
+}
+priv fn slot_initial_raw(slot_json: str) -> std.json.Value {
+    let s = parse(slot_json)
+    let r = parse(initial_value(enc(jget(s, "definition"))))
+    jget(r, "value")
+}
+pub fn keyed_slot_current(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    let res = jget(jget(s.clone(), "residents"), key)
+    if res is .Null { return "null" }
+    enc(jget(res, "tracker"))
+}
+pub fn keyed_slot_stored(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    let res = jget(jget(s.clone(), "residents"), key)
+    if res is .Null { return "null" }
+    enc(jget(res, "stored"))
+}
+pub fn keyed_slot_cold(slot_json: str, key: str) -> bool {
+    let s = parse(slot_json)
+    jbool(s.clone(), "persisted", false) && jget(jget(s.clone(), "residents"), key) is .Null
+}
+pub fn keyed_slot_holds(slot_json: str, key: str) -> bool {
+    let s = parse(slot_json)
+    jhas(jget(s.clone(), "residents"), key.clone()) || jhas(jget(s, "sources"), key)
+}
+pub fn keyed_slot_get(slot_json: str, key_json: str, access_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    let key = keyed_slot_key_of(slot_json.clone(), key_json.clone())
+    if is_error(key.clone()) || key == "null" { return err("key: expected a valid key") }
+    let access = parse(access_json)
+    let version = jnum_of(access.clone(), "version", 1)
+    let vr = slot_definition_assert_version(enc(jget(s.clone(), "slot_def")), version)
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let token = jget(access, "token")
+    if !(token is .Null) && jbool(token, "sealed", false) { return err_code("released", "ended", "handle sealed") }
+    let res = jget(jget(s.clone(), "residents"), key.clone())
+    if !(res is .Null) {
+        let out = pi_chord.json.set(s.clone(), "residents", pi_chord.json.set(jget(s.clone(), "residents"), key.clone(), res.clone()))
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("slot", out), ("value", parse(tracker_value_of(enc(jget(res, "tracker")))))]))
+    }
+    if !jbool(s.clone(), "persisted", false) {
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("slot", s), ("value", pi_chord.json.null())]))
+    }
+    // cold load
+    let p = jget(s.clone(), "persistence")
+    let doc = parse(persistence_read(enc(p.clone()), key.clone(), "{}"))
+    if is_error(enc(doc.clone())) { return enc(doc) }
+    let mut_slot = s.clone()
+    let mut_val = pi_chord.json.null()
+    if !(doc is .Null) {
+        let dec = parse(persistence_decode(enc(p), enc(doc), enc(jget(s.clone(), "definition")), "{}"))
+        if is_error(enc(dec.clone())) { return enc(dec) }
+        mut_val = jget(dec.clone(), "value")
+        let resident = pi_chord.json.obj([
+            ("tracker", parse(pi_chord.delta.track_json(enc(mut_val.clone())))),
+            ("stored", jget(dec, "stored")),
+            ("version", jget(jget(s, "definition"), "version")),
+        ])
+        mut_slot = pi_chord.json.set(mut_slot, "residents", pi_chord.json.set(jget(s.clone(), "residents"), key, resident))
+    }
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("slot", mut_slot), ("value", mut_val)]))
+}
+
+priv fn cmp_ord(a: str, b: str) -> Ordering {
+    let c = pi_chord.store.compare_text(a, b)
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+pub fn keyed_slot_keys(slot_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    let out = pi_chord.json.empty_arr()
+    if jbool(s.clone(), "persisted", false) {
+        let p = jget(s.clone(), "persistence")
+        let page = parse(persistence_keys(enc(p), "", 100000, "{}"))
+        return enc(page)
+    }
+    let ks = pi_chord.json.keys(jget(s, "residents"))
+    ks.sort_by { a, b => cmp_ord(a.clone(), b.clone()) }
+    for i in 0..ks.len() { out = pi_chord.json.arr_push(out, jstr(ks[i].clone())) }
+    enc(out)
+}
+
+pub fn keyed_slot_load(slot_json: str, key: str, ctx_json: str, token_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    if jhas(jget(s.clone(), "residents"), key.clone()) { return slot_json.clone() }
+    if jbool(s.clone(), "persisted", false) == false { return slot_json.clone() }
+    let p = jget(s.clone(), "persistence")
+    let doc = parse(persistence_read(enc(p.clone()), key.clone(), "{}"))
+    if is_error(enc(doc.clone())) { return enc(doc) }
+    if doc is .Null { return slot_json.clone() }
+    let dec = parse(persistence_decode(enc(p), enc(doc), enc(jget(s.clone(), "definition")), "{}"))
+    if is_error(enc(dec.clone())) { return enc(dec) }
+    let resident = pi_chord.json.obj([
+        ("tracker", parse(pi_chord.delta.track_json(enc(jget(dec.clone(), "value"))))),
+        ("stored", jget(dec, "stored")),
+        ("version", jget(jget(s, "definition"), "version")),
+    ])
+    let _ = token_json
+    enc(pi_chord.json.set(s, "residents", pi_chord.json.set(jget(s, "residents"), key, resident)))
+}
+pub fn keyed_slot_load_declared(slot_json: str, ctx_json: str) -> str {
+    let s = parse(slot_json)
+    let sources = jget(s.clone(), "sources")
+    let ks = pi_chord.json.keys(sources.clone())
+    let mut_cur = s.clone()
+    for i in 0..ks.len() {
+        let src = jget(sources.clone(), ks[i].clone())
+        if !jbool(src.clone(), "ready", true) {
+            let r = parse(keyed_slot_load(enc(mut_cur.clone()), ks[i].clone(), ctx_json.clone(), "{}"))
+            if !is_error(enc(r.clone())) { mut_cur = r }
+        }
+    }
+    enc(mut_cur)
+}
+pub fn keyed_slot_adopt(slot_json: str, key: str, tracker_json: str, prepared_json: str, stored_json: str) -> str {
+    let _ = prepared_json
+    let s = parse(slot_json)
+    let res = pi_chord.json.obj([
+        ("tracker", parse(tracker_json)),
+        ("stored", parse(stored_json)),
+        ("version", jget(jget(s.clone(), "definition"), "version")),
+    ])
+    enc(pi_chord.json.set(s, "residents", pi_chord.json.set(jget(s, "residents"), key, res)))
+}
+pub fn keyed_slot_retire(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    enc(pi_chord.json.set(s, "residents", pi_chord.json.remove(jget(s.clone(), "residents"), key)))
+}
+pub fn keyed_slot_evict(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    enc(pi_chord.json.set(s, "residents", pi_chord.json.remove(jget(s.clone(), "residents"), key)))
+}
+pub fn keyed_slot_drop(slot_json: str) -> str {
+    let s = parse(slot_json)
+    let out = pi_chord.json.set(pi_chord.json.set(s, "residents", pi_chord.json.empty_obj()), "sources", pi_chord.json.empty_obj())
+    enc(pi_chord.json.set(out, "loads", pi_chord.json.empty_obj()))
+}
+pub fn keyed_slot_hydrate(slot_json: str, def_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    let d = parse(def_json)
+    let old = jget(s.clone(), "slot_def")
+    let from = jget(old.clone(), "hydrated")
+    let out = pi_chord.json.set(s.clone(), "definition", d.clone())
+    let out = pi_chord.json.set(out, "slot_def", pi_chord.json.obj([("current", d.clone()), ("hydrated", pi_chord.json.bool(true))]))
+    if !(from is .Null) && jnum_of(from.clone(), "version", 1) != jnum_of(parse(def_json), "version", 1) {
+        let res = jget(out.clone(), "residents")
+        let ks = pi_chord.json.keys(res.clone())
+        let mut_res = res.clone()
+        for i in 0..ks.len() {
+            let r = jget(res.clone(), ks[i].clone())
+            let oldv = tracker_value_of(enc(jget(r.clone(), "tracker")))
+            let mv = parse(migrate_value(def_json.clone(), oldv, jnum_of(from.clone(), "version", 1)))
+            if !is_error(enc(mv.clone())) {
+                let nr = pi_chord.json.set(r.clone(), "tracker", parse(pi_chord.delta.track_json(enc(jget(mv, "value")))))
+                mut_res = pi_chord.json.set(mut_res, ks[i].clone(), nr)
+            }
+        }
+        enc(pi_chord.json.set(out, "residents", mut_res))
+    } else { enc(out) }
+}
+pub fn keyed_slot_pin(slot_json: str, key: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let s = parse(slot_json)
+    let sources = jget(s.clone(), "sources")
+    if jhas(sources.clone(), key.clone()) {
+        let src = jget(sources.clone(), key.clone())
+        let ns = pi_chord.json.set(src.clone(), "pins", jnum(jnum_of(src, "pins", 1) + 1))
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("slot", pi_chord.json.set(s, "sources", pi_chord.json.set(sources, key, ns)))]))
+    }
+    let init = parse(keyed_slot_initial(slot_json))
+    if is_error(enc(init.clone())) { return enc(init) }
+    let src = pi_chord.json.obj([
+        ("key", jstr(key.clone())),
+        ("value", jget(init, "value")),
+        ("initial", jget(init, "value")),
+        ("pins", jnum(1)),
+        ("ready", pi_chord.json.bool(!jbool(s.clone(), "persisted", false) || jhas(jget(s.clone(), "residents"), key.clone()))),
+    ])
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("slot", pi_chord.json.set(s, "sources", pi_chord.json.set(sources, key, src)))]))
+}
+pub fn keyed_slot_ensure(slot_json: str, key: str, ctx_json: str) -> str {
+    let s = parse(slot_json)
+    let src = jget(jget(s.clone(), "sources"), key.clone())
+    if src is .Null || jbool(src, "ready", true) { return slot_json.clone() }
+    keyed_slot_load(slot_json, key, ctx_json, "{}")
+}
+pub fn keyed_slot_source(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    enc(jget(jget(s, "sources"), key))
+}
+pub fn keyed_slot_stage(slot_json: str, key: str, retirement: bool, base_json: str, ops_json: str, held_json: str) -> str {
+    let s = parse(slot_json)
+    let p = jget(s.clone(), "persistence")
+    let def = enc(jget(s.clone(), "definition"))
+    let mut_stored = keyed_slot_stored(slot_json, key.clone())
+    if mut_stored == "null" { mut_stored = "{\"stored\":null}" }
+    else { mut_stored = enc(pi_chord.json.obj([("stored", parse(mut_stored))])) }
+    let staged = persistence_stage(enc(p), key, def, mut_stored, retirement, base_json, ops_json, held_json)
+    staged
+}
+pub fn keyed_slot_adopt_changed(slot_json: str, key: str, changed_json: str) -> str {
+    let s = parse(slot_json)
+    let ch = parse(changed_json)
+    let kind = jstr_of(ch.clone(), "kind")
+    if kind == "absent" { return keyed_slot_retire(slot_json, key) }
+    if kind == "present" {
+        let loaded = jget(ch, "loaded")
+        let res = pi_chord.json.obj([
+            ("tracker", parse(pi_chord.delta.track_json(enc(jget(loaded.clone(), "value"))))),
+            ("stored", jget(loaded, "stored")),
+            ("version", jget(jget(s.clone(), "definition"), "version")),
+        ])
+        return enc(pi_chord.json.set(s, "residents", pi_chord.json.set(jget(s, "residents"), key, res)))
+    }
+    slot_json.clone()
+}
+pub fn keyed_slot_read_changed(slot_json: str, key: str, ctx_json: str) -> str {
+    let s = parse(slot_json)
+    let p = jget(s.clone(), "persistence")
+    let doc = parse(persistence_read(enc(p.clone()), key.clone(), ctx_json))
+    if is_error(enc(doc.clone())) { return enc(doc) }
+    if doc is .Null { return enc(pi_chord.json.obj([("kind", jstr("absent"))])) }
+    let dec = parse(persistence_decode(enc(p), enc(doc), enc(jget(s.clone(), "definition")), ctx_json))
+    if is_error(enc(dec.clone())) { return enc(pi_chord.json.obj([("kind", jstr("failed")), ("error", dec.clone())])) }
+    enc(pi_chord.json.obj([("kind", jstr("present")), ("loaded", dec)]))
+}
+pub fn keyed_slot_handle_keys(slot_json: str, access_json: str, ctx_json: str) -> str {
+    let _ = access_json
+    let s = parse(slot_json)
+    let host = jget(jget(s.clone(), "definition"), "host")
+    let keys = parse(keyed_slot_keys(slot_json, ctx_json))
+    if is_error(enc(keys.clone())) { return enc(keys) }
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(keys.clone()) {
+        let k = pi_chord.json.arr_get(keys.clone(), i)
+        if host is .Null { out = pi_chord.json.arr_push(out, k) }
+        else { out = pi_chord.json.arr_push(out, parse(pi_chord.contracts.address_of_key(enc(host.clone()), pi_chord.json.as_str(k)))) }
+    }
+    enc(out)
+}
+
+priv fn tracker_value_of(tracker_json: str) -> str {
+    let t = parse(tracker_json)
+    enc(jget(t, "value"))
+}
+
+// ---------------------------------------------------------------- key source (standalone helpers)
+
+pub fn key_source_new(slot_json: str, key: str, initial_json: str, ready: bool) -> str {
+    let s = parse(slot_json)
+    let init = parse(initial_json)
+    let d = jget(s, "definition")
+    enc(pi_chord.json.obj([
+        ("slot_kind", jstr("keyed")),
+        ("definition", d),
+        ("key", jstr(key)),
+        ("value", init.clone()),
+        ("initial", init),
+        ("ready", pi_chord.json.bool(ready)),
+        ("pins", jnum(1)),
+        ("ops", pi_chord.json.empty_arr()),
+        ("retired", pi_chord.json.bool(false)),
+        ("ended", pi_chord.json.bool(false)),
+    ]))
+}
+pub fn key_source_value(source_json: str, slot_json: str, owner_ended: bool) -> str {
+    let src = parse(source_json)
+    if owner_ended || jbool(src.clone(), "ended", false) { return err_code("released", "ended", "documents: ended") }
+    if !jbool(src.clone(), "ready", true) { return err_code("not_ready", "", "${jstr_of(src.clone(), "key")}: read before it was loaded") }
+    let key = jstr_of(src.clone(), "key")
+    let slot = parse(slot_json)
+    let tr = parse(keyed_slot_current(slot_json, key))
+    if tr is .Null { return enc(jget(src, "initial")) }
+    enc(jget(tr, "value"))
+}
+pub fn key_source_peek(source_json: str, slot_json: str) -> str {
+    let src = parse(source_json)
+    let key = jstr_of(src.clone(), "key")
+    let tr = parse(keyed_slot_current(slot_json, key))
+    if tr is .Null { return enc(jget(src, "initial")) }
+    enc(jget(tr, "value"))
+}
+pub fn key_source_retire(source_json: str) -> str {
+    let src = parse(source_json)
+    let init = jget(src.clone(), "initial")
+    let out = pi_chord.json.set(src, "value", init.clone())
+    let out = pi_chord.json.set(out, "retired", pi_chord.json.bool(true))
+    enc(pi_chord.json.set(out, "ops", pi_chord.json.arr([pi_chord.json.arr([jstr("r"), init])])))
+}
+pub fn key_source_retake(source_json: str, initial_json: str) -> str {
+    let src = parse(source_json)
+    let init = parse(initial_json)
+    let out = pi_chord.json.set(src, "initial", init)
+    if jbool(out.clone(), "ready", true) {
+        let v = jget(out.clone(), "value")
+        let out2 = pi_chord.json.set(out, "ops", pi_chord.json.arr([pi_chord.json.arr([jstr("r"), v])]))
+        return enc(out2)
+    }
+    enc(out)
+}
+pub fn key_source_end(source_json: str) -> str {
+    enc(pi_chord.json.set(parse(source_json), "ended", pi_chord.json.bool(true)))
+}
+
+// ---------------------------------------------------------------- documents manager / handles
+
+pub fn documents_new(owner_json: str) -> str {
+    let o = parse(owner_json)
+    let label = jstr_of(o.clone(), "label")
+    let store = jget(o.clone(), "store")
+    let owner = jstr_of(o.clone(), "owner")
+    let ns = if jhas(o.clone(), "namespace") { jstr_of(o, "namespace") } else { "chord".clone() }
+    enc(pi_chord.json.obj([
+        ("label", jstr(label)),
+        ("owner", jstr(owner)),
+        ("namespace", jstr(ns)),
+        ("store", store),
+        ("slots", pi_chord.json.empty_obj()),
+        ("line", parse(line_new())),
+        ("residency", parse(residency_new())),
+        ("pins", pi_chord.json.empty_arr()),
+        ("holder", pi_chord.json.null()),
+        ("state", jstr("open")),
+        ("watches", pi_chord.json.empty_obj()),
+        ("nextWatch", jnum(1)),
+        ("failures", pi_chord.json.empty_arr()),
+        ("reports", pi_chord.json.empty_arr()),
+        ("committedCount", jnum(0)),
+    ]))
+}
+pub fn documents_label(docs_json: str) -> str { jstr_of(parse(docs_json), "label") }
+pub fn documents_store(docs_json: str) -> str { enc(jget(parse(docs_json), "store")) }
+pub fn documents_ended(docs_json: str) -> bool {
+    let d = parse(docs_json)
+    jstr_of(d.clone(), "state") == "ended" || jbool(d.clone(), "ended", false)
+}
+pub fn documents_assert_live(docs_json: str) -> str {
+    if documents_ended(docs_json.clone()) {
+        return err_code("released", "ended", "${documents_label(docs_json)}: ended")
+    }
+    "{\"ok\":true}"
+}
+pub fn documents_assert_admitted(docs_json: str, token_json: str) -> str {
+    let d = parse(docs_json)
+    if jstr_of(d.clone(), "state") != "open" || seal_token_sealed(token_json) {
+        return err_code("released", "ended", "${jstr_of(d, "label")}: ended")
+    }
+    "{\"ok\":true}"
+}
+pub fn documents_declare(docs_json: str, def_json: str, token_json: str, version: u64, declarer_json: str) -> str {
+    let _ = declarer_json
+    let d = parse(docs_json)
+    let def = parse(def_json)
+    let name = jstr_of(def.clone(), "name")
+    let slots = jget(d.clone(), "slots")
+    let mut_slot = jget(slots.clone(), name.clone())
+    let mut_new_slot = false
+    let p = if jbool(def.clone(), "persist", false) {
+        let store = jget(d.clone(), "store")
+        if store is .Null { return err("${name}: persist: true requires the host's store") }
+        persistence_new(enc(store), jstr_of(d.clone(), "owner"), jstr_of(d.clone(), "namespace"), name.clone(), definition_host(def_json.clone()))
+    } else { "" }
+    if mut_slot is .Null {
+        mut_new_slot = true
+        if jbool(def.clone(), "keyed", false) { mut_slot = parse(keyed_slot_new(def_json.clone(), p)) }
+        else { mut_slot = parse(singleton_slot_new(def_json.clone(), p)) }
+    } else {
+        let chk = slot_definition_check(enc(jget(mut_slot.clone(), "slot_def")), def_json.clone())
+        if is_error(chk) && chk != "{\"ok\":true}" { return chk }
+    }
+    let slot_name = name.clone()
+    let slot_obj = mut_slot.clone()
+    let out = pi_chord.json.set(d.clone(), "slots", pi_chord.json.set(slots, slot_name.clone(), slot_obj))
+    let handle = pi_chord.json.obj([
+        ("slot_kind", if jbool(def.clone(), "keyed", false) { jstr("keyed") } else { jstr("singleton") }),
+        ("slot", jstr(slot_name.clone())),
+        ("token", parse(token_json)),
+        ("version", jnum(version)),
+        ("definition", def),
+        ("keyed", pi_chord.json.bool(jbool(parse(def_json), "keyed", false))),
+    ])
+    let _ = mut_new_slot
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", out), ("handle", handle)]))
+}
+pub fn documents_check(docs_json: str, def_json: str) -> str {
+    let d = parse(docs_json)
+    let name = jstr_of(parse(def_json.clone()), "name")
+    let slot = jget(jget(d, "slots"), name)
+    if slot is .Null { return "{\"ok\":true}" }
+    slot_definition_check(enc(jget(slot, "slot_def")), def_json)
+}
+pub fn documents_hydrate(docs_json: str, declared_json: str, pins_json: str, ctx_json: str) -> str {
+    let d = parse(docs_json)
+    let declared = parse(declared_json)
+    let slots = jget(d.clone(), "slots")
+    let mut_slots = slots.clone()
+    // drop undeclared
+    let skeys = pi_chord.json.keys(slots.clone())
+    for i in 0..skeys.len() {
+        let name = skeys[i].clone()
+        if !jhas(declared.clone(), name.clone()) {
+            mut_slots = pi_chord.json.remove(mut_slots, name)
+        }
+    }
+    let dkeys = pi_chord.json.keys(declared.clone())
+    for i in 0..dkeys.len() {
+        let name = dkeys[i].clone()
+        let def = jget(declared.clone(), name.clone())
+        let slot = jget(mut_slots.clone(), name.clone())
+        if slot is .Null { continue }
+        let hyd = if jbool(def.clone(), "keyed", false) {
+            keyed_slot_hydrate(enc(slot), enc(def), ctx_json.clone())
+        } else {
+            singleton_slot_hydrate(enc(slot), enc(def), ctx_json.clone())
+        }
+        if is_error(hyd.clone()) { return hyd }
+        mut_slots = pi_chord.json.set(mut_slots, name, parse(hyd))
+    }
+    let out = pi_chord.json.set(d.clone(), "slots", mut_slots)
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", pi_chord.json.set(out, "pins", parse(pins_json)))]))
+}
+pub fn documents_load(docs_json: str, ctx_json: str) -> str {
+    let d = parse(docs_json)
+    let slots = jget(d.clone(), "slots")
+    let skeys = pi_chord.json.keys(slots.clone())
+    let mut_slots = slots.clone()
+    for i in 0..skeys.len() {
+        let slot = jget(slots.clone(), skeys[i].clone())
+        if !jbool(jget(slot.clone(), "definition"), "persist", false) { continue }
+        let loaded = if jstr_of(slot.clone(), "kind") == "keyed" {
+            keyed_slot_load_declared(enc(slot), ctx_json.clone())
+        } else {
+            singleton_slot_load_declared(enc(slot), ctx_json.clone())
+        }
+        if is_error(loaded.clone()) { return loaded }
+        mut_slots = pi_chord.json.set(mut_slots, skeys[i].clone(), parse(loaded))
+    }
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", pi_chord.json.set(d, "slots", mut_slots))]))
+}
+pub fn documents_seal(docs_json: str) -> str {
+    let d = parse(docs_json)
+    let out = pi_chord.json.set(d, "state", jstr("sealed"))
+    enc(out)
+}
+pub fn documents_end(docs_json: str) -> str {
+    let d = parse(docs_json)
+    let slots = jget(d.clone(), "slots")
+    let out = pi_chord.json.set(d.clone(), "state", jstr("ended"))
+    let out = pi_chord.json.set(out, "slots", pi_chord.json.empty_obj())
+    let out = pi_chord.json.set(out, "residency", parse(residency_end(enc(jget(d, "residency")))))
+    enc(out)
+}
+pub fn documents_fence(docs_json: str, token_json: str) -> str {
+    let d = parse(docs_json)
+    let out = pi_chord.json.set(d, "holder", pi_chord.json.null())
+    enc(out)
+}
+pub fn documents_settled(docs_json: str) -> str { "{\"ok\":true}" }
+pub fn documents_fail(docs_json: str, error_json: str) -> str {
+    let d = parse(docs_json)
+    let fs = jget(d.clone(), "failures")
+    enc(pi_chord.json.set(d, "failures", pi_chord.json.arr_push(fs, parse(error_json))))
+}
+pub fn documents_committed(docs_json: str) -> str {
+    let d = parse(docs_json)
+    enc(pi_chord.json.set(d, "committedCount", jnum(jnum_of(d.clone(), "committedCount", 0) + 1)))
+}
+pub fn documents_released(docs_json: str) -> str {
+    err_code("released", "ended", "${documents_label(docs_json)}: ended")
+}
+pub fn documents_host_slots(docs_json: str, kind: str) -> str {
+    let d = parse(docs_json)
+    let slots = jget(d, "slots")
+    let out = pi_chord.json.empty_arr()
+    let ks = pi_chord.json.keys(slots.clone())
+    for i in 0..ks.len() {
+        let s = jget(slots.clone(), ks[i].clone())
+        if jstr_of(s.clone(), "kind") == "keyed" && jbool(s.clone(), "persisted", false) && jstr_of(jget(jget(s, "definition"), "host"), "kind") == kind {
+            out = pi_chord.json.arr_push(out, s)
+        }
+    }
+    enc(out)
+}
+pub fn documents_on_line(docs_json: str, token_json: str) -> str {
+    let chk = documents_assert_admitted(docs_json.clone(), token_json)
+    if is_error(chk) && chk != "{\"ok\":true}" { return chk }
+    let d = parse(docs_json)
+    let acq = parse(line_acquire(enc(jget(d.clone(), "line"))))
+    let out = pi_chord.json.set(d, "line", jget(acq.clone(), "line"))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", out), ("holder", jget(acq, "holder"))]))
+}
+
+// ---------------------------------------------------------------- handles
+
+pub fn handle_value(docs_json: str, handle_json: str, key_json: str) -> str {
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    let ver = jnum_of(h.clone(), "version", 1)
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), ver)
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    if jstr_of(slot.clone(), "kind") == "singleton" {
+        return singleton_slot_value(enc(slot), documents_ended(docs_json.clone()))
+    }
+    // keyed
+    let key_raw = parse(key_json)
+    let key_json2 = enc(key_raw)
+    let kres = keyed_slot_key_of(enc(slot.clone()), key_json2)
+    if is_error(kres) { return kres }
+    let token = jget(h.clone(), "token")
+    let access = enc(pi_chord.json.obj([("token", token), ("version", jnum(ver))]))
+    let r = parse(keyed_slot_get(enc(slot), kres.clone(), access, "{}"))
+    if is_error(enc(r.clone())) { return enc(r) }
+    let new_slot = jget(r.clone(), "slot")
+    let out = pi_chord.json.set(d, "slots", pi_chord.json.set(jget(d, "slots"), name, new_slot))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", out), ("value", jget(r, "value"))]))
+}
+
+pub fn handle_watch(docs_json: str, handle_json: str, key_json: str) -> str {
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    let ver = jnum_of(h.clone(), "version", 1)
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), ver)
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let keyed = jstr_of(slot.clone(), "kind") == "keyed"
+    let key = if keyed {
+        let kr = keyed_slot_key_of(enc(slot.clone()), key_json.clone())
+        if is_error(kr.clone()) { return kr }
+        kr
+    } else { "".clone() }
+    let val = if keyed {
+        let r = parse(handle_value(docs_json.clone(), handle_json.clone(), enc(parse(key_json))))
+        if is_error(enc(r.clone())) { return enc(r) }
+        if jget(r.clone(), "value") is .Null { return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", jget(r.clone(), "documents")), ("watch", pi_chord.json.null())])) }
+        jget(r, "value")
+    } else {
+        let v = singleton_slot_value(enc(slot.clone()), false)
+        if is_error(v.clone()) { return v }
+        parse(v)
+    }
+    let d2 = parse(handle_value(docs_json.clone(), handle_json.clone(), key_json.clone()))
+    let docs_now = if is_error(enc(d2.clone())) { d } else if jhas(d2.clone(), "documents") { jget(d2, "documents") } else { d }
+    let id = jnum_of(docs_now.clone(), "nextWatch", 1)
+    let watch = pi_chord.json.obj([
+        ("id", jnum(id)),
+        ("slot", jstr(name.clone())),
+        ("key", jstr(key.clone())),
+        ("value", val.clone()),
+        ("ops", pi_chord.json.empty_arr()),
+        ("retired", pi_chord.json.bool(false)),
+        ("frames", pi_chord.json.empty_arr()),
+        ("ended", pi_chord.json.bool(false)),
+    ])
+    let watches = jget(docs_now.clone(), "watches")
+    let out = pi_chord.json.set(docs_now.clone(), "watches", pi_chord.json.set(watches, "${id}", watch.clone()))
+    let out = pi_chord.json.set(out, "nextWatch", jnum(id + 1))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", out), ("watch", watch)]))
+}
+
+pub fn watch_value(watch_json: str) -> str { enc(jget(parse(watch_json), "value")) }
+pub fn watch_frames(watch_json: str) -> str { enc(jget(parse(watch_json), "frames")) }
+pub fn watch_closed(watch_json: str) -> bool { jbool(parse(watch_json), "ended", false) }
+
+// Commit path used by change functions
+pub fn docs_commit_value(docs_json: str, handle_json: str, key: str, new_value_json: str, retire: bool) -> str {
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let is_keyed = jstr_of(slot.clone(), "kind") == "keyed"
+    let old_raw = if is_keyed {
+        let c = parse(handle_value(docs_json.clone(), handle_json.clone(), enc(jstr(key.clone()))))
+        if is_error(enc(c.clone())) { return enc(c) }
+        let v = jget(c, "value")
+        if v is .Null { slot_initial_raw(enc(slot.clone())) } else { v }
+    } else {
+        let c = parse(singleton_slot_value(enc(slot.clone()), false))
+        if is_error(enc(c.clone())) { return enc(c) }
+        if jget(parse(enc(pi_chord.json.obj([("v", jget(parse(docs_json.clone()), "slots"))]))), "v") is .Null { pi_chord.json.null() } else { c }
+    }
+    let new_value = if retire { pi_chord.json.null() } else { parse(new_value_json.clone()) }
+    let mut_d = d.clone()
+    let mut_slot = slot.clone()
+    let mut_stored = pi_chord.json.null()
+    let changed = retire || !pi_chord.json.equal(old_raw.clone(), new_value.clone())
+    if jbool(slot.clone(), "persisted", false) && changed {
+        let p = jget(slot.clone(), "persistence")
+        let def_json = enc(jget(slot.clone(), "definition"))
+        let old_stored = if is_keyed { keyed_slot_stored(enc(slot.clone()), key.clone()) } else { singleton_slot_stored(enc(slot.clone())) }
+        let st_obj = if old_stored == "null" { pi_chord.json.obj([("stored", pi_chord.json.null())]) } else { pi_chord.json.obj([("stored", parse(old_stored))]) }
+        let ops = if retire { "[]".clone() } else { pi_chord.delta.diff_revisions(enc(old_raw.clone()), enc(new_value.clone())) }
+        let base_json = if retire { "".clone() } else { enc(pi_chord.json.obj([("value", new_value.clone())])) }
+        let staged = parse(persistence_stage(enc(p), key.clone(), def_json, enc(st_obj), retire, base_json, ops, "{}"))
+        if is_error(enc(staged.clone())) { return enc(staged) }
+        if jhas(staged.clone(), "store") && !(jget(staged.clone(), "store") is .Null) {
+            mut_d = pi_chord.json.set(mut_d, "store", jget(staged.clone(), "store"))
+            mut_slot = pi_chord.json.set(mut_slot, "persistence", pi_chord.json.set(p.clone(), "store", jget(staged.clone(), "store")))
+        }
+        mut_stored = jget(staged.clone(), "stored")
+    }
+    if is_keyed {
+        if retire { mut_slot = parse(keyed_slot_retire(enc(mut_slot), key.clone())) }
+        else {
+            let tr = parse(pi_chord.delta.track_json(enc(new_value.clone())))
+            let res = pi_chord.json.obj([("tracker", tr), ("stored", mut_stored.clone()), ("version", jget(jget(mut_slot.clone(), "definition"), "version"))])
+            mut_slot = pi_chord.json.set(mut_slot, "residents", pi_chord.json.set(jget(mut_slot.clone(), "residents"), key.clone(), res))
+        }
+    } else {
+        if retire { mut_slot = parse(singleton_slot_retire(enc(mut_slot))) }
+        else {
+            let tr = parse(pi_chord.delta.track_json(enc(new_value.clone())))
+            mut_slot = pi_chord.json.set(mut_slot, "tracker", tr)
+            mut_slot = pi_chord.json.set(mut_slot, "stored", mut_stored.clone())
+        }
+    }
+    mut_d = pi_chord.json.set(mut_d, "slots", pi_chord.json.set(jget(mut_d.clone(), "slots"), name.clone(), mut_slot))
+    // update watches
+    let watches = jget(mut_d.clone(), "watches")
+    let wkeys = pi_chord.json.keys(watches.clone())
+    for i in 0..wkeys.len() {
+        let w = jget(watches.clone(), wkeys[i].clone())
+        if jstr_of(w.clone(), "slot") == name && jstr_of(w.clone(), "key") == key {
+            let init = if is_keyed {
+                let ir = parse(keyed_slot_initial(enc(mut_slot.clone())))
+                if is_error(enc(ir.clone())) { pi_chord.json.null() } else { jget(ir, "value") }
+            } else {
+                let ir = parse(initial_value(enc(jget(mut_slot.clone(), "definition"))))
+                if is_error(enc(ir.clone())) { pi_chord.json.null() } else { jget(ir, "value") }
+            }
+            let fv = if retire { init.clone() } else { new_value.clone() }
+            let ops = if retire { pi_chord.json.arr([pi_chord.json.arr([jstr("r"), init.clone()])]) } else {
+                if changed { pi_chord.json.parse(pi_chord.delta.diff_revisions(enc(old_raw.clone()), enc(new_value.clone()))) } else { pi_chord.json.empty_arr() }
+            }
+            let frame = pi_chord.json.obj([("value", fv.clone()), ("ops", ops.clone()), ("retired", pi_chord.json.bool(retire))])
+            let nw = pi_chord.json.set(w.clone(), "value", fv.clone())
+            let nw = pi_chord.json.set(nw, "ops", ops)
+            let nw = pi_chord.json.set(nw, "retired", pi_chord.json.bool(retire))
+            let nw = pi_chord.json.set(nw, "frames", pi_chord.json.arr_push(jget(w, "frames"), frame))
+            watches = pi_chord.json.set(watches.clone(), wkeys[i].clone(), nw)
+        }
+    }
+    mut_d = pi_chord.json.set(mut_d, "watches", watches)
+    let out_val = if retire {
+        if is_keyed { slot_initial_raw(enc(mut_slot.clone())) } else { jget(parse(initial_value(enc(jget(mut_slot.clone(), "definition")))), "value") }
+    } else { new_value.clone() }
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", mut_d), ("value", out_val)]))
+}
+
+priv fn apply_change_ops(base: std.json.Value, ops_json: str) -> std.json.Value {
+    let ops = parse(ops_json)
+    if ops is .Object { .. } {
+        let out = base.clone()
+        let ks = pi_chord.json.keys(ops.clone())
+        for i in 0..ks.len() { out = pi_chord.json.set(out, ks[i].clone(), jget(ops.clone(), ks[i].clone())) }
+        return out
+    }
+    let res = pi_chord.delta.apply_json(enc(base), enc(ops)) catch { _ => { return parse(err("change ops failed")) } }
+    parse(res)
+}
+
+pub fn singleton_change(docs_json: str, handle_json: str, ops_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    if seal_token_sealed(enc(jget(h.clone(), "token"))) { return err_code("released", "ended", "handle sealed") }
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), jnum_of(h.clone(), "version", 1))
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let cur_s = singleton_slot_value(enc(slot.clone()), false)
+    if is_error(cur_s.clone()) { return cur_s }
+    let cur = parse(cur_s)
+    let new_value = apply_change_ops(cur, ops_json)
+    if is_error(enc(new_value.clone())) { return enc(new_value) }
+    docs_commit_value(docs_json, handle_json, "", enc(new_value), false)
+}
+
+
+
+// ---------------------------------------------------------------- handles API (change/retire/watch/at)
+
+pub fn singleton_new(slot_json: str, token_json: str, version: u64) -> str {
+    let s = parse(slot_json)
+    enc(pi_chord.json.obj([
+        ("slot_kind", jstr("singleton")),
+        ("slot", jstr("")),
+        ("token", parse(token_json)),
+        ("version", jnum(version)),
+        ("definition", jget(s, "definition")),
+        ("keyed", pi_chord.json.bool(false)),
+    ]))
+}
+pub fn keyed_new(slot_json: str, token_json: str, version: u64) -> str {
+    let s = parse(slot_json)
+    enc(pi_chord.json.obj([
+        ("slot_kind", jstr("keyed")),
+        ("slot", jstr("")),
+        ("token", parse(token_json)),
+        ("version", jnum(version)),
+        ("definition", jget(s, "definition")),
+        ("keyed", pi_chord.json.bool(true)),
+    ]))
+}
+pub fn handle_slot_name(handle_json: str) -> str { jstr_of(parse(handle_json), "slot") }
+
+pub fn singleton_value(docs_json: str, handle_json: str) -> str {
+    handle_value(docs_json, handle_json, "null")
+}
+pub fn singleton_watch(docs_json: str, handle_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    handle_watch(docs_json, handle_json, "null")
+}
+pub fn singleton_retire(docs_json: str, handle_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let cur = parse(singleton_slot_current(enc(slot.clone())))
+    if cur is .Null {
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", d), ("value", jget(parse(initial_value(enc(jget(slot, "definition")))), "value"))]))
+    }
+    docs_commit_value(docs_json, handle_json, "", "null", true)
+}
+
+pub fn keyed_get(docs_json: str, handle_json: str, key_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    handle_value(docs_json, handle_json, key_json)
+}
+pub fn keyed_keys(docs_json: str, handle_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), jnum_of(h.clone(), "version", 1))
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let access = enc(pi_chord.json.obj([("token", jget(h.clone(), "token")), ("version", jget(h, "version"))]))
+    let keys = keyed_slot_handle_keys(enc(slot), access, "{}")
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", d), ("keys", parse(keys))]))
+}
+pub fn keyed_watch(docs_json: str, handle_json: str, key_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    handle_watch(docs_json, handle_json, key_json)
+}
+pub fn keyed_at(docs_json: str, handle_json: str, key_json: str) -> str {
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let kr = keyed_slot_key_of(enc(slot.clone()), key_json)
+    if is_error(kr) { return kr }
+    let init = keyed_slot_initial(enc(slot.clone()))
+    if is_error(init) { return init }
+    let src = key_source_new(enc(slot.clone()), kr.clone(), enc(jget(parse(init), "value")), jbool(slot.clone(), "persisted", false) == false)
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("source", parse(src))]))
+}
+pub fn keyed_change(docs_json: str, handle_json: str, key_json: str, ops_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    if seal_token_sealed(enc(jget(h.clone(), "token"))) { return err_code("released", "ended", "handle sealed") }
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), jnum_of(h.clone(), "version", 1))
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let kr = keyed_slot_key_of(enc(slot.clone()), key_json.clone())
+    if is_error(kr) { return kr }
+    let key_str = kr
+    let got = parse(handle_value(docs_json.clone(), handle_json.clone(), enc(jstr(key_str.clone()))))
+    if is_error(enc(got.clone())) { return enc(got) }
+    let docs_loaded = if jhas(got.clone(), "documents") { jget(got.clone(), "documents") } else { d }
+    let old_val = jget(got.clone(), "value")
+    let base = if old_val is .Null { slot_initial_raw(enc(slot.clone())) } else { old_val.clone() }
+    let new_value = apply_change_ops(base, ops_json)
+    if is_error(enc(new_value.clone())) { return enc(new_value) }
+    // docs_commit_value fetches old raw again through handle_value; pass docs_loaded
+    docs_commit_value(enc(docs_loaded), handle_json, key_str, enc(new_value), false)
+}
+pub fn keyed_retire(docs_json: str, handle_json: str, key_json: str, ctx_json: str) -> str {
+    let _ = ctx_json
+    let h = parse(handle_json)
+    let d = parse(docs_json)
+    let live = documents_assert_live(docs_json.clone())
+    if is_error(live) && live != "{\"ok\":true}" { return live }
+    if seal_token_sealed(enc(jget(h.clone(), "token"))) { return err_code("released", "ended", "handle sealed") }
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(d.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let vr = slot_definition_assert_version(enc(jget(slot.clone(), "slot_def")), jnum_of(h.clone(), "version", 1))
+    if is_error(vr) && vr != "{\"ok\":true}" { return vr }
+    let kr = keyed_slot_key_of(enc(slot.clone()), key_json.clone())
+    if is_error(kr) { return kr }
+    let key_str = kr
+    let got = parse(handle_value(docs_json.clone(), handle_json.clone(), enc(jstr(key_str.clone()))))
+    if is_error(enc(got.clone())) { return enc(got) }
+    let docs_loaded = if jhas(got.clone(), "documents") { jget(got.clone(), "documents") } else { d }
+    if jget(got.clone(), "value") is .Null {
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", docs_loaded), ("value", pi_chord.json.null())]))
+    }
+    docs_commit_value(enc(docs_loaded), handle_json, key_str, "null", true)
+}
+pub fn keyed_at_value(docs_json: str, key_source_json: str, key_json: str) -> str {
+    let _ = docs_json
+    key_source_value(key_source_json, "{}", false)
+}
+
+// ---------------------------------------------------------------- transaction
+
+pub fn transaction_new(docs_json: str, token_json: str, ctx_json: str) -> str {
+    enc(pi_chord.json.obj([
+        ("documents", parse(docs_json)),
+        ("token", parse(token_json)),
+        ("context", parse(ctx_json)),
+        ("entries", pi_chord.json.empty_obj()),
+        ("writes", pi_chord.json.empty_arr()),
+        ("tables", pi_chord.json.empty_arr()),
+        ("staged", pi_chord.json.empty_arr()),
+        ("state", jstr("open")),
+        ("pending", jnum(0)),
+        ("order", jnum(0)),
+        ("adoptions", pi_chord.json.empty_arr()),
+        ("rows", jnum(0)),
+    ]))
+}
+pub fn transaction_documents(tx_json: str) -> str { enc(jget(parse(tx_json), "documents")) }
+pub fn transaction_token(tx_json: str) -> str { enc(jget(parse(tx_json), "token")) }
+pub fn transaction_state(tx_json: str) -> str { jstr_of(parse(tx_json), "state") }
+
+pub fn tx_draft(tx_json: str, handle_json: str, key_json: str) -> str {
+    let tx = parse(tx_json)
+    if jstr_of(tx.clone(), "state") != "open" { return err("transaction is not open") }
+    let h = parse(handle_json)
+    let docs = jget(tx.clone(), "documents")
+    let name = jstr_of(h.clone(), "slot")
+    let slot = jget(jget(docs.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let is_keyed = jstr_of(slot.clone(), "kind") == "keyed"
+    let key = if is_keyed {
+        let kr = keyed_slot_key_of(enc(slot.clone()), key_json.clone())
+        if is_error(kr) { return kr }
+        kr
+    } else { "".clone() }
+    let entry_id = "${name}:${key}"
+    let entries = jget(tx.clone(), "entries")
+    if jhas(entries.clone(), entry_id.clone()) {
+        let e = jget(entries, entry_id.clone())
+        let ch = jget(e.clone(), "change")
+        let val = if ch is .Null { jget(e.clone(), "base") } else { parse(change_value_json(ch)) }
+        return enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", tx), ("draft", jstr(entry_id)), ("value", val)]))
+    }
+    // base value
+    let cur_handle = handle_for_slot(h.clone(), name, false)
+    let got = if is_keyed {
+        let r = parse(keyed_get(enc(docs.clone()), enc(cur_handle.clone()), enc(jstr(key.clone())), "{}"))
+        if is_error(enc(r.clone())) { return enc(r) }
+        if jget(r.clone(), "value") is .Null { slot_initial_raw(enc(slot.clone())) } else { jget(r.clone(), "value") }
+    } else {
+        let r = singleton_slot_value(enc(slot.clone()), false)
+        if is_error(r.clone()) { return r }
+        parse(r)
+    }
+    let tracker = parse(pi_chord.delta.track_json(enc(got.clone())))
+    let change = pi_chord.delta.tracker_begin(enc(tracker.clone()))
+    let entry = pi_chord.json.obj([
+        ("slot", jstr(name.clone())),
+        ("key", jstr(key.clone())),
+        ("keyed", pi_chord.json.bool(is_keyed)),
+        ("change", parse(change)),
+        ("base", got.clone()),
+        ("retire", pi_chord.json.bool(false)),
+    ])
+    let out = pi_chord.json.set(tx.clone(), "entries", pi_chord.json.set(entries, entry_id.clone(), entry))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("draft", jstr(entry_id)), ("value", got)]))
+}
+priv fn handle_for_slot(h: std.json.Value, name: str, keyed: bool) -> std.json.Value {
+    let _ = keyed
+    let out = pi_chord.json.set(h.clone(), "slot", jstr(name))
+    pi_chord.json.set(out, "keyed", pi_chord.json.bool(true))
+}
+
+pub fn tx_draft_set(tx_json: str, draft_id: str, path_json: str, value_json: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft ${draft_id}") }
+    let change = jget(entry.clone(), "change")
+    let ch2 = pi_chord.delta.change_set(enc(change), path_json, value_json)
+    let ne = pi_chord.json.set(entry, "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", parse(change_value_json(parse(ch2))))]))
+}
+pub fn tx_draft_append_text(tx_json: str, draft_id: str, path_json: str, text: str) -> str {
+    return draft_ch_op(tx_json, draft_id, "append", path_json, text, 0, 0, "[]")
+}
+pub fn tx_draft_splice(tx_json: str, draft_id: str, path_json: str, start: u64, remove: u64, items_json: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft") }
+    let ch2 = pi_chord.delta.change_splice(enc(jget(entry.clone(), "change")), path_json, start, remove, items_json)
+    let ne = pi_chord.json.set(entry, "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", parse(change_value_json(parse(ch2))))]))
+}
+pub fn tx_draft_remove(tx_json: str, draft_id: str, path_json: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft") }
+    let ch2 = pi_chord.delta.change_remove(enc(jget(entry.clone(), "change")), path_json)
+    let ne = pi_chord.json.set(entry, "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", parse(change_value_json(parse(ch2))))]))
+}
+pub fn tx_draft_permute(tx_json: str, draft_id: str, path_json: str, permutation_json: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft") }
+    let ch2 = pi_chord.delta.change_permute(enc(jget(entry.clone(), "change")), path_json, permutation_json)
+    let ne = pi_chord.json.set(entry, "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", parse(change_value_json(parse(ch2))))]))
+}
+priv fn draft_ch_op(tx_json: str, draft_id: str, op: str, path_json: str, text: str, a: u64, b: u64, items: str) -> str {
+    let _op = op.clone()
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft") }
+    let ch2 = pi_chord.delta.change_append_text(enc(jget(entry.clone(), "change")), path_json, text)
+    let ne = pi_chord.json.set(entry, "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", parse(change_value_json(parse(ch2))))]))
+}
+pub fn tx_draft_patch(tx_json: str, draft_id: str, patch_json: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft") }
+    let cur = change_value_json(jget(entry.clone(), "change"))
+    let merged = apply_change_ops(parse(cur), patch_json)
+    if is_error(enc(merged.clone())) { return enc(merged) }
+    let ch2 = pi_chord.delta.change_set(enc(jget(entry.clone(), "change")), "[]", enc(merged))
+    let ne = pi_chord.json.set(entry.clone(), "change", parse(ch2))
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(jget(tx.clone(), "entries"), draft_id, ne))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out), ("value", merged)]))
+}
+pub fn tx_draft_value(tx_json: str, draft_id: str) -> str {
+    let tx = parse(tx_json)
+    let entry = get_draft_entry(tx.clone(), draft_id.clone())
+    if entry is .Null { return err("no draft ${draft_id}") }
+    let v = change_value_json(jget(entry, "change"))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("value", parse(v))]))
+}
+priv fn get_draft_entry(tx: std.json.Value, draft_id: str) -> std.json.Value {
+    jget(jget(tx, "entries"), draft_id)
+}
+pub fn tx_retire_draft(tx_json: str, handle_json: str, key_json: str) -> str {
+    let tx = parse(tx_json)
+    let h = parse(handle_json)
+    let name = jstr_of(h.clone(), "slot")
+    let docs = jget(tx.clone(), "documents")
+    let slot = jget(jget(docs.clone(), "slots"), name.clone())
+    if slot is .Null { return err("document slot ${name} not declared") }
+    let is_keyed = jstr_of(slot.clone(), "kind") == "keyed"
+    let key = if is_keyed {
+        let kr = keyed_slot_key_of(enc(slot.clone()), key_json.clone())
+        if is_error(kr) { return kr }
+        kr
+    } else { "".clone() }
+    let entry_id = "${name}:${key}"
+    let entries = jget(tx.clone(), "entries")
+    let existing = jget(entries.clone(), entry_id.clone())
+    let entry = if existing is .Null {
+        pi_chord.json.obj([
+            ("slot", jstr(name.clone())), ("key", jstr(key.clone())), ("keyed", pi_chord.json.bool(is_keyed)),
+            ("change", pi_chord.json.null()), ("base", pi_chord.json.null()), ("retire", pi_chord.json.bool(true)),
+        ])
+    } else {
+        let e = pi_chord.json.set(existing, "change", pi_chord.json.null())
+        let e = pi_chord.json.set(e, "retire", pi_chord.json.bool(true))
+        e
+    }
+    let out = pi_chord.json.set(tx, "entries", pi_chord.json.set(entries, entry_id, entry))
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("tx", out)]))
+}
+pub fn tx_retire(tx_json: str, handle_json: str, key_json: str) -> str { tx_retire_draft(tx_json, handle_json, key_json) }
+
+priv fn change_value_json(change_json: std.json.Value) -> str {
+    let ch = change_json.clone()
+    let base = jget(ch.clone(), "base")
+    let ops = jget(ch.clone(), "ops")
+    if pi_chord.json.arr_len(ops.clone()) == 0 { return enc(base) }
+    let res = pi_chord.delta.apply_json(enc(base), enc(ops)) catch { _ => { return enc(jget(ch, "base")) } }
+    res
+}
+
+pub fn tx_put(tx_json: str, table_json: str, sql_name: str, row_json: str) -> str {
+    let tx = parse(tx_json)
+    let ops = jget(tx.clone(), "tables")
+    let op = pi_chord.json.obj([
+        ("kind", jstr("put")), ("table", parse(table_json)), ("sql", jstr(sql_name)), ("row", parse(row_json)),
+    ])
+    enc(pi_chord.json.set(tx, "tables", pi_chord.json.arr_push(ops, op)))
+}
+pub fn tx_update(tx_json: str, table_json: str, sql_name: str, key_json: str, set_json: str) -> str {
+    let tx = parse(tx_json)
+    let ops = jget(tx.clone(), "tables")
+    let op = pi_chord.json.obj([
+        ("kind", jstr("update")), ("table", parse(table_json)), ("sql", jstr(sql_name)),
+        ("key", parse(key_json)), ("set", parse(set_json)),
+    ])
+    enc(pi_chord.json.set(tx, "tables", pi_chord.json.arr_push(ops, op)))
+}
+pub fn tx_delete(tx_json: str, table_json: str, sql_name: str, key_json: str) -> str {
+    let tx = parse(tx_json)
+    let ops = jget(tx.clone(), "tables")
+    let op = pi_chord.json.obj([
+        ("kind", jstr("delete")), ("table", parse(table_json)), ("sql", jstr(sql_name)), ("key", parse(key_json)),
+    ])
+    enc(pi_chord.json.set(tx, "tables", pi_chord.json.arr_push(ops, op)))
+}
+pub fn tx_update_where(tx_json: str, table_json: str, sql_name: str, where_json: str, set_json: str) -> str {
+    let tx = parse(tx_json)
+    let ops = jget(tx.clone(), "tables")
+    let op = pi_chord.json.obj([
+        ("kind", jstr("updateWhere")), ("table", parse(table_json)), ("sql", jstr(sql_name)),
+        ("where", parse(where_json)), ("set", parse(set_json)),
+    ])
+    enc(pi_chord.json.set(tx, "tables", pi_chord.json.arr_push(ops, op)))
+}
+pub fn tx_delete_where(tx_json: str, table_json: str, sql_name: str, where_json: str) -> str {
+    let tx = parse(tx_json)
+    let ops = jget(tx.clone(), "tables")
+    let op = pi_chord.json.obj([
+        ("kind", jstr("deleteWhere")), ("table", parse(table_json)), ("sql", jstr(sql_name)),
+        ("where", parse(where_json)),
+    ])
+    enc(pi_chord.json.set(tx, "tables", pi_chord.json.arr_push(ops, op)))
+}
+pub fn tx_get(tx_json: str, table_json: str, sql_name: str, key_json: str) -> str {
+    let tx = parse(tx_json)
+    let docs = jget(tx, "documents")
+    let store = jget(docs, "store")
+    if store is .Null { return err("tx.get needs the host's store") }
+    pi_chord.store.store_get(enc(store), table_json, sql_name, key_json)
+}
+pub fn tx_page(tx_json: str, table_json: str, sql_name: str, query_json: str, limit: u64, after: str) -> str {
+    let tx = parse(tx_json)
+    let docs = jget(tx, "documents")
+    let store = jget(docs, "store")
+    if store is .Null { return err("tx.page needs the host's store") }
+    pi_chord.store.store_page(enc(store), table_json, sql_name, query_json, limit, after)
+}
+pub fn tx_count(tx_json: str, table_json: str, sql_name: str, query_json: str) -> str {
+    let tx = parse(tx_json)
+    let docs = jget(tx, "documents")
+    let store = jget(docs, "store")
+    if store is .Null { return err("tx.count needs the host's store") }
+    pi_chord.store.store_count(enc(store), table_json, sql_name, query_json)
+}
+pub fn tx_rows(tx_json: str, table_json: str, sql_name: str, query_json: str) -> str {
+    let tx = parse(tx_json)
+    let docs = jget(tx, "documents")
+    let store = jget(docs, "store")
+    if store is .Null { return err("tx.rows needs the host's store") }
+    pi_chord.store.store_rows(enc(store), table_json, sql_name, query_json)
+}
+pub fn tx_check(tx_json: str, descriptor_json: str) -> str {
+    let tx = parse(tx_json)
+    let staged = jget(tx.clone(), "staged")
+    enc(pi_chord.json.set(tx, "staged", pi_chord.json.arr_push(staged, parse(descriptor_json))))
+}
+pub fn tx_stage(tx_json: str, owner: str, staged_json: str) -> str {
+    let tx = parse(tx_json)
+    let staged = jget(tx.clone(), "staged")
+    let _ = owner
+    enc(pi_chord.json.set(tx, "staged", pi_chord.json.arr_push(staged, parse(staged_json))))
+}
+pub fn tx_committed(tx_json: str) -> str {
+    let tx = parse(tx_json)
+    let adoptions = jget(tx.clone(), "adoptions")
+    enc(pi_chord.json.obj([
+        ("documents", jnum(pi_chord.json.arr_len(adoptions.clone()))),
+        ("ops", jnum(0)),
+        ("writes", jget(tx.clone(), "writes")),
+        ("rows", jget(tx, "rows")),
+    ]))
+}
+
+pub fn tx_commit(tx_json: str) -> str {
+    let tx = parse(tx_json)
+    if jstr_of(tx.clone(), "state") != "open" { return err_code("released", "settled", "transaction is not open") }
+    let token = jget(tx.clone(), "token")
+    if seal_token_sealed(enc(token.clone())) { return err_code("released", "ended", "handle sealed") }
+    let mut_docs = jget(tx.clone(), "documents")
+    if documents_ended(enc(mut_docs.clone())) { return err_code("released", "ended", docs_label_simple(mut_docs.clone())) }
+    let ctx = jget(tx.clone(), "context")
+    if jbool(ctx.clone(), "aborted", false) { return err_code("aborted", "", "transaction aborted") }
+    let entries = jget(tx.clone(), "entries")
+    let ekeys = pi_chord.json.keys(entries.clone())
+    let mut_cur = mut_docs.clone()
+    // apply doc entries in slot order
+    for i in 0..ekeys.len() {
+        let entry = jget(entries.clone(), ekeys[i].clone())
+        let slot_name = jstr_of(entry.clone(), "slot")
+        let key = jstr_of(entry.clone(), "key")
+        let retire = jbool(entry.clone(), "retire", false)
+        let ch = jget(entry.clone(), "change")
+        let mut_has_change = false
+        let mut_new_value = pi_chord.json.null()
+        let mut_ops_json = "[]".clone()
+        if !(ch is .Null) {
+            let prepared = pi_chord.delta.change_prepare(enc(ch)) catch { _ => { return err_code("invalid", "args", "draft change failed") } }
+            let ops = jget(parse(prepared.clone()), "ops")
+            if pi_chord.json.arr_len(ops.clone()) > 0 {
+                mut_has_change = true
+                mut_new_value = jget(parse(prepared.clone()), "value")
+                mut_ops_json = enc(ops)
+            }
+        }
+        if !retire && !mut_has_change { continue }
+        // build handle
+        let docs_slots = jget(mut_cur.clone(), "slots")
+        let slot = jget(docs_slots.clone(), slot_name.clone())
+        if slot is .Null { return err_code("invalid", "args", "document slot ${slot_name} not declared") }
+        let def = jget(slot.clone(), "definition")
+        let handle = pi_chord.json.obj([
+            ("slot_kind", jstr(if jstr_of(slot.clone(), "kind") == "keyed" { "keyed" } else { "singleton" })),
+            ("slot", jstr(slot_name.clone())),
+            ("token", token.clone()),
+            ("version", jget(def, "version")),
+            ("definition", def),
+            ("keyed", pi_chord.json.bool(jstr_of(slot.clone(), "kind") == "keyed")),
+        ])
+        if retire {
+            // skip if absent in memory and not persisted
+            let exists = if jstr_of(slot.clone(), "kind") == "keyed" {
+                jhas(jget(slot.clone(), "residents"), key.clone())
+            } else { !(jget(slot.clone(), "tracker") is .Null) }
+            let persisted_exists = jbool(slot.clone(), "persisted", false)
+            if !exists && !persisted_exists { continue }
+            let r = parse(docs_commit_value(enc(mut_cur.clone()), enc(handle), key.clone(), "null", true))
+            if is_error(enc(r.clone())) { return enc(r) }
+            mut_cur = jget(r, "documents")
+        }
+        if mut_has_change && !retire {
+            let r = parse(docs_commit_value(enc(mut_cur.clone()), enc(handle), key.clone(), enc(mut_new_value.clone()), false))
+            if is_error(enc(r.clone())) { return enc(r) }
+            mut_cur = jget(r, "documents")
+        } else if mut_has_change && retire {
+            // retire then re-create? upstream retires then adopts draft: handle by retire first then create/change; our loop retired above; now set value
+            let r = parse(docs_commit_value(enc(mut_cur.clone()), enc(handle), key.clone(), enc(mut_new_value.clone()), false))
+            if is_error(enc(r.clone())) { return enc(r) }
+            mut_cur = jget(r, "documents")
+        }
+    }
+    // apply table writes in one store commit
+    let table_ops = jget(tx.clone(), "tables")
+    if pi_chord.json.arr_len(table_ops.clone()) > 0 && !(jget(mut_cur.clone(), "store") is .Null) {
+        let store_ops = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(table_ops.clone()) {
+            let op = pi_chord.json.arr_get(table_ops.clone(), i)
+            let k = jstr_of(op.clone(), "kind")
+            let tjson = enc(jget(op.clone(), "table"))
+            let sql = jstr_of(op.clone(), "sql")
+            if k == "put" {
+                let s1 = pi_chord.store.store_put(enc(jget(mut_cur.clone(), "store")), tjson, sql, enc(jget(op.clone(), "row")))
+                if is_error(s1.clone()) { return s1 }
+                mut_cur = pi_chord.json.set(mut_cur, "store", parse(s1))
+            } else if k == "update" {
+                let s1 = pi_chord.store.store_update(enc(jget(mut_cur.clone(), "store")), tjson, sql, enc(jget(op.clone(), "key")), enc(jget(op.clone(), "set")))
+                if is_error(s1.clone()) { return s1 }
+                mut_cur = pi_chord.json.set(mut_cur, "store", parse(s1))
+            } else if k == "delete" {
+                let s1 = pi_chord.store.store_delete(enc(jget(mut_cur.clone(), "store")), tjson, sql, enc(jget(op.clone(), "key")))
+                if is_error(s1.clone()) { return s1 }
+                mut_cur = pi_chord.json.set(mut_cur, "store", parse(s1))
+            } else if k == "updateWhere" {
+                let s1 = pi_chord.store.store_update_where(enc(jget(mut_cur.clone(), "store")), tjson, sql, enc(jget(op.clone(), "where")), enc(jget(op.clone(), "set")))
+                if is_error(s1.clone()) { return s1 }
+                mut_cur = pi_chord.json.set(mut_cur, "store", parse(s1))
+            } else if k == "deleteWhere" {
+                let s1 = pi_chord.store.store_delete_where(enc(jget(mut_cur.clone(), "store")), tjson, sql, enc(jget(op.clone(), "where")))
+                if is_error(s1.clone()) { return s1 }
+                mut_cur = pi_chord.json.set(mut_cur, "store", parse(s1))
+            }
+        }
+    }
+    let out_tx = pi_chord.json.set(pi_chord.json.set(tx.clone(), "state", jstr("committed")), "documents", mut_cur.clone())
+    enc(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("documents", mut_cur), ("tx", out_tx)]))
+}
+priv fn docs_label_simple(docs: std.json.Value) -> str { jstr_of(docs, "label") }
+pub fn tx_discard(tx_json: str) -> str {
+    let tx = parse(tx_json)
+    enc(pi_chord.json.set(tx, "state", jstr("discarded")))
+}
+pub fn tx_cut(tx_json: str) -> str {
+    let tx = parse(tx_json)
+    enc(pi_chord.json.set(tx, "state", jstr("cut")))
+}
+pub fn tx_cut_with(tx_json: str, error_json: str) -> bool {
+    let _ = error_json
+    jstr_of(parse(tx_json), "state") == "cut"
+}
+pub fn tx_settle(tx_json: str) -> str { tx_json.clone() }
+pub fn tx_stage_store(tx_json: str, write_json: str) -> str {
+    let tx = parse(tx_json)
+    let writes = jget(tx.clone(), "writes")
+    enc(pi_chord.json.set(tx, "writes", pi_chord.json.arr_push(writes, parse(write_json))))
+}
+pub fn tx_committed_state(tx_json: str) -> str { jstr_of(parse(tx_json), "state") }
+pub fn tx_cut_error() -> str {
+    err_code("released", "discarded", "transaction was discarded")
+}
+
+// high-level declarative transaction over documents (and optional store writes)
+pub fn documents_tx(docs_json: str, ops_json: str, token_json: str, ctx_json: str) -> str {
+    let mut_tx = parse(transaction_new(docs_json.clone(), token_json.clone(), ctx_json.clone()))
+    let ops = parse(ops_json)
+    for i in 0..pi_chord.json.arr_len(ops.clone()) {
+        let op = pi_chord.json.arr_get(ops.clone(), i)
+        let kind = jstr_of(op.clone(), "kind")
+        let slot_name = jstr_of(op.clone(), "slot")
+        let docs_slots = jget(jget(mut_tx.clone(), "documents"), "slots")
+        let slot = jget(docs_slots, slot_name.clone())
+        if slot is .Null { return err("document slot ${slot_name} not declared") }
+        let def = jget(slot.clone(), "definition")
+        let handle = pi_chord.json.obj([
+            ("slot_kind", jstr(if jstr_of(slot.clone(), "kind") == "keyed" { "keyed" } else { "singleton" })),
+            ("slot", jstr(slot_name.clone())),
+            ("token", parse(token_json.clone())),
+            ("version", jget(def, "version")),
+            ("definition", def),
+            ("keyed", pi_chord.json.bool(jstr_of(slot.clone(), "kind") == "keyed")),
+        ])
+        let key = jstr_of(op.clone(), "key")
+        let key_json = if jstr_of(slot.clone(), "kind") == "keyed" { enc(parse_key_value(op.clone(), key)) } else { "null".clone() }
+        if kind == "change" {
+            let r = parse(tx_draft(enc(mut_tx), enc(handle.clone()), key_json.clone()))
+            if is_error(enc(r.clone())) { return enc(r) }
+            mut_tx = jget(r.clone(), "tx")
+            let draft_id = jstr_of(r.clone(), "draft")
+            let value = jget(op.clone(), "value")
+            let ops2 = jget(op.clone(), "ops")
+            if !(value is .Null) {
+                let r2 = parse(tx_draft_patch(enc(mut_tx), draft_id, enc(value)))
+                if is_error(enc(r2.clone())) { return enc(r2) }
+                mut_tx = jget(r2, "tx")
+            } else if !(ops2 is .Null) {
+                let ch = jget(get_draft_entry(mut_tx.clone(), draft_id), "change")
+                // apply ops to value
+                let base = jget(get_draft_entry(mut_tx.clone(), draft_id.clone()), "base")
+                let newv = apply_change_ops(base, enc(ops2))
+                if is_error(enc(newv.clone())) { return enc(newv) }
+                let r2 = parse(tx_draft_patch(enc(mut_tx), draft_id, enc(newv)))
+                if is_error(enc(r2.clone())) { return enc(r2) }
+                mut_tx = jget(r2, "tx")
+            }
+        } else if kind == "retire" {
+            let r = parse(tx_retire(enc(mut_tx), enc(handle), key_json))
+            if is_error(enc(r.clone())) { return enc(r) }
+            mut_tx = jget(r, "tx")
+        } else if kind == "put" || kind == "update" || kind == "delete" || kind == "updateWhere" || kind == "deleteWhere" {
+            let table_json = enc(jget(op.clone(), "table"))
+            let sql = jstr_of(op.clone(), "sql")
+            let r = if kind == "put" { tx_put(enc(mut_tx), table_json, sql, enc(jget(op.clone(), "row"))) }
+                else if kind == "update" { tx_update(enc(mut_tx), table_json, sql, enc(jget(op.clone(), "key")), enc(jget(op.clone(), "set"))) }
+                else if kind == "delete" { tx_delete(enc(mut_tx), table_json, sql, enc(jget(op.clone(), "key"))) }
+                else if kind == "updateWhere" { tx_update_where(enc(mut_tx), table_json, sql, enc(jget(op.clone(), "where")), enc(jget(op.clone(), "set"))) }
+                else { tx_delete_where(enc(mut_tx), table_json, sql, enc(jget(op.clone(), "where"))) }
+            mut_tx = parse(r)
+        }
+    }
+    tx_commit(enc(mut_tx))
+}
+priv fn parse_key_value(op: std.json.Value, key: str) -> std.json.Value {
+    // key field may be raw string (address key) or JSON value; use raw string if key exists
+    if jhas(jget(jget(parse(enc(op)), "key"), "").clone(), "") { return parse("\"${key}\"") }
+    parse("\"${key}\"")
+}
+
+pub fn key_declarer_new() -> str { enc(pi_chord.json.obj([("pins", pi_chord.json.empty_arr())])) }
+pub fn key_declarer_at(slot_json: str, key: str) -> str {
+    let s = parse(slot_json)
+    let init = keyed_slot_initial(slot_json)
+    if is_error(init) { return init }
+    key_source_new(slot_json, key, enc(jget(parse(init), "value")), jbool(s.clone(), "persisted", false) == false)
+}
+
+// documents.watch wrappers for high-level watchers map (already updated by docs_commit_value)
+pub fn documents_failures(docs_json: str) -> str { enc(jget(parse(docs_json), "failures")) }
+pub fn documents_reports(docs_json: str) -> str { enc(jget(parse(docs_json), "reports")) }
+pub fn documents_pin_count(docs_json: str) -> u64 { pi_chord.json.arr_len(jget(parse(docs_json), "pins")) }
+pub fn resident_key_of(resident_json: str) -> str { resident_key(resident_json) }

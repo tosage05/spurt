@@ -1,0 +1,513 @@
+/// GitHub Copilot OAuth refresh, account model catalog policy parsing, model-policy enablement and
+/// fallback orchestration (packages/ai/src/auth/oauth/github-copilot.ts, providers/github-copilot.ts).
+namespace pi_providers.copilot
+
+const COPILOT_HEADERS: [str; 8] = [
+    "User-Agent", "GitHubCopilotChat/0.35.0",
+    "Editor-Version", "vscode/1.107.0",
+    "Editor-Plugin-Version", "copilot-chat/0.35.0",
+    "Copilot-Integration-Id", "vscode-chat",
+]
+pub const COPILOT_API_VERSION: str = "2026-06-01"
+
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn jparse(s: str) -> std.json.Value { try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null } }
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000u64 }
+fn json_error(msg: str) -> str {
+    let out = std.text.with_capacity(msg.len() + 16)
+    out.push("{\"error\":"); out.push(std.json.encode(msg)); out.push("}")
+    out
+}
+
+fn percent_encode(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe { out.push_byte(c) } else { out.push("%"); out.push_hex_u64(c.to_u64(), 2) }
+        i += 1
+    }
+    out
+}
+
+pub fn normalize_domain(input: str) -> str {
+    let t = input.trim().clone()
+    if t.len() == 0 { return "" }
+    let with_scheme = if t.contains("://") { t } else { "https://${t}" }
+    let sep = try { with_scheme.find("://")? } catch { std.NotFound { .. } => return "" }
+    let rest = with_scheme[sep + 3..].clone()
+    let end = rest.len()
+    for sep2 in ["/", "?", "#"] {
+        try { let idx = rest.find(sep2)?; if idx < end { end = idx } } catch { std.NotFound { .. } => () }
+    }
+    let auth = rest[0..end].clone()
+    let host = if auth.starts_with("[") {
+        let close = try { auth.find("]")? } catch { std.NotFound { .. } => return "" }
+        auth[0..close + 1].clone()
+    } else {
+        let colon = try { auth.find(":")? } catch { std.NotFound { .. } => auth.len() }
+        auth[0..colon].clone()
+    }
+    if host.len() == 0 || host.contains(" ") { return "" }
+    std.text.ascii_lower_str(host)
+}
+
+pub fn base_url_from_token(token: str, enterprise_domain: str) -> str {
+    if token.len() > 0 {
+        let marker = try { token.find("proxy-ep=")? } catch { std.NotFound { .. } => std.u64.MAX }
+        if marker != std.u64.MAX {
+            let rest = token[marker + 9..].clone()
+            let semi = try { rest.find(";")? } catch { std.NotFound { .. } => rest.len() }
+            let proxy_host = rest[0..semi].clone()
+            let api_host = if proxy_host.starts_with("proxy.") { "api.${proxy_host[6..]}".clone() } else { proxy_host }
+            return "https://${api_host}"
+        }
+    }
+    let domain = normalize_domain(enterprise_domain)
+    if domain.len() > 0 { return "https://copilot-api.${domain}" }
+    "https://api.individual.githubcopilot.com".clone()
+}
+
+/// Parse the account model catalog. `allow_policy_fallback` is true only for individual accounts.
+/// Returns JSON `{ok, availableModelIds, classifierModelIds, policyModelIds, error}`.
+pub fn parse_catalog(raw: std.json.Value, allow_policy_fallback: bool) -> str {
+    if !raw.is_object() { return "{\"ok\":false,\"availableModelIds\":[],\"classifierModelIds\":[],\"policyModelIds\":[],\"error\":\"Invalid Copilot models response\"}".clone() }
+    let data = raw.get_view("data") ?? std.json.Value.Null
+    if !data.is_array() { return "{\"ok\":false,\"availableModelIds\":[],\"classifierModelIds\":[],\"policyModelIds\":[],\"error\":\"Invalid Copilot models response\"}".clone() }
+    let ids: Vec<str> = Vec.new()
+    let types: Vec<str> = Vec.new()
+    let pickers: Vec<bool> = Vec.new()
+    let policies: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < data.len() {
+        if data.at_view(i) is .Some(item) && item.is_object() {
+            if item.get_view("id") is .Some(iv) && iv.as_str() is .Some(id_s) {
+                let mut_caps = std.json.Value.Null
+                if item.get_view("capabilities") is .Some(cv) { mut_caps = cv.to_owned() }
+                let caps = mut_caps
+                let mut_supports = std.json.Value.Null
+                if caps.is_object() {
+                    if caps.get_view("supports") is .Some(sv) { mut_supports = sv.to_owned() }
+                }
+                let supports = mut_supports
+                let skip = supports.is_object() && supports.get_view("tool_calls") is .Some(tv) && tv.as_bool() is .Some(false)
+                if !skip {
+                    ids.push(id_s.clone())
+                    types.push(jstr(caps, "type"))
+                    pickers.push(pi_providers.media.val_bool(item, "model_picker_enabled", false))
+                    let policy = item.get_view("policy") ?? std.json.Value.Null
+                    policies.push(jstr(policy, "state"))
+                }
+            }
+        }
+        i += 1
+    }
+    let classifier_ids: Vec<str> = Vec.new()
+    let picker_ids: Vec<str> = Vec.new()
+    let mut_i: u64 = 0
+    while mut_i < ids.len() {
+        let id = ids[mut_i].clone()
+        if types[mut_i] == "decisions" && policies[mut_i] != "disabled" { classifier_ids.push(id.clone()) }
+        if pickers[mut_i] && policies[mut_i] != "disabled" { picker_ids.push(id.clone()) }
+        mut_i += 1
+    }
+    let use_policy_fallback = allow_policy_fallback && picker_ids.len() == 0
+    let available: Vec<str> = Vec.new()
+    if picker_ids.len() > 0 || !allow_policy_fallback {
+        for id in picker_ids { available.push(id.clone()) }
+    } else {
+        let ai: u64 = 0
+        while ai < ids.len() {
+            if policies[ai] == "enabled" { available.push(ids[ai].clone()) }
+            ai += 1
+        }
+    }
+    let policy_ids: Vec<str> = Vec.new()
+    let known_ids = pi_providers.providers.copilot_chat_model_ids()
+    let pi: u64 = 0
+    while pi < ids.len() {
+        let mut_is_known = false
+        for kid in known_ids { if kid == ids[pi] { mut_is_known = true } }
+        if policies[pi] == "unconfigured" && mut_is_known && (pickers[pi] || use_policy_fallback) {
+            policy_ids.push(ids[pi].clone())
+        }
+        pi += 1
+    }
+    let out = std.text.with_capacity(512)
+    out.push("{\"ok\":true,\"availableModelIds\":[")
+    let mut_first = true
+    for id in available { if !mut_first { out.push(",") }; mut_first = false; out.push(std.json.encode(id)) }
+    out.push("],\"classifierModelIds\":[")
+    mut_first = true
+    for id in classifier_ids { if !mut_first { out.push(",") }; mut_first = false; out.push(std.json.encode(id)) }
+    out.push("],\"policyModelIds\":[")
+    mut_first = true
+    for id in policy_ids { if !mut_first { out.push(",") }; mut_first = false; out.push(std.json.encode(id)) }
+    out.push("],\"error\":\"\"}")
+    out
+}
+
+pub struct HttpResult {
+    status: u64 = 0
+    body: str = ""
+    error: str = ""
+    retry_after: str = ""
+}
+
+pub struct Pair { k: str, v: str }
+pub struct Pairs { items: Vec<Pair> }
+fn pairs_new() -> Pairs { Pairs { items: Vec.new<Pair>() } }
+fn add_pair(mut p: Pairs, k: str, v: str) { p.items.push(Pair { k: k.clone(), v: v.clone() }) }
+
+fn get_json(url: str, headers: Pairs, timeout_ms: u64) -> HttpResult needs { http.Client, std.sys.Clock } {
+    let res = HttpResult {}
+    let r0 = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms }).with_max_response_bytes(16 * 1024 * 1024)
+    let r = match pi_providers.utils.with_fetch_default_headers(r0) {
+        .Ok(rr) => rr,
+        .Err(_) => { res.error = "invalid_header"; return res },
+    }
+    for item in headers.items {
+        r = try { r.with_header(item.k.clone(), item.v.clone())? } catch { _ => { res.error = "invalid_header"; return res } }
+    }
+    let exec: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(r)?) } catch { e => .Err(e.describe()) }
+    match exec {
+        .Ok(resp) => {
+            res.status = resp.status.to_u64()
+            let raw = resp.bytes().to_vec()
+            res.body = std.text.from_utf8_lossy(raw.view_of())
+            let ra = resp.header("retry-after") ?? ""
+            res.retry_after = ra
+        },
+        .Err(msg) => { res.error = msg },
+    }
+    res
+}
+
+fn copilot_get_headers(token: str) -> Pairs {
+    let p = pairs_new()
+    add_pair(mut p, "Accept", "application/json")
+    add_pair(mut p, "Authorization", "Bearer ${token}")
+    add_pair(mut p, "User-Agent", "GitHubCopilotChat/0.35.0")
+    add_pair(mut p, "Editor-Version", "vscode/1.107.0")
+    add_pair(mut p, "Editor-Plugin-Version", "copilot-chat/0.35.0")
+    add_pair(mut p, "Copilot-Integration-Id", "vscode-chat")
+    add_pair(mut p, "X-GitHub-Api-Version", COPILOT_API_VERSION)
+    p
+}
+
+fn retry_delay_ms(res: HttpResult, retry: u64) -> i64 needs { std.sys.Clock } {
+    let mut_factor = 1i64
+    let mut_k = 0u64
+    while mut_k < retry { mut_factor = mut_factor * 2i64; mut_k += 1 }
+    let mut_delay = 500i64 * mut_factor
+    if res.retry_after.len() > 0 {
+        let trimmed = res.retry_after.trim()
+        let parsed = std.num.parse_f64(trimmed) catch { _ => -1.0 }
+        if parsed >= 0.0 {
+            mut_delay = (parsed * 1000.0).to_i64()
+        } else {
+            let d = pi_providers.oauth.parse_http_date_seconds(trimmed)
+            if d > 0 { mut_delay = d * 1000 - now_ms().to_i64() }
+            else { return -1 }
+        }
+    }
+    if mut_delay < 0 { return 0 }
+    mut_delay
+}
+
+pub fn fetch_models_json(token: str, enterprise_domain: str, max_retries: u64, max_elapsed_ms: u64) -> str needs { http.Client, std.sys.Clock } {
+    let base = base_url_from_token(token, enterprise_domain)
+    let allow_fallback = base == "https://api.individual.githubcopilot.com"
+    let url = "${base}/models"
+    let headers = copilot_get_headers(token)
+    let deadline = if max_retries > 0 && max_elapsed_ms > 0 { now_ms() + max_elapsed_ms } else { 0u64 }
+    let retry = 0u64
+    while retry <= max_retries {
+        let res = get_json(url.clone(), headers, 5000)
+        if res.error.len() > 0 { return json_error(res.error) }
+        if res.status == 429 && retry < max_retries {
+            let delay = retry_delay_ms(res, retry)
+            if delay < 0 { return json_error("${res.status}: ${res.body}") }
+            if deadline != 0 && delay.to_u64() >= deadline - now_ms() { return json_error("${res.status}: ${res.body}") }
+            if delay > 0 { std.time.sleep(std.time.millis(delay)) }
+            retry += 1
+            continue
+        }
+        if res.status < 200 || res.status >= 300 {
+            return json_error("${res.status}: ${res.body}")
+        }
+        return parse_catalog(jparse(res.body), allow_fallback)
+    }
+    json_error("429: too many requests")
+}
+
+pub struct FetchOutcome {
+    ok: bool = false
+    retryable: bool = false
+    fatal: bool = false
+    status: u64 = 0
+    body: str = ""
+    error: str = ""
+}
+
+fn post_policy(token: str, model_id: str, enterprise_domain: str, max_retries: u64, max_elapsed_ms: u64) -> FetchOutcome needs { http.Client, std.sys.Clock } {
+    let out = FetchOutcome {}
+    let base = base_url_from_token(token, enterprise_domain)
+    let url = "${base}/models/${model_id}/policy"
+    let body = "{\"state\":\"enabled\"}"
+    let deadline = if max_retries > 0 && max_elapsed_ms > 0 { now_ms() + max_elapsed_ms } else { 0u64 }
+    let retry = 0u64
+    while retry <= max_retries {
+        let r0 = http.ClientRequest.post(url.clone()).with_timeout(http.ClientTimeout { total_ms: 5000 }).with_max_response_bytes(1024 * 1024)
+        let r0d = match pi_providers.utils.with_fetch_default_headers(r0) {
+            .Ok(rr) => rr,
+            .Err(_) => { out.ok = false; return out },
+        }
+        let hdrs = pairs_new()
+        add_pair(mut hdrs, "Content-Type", "application/json")
+        add_pair(mut hdrs, "Authorization", "Bearer ${token}")
+        add_pair(mut hdrs, "User-Agent", "GitHubCopilotChat/0.35.0")
+        add_pair(mut hdrs, "Editor-Version", "vscode/1.107.0")
+        add_pair(mut hdrs, "Editor-Plugin-Version", "copilot-chat/0.35.0")
+        add_pair(mut hdrs, "Copilot-Integration-Id", "vscode-chat")
+        add_pair(mut hdrs, "openai-intent", "chat-policy")
+        add_pair(mut hdrs, "x-interaction-type", "chat-policy")
+        let mut_r = r0d
+        for item in hdrs.items {
+            mut_r = try { mut_r.with_header(item.k.clone(), item.v.clone())? } catch { _ => { out.ok = false; return out } }
+        }
+        let req = mut_r.with_text_body(body.clone())
+        let exec: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e.describe()) }
+        match exec {
+            .Err(_) => { out.ok = false; return out },
+            .Ok(resp) => {
+                let status = resp.status.to_u64()
+                let raw = resp.bytes().to_vec()
+                let text = std.text.from_utf8_lossy(raw.view_of())
+                let ra = resp.header("retry-after") ?? ""
+                if status == 429 {
+                    if retry >= max_retries {
+                        out.status = status; out.body = text; out.fatal = true; out.ok = false
+                        return out
+                    }
+                    let delay = retry_delay_ms(HttpResult { status: status, retry_after: ra, ..HttpResult {} }, retry)
+                    if delay < 0 { out.status = status; out.body = text; out.fatal = true; return out }
+                    if deadline != 0 && delay.to_u64() >= deadline - now_ms() { out.status = status; out.body = text; out.fatal = true; return out }
+                    if delay > 0 { std.time.sleep(std.time.millis(delay)) }
+                    retry += 1
+                    continue
+                }
+                out.status = status
+                out.body = text
+                out.ok = status >= 200 && status < 300
+                out.retryable = status == 429
+                return out
+            },
+        }
+    }
+    out
+}
+
+/// Enable the requested model policies, returning `{ok, enabledModelIds, stopped}` where stopped is
+/// true when a 429 exhausted the batch retry budget (upstream stops subsequent IDs).
+pub fn enable_models_json(token: str, model_ids_json: str, enterprise_domain: str, max_retries: u64, max_elapsed_ms: u64) -> str needs { http.Client, std.sys.Clock } {
+    let ids = jparse(model_ids_json)
+    let out = std.text.with_capacity(256)
+    out.push("{\"ok\":true,\"enabledModelIds\":[")
+    let first = true
+    let stopped = false
+    if ids.is_array() {
+        let i: u64 = 0
+        while i < ids.len() {
+            if ids.at_view(i) is .Some(iv) && iv.as_str() is .Some(id) {
+                let result = post_policy(token.clone(), id.clone(), enterprise_domain.clone(), max_retries, max_elapsed_ms)
+                if result.fatal { stopped = true; break }
+                if result.ok {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push(std.json.encode(id))
+                }
+            }
+            i += 1
+        }
+    }
+    out.push("],\"stopped\":")
+    out.push(if stopped { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+/// Refresh the Copilot access token and fetch its account model catalog. Returns the OAuth
+/// credential with availableModelIds and availableClassifierModelIds (no policy changes).
+pub fn refresh_credential(refresh_token: str, enterprise_domain: str) -> str needs { http.Client, std.sys.Clock } {
+    let domain_in = normalize_domain(enterprise_domain)
+    let host = if domain_in.len() > 0 { domain_in } else { "github.com".clone() }
+    let headers = pairs_new()
+    add_pair(mut headers, "Accept", "application/json")
+    add_pair(mut headers, "Authorization", "Bearer ${refresh_token}")
+    add_pair(mut headers, "User-Agent", "GitHubCopilotChat/0.35.0")
+    add_pair(mut headers, "Editor-Version", "vscode/1.107.0")
+    add_pair(mut headers, "Editor-Plugin-Version", "copilot-chat/0.35.0")
+    add_pair(mut headers, "Copilot-Integration-Id", "vscode-chat")
+    let res = get_json("https://api.${host}/copilot_internal/v2/token", headers, 30000)
+    if res.error.len() > 0 { return json_error(res.error) }
+    if res.status < 200 || res.status >= 300 { return json_error("${res.status}: ${res.body}") }
+    let data = jparse(res.body)
+    if !data.is_object() || !(data.get_view("token") is .Some(_)) || !(data.get_view("expires_at") is .Some(_)) {
+        return json_error("Invalid Copilot token response fields")
+    }
+    let token = jstr(data.clone(), "token")
+    let expires_at = pi_providers.media.val_f64(data.clone(), "expires_at", 0.0)
+    if token.len() == 0 || expires_at <= 0.0 { return json_error("Invalid Copilot token response fields") }
+    let expires = expires_at.to_u64() * 1000u64 - 300000u64
+    let models_raw = fetch_models_json(token.clone(), enterprise_domain.clone(), 0, 0)
+    let models = jparse(models_raw)
+    if !models.is_object() || !pi_providers.media.val_bool(models.clone(), "ok", false) {
+        return json_error(pi_providers.media.val_str(models.clone(), "error"))
+    }
+    let out = std.text.with_capacity(1024)
+    out.push("{\"type\":\"oauth\",\"refresh\":")
+    out.push(std.json.encode(refresh_token))
+    out.push(",\"access\":")
+    out.push(std.json.encode(token))
+    out.push(",\"expires\":")
+    out.push_u64(expires)
+    if domain_in.len() > 0 {
+        out.push(",\"enterpriseUrl\":")
+        out.push(std.json.encode(enterprise_domain))
+    }
+    out.push(",\"availableModelIds\":")
+    let avail = models.get_view("availableModelIds") ?? std.json.Value.Null
+    out.push(std.json.Value.encode(avail.to_owned()))
+    out.push(",\"availableClassifierModelIds\":")
+    let cls = models.get_view("classifierModelIds") ?? std.json.Value.Null
+    out.push(std.json.Value.encode(cls.to_owned()))
+    out.push("}")
+    out
+}
+
+/// Complete GitHub Copilot login from the GitHub device-flow access token:
+/// fetch Copilot token -> fetch model catalog (retry 2/5000ms) -> enable unconfigured policies ->
+/// merge enabled IDs into availableModelIds.
+pub fn finish_login(github_access_token: str, enterprise_domain: str) -> str needs { http.Client, std.sys.Clock } {
+    let domain_in = normalize_domain(enterprise_domain)
+    let host = if domain_in.len() > 0 { domain_in } else { "github.com".clone() }
+    let headers = pairs_new()
+    add_pair(mut headers, "Accept", "application/json")
+    add_pair(mut headers, "Authorization", "Bearer ${github_access_token}")
+    add_pair(mut headers, "User-Agent", "GitHubCopilotChat/0.35.0")
+    add_pair(mut headers, "Editor-Version", "vscode/1.107.0")
+    add_pair(mut headers, "Editor-Plugin-Version", "copilot-chat/0.35.0")
+    add_pair(mut headers, "Copilot-Integration-Id", "vscode-chat")
+    let res = get_json("https://api.${host}/copilot_internal/v2/token", headers, 30000)
+    if res.error.len() > 0 { return json_error(res.error) }
+    if res.status < 200 || res.status >= 300 { return json_error("${res.status}: ${res.body}") }
+    let data = jparse(res.body)
+    let token = jstr(data.clone(), "token")
+    let expires_at = pi_providers.media.val_f64(data.clone(), "expires_at", 0.0)
+    if token.len() == 0 || expires_at <= 0.0 { return json_error("Invalid Copilot token response fields") }
+    let expires = expires_at.to_u64() * 1000u64 - 300000u64
+    let models = jparse(fetch_models_json(token.clone(), enterprise_domain.clone(), 2, 5000))
+    if !models.is_object() || !pi_providers.media.val_bool(models.clone(), "ok", false) {
+        return json_error(pi_providers.media.val_str(models.clone(), "error"))
+    }
+    let policy_ids = models.get_view("policyModelIds") ?? std.json.Value.Null
+    let enabled_json = if policy_ids.is_array() && policy_ids.len() > 0 {
+        enable_models_json(token.clone(), std.json.Value.encode(policy_ids.to_owned()), enterprise_domain.clone(), 2, 5000)
+    } else {
+        "{\"ok\":true,\"enabledModelIds\":[],\"stopped\":false}".clone()
+    }
+    let enabled = jparse(enabled_json)
+    let mut_avail = models.get_view("availableModelIds") ?? std.json.Value.Null
+    let mut_available: Vec<str> = Vec.new()
+    if mut_avail.is_array() {
+        let i: u64 = 0
+        while i < mut_avail.len() {
+            if mut_avail.at_view(i) is .Some(v) && v.as_str() is .Some(s) { mut_available.push(s.clone()) }
+            i += 1
+        }
+    }
+    let enabled_ids = enabled.get_view("enabledModelIds") ?? std.json.Value.Null
+    if enabled_ids.is_array() {
+        let i: u64 = 0
+        while i < enabled_ids.len() {
+            if enabled_ids.at_view(i) is .Some(v) && v.as_str() is .Some(s) {
+                let mut_found = false
+                for existing in mut_available { if existing == s { mut_found = true } }
+                if !mut_found { mut_available.push(s.clone()) }
+            }
+            i += 1
+        }
+    }
+    let out = std.text.with_capacity(1024)
+    out.push("{\"type\":\"oauth\",\"refresh\":")
+    out.push(std.json.encode(github_access_token))
+    out.push(",\"access\":")
+    out.push(std.json.encode(token))
+    out.push(",\"expires\":")
+    out.push_u64(expires)
+    if domain_in.len() > 0 {
+        out.push(",\"enterpriseUrl\":")
+        out.push(std.json.encode(enterprise_domain))
+    }
+    out.push(",\"availableModelIds\":[")
+    let first = true
+    for id in mut_available { if !first { out.push(",") }; first = false; out.push(std.json.encode(id)) }
+    out.push("],\"availableClassifierModelIds\":")
+    let cls = models.get_view("classifierModelIds") ?? std.json.Value.Null
+    out.push(std.json.Value.encode(cls.to_owned()))
+    out.push("}")
+    out
+}
+
+/// Filter provider models by credential's account lists: `type` "chat" uses availableModelIds,
+/// "classifier" uses availableClassifierModelIds, "all" picks per model type. No list = keep all.
+pub fn filter_models(models_json: str, credential_json: str, only_type: str) -> str {
+    let models = jparse(models_json)
+    let cred = jparse(credential_json)
+    if !models.is_array() { return "[]".clone() }
+    let is_oauth = cred.is_object() && jstr(cred.clone(), "type") == "oauth"
+    let has_chat = is_oauth && (cred.get_view("availableModelIds") is .Some(_))
+    let has_cls = is_oauth && (cred.get_view("availableClassifierModelIds") is .Some(_))
+    let out = std.text.with_capacity(models_json.len() + 32)
+    out.push("[")
+    let first = true
+    let i: u64 = 0
+    while i < models.len() {
+        if models.at_view(i) is .Some(m) {
+            let id = jstr(m, "id")
+            let kind = if jstr(m, "type") == "classifier" { "classifier".clone() } else { "chat".clone() }
+            let mut_keep = true
+            if only_type == "chat" || (only_type == "all" && kind == "chat") {
+                if has_chat {
+                    mut_keep = false
+                    let av = cred.get_view("availableModelIds") ?? std.json.Value.Null
+                    let j: u64 = 0
+                    while j < av.len() {
+                        if av.at_view(j) is .Some(x) && x.as_str() is .Some(s) && s == id { mut_keep = true }
+                        j += 1
+                    }
+                }
+            } else if only_type == "classifier" || (only_type == "all" && kind == "classifier") {
+                if has_cls {
+                    mut_keep = false
+                    let av = cred.get_view("availableClassifierModelIds") ?? std.json.Value.Null
+                    let j: u64 = 0
+                    while j < av.len() {
+                        if av.at_view(j) is .Some(x) && x.as_str() is .Some(s) && s == id { mut_keep = true }
+                        j += 1
+                    }
+                }
+            }
+            if mut_keep {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.Value.encode(m.to_owned()))
+            }
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}

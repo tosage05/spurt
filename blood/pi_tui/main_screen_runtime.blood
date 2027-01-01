@@ -1,0 +1,854 @@
+/// pi_tui.main_screen_runtime — exact runtime-coupled port of
+/// packages/tui/src/tui-main-screen.ts (pi v1.12.0, 145f6b3a):
+/// BoundedTerminalWriter (1 MiB chunks), Kitty image header/reserved-row tracking,
+/// prepareFrame reuse, fullRender, differential rendering, hardware cursor IME positioning,
+/// resize/shrink decisions and over-width error handling.
+namespace pi_tui.main_screen_runtime
+
+const OSC133_ZONE_PREFIX: str = "\x1b]133;"
+const KITTY_SEQUENCE_PREFIX: str = "\x1b_G"
+pub const MAX_RENDER_WRITE_CHARS: u64 = 1024 * 1024
+pub const REDRAW_LINE: str = "\x1b_pi:redraw\x07"
+pub const SEGMENT_RESET: str = "\x1b[0m\x1b]8;;\x07"
+pub const SYNC_BEGIN: str = "\x1b[?2026h"
+pub const SYNC_END: str = "\x1b[?2026l"
+pub const CLEAR_SCREEN_SCROLLBACK: str = "\x1b[2J\x1b[H\x1b[3J"
+
+/// Upstream `parseKittyImageHeader(line)` as `{ids:[...],rows:N}` or `"null"`.
+pub fn parse_kitty_image_header(line: str) -> str {
+    let start = std.text.find(line, KITTY_SEQUENCE_PREFIX) ?? { return "null" }
+    let params_start = start + KITTY_SEQUENCE_PREFIX.len()
+    let semi = std.text.find_byte_from(line, params_start, { b => b == 59 }) ?? { return "null" }
+    let params = line[params_start..semi].clone()
+    let ids: Vec<u64> = []
+    let rows: u64 = 1
+    for raw in std.text.split(params, ",") {
+        let eq = std.text.find_byte_from(raw, 0, { b => b == 61 }) ?? { continue }
+        let key = raw[0..eq]
+        let value = raw[eq + 1..]
+        let num = parse_u64_strict(value) ?? { continue }
+        if num == 0 || num > 0xffffffff { continue }
+        if key == "i" { ids.push(num) }
+        else if key == "r" { rows = num }
+    }
+    let enc: Vec<str> = []
+    for id in ids { enc.push("${id}") }
+    "{\"ids\":[${std.text.join(enc, ",")}],\"rows\":${rows}}"
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+pub fn extract_kitty_image_ids(line: str) -> Vec<u64> {
+    let h = parse_kitty_image_header(line)
+    if h == "null" { return [] }
+    let v = pi_tui.terminal.jparse(h)
+    let out: Vec<u64> = []
+    for e in pi_tui.terminal.jarr(v, "ids") {
+        out.push(e.as_u64() ?? 0)
+    }
+    out
+}
+
+pub fn extract_kitty_image_rows(line: str) -> u64 {
+    let h = parse_kitty_image_header(line)
+    if h == "null" { return 1 }
+    pi_tui.terminal.ju64(pi_tui.terminal.jparse(h), "rows")
+}
+
+pub fn is_termux_session(env_json: str) -> bool {
+    let v = pi_tui.terminal.jparse(env_json)
+    let t = pi_tui.terminal.jstr(v, "TERMUX_VERSION")
+    !t.is_empty()
+}
+
+/// Upstream `BoundedTerminalWriter.append/flush` state machine.
+/// State JSON: `{"buffer":"","writtenChars":N,"chunks":["..."]}`.
+pub fn writer_new() -> str {
+    "{\"buffer\":\"\",\"writtenChars\":0,\"chunks\":[]}"
+}
+
+pub fn writer_length(state_json: str) -> u64 {
+    let v = pi_tui.terminal.jparse(state_json)
+    pi_tui.terminal.ju64(v, "writtenChars") + pi_tui.terminal.jstr(v, "buffer").len()
+}
+
+pub fn writer_append(move state_json: str, value: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let buffer = pi_tui.terminal.jstr(v, "buffer")
+    let chunks = pi_tui.terminal.jstr_arr(v, "chunks")
+    let written = pi_tui.terminal.ju64(v, "writtenChars")
+    let offset: u64 = 0
+    while offset < value.len() {
+        let capacity = MAX_RENDER_WRITE_CHARS - buffer.len()
+        if capacity == 0 {
+            chunks.push(buffer.clone())
+            written += buffer.len()
+            buffer = ""
+            continue
+        }
+        let end = value.len()
+        if offset + capacity < end { end = offset + capacity }
+        // Preserve character boundaries at chunk split (UTF-8 equivalent of upstream UTF-16 surrogate check).
+        while end > offset && end < value.len() && (value.byte(end) & 0xc0) == 0x80 { end -= 1 }
+        if end == offset {
+            chunks.push(buffer.clone())
+            written += buffer.len()
+            buffer = ""
+            continue
+        }
+        buffer.push(value[offset..end].clone())
+        offset = end
+        if buffer.len() == MAX_RENDER_WRITE_CHARS {
+            chunks.push(buffer.clone())
+            written += buffer.len()
+            buffer = ""
+        }
+    }
+    pi_tui.terminal.jobj([
+        ("buffer", pi_tui.terminal.jquote(buffer)),
+        ("writtenChars", "${written}"),
+        ("chunks", pi_tui.terminal.jstr_arr_encode(chunks)),
+    ])
+}
+
+priv fn codepoint_at(s: str, byte_pos: u64) -> u32 {
+    if byte_pos >= s.len() { return 0 }
+    let b0 = s.byte(byte_pos).to_u32()
+    if b0 < 0x80 { return b0 }
+    if b0 >= 0xf0 && byte_pos + 3 < s.len() {
+        return ((b0 & 7) << 18) | ((s.byte(byte_pos + 1).to_u32() & 63) << 12) |
+            ((s.byte(byte_pos + 2).to_u32() & 63) << 6) | (s.byte(byte_pos + 3).to_u32() & 63)
+    }
+    if b0 >= 0xe0 && byte_pos + 2 < s.len() {
+        return ((b0 & 15) << 12) | ((s.byte(byte_pos + 1).to_u32() & 63) << 6) | (s.byte(byte_pos + 2).to_u32() & 63)
+    }
+    if b0 >= 0xc0 && byte_pos + 1 < s.len() {
+        return ((b0 & 31) << 6) | (s.byte(byte_pos + 1).to_u32() & 63)
+    }
+    b0
+}
+
+pub fn writer_flush(move state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let buffer = pi_tui.terminal.jstr(v, "buffer")
+    let chunks = pi_tui.terminal.jstr_arr(v, "chunks")
+    let written = pi_tui.terminal.ju64(v, "writtenChars")
+    if !buffer.is_empty() {
+        chunks.push(buffer.clone())
+    }
+    pi_tui.terminal.jobj([
+        ("buffer", "\"\""),
+        ("writtenChars", "${written + buffer.len()}"),
+        ("chunks", pi_tui.terminal.jstr_arr_encode(chunks)),
+    ])
+}
+
+/// Upstream `getKittyImageReservedRows(lines, index, maxIndex)`.
+pub fn get_kitty_image_reserved_rows(lines_json: str, index: u64, max_index: i64) -> u64 {
+    let lines = json_str_arr(lines_json)
+    let header = if index < lines.len() { lines[index].clone() } else { "" }
+    let rows = extract_kitty_image_rows(header)
+    if rows <= 1 { return 1 }
+    let last = lines.len().to_i64() - 1
+    let limit = if max_index < 0 { last } else if max_index < last { max_index } else { last }
+    let max_rows = rows.to_i64()
+    let max_rows = if max_rows < limit - index.to_i64() + 1 { max_rows } else { limit - index.to_i64() + 1 }
+    let max_rows = if max_rows < lines.len().to_i64() - index.to_i64() { max_rows } else { lines.len().to_i64() - index.to_i64() }
+    let reserved: u64 = 1
+    while reserved.to_i64() < max_rows {
+        let line = lines[index + reserved].clone()
+        if pi_tui.terminal_image.is_image_line(line.clone()) || pi_tui.terminal.vis_width(line) > 0 { break }
+        reserved += 1
+    }
+    reserved
+}
+
+/// State JSON for `main_screen_state_new` / `main_screen_render`:
+/// `{"previousLines":[...],"previousRawLines":[...],"previousPureRows":N,"previousKittyRows":[N],
+///   "previousKittyImageIds":[N],"previousWidth":N,"previousHeight":N,"cursorRow":N,
+///   "hardwareCursorRow":N,"maxLinesRendered":N,"previousViewportTop":N,
+///   "showHardwareCursor":bool,"clearOnShrink":bool,"termux":bool}`.
+pub fn main_screen_state_new() -> str {
+    pi_tui.terminal.jobj([
+        ("previousLines", "[]"),
+        ("previousRawLines", "[]"),
+        ("previousPureRows", "0"),
+        ("previousKittyRows", "[]"),
+        ("previousKittyImageIds", "[]"),
+        ("previousWidth", "0"),
+        ("previousHeight", "0"),
+        ("cursorRow", "0"),
+        ("hardwareCursorRow", "0"),
+        ("maxLinesRendered", "0"),
+        ("previousViewportTop", "0"),
+        pi_tui.terminal.jbool_field("showHardwareCursor", false),
+        pi_tui.terminal.jbool_field("clearOnShrink", true),
+        pi_tui.terminal.jbool_field("termux", false),
+    ])
+}
+
+/// Upstream `captureRenderState()` serialized as JSON.
+pub fn capture_render_state(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    pi_tui.terminal.jobj([
+        ("previousLines", pi_tui.terminal.jstr_arr_encode(pi_tui.terminal.jstr_arr(v, "previousLines"))),
+        ("previousWidth", "${pi_tui.terminal.ju64(v, "previousWidth")}"),
+        ("previousHeight", "${pi_tui.terminal.ju64(v, "previousHeight")}"),
+        ("cursorRow", "${pi_tui.terminal.ju64(v, "cursorRow")}"),
+        ("hardwareCursorRow", "${pi_tui.terminal.ju64(v, "hardwareCursorRow")}"),
+        ("maxLinesRendered", "${pi_tui.terminal.ju64(v, "maxLinesRendered")}"),
+        ("previousViewportTop", "${pi_tui.terminal.ju64(v, "previousViewportTop")}"),
+    ])
+}
+
+/// Upstream `restoreRenderState(state)` — image lines become REDRAW_LINE.
+pub fn restore_render_state(move state_json: str, captured_json: str) -> str {
+    let c = pi_tui.terminal.jparse(captured_json)
+    let old = pi_tui.terminal.jstr_arr(c, "previousLines")
+    let lines: Vec<str> = []
+    for l in old {
+        if pi_tui.terminal_image.is_image_line(l.clone()) { lines.push(REDRAW_LINE.clone()) }
+        else { lines.push(l.clone()) }
+    }
+    let v = pi_tui.terminal.jparse(state_json)
+    let out: Vec<(str, str)> = []
+    out.push(("previousLines", pi_tui.terminal.jstr_arr_encode(lines)))
+    out.push(("previousRawLines", "[]"))
+    out.push(("previousPureRows", "0"))
+    out.push(("previousKittyRows", "[]"))
+    out.push(("previousKittyImageIds", "[]"))
+    for key in ["previousWidth", "previousHeight", "cursorRow", "hardwareCursorRow", "maxLinesRendered", "previousViewportTop"] {
+        out.push((key.clone(), "${pi_tui.terminal.ju64(c, key.clone())}"))
+    }
+    for key in ["showHardwareCursor", "clearOnShrink", "termux"] {
+        let b = pi_tui.terminal.jbool(v, key.clone())
+        out.push((key.clone(), if b { "true" } else { "false" }))
+    }
+    pi_tui.terminal.jobj(out)
+}
+
+/// Upstream `beforeTerminalStop(options)` — trailing space + vertical move + CRLF.
+pub fn before_terminal_stop(state_json: str, preserve_screen: bool) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let lines = pi_tui.terminal.jstr_arr(v, "previousLines")
+    if preserve_screen || lines.is_empty() { return "" }
+    let target_row = lines.len()
+    let hw = pi_tui.terminal.ju64(v, "hardwareCursorRow")
+    let out: str = " "
+    if target_row > hw { out.push("\x1b[${target_row - hw}B") }
+    else if hw > target_row { out.push("\x1b[${hw - target_row}A") }
+    out.push("\r\n")
+    out
+}
+
+/// Upstream `positionHardwareCursor(cursorPos, totalLines)` ANSI output.
+pub fn position_hardware_cursor(state_json: str, cursor_pos_json: str, total_lines: u64) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pos = pi_tui.terminal.jparse(cursor_pos_json)
+    if pos.is_null() || total_lines == 0 { return "\x1b[?25l" }
+    let target = pi_tui.terminal.ju64(pos, "row")
+    let col = pi_tui.terminal.ju64(pos, "col")
+    let target = if target >= total_lines { total_lines - 1 } else { target }
+    let hw = pi_tui.terminal.ju64(v, "hardwareCursorRow")
+    let out: str = ""
+    if target > hw { out.push("\x1b[${target - hw}B") }
+    else if hw > target { out.push("\x1b[${hw - target}A") }
+    out.push("\x1b[${col + 1}G")
+    if pi_tui.terminal.jbool(v, "showHardwareCursor") { out.push("\x1b[?25h") }
+    else { out.push("\x1b[?25l") }
+    out
+}
+
+priv fn strip_osc133(line: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i..].starts_with(OSC133_ZONE_PREFIX) {
+            i += OSC133_ZONE_PREFIX.len()
+            if i < line.len() && line.byte(i) == 7 { i += 1 }
+            else if line[i..].starts_with("\x1b\\") { i += 2 }
+            let more = true
+            while more {
+                more = false
+                if line[i..].starts_with(OSC133_ZONE_PREFIX) {
+                    i += OSC133_ZONE_PREFIX.len()
+                    if i < line.len() && line.byte(i) == 7 { i += 1 }
+                    else if line[i..].starts_with("\x1b\\") { i += 2 }
+                    more = true
+                }
+            }
+            continue
+        }
+        let cp = codepoint_at(line, i)
+        let w = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+        out.push(line[i..i + w].clone())
+        i += w
+    }
+    out
+}
+
+pub const CURSOR_MARKER: str = "\x1b_pi:c\x07"
+pub const FAKE_CURSOR_START: str = "\x1b_pi:fc\x07"
+pub const FAKE_CURSOR_END: str = "\x1b_pi:/fc\x07"
+
+/// Upstream `TuiBase.resolveFakeCursor(line)`: focused fake cursor becomes plain cursor marker
+/// when hardware cursor is shown, otherwise FAKE_CURSOR_START/END become SGR 7m/27m.
+pub fn resolve_fake_cursor(line: str, show_hardware_cursor: bool) -> str {
+    let s = strip_osc133(line)
+    if !s.contains(FAKE_CURSOR_START) { return s }
+    let resolved = if show_hardware_cursor { strip_focused_fake_cursor(s) } else { s }
+    resolved.replace(FAKE_CURSOR_START, "\x1b[7m").replace(FAKE_CURSOR_END, "\x1b[27m")
+}
+
+/// Upstream `FOCUSED_FAKE_CURSOR = /(\x1b_pi:c\x07)\x1b_pi:fc\x07(.*?)(?:\x1b_pi:\/fc\x07|$)/s`.
+priv fn strip_focused_fake_cursor(line: str) -> str {
+    let pat = "${CURSOR_MARKER}${FAKE_CURSOR_START}"
+    let pos = try { std.text.find(line, pat)? } catch { std.NotFound { .. } => return line.clone() }
+    let body_start = pos + pat.len()
+    let end_rel = try { (std.text.find(line[body_start..], FAKE_CURSOR_END)?).to_i64() } catch { std.NotFound { .. } => -1i64 }
+    let body_end = if end_rel >= 0 { body_start + end_rel.to_u64() } else { line.len() }
+    let tail = if end_rel >= 0 { line[body_end + FAKE_CURSOR_END.len()..].clone() } else { "".clone() }
+    "${line[0..pos + CURSOR_MARKER.len()].clone()}${line[body_start..body_end].clone()}${tail}"
+}
+
+/// Upstream `doRender()` as a pure state transition.
+/// Returns `{"state":...,"output":...,"reason":"first|none|full:...|diff|deleted|error"}`.
+pub fn main_screen_render(move state_json: str, raw_lines_json: str, cols: u64, rows: u64,
+    overlay_lines_json: str, cursor_pos_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let width = if cols == 0 { 80 } else { cols }
+    let height = if rows == 0 { 24 } else { rows }
+    let ov = json_str_arr(overlay_lines_json)
+    let raw_lines = json_str_arr(raw_lines_json)
+    let prev_width = pi_tui.terminal.ju64(v, "previousWidth")
+    let prev_height = pi_tui.terminal.ju64(v, "previousHeight")
+    let width_changed = prev_width != 0 && prev_width != width
+    let height_changed = prev_height != 0 && prev_height != height
+    let prev_lines = pi_tui.terminal.jstr_arr(v, "previousLines")
+    let prev_raw = pi_tui.terminal.jstr_arr(v, "previousRawLines")
+    let prev_pure = pi_tui.terminal.ju64(v, "previousPureRows")
+    let prev_kitty_rows = ju64_arr(v, "previousKittyRows")
+    let prev_kitty_ids = ju64_arr(v, "previousKittyImageIds")
+    let prev_viewport_top = pi_tui.terminal.ju64(v, "previousViewportTop")
+    let hw = pi_tui.terminal.ju64(v, "hardwareCursorRow")
+    let previous_buffer_length = if prev_height > 0 { prev_viewport_top + prev_height } else { height }
+    let prev_viewport_top = if height_changed { let t = previous_buffer_length.to_i64() - height.to_i64(); if t < 0 { 0 } else { t.to_u64() } } else { prev_viewport_top }
+    let viewport_top = prev_viewport_top
+
+    // prepareFrame()
+    let pure_rows = if raw_lines.len() > height { raw_lines.len() - height } else { 0 }
+    let reuse_end = if prev_pure < pure_rows { prev_pure } else { pure_rows }
+    let lines: Vec<str> = []
+    let kitty_rows: Vec<u64> = []
+    let i: u64 = 0
+    while i < raw_lines.len() {
+        let raw = raw_lines[i].clone()
+        if i < reuse_end && i < prev_raw.len() && raw == prev_raw[i] {
+            lines.push(prev_lines[i].clone())
+            for kr in prev_kitty_rows { if kr == i { kitty_rows.push(kr) } }
+            i += 1
+            continue
+        }
+        let line = resolve_fake_cursor(raw.clone(), pi_tui.terminal.jbool(v, "showHardwareCursor"))
+        if i < pure_rows {
+            if pi_tui.terminal_image.is_image_line(line.clone()) {
+                if std.text.contains(line, KITTY_SEQUENCE_PREFIX) { kitty_rows.push(i) }
+            } else {
+                line = line.clone()
+            }
+        }
+        lines.push(line)
+        i += 1
+    }
+    if !ov.is_empty() {
+        let min_pure = pure_rows
+        let start = if pure_rows > pi_tui.terminal_image.get_max_kitty_image_rows(state_json) {
+            pure_rows - pi_tui.terminal_image.get_max_kitty_image_rows(state_json)
+        } else { 0 }
+        let j = start
+        while j < pure_rows {
+            if j < ov.len() && ov[j] != lines[j] {
+                min_pure = j
+                break
+            }
+            j += 1
+        }
+        pure_rows = min_pure
+        j = 0
+        while j < ov.len() {
+            if j < lines.len() { lines[j] = ov[j].clone() }
+            j += 1
+        }
+    }
+    i = pure_rows
+    while i < lines.len() {
+        if pi_tui.terminal_image.is_image_line(lines[i].clone()) && std.text.contains(lines[i].clone(), KITTY_SEQUENCE_PREFIX) {
+            kitty_rows.push(i)
+        }
+        i += 1
+    }
+
+    let delete_all_ids: str = delete_kitty_images(prev_kitty_ids)
+
+    if prev_lines.is_empty() && !width_changed && !height_changed {
+        let output = full_output(lines.clone(), kitty_rows.clone(), height, "", false)
+        return finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), "first", width, height)
+    }
+    if width_changed || (height_changed && !pi_tui.terminal.jbool(v, "termux")) {
+        let reason = if width_changed { "full:width_changed" } else { "full:height_changed" }
+        let output = full_output(lines.clone(), kitty_rows.clone(), height, delete_all_ids, true)
+        return finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), reason, width, height)
+    }
+    let max_lines_rendered = pi_tui.terminal.ju64(v, "maxLinesRendered")
+    if pi_tui.terminal.jbool(v, "clearOnShrink") && lines.len() < max_lines_rendered && ov.is_empty() {
+        let output = full_output(lines.clone(), kitty_rows.clone(), height, delete_all_ids, true)
+        return finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), "full:clearOnShrink", width, height)
+    }
+
+    let max_lines = if lines.len() > prev_lines.len() { lines.len() } else { prev_lines.len() }
+    let first_changed: i64 = -1
+    let last_changed: i64 = -1
+    let idx: u64 = 0
+    while idx < max_lines {
+        let old = if idx < prev_lines.len() { prev_lines[idx].clone() } else { "" }
+        let new = if idx < lines.len() { lines[idx].clone() } else { "" }
+        let old_present = idx < prev_lines.len()
+        let new_present = idx < lines.len()
+        if old_present != new_present || old != new {
+            if first_changed < 0 { first_changed = idx.to_i64() }
+            last_changed = idx.to_i64()
+        }
+        idx += 1
+    }
+    let appended_lines = lines.len() > prev_lines.len()
+    if first_changed >= 0 {
+        let expanded = expand_changed_for_kitty(first_changed, last_changed, lines.clone(), kitty_rows.clone(),
+            prev_lines.clone(), prev_kitty_rows.clone())
+        first_changed = expanded.0
+        last_changed = expanded.1
+    }
+    let append_start = appended_lines && first_changed == prev_lines.len().to_i64() && first_changed > 0
+    if first_changed < 0 {
+        let pos = position_hardware_cursor(state_json, cursor_pos_json, lines.len())
+        let next = with_render_fields(v, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), hw, prev_viewport_top, max_lines_rendered, width, height)
+        return pi_tui.terminal.jobj([("state", next), ("output", pi_tui.terminal.jquote(pos)), ("reason", "\"none\"")])
+    }
+    if first_changed >= lines.len().to_i64() {
+        let output = delete_rendered_lines(state_json, lines.clone(), first_changed, last_changed,
+            prev_lines.clone(), prev_viewport_top, hw, height, cursor_pos_json, delete_all_ids)
+        return finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), "deleted", width, height)
+    }
+    if first_changed < prev_viewport_top.to_i64() {
+        let output = full_output(lines.clone(), kitty_rows.clone(), height, delete_all_ids, true)
+        return finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+            collect_kitty_ids(lines.clone(), kitty_rows.clone()), "full:viewport_top", width, height)
+    }
+    let output = differential_render(v, lines.clone(), prev_lines.clone(), first_changed, last_changed,
+        append_start, kitty_rows.clone(), prev_viewport_top, hw, height, width, cursor_pos_json)
+    if output.starts_with("ERROR:") {
+        return pi_tui.terminal.jobj([
+            ("state", state_json),
+            ("output", "\"\""),
+            ("reason", pi_tui.terminal.jquote(output)),
+        ])
+    }
+    finish_render(v, output, lines.clone(), raw_lines.clone(), pure_rows, kitty_rows.clone(),
+        collect_kitty_ids(lines.clone(), kitty_rows.clone()), "diff", width, height)
+}
+
+priv fn with_fields(state_json: str, updates: Vec<(str, str)>) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pairs: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = values[i].encode()
+                for u in updates { if u.0 == k { val = u.1.clone() } }
+                pairs.push((k, val))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    for u in updates {
+        let found = false
+        for p in pairs { if p.0 == u.0 { found = true } }
+        if !found { pairs.push((u.0.clone(), u.1.clone())) }
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+priv fn with_render_fields(v: std.json.Value, lines: Vec<str>, raw: Vec<str>, pure: u64,
+    krows: Vec<u64>, kid: Vec<u64>, hw: u64, vtop: u64, max: u64, width: u64, height: u64) -> str {
+    let pairs: Vec<(str, str)> = []
+    for key in ["showHardwareCursor", "clearOnShrink", "termux"] {
+        let b = pi_tui.terminal.jbool(v, key.clone())
+        pairs.push((key.clone(), if b { "true" } else { "false" }))
+    }
+    pairs.push(("previousLines", pi_tui.terminal.jstr_arr_encode(lines)))
+    pairs.push(("previousRawLines", pi_tui.terminal.jstr_arr_encode(raw)))
+    pairs.push(("previousPureRows", "${pure}"))
+    let ks: Vec<str> = []
+    for k in krows { ks.push("${k}") }
+    pairs.push(("previousKittyRows", "[${std.text.join(ks, ",")}]"))
+    let ki: Vec<str> = []
+    for k in kid { ki.push("${k}") }
+    pairs.push(("previousKittyImageIds", "[${std.text.join(ki, ",")}]"))
+    pairs.push(("previousWidth", "${width}"))
+    pairs.push(("previousHeight", "${height}"))
+    pairs.push(("cursorRow", "${if lines.is_empty() { 0 } else { lines.len() - 1 }}"))
+    pairs.push(("hardwareCursorRow", "${hw}"))
+    pairs.push(("maxLinesRendered", "${max}"))
+    pairs.push(("previousViewportTop", "${vtop}"))
+    pi_tui.terminal.jobj(pairs)
+}
+
+priv fn finish_render(v: std.json.Value, output: str, lines: Vec<str>, raw: Vec<str>, pure: u64,
+    krows: Vec<u64>, kid: Vec<u64>, reason: str, width: u64, height: u64) -> str {
+    let cursor_row = if lines.is_empty() { 0 } else { lines.len() - 1 }
+    let hw = cursor_row.clone()
+    let max = pi_tui.terminal.ju64(v, "maxLinesRendered")
+    if lines.len() > max { max = lines.len() }
+    let h = if rows_from(v) == 0 { height } else { rows_from(v) }
+    let vtop = if lines.len() > h { lines.len() - h } else { 0 }
+    let state = with_render_fields(v, lines.clone(), raw.clone(), pure, krows, kid, hw, vtop, max, width, height)
+    pi_tui.terminal.jobj([("state", state), ("output", pi_tui.terminal.jquote(output)), ("reason", pi_tui.terminal.jquote(reason))])
+}
+
+priv fn rows_from(v: std.json.Value) -> u64 {
+    pi_tui.terminal.ju64(v, "previousHeight")
+}
+
+priv fn full_output(lines: Vec<str>, kitty_rows: Vec<u64>, height: u64, delete_ids: str, clear: bool) -> str {
+    let w = writer_new()
+    let w = writer_append(w, SYNC_BEGIN)
+    let w = if clear { writer_append(writer_append(w, delete_ids), CLEAR_SCREEN_SCROLLBACK) } else { w }
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { w = writer_append(w, "\r\n") }
+        let line = lines[i].clone()
+        let is_image = pi_tui.terminal_image.is_image_line(line.clone())
+        let reserved: u64 = 1
+        let lines_json = pi_tui.terminal.jstr_arr_encode(lines)
+        if is_image { reserved = get_kitty_image_reserved_rows(lines_json, i, -1) }
+        if reserved > 1 && reserved <= height {
+            let r: u64 = 1
+            while r < reserved { w = writer_append(w, "\r\n"); r += 1 }
+            w = writer_append(w, "\x1b[${reserved - 1}A")
+            w = writer_append(w, line.clone())
+            w = writer_append(w, "\x1b[${reserved - 1}B")
+            i += reserved - 1
+            continue
+        }
+        w = writer_append(w, line.clone())
+        if !is_image { w = writer_append(w, SEGMENT_RESET) }
+        i += 1
+    }
+    w = writer_append(w, SYNC_END)
+    writer_drain(writer_flush(w))
+}
+
+pub fn delete_kitty_images(ids: Vec<u64>) -> str {
+    let out: str = ""
+    for id in ids { out.push(pi_tui.upstream_extra.delete_kitty_image(id)) }
+    out
+}
+
+pub fn collect_kitty_ids(lines: Vec<str>, kitty_rows: Vec<u64>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for row in kitty_rows {
+        if row < lines.len() {
+            for id in extract_kitty_image_ids(lines[row].clone()) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+priv fn expand_changed_for_kitty(first: i64, last: i64, new_lines: Vec<str>,
+    new_krows: Vec<u64>, prev_lines: Vec<str>, prev_krows: Vec<u64>) -> (i64, i64) {
+    let ef = first
+    let el = last
+    let new_json = pi_tui.terminal.jstr_arr_encode(new_lines)
+    let prev_json = pi_tui.terminal.jstr_arr_encode(prev_lines)
+    let scan_sets: Vec<(Vec<u64>, Vec<str>, str)> = [
+        (prev_krows.clone(), prev_lines.clone(), prev_json),
+        (new_krows.clone(), new_lines.clone(), new_json),
+    ]
+    for set in scan_sets {
+        for kr in set.0 {
+            if extract_kitty_image_ids(set.1[kr].clone()).is_empty() { continue }
+            let reserved = get_kitty_image_reserved_rows(set.2, kr, -1)
+            let block_end = kr.to_i64() + reserved.to_i64() - 1
+            if kr.to_i64() >= first || (kr.to_i64() <= last && block_end >= first) {
+                if kr.to_i64() < ef { ef = kr.to_i64() }
+                if block_end > el { el = block_end }
+            }
+        }
+    }
+    (ef, el)
+}
+
+priv fn delete_changed_kitty_images(prev_lines: Vec<str>, first: i64, last: i64) -> str {
+    if first < 0 || last < first { return "" }
+    let ids: Vec<u64> = []
+    let i = first
+    let max = if last < prev_lines.len().to_i64() - 1 { last } else { prev_lines.len().to_i64() - 1 }
+    while i <= max {
+        for id in extract_kitty_image_ids(prev_lines[i.to_u64()].clone()) { ids.push(id) }
+        i += 1
+    }
+    delete_kitty_images(ids)
+}
+
+priv fn delete_rendered_lines(state_json: str, lines: Vec<str>, first: i64, last: i64,
+    prev_lines: Vec<str>, prev_vtop: u64, hw: u64, height: u64, cursor_pos_json: str, delete_ids: str) -> str {
+    let out = writer_new()
+    out = writer_append(out, SYNC_BEGIN)
+    out = writer_append(out, delete_changed_kitty_images(prev_lines, first, last))
+    let cursor_row = if lines.is_empty() { 0 } else { lines.len() - 1 }
+    if prev_lines.len() > lines.len() {
+        if cursor_row < prev_vtop {
+            let full = full_output(lines, [], height, delete_ids, true)
+            return full
+        }
+        let current_screen_row = hw.to_i64() - prev_vtop.to_i64()
+        let target_screen_row = cursor_row.to_i64() - prev_vtop.to_i64()
+        let line_diff = target_screen_row - current_screen_row
+        if line_diff > 0 { out = writer_append(out, "\x1b[${line_diff}B") }
+        else if line_diff < 0 { out = writer_append(out, "\x1b[${-line_diff}A") }
+        out = writer_append(out, "\r")
+        let extra = prev_lines.len() - lines.len()
+        if extra > height {
+            return full_output(lines, [], height, delete_ids, true)
+        }
+        let clear_start_offset: u64 = if lines.is_empty() { 0 } else { 1 }
+        if extra > 0 && clear_start_offset > 0 { out = writer_append(out, "\x1b[${clear_start_offset}B") }
+        let i: u64 = 0
+        while i < extra {
+            out = writer_append(out, "\r\x1b[2K")
+            if i + 1 < extra { out = writer_append(out, "\x1b[1B") }
+            i += 1
+        }
+        let move_back = if extra > 0 && extra - 1 + clear_start_offset > 0 { extra - 1 + clear_start_offset } else { 0 }
+        if move_back > 0 { out = writer_append(out, "\x1b[${move_back}A") }
+        out = writer_append(out, SYNC_END)
+        out = writer_append(out, position_hardware_cursor(state_json, cursor_pos_json, lines.len()))
+        return writer_drain(writer_flush(out))
+    }
+    out = writer_append(out, SYNC_END)
+    out = writer_append(out, position_hardware_cursor(state_json, cursor_pos_json, lines.len()))
+    writer_drain(writer_flush(out))
+}
+
+priv fn differential_render(v: std.json.Value, lines: Vec<str>, prev_lines: Vec<str>,
+    first_changed: i64, last_changed: i64, append_start: bool, kitty_rows: Vec<u64>,
+    prev_vtop_in: u64, hw_in: u64, height: u64, width: u64, cursor_pos_json: str) -> str {
+    let out = writer_new()
+    out = writer_append(out, SYNC_BEGIN)
+    let del = delete_changed_kitty_images(prev_lines, first_changed, last_changed)
+    out = writer_append(out, del)
+    let prev_vtop = prev_vtop_in
+    let viewport_top = prev_vtop
+    let hw = hw_in
+    let prev_vbottom = prev_vtop + height - 1
+    let move_target = if append_start { first_changed - 1 } else { first_changed }
+    if move_target > prev_vbottom.to_i64() {
+        let current_screen_row = if hw >= prev_vtop {
+            let r = hw - prev_vtop
+            if r > height - 1 { height - 1 } else { r }
+        } else { 0 }
+        let move_to_bottom = height - 1 - current_screen_row
+        if move_to_bottom > 0 { out = writer_append(out, "\x1b[${move_to_bottom}B") }
+        let scroll = move_target - prev_vbottom.to_i64()
+        let r: u64 = 0
+        while r < scroll.to_u64() { out = writer_append(out, "\r\n"); r += 1 }
+        prev_vtop += scroll.to_u64()
+        viewport_top += scroll.to_u64()
+        hw = move_target.to_u64()
+    }
+    let current_screen_row = hw.to_i64() - prev_vtop.to_i64()
+    let target_screen_row = move_target - viewport_top.to_i64()
+    let line_diff = target_screen_row - current_screen_row
+    if line_diff > 0 { out = writer_append(out, "\x1b[${line_diff}B") }
+    else if line_diff < 0 { out = writer_append(out, "\x1b[${-line_diff}A") }
+    out = writer_append(out, if append_start { "\r\n" } else { "\r" })
+    let render_end = if last_changed < lines.len().to_i64() - 1 { last_changed } else { lines.len().to_i64() - 1 }
+    let lines_json = pi_tui.terminal.jstr_arr_encode(lines)
+    let i = first_changed
+    let final_cursor_row = render_end.to_u64()
+    while i <= render_end {
+        if i > first_changed { out = writer_append(out, "\r\n") }
+        let line = lines[i.to_u64()].clone()
+        let is_image = pi_tui.terminal_image.is_image_line(line.clone())
+        let reserved: u64 = 1
+        if is_image { reserved = get_kitty_image_reserved_rows(lines_json.clone(), i.to_u64(), render_end) }
+        if reserved > 1 {
+            if reserved > height {
+                return "ERROR:Rendered line ${i} exceeds terminal width (${reserved} > ${height})."
+            }
+            out = writer_append(out, "\x1b[2K")
+            let r: u64 = 1
+            while r < reserved { out = writer_append(out, "\r\n\x1b[2K"); r += 1 }
+            out = writer_append(out, "\x1b[${reserved - 1}A")
+            out = writer_append(out, line.clone())
+            out = writer_append(out, "\x1b[${reserved - 1}B")
+            i += reserved.to_i64() - 1
+            continue
+        }
+        out = writer_append(out, "\x1b[2K")
+        let vw = pi_tui.terminal.vis_width(line.clone())
+        if !is_image && vw > width {
+            return "ERROR:Rendered line ${i} exceeds terminal width (${vw} > ${width}).\n\nThis is likely caused by a custom TUI component not truncating its output.\nUse visibleWidth() to measure and truncateToWidth() to truncate lines."
+        }
+        out = writer_append(out, line.clone())
+        if !is_image { out = writer_append(out, SEGMENT_RESET) }
+        i += 1
+    }
+    if prev_lines.len() > lines.len() {
+        if render_end < lines.len().to_i64() - 1 {
+            let down = lines.len().to_i64() - 1 - render_end
+            out = writer_append(out, "\x1b[${down}B")
+            final_cursor_row = lines.len() - 1
+        }
+        let extra = prev_lines.len() - lines.len()
+        let e: u64 = 0
+        while e < extra { out = writer_append(out, "\r\n\x1b[2K"); e += 1 }
+        out = writer_append(out, "\x1b[${extra}A")
+    }
+    out = writer_append(out, SYNC_END)
+    let cursor_state = with_fields(pi_tui.terminal.jobj([]), [("hardwareCursorRow", "${final_cursor_row}")])
+    let curs = position_hardware_cursor(cursor_state, cursor_pos_json, lines.len())
+    // Resolve relative hardware-cursor movement against `hw` (positionHardwareCursor uses state hardwareCursorRow).
+    let pos = pi_tui.terminal.jparse(cursor_pos_json)
+    if !pos.is_null() && lines.len() > 0 {
+        let target = pi_tui.terminal.ju64(pos, "row")
+        let target = if target >= lines.len() { lines.len() - 1 } else { target }
+        let col = pi_tui.terminal.ju64(pos, "col")
+        curs = ""
+        if target > final_cursor_row { curs.push("\x1b[${target - final_cursor_row}B") }
+        else if final_cursor_row > target { curs.push("\x1b[${final_cursor_row - target}A") }
+        curs.push("\x1b[${col + 1}G")
+        if pi_tui.terminal.jbool(v, "showHardwareCursor") { curs.push("\x1b[?25h") }
+        else { curs.push("\x1b[?25l") }
+    }
+    out = writer_append(out, curs)
+    writer_drain(writer_flush(out))
+}
+
+priv fn writer_drain(state_json: str) -> str {
+    let chunks = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "chunks")
+    if chunks.is_empty() { return "" }
+    let out: str = ""
+    for c in chunks { out.push(c.clone()) }
+    out
+}
+
+priv fn ju64_arr(v: std.json.Value, k: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in pi_tui.terminal.jarr(v, k) {
+        out.push(e.as_u64() ?? 0)
+    }
+    out
+}
+
+priv fn json_str_arr(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(json)) {
+        if e.is_str() { out.push(e.as_str() ?? "") }
+    }
+    out
+}
+
+// =============================================================================
+// Debug redraw log + crash dump file writes (tui-main-screen.ts:415-425, 612-629, 671-696)
+// =============================================================================
+
+pub const REDRAW_LOG_NAME: str = "pi-tui-debug.log"
+pub const CRASH_LOG_NAME: str = "pi-tui-crash.log"
+pub const DEBUG_RENDER_DIR: str = "/tmp/tui"
+
+/// Upstream `logRedraw(reason)` line format.
+pub fn redraw_log_line(timestamp: str, reason: str, prev_lines: u64, new_lines: u64, height: u64) -> str {
+    "[${timestamp}] fullRender: ${reason} (prev=${prev_lines}, new=${new_lines}, height=${height})\n"
+}
+
+/// Upstream `fs.appendFileSync` via Blood Fs (mkdir parent, append text).
+pub fn append_redraw_log(log_directory: str, line: str) -> str needs { std.sys.Fs } {
+    let log_path = "${log_directory}/${REDRAW_LOG_NAME}"
+    let _ = try { std.sys.Fs.make_dir_all(log_directory)? } catch { _ => () }
+    let existing = try { std.sys.Fs.read_text(log_path)? } catch { _ => "" }
+    let _ = try { std.sys.Fs.write(log_path, std.bytes.of_str("${existing}${line}"))? } catch { _ => () }
+    log_path.clone()
+}
+
+/// Upstream `crashData` written to `pi-tui-crash.log`.
+pub fn crash_dump_data(timestamp: str, width: u64, line_index: u64, line_width: u64,
+    new_lines_json: str) -> str {
+    let lines = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(new_lines_json))
+    let out = "Crash at ${timestamp}\nTerminal width: ${width}\nLine ${line_index} visible width: ${line_width}\n\n=== All rendered lines ===\n"
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = if lines[i].is_str() { lines[i].as_str() ?? "" } else { "" }
+        out.push("[${i}] (w=${pi_tui.terminal.vis_width(l)}) ${l}\n")
+        i += 1
+    }
+    out.push("\n")
+    out
+}
+
+/// Upstream width-overflow error message including `crashLogStatus`.
+pub fn width_error_message(line_index: u64, line_width: u64, width: u64, crash_log_status: str) -> str {
+    "Rendered line ${line_index} exceeds terminal width (${line_width} > ${width}).\n\nThis is likely caused by a custom TUI component not truncating its output.\nUse visibleWidth() to measure and truncateToWidth() to truncate lines.\n\n${crash_log_status}"
+}
+
+/// Upstream crash dump write (falls back to os.tmpdir() when log_directory is empty).
+/// Returns `{path, status}` where status is the crashLogStatus string.
+pub fn write_crash_dump(log_directory: str, tmpdir: str, timestamp: str, width: u64,
+    line_index: u64, line_width: u64, new_lines_json: str) -> str needs { std.sys.Fs } {
+    let base = if log_directory.is_empty() { tmpdir } else { log_directory }
+    let crash_log_path = "${base}/${CRASH_LOG_NAME}"
+    let data = crash_dump_data(timestamp, width, line_index, line_width, new_lines_json)
+    let status = "Debug log written to: ${crash_log_path}"
+    let ok = try {
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.write(crash_log_path, std.bytes.of_str(data))?
+        true
+    } catch { _ => false }
+    if !ok {
+        status = "Could not write debug log to ${crash_log_path}: EACCES"
+    }
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("path", crash_log_path),
+        pi_tui.terminal.jstr_field("status", status),
+    ])
+}
+
+/// Upstream `PI_TUI_DEBUG=1` dump text written to `/tmp/tui/render-<ts>-<rand>.log`.
+pub fn render_debug_dump_text(first_changed: i64, viewport_top: u64, cursor_row: u64, height: u64,
+    line_diff: i64, hardware_cursor_row: u64, render_end: i64, final_cursor_row: u64,
+    cursor_pos_json: str, new_lines_json: str, previous_lines_json: str, buffer_chars: u64) -> str {
+    "firstChanged: ${first_changed}\nviewportTop: ${viewport_top}\ncursorRow: ${cursor_row}\nheight: ${height}\nlineDiff: ${line_diff}\nhardwareCursorRow: ${hardware_cursor_row}\nrenderEnd: ${render_end}\nfinalCursorRow: ${final_cursor_row}\ncursorPos: ${cursor_pos_json}\nnewLines.length: ${pi_tui.terminal.jvalues(pi_tui.terminal.jparse(new_lines_json)).len()}\npreviousLines.length: ${pi_tui.terminal.jvalues(pi_tui.terminal.jparse(previous_lines_json)).len()}\n\n=== newLines ===\n${new_lines_json}\n\n=== previousLines ===\n${previous_lines_json}\n\n=== buffer ===\n[${buffer_chars} chars written in bounded chunks]"
+}
+
+/// Upstream debug render dump file write when PI_TUI_DEBUG=1.
+pub fn write_render_debug_dump(debug_dir: str, file_leaf: str, data: str) -> str needs { std.sys.Fs } {
+    let path = "${debug_dir}/${file_leaf}"
+    let _ = try { std.sys.Fs.make_dir_all(debug_dir)? } catch { _ => () }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(data))? } catch { _ => () }
+    path.clone()
+}

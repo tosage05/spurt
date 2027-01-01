@@ -1,0 +1,560 @@
+/// Google AI Ultra plan DPoP (RFC 9449) P-256 key generation, ES256 proof signing, sign-in
+/// exchange and refresh retry path (packages/ai/src/auth/oauth/google-ai-ultra.ts).
+namespace pi_providers.dpop
+
+pub const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const QUOTA_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+pub const SIGN_IN_AGAIN: str = "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again."
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    pi_providers.media.val_str(v, key)
+}
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn now_sec() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+fn b64url_vec(bytes: Vec<u8>) -> str {
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+fn b64url_decode(input: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(input.clone())
+    let out: Vec<u8> = try { std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+    out
+}
+
+pub fn json_error(msg: str) -> str {
+    let out = std.text.with_capacity(msg.len() + 16)
+    out.push("{\"error\":")
+    out.push(std.json.encode(msg))
+    out.push("}")
+    out
+}
+
+fn percent_encode(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push("%")
+            out.push_hex_u64(c.to_u64(), 2)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Random 32-byte P-256 private scalar (1 <= d < n) from the process random source.
+pub fn generate_scalar() -> [u8; 32] needs { std.sys.Random } {
+    loop {
+        let raw = std.sys.Random.bytes(32) ?? []
+        let d: [u8; 32] = [0u8; 32]
+        if raw.len() >= 32 {
+            let i: u64 = 0
+            while i < 32 {
+                d[i] = raw[i]
+                i += 1
+            }
+            if tls.p256_scalar_valid(d) { return d }
+        }
+    }
+    [0u8; 32]
+}
+
+/// Random token byteLength bytes, base64url without padding (upstream randomToken).
+pub fn random_token(byte_length: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(byte_length) ?? []
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < raw.len() && i < byte_length {
+        out.push(raw[i])
+        i += 1
+    }
+    b64url_vec(out)
+}
+
+/// Create a P-256 private JWK `{kty,crv,x,y,d}` as upstream createDpopKey exports.
+pub fn create_dpop_key_json() -> str needs { std.sys.Random } {
+    let d = generate_scalar()
+    let point: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(d, mut point)
+    let x = b64url(point[1..33])
+    let y = b64url(point[33..65])
+    let d_b64 = b64url(d)
+    let out = std.text.with_capacity(192)
+    out.push("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":")
+    out.push(std.json.encode(x))
+    out.push(",\"y\":")
+    out.push(std.json.encode(y))
+    out.push(",\"d\":")
+    out.push(std.json.encode(d_b64))
+    out.push("}")
+    out
+}
+
+fn scalar_from_jwk(key: std.json.Value) -> Option<[u8; 32]> {
+    if !key.is_object() { return .None }
+    for field in ["kty", "crv", "x", "y", "d"] {
+        if key.get_view(field) is .Some(v) {
+            if v.as_str() is .Some(_) { continue }
+        }
+        return .None
+    }
+    if jstr(key, "kty") != "EC" || jstr(key, "crv") != "P-256" { return .None }
+    let d_bytes = b64url_decode(jstr(key, "d"))
+    if d_bytes.len() != 32 { return .None }
+    let d: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        d[i] = d_bytes[i]
+        i += 1
+    }
+    if !tls.p256_scalar_valid(d) { return .None }
+    .Some(d)
+}
+
+fn der_to_raw(sig: Vec<u8>) -> str {
+    // Strict DER Ecdsa-Sig-Value -> 64-byte R||S base64url. Malformed yields "".
+    if sig.len() < 8 || sig.len() > 80 { return "".clone() }
+    let b = sig
+    if b[0] != 0x30 { return "".clone() }
+    let seq_len = b[1].to_u64()
+    if seq_len + 2 != sig.len() || b.len() < 4 { return "".clone() }
+    let pos = 2u64
+    if b[pos] != 0x02 { return "".clone() }
+    pos += 1
+    let rlen = b[pos].to_u64()
+    pos += 1
+    if pos + rlen > sig.len() { return "".clone() }
+    let r_start = pos
+    pos += rlen
+    if pos + 2 > sig.len() || b[pos] != 0x02 { return "".clone() }
+    pos += 1
+    let slen = b[pos].to_u64()
+    pos += 1
+    if pos + slen != sig.len() { return "".clone() }
+    let s_start = pos
+    let raw: [u8; 64] = [0u8; 64]
+    // Strip leading sign zero, right-align into 32 bytes.
+    let r0 = r_start
+    let r_end = r_start + rlen
+    let rv = if rlen > 0 && b[r0] == 0 { r0 + 1 } else { r0 }
+    let rn = if rv <= r_end { r_end - rv } else { 0 }
+    if rn > 32 { return "".clone() }
+    let ri: u64 = 0
+    while ri < rn {
+        raw[32 - rn + ri] = b[rv + ri]
+        ri += 1
+    }
+    let s_end = s_start + slen
+    let sv = if slen > 0 && b[s_start] == 0 { s_start + 1 } else { s_start }
+    let sn = if sv <= s_end { s_end - sv } else { 0 }
+    if sn > 32 { return "".clone() }
+    let si: u64 = 0
+    while si < sn {
+        raw[32 + 32 - sn + si] = b[sv + si]
+        si += 1
+    }
+    b64url(raw)
+}
+
+/// Create a DPoP proof JWT with header `typ=dpop+jwt`, `alg=ES256`, public JWK and payload
+/// `{jti, nonce?, htm:"POST", htu:TOKEN_URL, iat}`.
+pub fn create_dpop_proof(key_json: str, claims_json: str) -> str needs { std.sys.Clock } {
+    let key = jparse(key_json)
+    let claims = jparse(claims_json)
+    if !key.is_object() || !claims.is_object() { return json_error("Failed to export DPoP key") }
+    let scalar = match scalar_from_jwk(key.clone()) {
+        .Some(d) => d,
+        .None => return json_error("Failed to export DPoP key"),
+    }
+    let kty = jstr(key.clone(), "kty")
+    let crv = jstr(key.clone(), "crv")
+    let x = jstr(key.clone(), "x")
+    let y = jstr(key.clone(), "y")
+    let header = std.text.with_capacity(160)
+    header.push("{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":")
+    header.push(std.json.encode(kty))
+    header.push(",\"crv\":")
+    header.push(std.json.encode(crv))
+    header.push(",\"x\":")
+    header.push(std.json.encode(x))
+    header.push(",\"y\":")
+    header.push(std.json.encode(y))
+    header.push("}}")
+    let mut_iat: i64 = now_sec()
+    if claims.get_view("iat") is .Some(iv) {
+        if iv.as_i64() is .Some(n) { mut_iat = n }
+        else if iv.as_u64() is .Some(n) { mut_iat = n.to_i64() }
+        else if iv.as_f64() is .Some(f) { mut_iat = f.to_i64() }
+    }
+    let payload = std.text.with_capacity(192)
+    payload.push("{\"jti\":")
+    payload.push(std.json.encode(jstr(claims.clone(), "jti")))
+    if claims.get_view("nonce") is .Some(nv) && nv.as_str() is .Some(nonce) {
+        payload.push(",\"nonce\":")
+        payload.push(std.json.encode(nonce))
+    }
+    payload.push(",\"htm\":\"POST\",\"htu\":")
+    payload.push(std.json.encode(TOKEN_URL))
+    payload.push(",\"iat\":")
+    payload.push_i64(mut_iat)
+    payload.push("}")
+    let h_b64 = b64url(std.bytes.of_str(header).view_of())
+    let p_b64 = b64url(std.bytes.of_str(payload).view_of())
+    let input = "${h_b64}.${p_b64}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(input.clone()).view_of())
+    let der = tls.ecdsa_p256_sign(scalar, digest)
+    let sig_raw = der_to_raw(der)
+    if sig_raw.len() == 0 { return json_error("Failed to sign DPoP proof") }
+    "${input}.${sig_raw}"
+}
+
+/// RFC 1123 HTTP Date header to Unix seconds; 0 when unparseable.
+fn parse_http_date(value: str) -> i64 {
+    let trimmed = value.trim().clone()
+    if trimmed.len() < 20 { return 0 }
+    // "Wed, 25 Nov 2026 12:00:00 GMT"
+    let parts = trimmed.split_whitespace()
+    if parts.len() < 6 { return 0 }
+    let day = std.text.parse_u64(parts[1].clone()) catch { _ => return 0 }
+    let month = match parts[2].clone() {
+        "Jan" => 1i64, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return 0,
+    }
+    let year = std.text.parse_i64(parts[3].clone()) catch { _ => return 0 }
+    let hms = parts[4].split(":")
+    if hms.len() < 3 { return 0 }
+    let hour = std.text.parse_u64(hms[0].clone()) catch { _ => return 0 }
+    let minute = std.text.parse_u64(hms[1].clone()) catch { _ => return 0 }
+    let sec = std.text.parse_u64(hms[2].clone()) catch { _ => return 0 }
+    // Howard Hinnant days-from-civil, adapted from std.time arithmetic.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + sec.to_i64()
+}
+
+struct TokenReply {
+    status: u64 = 0
+    body: std.json.Value = std.json.Value.Null
+    raw_body: str = ""
+    nonce: str = ""
+    server_time: i64 = 0
+    error: str = ""
+}
+
+fn post_token(client_json: str, params_json: str, dpop_proof: str, timeout_ms: u64) -> TokenReply needs { http.Client, std.sys.Clock } {
+    let reply = TokenReply {}
+    let client = jparse(client_json)
+    let params = jparse(params_json)
+    let client_id = jstr(client.clone(), "clientId")
+    let client_secret = jstr(client.clone(), "clientSecret")
+    let body = std.text.with_capacity(256)
+    let first = true
+    if params.is_object() { if params is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if !first { body.push("&") }
+            first = false
+            body.push(percent_encode(keys[i].clone()))
+            body.push("=")
+            let val = if values[i].as_str() is .Some(s) { s } else if values[i].as_i64() is .Some(n) { "${n}" } else { "" }
+            body.push(percent_encode(val))
+            i += 1
+        }
+    } }
+    if !first { body.push("&") }
+    body.push("client_id=${percent_encode(client_id)}&client_secret=${percent_encode(client_secret)}")
+    let req0 = http.ClientRequest.post(TOKEN_URL)
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        .with_max_response_bytes(16 * 1024 * 1024)
+    let req0b = if timeout_ms >= 30000 { req0 } else { req0.with_timeout(http.ClientTimeout { total_ms: 30000 }) }
+    let req1 = match pi_providers.utils.with_fetch_default_headers(req0b) {
+        .Ok(r) => r,
+        .Err(_) => { reply.error = "invalid_header"; return reply },
+    }
+    let hdr_err: Option<str> = .None
+    let req2 = try { req1.with_header("Content-Type", "application/x-www-form-urlencoded")? } catch { e => { reply.error = "invalid_header"; return reply } }
+    let req3 = try { req2.with_header("Accept", "application/json")? } catch { e => { reply.error = "invalid_header"; return reply } }
+    let req4 = try { req3.with_header("DPoP", dpop_proof.clone())? } catch { e => { reply.error = "invalid_header"; return reply } }
+    let req5 = req4.with_text_body(body)
+    let exec: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(req5)?) } catch { e => .Err(e.describe()) }
+    match exec {
+        .Ok(resp) => {
+            reply.status = resp.status.to_u64()
+            let raw = resp.bytes().to_vec()
+            reply.raw_body = std.text.from_utf8_lossy(raw.view_of())
+            reply.body = jparse(reply.raw_body.clone())
+            let dn = resp.header("dpop-nonce") ?? ""
+            if dn.len() > 0 { reply.nonce = dn }
+            let date_hdr = resp.header("date") ?? ""
+            if date_hdr.len() > 0 { reply.server_time = parse_http_date(date_hdr) }
+        },
+        .Err(msg) => { reply.error = msg },
+    }
+    reply
+}
+
+fn describe_token_error(prefix: str, status: u64, body: std.json.Value) -> str {
+    let err = jstr(body, "error")
+    let desc = jstr(body, "error_description")
+    let out = std.text.with_capacity(prefix.len() + err.len() + desc.len() + 24)
+    out.push(prefix)
+    out.push(": ")
+    out.push_u64(status)
+    if err.len() > 0 { out.push(" "); out.push(err) }
+    if desc.len() > 0 { out.push(" "); out.push(desc) }
+    out
+}
+
+fn read_dpop_key(cred: std.json.Value) -> Option<std.json.Value> {
+    let key = match cred.get_view("dpopKey") {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    if scalar_from_jwk(key.clone()) is .None { return .None }
+    .Some(key)
+}
+
+fn post_refresh(client_json: str, refresh_token: str, key_json: str, nonce: str, iat_opt: Option<i64>, jti: str) -> TokenReply needs { http.Client, std.sys.Clock } {
+    let claims = std.text.with_capacity(128)
+    claims.push("{\"jti\":")
+    claims.push(std.json.encode(jti))
+    if nonce.len() > 0 {
+        claims.push(",\"nonce\":")
+        claims.push(std.json.encode(nonce))
+    }
+    match iat_opt {
+        .Some(iat) => {
+            claims.push(",\"iat\":")
+            claims.push_i64(iat)
+        },
+        .None => (),
+    }
+    claims.push("}")
+    let proof = create_dpop_proof(key_json, claims)
+    let params = std.text.with_capacity(refresh_token.len() + 64)
+    params.push("{\"grant_type\":\"refresh_token\",\"refresh_token\":")
+    params.push(std.json.encode(refresh_token))
+    params.push("}")
+    post_token(client_json, params, proof, 30000)
+}
+
+/// Google AI Ultra refresh with DPoP proof, nonce and clock-skew retry paths.
+/// client_json: `{clientId, clientSecret}`.
+pub fn google_ai_ultra_refresh(client_json: str, credential_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let cred = jparse(credential_json)
+    if !cred.is_object() { return json_error("Invalid credential") }
+    let refresh_token = jstr(cred.clone(), "refresh")
+    let key = match read_dpop_key(cred.clone()) {
+        .Some(k) => k,
+        .None => return json_error(SIGN_IN_AGAIN),
+    }
+    let key_json = std.json.Value.encode(key)
+    let mut_nonce = ""
+    if cred.get_view("dpopNonce") is .Some(nv) && nv.as_str() is .Some(ns) { mut_nonce = ns }
+    let mut_iat: Option<i64> = .None
+    let mut_has_iat = false
+    let mut_jti = random_token(24)
+    let mut_result = post_refresh(client_json.clone(), refresh_token.clone(), key_json.clone(), mut_nonce.clone(), if mut_has_iat { .Some(0) } else { .None }, mut_jti.clone())
+    let mut_retry: u64 = 0
+    while mut_retry < 2 {
+        let err = jstr(mut_result.body.clone(), "error")
+        if err == "use_dpop_nonce" && mut_result.nonce.len() > 0 && mut_nonce != mut_result.nonce {
+            mut_nonce = mut_result.nonce.clone()
+        } else if err == "invalid_dpop_proof" && !mut_has_iat && mut_result.server_time != 0 {
+            mut_iat = .Some(mut_result.server_time)
+            mut_has_iat = true
+        } else {
+            break
+        }
+        mut_jti = random_token(24)
+        mut_result = post_refresh(client_json.clone(), refresh_token.clone(), key_json.clone(), mut_nonce.clone(), if mut_has_iat { mut_iat } else { .None }, mut_jti.clone())
+        mut_retry += 1
+    }
+    if mut_result.error.len() > 0 { return json_error("Google token refresh failed: ${mut_result.error}") }
+    let status = mut_result.status
+    let body = mut_result.body.clone()
+    let access = jstr(body.clone(), "access_token")
+    if status != 200 || access.len() == 0 {
+        let err = jstr(body.clone(), "error")
+        if err == "invalid_grant" || err == "unauthorized_client" { return json_error(SIGN_IN_AGAIN) }
+        return json_error(describe_token_error("Google token refresh failed", status, body))
+    }
+    let expires_in = if body.get_view("expires_in") is .Some(iv) {
+        if iv.as_i64() is .Some(n) && n > 0 { n.to_u64() } else if iv.as_u64() is .Some(n) && n > 0 { n } else if iv.as_f64() is .Some(f) && f > 0.0 { f.to_u64() } else { 3599u64 }
+    } else { 3599u64 }
+    let expires = now_ms() + expires_in * 1000u64
+    let next_nonce = if mut_result.nonce.len() > 0 { mut_result.nonce.clone() } else { mut_nonce.clone() }
+    // Preserve all existing credential fields, replacing access/expires and updating dpopNonce.
+    let out = std.text.with_capacity(credential_json.len() + 128)
+    out.push("{")
+    let first = true
+    if cred is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let k = keys[i].clone()
+            if k != "access" && k != "expires" && k != "dpopNonce" {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(k))
+                out.push(":")
+                out.push(std.json.Value.encode(values[i].clone()))
+            }
+            i += 1
+        }
+    }
+    if !first { out.push(",") }
+    out.push("\"access\":")
+    out.push(std.json.encode(access))
+    out.push(",\"expires\":")
+    out.push_u64(expires)
+    if next_nonce.len() > 0 {
+        out.push(",\"dpopNonce\":")
+        out.push(std.json.encode(next_nonce))
+    }
+    out.push("}")
+    out
+}
+
+fn check_id_token(id_token: str, nonce: str, client_id: str) -> str needs { std.sys.Clock } {
+    if id_token.len() == 0 { return "Google sign-in returned no ID token" }
+    let parts = id_token.split(".")
+    if parts.len() < 2 { return "Google sign-in returned an ID token that failed validation" }
+    let decoded = b64url_decode(parts[1].clone())
+    let text = std.text.from_utf8_lossy(decoded.view_of())
+    let claims = jparse(text)
+    let iss = jstr(claims.clone(), "iss")
+    let aud = jstr(claims.clone(), "aud")
+    let tok_nonce = jstr(claims.clone(), "nonce")
+    let exp_f = if claims.get_view("exp") is .Some(ev) { if ev.as_f64() is .Some(f) { f } else if ev.as_i64() is .Some(n) { n.to_f64() } else if ev.as_u64() is .Some(n) { n.to_f64() } else { 0.0 } } else { 0.0 }
+    let issuer_ok = iss == "https://accounts.google.com" || iss == "accounts.google.com"
+    let not_expired = (exp_f * 1000.0) > (now_ms().to_f64() - 60000.0)
+    if !issuer_ok || aud != client_id || tok_nonce != nonce || !not_expired {
+        return "Google sign-in returned an ID token that failed validation"
+    }
+    ""
+}
+
+/// Finish Google AI Ultra sign-in by exchanging the code with its SHA-256-hash jti DPoP proof.
+/// session_json: `{verifier, nonce, dpopKey, redirectUri}`.
+pub fn google_ai_ultra_finish_sign_in(client_json: str, code: str, session_json: str) -> str needs { http.Client, std.sys.Clock } {
+    let client = jparse(client_json)
+    let session = jparse(session_json)
+    let verifier = jstr(session.clone(), "verifier")
+    let nonce = jstr(session.clone(), "nonce")
+    let redirect_uri = jstr(session.clone(), "redirectUri")
+    let key = match session.get_view("dpopKey") { .Some(k) => k.to_owned(), .None => return json_error("Failed to export DPoP key") }
+    if scalar_from_jwk(key.clone()) is .None { return json_error("Failed to export DPoP key") }
+    let code_digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(code.clone()).view_of())
+    let jti = b64url(code_digest)
+    let claims = std.text.with_capacity(96)
+    claims.push("{\"jti\":")
+    claims.push(std.json.encode(jti))
+    claims.push("}")
+    let proof = create_dpop_proof(std.json.Value.encode(key), claims)
+    if proof.starts_with("{\"error\"") { return proof }
+    let params = std.text.with_capacity(code.len() + verifier.len() + redirect_uri.len() + 128)
+    params.push("{\"grant_type\":\"authorization_code\",\"code\":")
+    params.push(std.json.encode(code))
+    params.push(",\"code_verifier\":")
+    params.push(std.json.encode(verifier))
+    params.push(",\"redirect_uri\":")
+    params.push(std.json.encode(redirect_uri))
+    params.push("}")
+    let res = post_token(client_json, params, proof, 30000)
+    if res.error.len() > 0 { return json_error("Google sign-in failed: ${res.error}") }
+    let body = res.body.clone()
+    let access = jstr(body.clone(), "access_token")
+    let refresh = jstr(body.clone(), "refresh_token")
+    if res.status != 200 || access.len() == 0 || refresh.len() == 0 {
+        return json_error(describe_token_error("Google sign-in failed", res.status, body))
+    }
+    let scope = jstr(body.clone(), "scope")
+    let mut_has_quota = false
+    for scope_part in scope.split(" ") {
+        if scope_part == QUOTA_SCOPE { mut_has_quota = true }
+    }
+    if !mut_has_quota { return json_error("Google did not grant access to the Google AI Ultra plan. Try signing in again.") }
+    let id_err = check_id_token(jstr(body.clone(), "id_token"), nonce, jstr(client, "clientId"))
+    if id_err.len() > 0 { return json_error(id_err) }
+    let expires_in = if body.get_view("expires_in") is .Some(iv) {
+        if iv.as_i64() is .Some(n) && n > 0 { n.to_u64() } else if iv.as_u64() is .Some(n) && n > 0 { n } else if iv.as_f64() is .Some(f) && f > 0.0 { f.to_u64() } else { 3599u64 }
+    } else { 3599u64 }
+    let expires = now_ms() + expires_in * 1000u64
+    let out = std.text.with_capacity(512)
+    out.push("{\"type\":\"oauth\",\"access\":")
+    out.push(std.json.encode(access))
+    out.push(",\"refresh\":")
+    out.push(std.json.encode(refresh))
+    out.push(",\"expires\":")
+    out.push_u64(expires)
+    out.push(",\"dpopKey\":")
+    out.push(std.json.Value.encode(key))
+    out.push("}")
+    out
+}
+
+// ---------- auth/oauth/google-ai-ultra.ts create wrapper ----------
+
+pub fn google_ai_ultra_client_type_json() -> str {
+    r#"{"kind":"interface","name":"GoogleAiUltraClient","fields":{"clientId":{"type":"string","required":true},"clientSecret":{"type":"string","required":true}}}"#.clone()
+}
+
+/// createGoogleAiUltraOAuth(client): OAuthAuth descriptor with exact upstream labels.
+pub fn create_google_ai_ultra_oauth(client_json: str) -> str {
+    let client = jparse(client_json)
+    let client_id = jstr(client.clone(), "clientId")
+    let client_secret = jstr(client, "clientSecret")
+    let out = std.text.with_capacity(client_json.len() + 320)
+    out.push("{\"name\":\"Google AI Ultra plan\",\"isSubscription\":true,\"loginLabel\":\"Sign in with Google (AI Ultra)\",\"signedInLabel\":\"Google AI Ultra plan connected\",\"flow\":\"google-ai-ultra\",\"client\":{\"clientId\":")
+    out.push(std.json.encode(client_id))
+    out.push(",\"clientSecret\":")
+    out.push(std.json.encode(client_secret))
+    out.push("},\"hasLogin\":true,\"hasRefresh\":true,\"hasToAuth\":true}")
+    out
+}
+
+/// OAuthAuth.toAuth: bearer header from the stored access token, without DPoP.
+pub fn google_ai_ultra_oauth_to_auth_json(credential_json: str) -> str {
+    let credential = jparse(credential_json)
+    let access = jstr(credential, "access")
+    let out = std.text.with_capacity(access.len() + 64)
+    out.push("{\"headers\":{\"Authorization\":")
+    out.push(std.json.encode("Bearer ${access}"))
+    out.push("}}")
+    out
+}
+
+/// OAuthAuth.refresh seam.
+pub fn google_ai_ultra_oauth_refresh_json(client_json: str, credential_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } {
+    google_ai_ultra_refresh(client_json, credential_json)
+}
+
+/// OAuthAuth.login finish seam.
+pub fn google_ai_ultra_oauth_login_finish_json(client_json: str, code: str, session_json: str) -> str needs { http.Client, std.sys.Clock } {
+    google_ai_ultra_finish_sign_in(client_json, code, session_json)
+}

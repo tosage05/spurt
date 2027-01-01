@@ -1,0 +1,2490 @@
+/// Wave J2: stateful wall-clock session cache/watch/observer runtime, Cloudflare Durable Object
+/// async task-runner/workflow event loop, IndexedDB async transaction/cursor lifecycle and
+/// remaining packages/durable/src pure module parity helpers.
+namespace pi_sessions.durable_runtime_extra
+
+priv fn pj(s: str) -> std.json.Value { pi_base.types.parse_or_null(s) }
+priv fn jget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? .Null }
+priv fn jstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(jget(v, k)) }
+priv fn jint(v: std.json.Value, k: str) -> i64 { pi_base.types.value_as_i64(jget(v, k), 0) }
+priv fn jbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(jget(v, k), false) }
+priv fn jhas(v: std.json.Value, k: str) -> bool { pi_base.types.obj_has(v, k) }
+priv fn jnum(n: i64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "${n}" } } }
+priv fn jtxt(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn jboolv(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn jnull() -> std.json.Value { std.json.Value.Null }
+priv fn jv_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    std.json.Value.List { items: b }
+}
+priv fn jv_list_ref(items: [std.json.Value]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    std.json.Value.List { items: b }
+}
+priv fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+priv fn obj_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..pairs.len() { o.push(pairs[i].0.clone(), pairs[i].1.clone()) }
+    o.finish()
+}
+priv fn obj_set(v: std.json.Value, k: str, val: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_set(v.clone(), k.clone(), val.clone())
+}
+priv fn compact(v: std.json.Value) -> str { v.encode() }
+priv fn vstr(v: std.json.Value) -> str { pi_base.types.value_as_str(v) }
+priv fn vint(v: std.json.Value) -> i64 { pi_base.types.value_as_i64(v, 0) }
+priv fn vbool(v: std.json.Value) -> bool { pi_base.types.value_as_bool(v, false) }
+priv fn vlist(v: std.json.Value) -> Vec<std.json.Value> { jlist(v) }
+priv fn arr_get(v: std.json.Value, i: u64) -> std.json.Value {
+    if v is .List { items } { if i < items.len() { return items[i].clone() } }
+    .Null
+}
+priv fn arr_len(v: std.json.Value) -> u64 {
+    if v is .List { items } { return items.len() }
+    0u64
+}
+priv fn vec_json(list: Vec<std.json.Value>) -> str { compact(jv_list(list)) }
+priv fn vec_from_json(items_json: str) -> Vec<std.json.Value> { jlist(pj(items_json)) }
+priv fn arr_set(mut arr: Vec<std.json.Value>, idx: u64, val: std.json.Value) {
+    if idx < arr.len() { arr[idx] = val.clone() }
+}
+priv fn arr_push(move arr: Vec<std.json.Value>, val: std.json.Value) { arr.push(val.clone()) }
+
+// ===========================================================================
+// 2. Real wall-clock session cache timers / watches / observers
+// ===========================================================================
+
+fn now_ms_clock() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+pub fn clock_now_ms_json() -> str needs { std.sys.Clock } {
+    let n = now_ms_clock()
+    "{\"nowMs\":${n}}"
+}
+
+pub fn session_runtime_new_json(retention_ms: i64, persist_within_ms: i64) -> str {
+    let o = std.json.object()
+    o.push("retentionMs", jnum(retention_ms))
+    o.push("persistWithinMs", jnum(persist_within_ms))
+    o.push("docs", jv_list(Vec.new<std.json.Value>()))
+    o.push("stored", jv_list(Vec.new<std.json.Value>()))
+    o.push("watches", jv_list(Vec.new<std.json.Value>()))
+    o.push("observers", jv_list(Vec.new<std.json.Value>()))
+    o.push("nextWatchId", jnum(1))
+    o.push("nextObserverId", jnum(1))
+    o.push("deliveries", jv_list(Vec.new<std.json.Value>()))
+    o.push("evicted", jv_list(Vec.new<std.json.Value>()))
+    o.push("persisted", jv_list(Vec.new<std.json.Value>()))
+    o.push("events", jv_list(Vec.new<std.json.Value>()))
+    compact(o.finish())
+}
+
+fn sr_find_doc(docs: Vec<std.json.Value>, id: str) -> i64 {
+    for i in 0..docs.len() {
+        if jstr(docs[i].clone(), "id") == id { return i.to_i64() }
+    }
+    -1
+}
+fn sr_find_stored(stored: Vec<std.json.Value>, id: str) -> i64 {
+    for i in 0..stored.len() {
+        if jstr(stored[i].clone(), "id") == id { return i.to_i64() }
+    }
+    -1
+}
+fn sr_stored_set(stored: Vec<std.json.Value>, id: str, value_json: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let found = false
+    for i in 0..stored.len() {
+        let s = stored[i].clone()
+        if jstr(s.clone(), "id") == id {
+            out.push(obj_of([("id", jtxt(id.clone())), ("valueJson", jtxt(value_json.clone()))]))
+        } else { out.push(s) }
+    }
+    if !found {
+        // check again whether replaced by comparing length
+        let mut_exists = false
+        for i in 0..out.len() {
+            if jstr(out[i].clone(), "id") == id { mut_exists = true }
+        }
+        if !mut_exists { out.push(obj_of([("id", jtxt(id.clone())), ("valueJson", jtxt(value_json.clone()))])) }
+    }
+    out
+}
+fn sr_stored_get(stored: Vec<std.json.Value>, id: str) -> Option<str> {
+    for i in 0..stored.len() {
+        if jstr(stored[i].clone(), "id") == id { return .Some(jstr(stored[i].clone(), "valueJson")) }
+    }
+    .None
+}
+
+fn sr_doc_touch(docs: Vec<std.json.Value>, id: str, now: i64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        if jstr(d.clone(), "id") == id {
+            let nd = obj_set(d, "lastUsedAt", jnum(now))
+            out.push(nd)
+        } else { out.push(d) }
+    }
+    out
+}
+
+fn sr_pin_count_watches(watches: Vec<std.json.Value>, doc_id: str) -> i64 {
+    let n = 0i64
+    for i in 0..watches.len() {
+        let w = watches[i].clone()
+        if jstr(w.clone(), "docId") == doc_id && !jbool(w.clone(), "stopped") { n += 1 }
+    }
+    n
+}
+fn sr_pin_count_observers(observers: Vec<std.json.Value>, doc_id: str) -> i64 {
+    let n = 0i64
+    for i in 0..observers.len() {
+        let w = observers[i].clone()
+        if jstr(w.clone(), "docId") == doc_id && jbool(w.clone(), "attached") { n += 1 }
+    }
+    n
+}
+
+pub fn session_runtime_write_json(state_json: str, id: str, value_json: str, ops_json: str, now: i64, defer_persist: bool) -> str {
+    let st = pj(state_json)
+    let retention = jint(st.clone(), "retentionMs")
+    let persist_within = jint(st.clone(), "persistWithinMs")
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    let mut_stored = jlist(jget(st.clone(), "stored"))
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let mut_deliveries = jlist(jget(st.clone(), "deliveries"))
+    let mut_events = jlist(jget(st.clone(), "events"))
+    let idx = sr_find_doc(mut_docs.clone(), id.clone())
+    if defer_persist {
+        let held_doc = obj_of([
+            ("id", jtxt(id.clone())),
+            ("valueJson", jtxt(value_json.clone())),
+            ("lastUsedAt", jnum(now)),
+            ("pinned", jboolv(true)),
+            ("held", jboolv(true)),
+            ("persistDeadline", jnum(now + persist_within)),
+            ("watchCount", jnum(sr_pin_count_watches(mut_watches.clone(), id.clone()))),
+            ("observerCount", jnum(sr_pin_count_observers(mut_observers.clone(), id.clone()))),
+            ("retired", jboolv(false)),
+        ])
+        if idx >= 0 { mut_docs[idx.to_u64()] = held_doc } else { mut_docs.push(held_doc) }
+    } else {
+        mut_stored = sr_stored_set(mut_stored, id.clone(), value_json.clone())
+        let existing_val = if idx >= 0 { jstr(mut_docs[idx.to_u64()].clone(), "valueJson") } else { "null".clone() }
+        let _ = existing_val
+        let doc = obj_of([
+            ("id", jtxt(id.clone())),
+            ("valueJson", jtxt(value_json.clone())),
+            ("lastUsedAt", jnum(now)),
+            ("pinned", jboolv(false)),
+            ("held", jboolv(false)),
+            ("persistDeadline", jnum(0)),
+            ("watchCount", jnum(sr_pin_count_watches(mut_watches.clone(), id.clone()))),
+            ("observerCount", jnum(sr_pin_count_observers(mut_observers.clone(), id.clone()))),
+            ("retired", jboolv(false)),
+        ])
+        if idx >= 0 { mut_docs[idx.to_u64()] = doc } else { mut_docs.push(doc) }
+    }
+    // queue watch commits
+    for wi in 0..mut_watches.len() {
+        let w = mut_watches[wi].clone()
+        if jstr(w.clone(), "docId") == id && !jbool(w.clone(), "stopped") {
+            let mut_pending = jlist(jget(w.clone(), "pending"))
+            mut_pending.push(obj_of([("valueJson", jtxt(value_json.clone())), ("opsJson", jtxt(ops_json.clone()))]))
+            mut_watches[wi] = obj_set(w, "pending", jv_list(mut_pending))
+        }
+    }
+    // queue observer deliveries
+    for oi in 0..mut_observers.len() {
+        let ob = mut_observers[oi].clone()
+        if jstr(ob.clone(), "docId") == id && jbool(ob.clone(), "attached") {
+            let mut_calls = jlist(jget(ob.clone(), "calls"))
+            mut_calls.push(obj_of([
+                ("kind", jtxt("value")),
+                ("valueJson", jtxt(value_json.clone())),
+                ("opsJson", jtxt(ops_json.clone())),
+                ("retired", jboolv(false)),
+                ("at", jnum(now)),
+            ]))
+            mut_observers[oi] = obj_set(ob, "calls", jv_list(mut_calls))
+        }
+    }
+    let _ = retention
+    let out = obj_set(st.clone(), "docs", jv_list(mut_docs))
+    let out = obj_set(out, "stored", jv_list(mut_stored))
+    let out = obj_set(out, "watches", jv_list(mut_watches))
+    let out = obj_set(out, "observers", jv_list(mut_observers))
+    let out = obj_set(out, "deliveries", jv_list(mut_deliveries))
+    let out = obj_set(out, "events", jv_list(mut_events))
+    compact(out)
+}
+
+pub fn session_runtime_read_json(state_json: str, id: str, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    let stored = jlist(jget(st.clone(), "stored"))
+    let idx = sr_find_doc(mut_docs.clone(), id.clone())
+    let mut_loaded = false
+    let mut_found = false
+    let mut_value = "null".clone()
+    if idx >= 0 && !jbool(mut_docs[idx.to_u64()].clone(), "retired") {
+        mut_found = true
+        mut_value = jstr(mut_docs[idx.to_u64()].clone(), "valueJson")
+        mut_docs[idx.to_u64()] = obj_set(mut_docs[idx.to_u64()].clone(), "lastUsedAt", jnum(now))
+    } else {
+        match sr_stored_get(stored.clone(), id.clone()) {
+            .Some(v) => {
+                mut_found = true
+                mut_loaded = true
+                mut_value = v.clone()
+                let doc = obj_of([
+                    ("id", jtxt(id.clone())), ("valueJson", jtxt(v.clone())), ("lastUsedAt", jnum(now)),
+                    ("pinned", jboolv(false)), ("held", jboolv(false)), ("persistDeadline", jnum(0)),
+                    ("watchCount", jnum(0)), ("observerCount", jnum(0)), ("retired", jboolv(false)),
+                ])
+                if idx >= 0 { mut_docs[idx.to_u64()] = doc } else { mut_docs.push(doc) }
+            },
+            .None => (),
+        }
+    }
+    let new_state = obj_set(st, "docs", jv_list(mut_docs))
+    let o = std.json.object()
+    o.push("state", new_state)
+    o.push("found", jboolv(mut_found))
+    o.push("loadedFromStorage", jboolv(mut_loaded))
+    o.push("valueJson", jtxt(mut_value))
+    compact(o.finish())
+}
+
+pub fn session_runtime_arm_json(state_json: str, now: i64) -> str {
+    let st = pj(state_json)
+    let retention = jint(st.clone(), "retentionMs")
+    let docs = jlist(jget(st.clone(), "docs"))
+    let watches = jlist(jget(st.clone(), "watches"))
+    let mut_at = -1i64
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        if jbool(d.clone(), "retired") { continue }
+        let watch_n = sr_pin_count_watches(watches.clone(), jstr(d.clone(), "id"))
+        let obs_n = sr_pin_count_observers(jlist(jget(st.clone(), "observers")), jstr(d.clone(), "id"))
+        if jbool(d.clone(), "held") {
+            let dl = jint(d.clone(), "persistDeadline")
+            if mut_at < 0 || dl < mut_at { mut_at = dl }
+        }
+        if !jbool(d.clone(), "pinned") && watch_n == 0 && obs_n == 0 && !jbool(d.clone(), "held") {
+            if retention >= 0 {
+                let dl = jint(d.clone(), "lastUsedAt") + retention
+                let due = if dl < now { now } else { dl }
+                if mut_at < 0 || due < mut_at { mut_at = due }
+            }
+        }
+    }
+    for wi in 0..watches.len() {
+        let w = watches[wi].clone()
+        if jbool(w.clone(), "started") && !jbool(w.clone(), "stopped") && !jbool(w.clone(), "active") && jlist(jget(w.clone(), "pending")).len() > 0 {
+            if mut_at < 0 || now < mut_at { mut_at = now }
+        }
+    }
+    let o = std.json.object()
+    if mut_at < 0 { o.push("at", jnull()) } else { o.push("at", jnum(mut_at)) }
+    o.push("now", jnum(now))
+    compact(o.finish())
+}
+
+fn sr_deliver_watch(state: std.json.Value, watch_index: u64, now: i64) -> (std.json.Value, bool, str) {
+    let mut_deliveries = jlist(jget(state.clone(), "deliveries"))
+    let mut_events = jlist(jget(state.clone(), "events"))
+    let mut_watches = jlist(jget(state.clone(), "watches"))
+    let w = mut_watches[watch_index].clone()
+    if jbool(w.clone(), "active") || jbool(w.clone(), "stopped") || !jbool(w.clone(), "started") { return (state.clone(), false, "") }
+    let pending = jlist(jget(w.clone(), "pending"))
+    if pending.len() == 0 { return (state.clone(), false, "") }
+    let commits: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for pi in 0..pending.len() {
+        let p = pending[pi].clone()
+        commits.push(obj_of([("value", pj(jstr(p.clone(), "valueJson"))), ("ops", pj(jstr(p.clone(), "opsJson")))]))
+    }
+    let folded = pj(pi_sessions.durable_lifecycle.session_watch_fold_ops_json(compact(jv_list(commits))))
+    let delivery = obj_of([
+        ("watchId", jnum(jint(w.clone(), "id"))),
+        ("docId", jtxt(jstr(w.clone(), "docId"))),
+        ("valueJson", jtxt(jget(folded.clone(), "value").encode())),
+        ("opsJson", jtxt(jget(folded.clone(), "ops").encode())),
+        ("at", jnum(now)),
+    ])
+    mut_deliveries.push(delivery.clone())
+    mut_events.push(obj_of([("event", jtxt("watch_delivery")), ("watchId", jnum(jint(w.clone(), "id"))), ("at", jnum(now))]))
+    let nw = obj_set(w.clone(), "active", jboolv(true))
+    let nw = obj_set(nw, "pending", jv_list(Vec.new<std.json.Value>()))
+    let nw = obj_set(nw, "lastValueJson", jtxt(jget(folded.clone(), "value").encode()))
+    mut_watches[watch_index] = nw
+    let ns = obj_set(state, "deliveries", jv_list(mut_deliveries))
+    let ns = obj_set(ns, "events", jv_list(mut_events))
+    let ns = obj_set(ns, "watches", jv_list(mut_watches))
+    (ns, true, compact(delivery))
+}
+
+pub fn session_runtime_tick_json(state_json: str, now: i64) -> str {
+    let st = pj(state_json)
+    let retention = jint(st.clone(), "retentionMs")
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    let mut_stored = jlist(jget(st.clone(), "stored"))
+    let mut_evicted = jlist(jget(st.clone(), "evicted"))
+    let mut_persisted = jlist(jget(st.clone(), "persisted"))
+    let mut_events = jlist(jget(st.clone(), "events"))
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let kept_docs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..mut_docs.len() {
+        let d = mut_docs[i].clone()
+        let id = jstr(d.clone(), "id")
+        if jbool(d.clone(), "held") {
+            if jint(d.clone(), "persistDeadline") <= now {
+                mut_stored = sr_stored_set(mut_stored, id.clone(), jstr(d.clone(), "valueJson"))
+                let nd = obj_set(d.clone(), "held", jboolv(false))
+                let nd = obj_set(nd, "pinned", jboolv(false))
+                kept_docs.push(nd)
+                mut_persisted.push(jtxt(id.clone()))
+                mut_events.push(obj_of([("event", jtxt("persist")), ("id", jtxt(id)), ("at", jnum(now))]))
+            } else { kept_docs.push(d.clone()) }
+            continue
+        }
+        let watch_n = sr_pin_count_watches(mut_watches.clone(), id.clone())
+        let obs_n = sr_pin_count_observers(mut_observers.clone(), id.clone())
+        let idle = retention >= 0 && (now - jint(d.clone(), "lastUsedAt")) >= retention
+        let pinned = jbool(d.clone(), "pinned") || watch_n > 0 || obs_n > 0 || jbool(d.clone(), "held")
+        if idle && !pinned {
+            mut_evicted.push(jtxt(id.clone()))
+            mut_events.push(obj_of([("event", jtxt("evict")), ("id", jtxt(id.clone())), ("at", jnum(now))]))
+        } else { kept_docs.push(d.clone()) }
+    }
+    let mut_state = obj_set(st.clone(), "docs", jv_list(kept_docs))
+    mut_state = obj_set(mut_state, "stored", jv_list(mut_stored))
+    mut_state = obj_set(mut_state, "evicted", jv_list(mut_evicted))
+    mut_state = obj_set(mut_state, "persisted", jv_list(mut_persisted))
+    mut_state = obj_set(mut_state, "events", jv_list(mut_events))
+    mut_state = obj_set(mut_state, "watches", jv_list(mut_watches))
+    mut_state = obj_set(mut_state, "observers", jv_list(mut_observers))
+    // deliver due watches
+    let mut_delivered: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    loop {
+        let count = jlist(jget(mut_state.clone(), "watches")).len()
+        let mut_any = false
+        let mut_i = 0u64
+        while mut_i < count {
+            let w = jlist(jget(mut_state.clone(), "watches"))[mut_i].clone()
+            if jbool(w.clone(), "started") && !jbool(w.clone(), "stopped") && !jbool(w.clone(), "active") && jlist(jget(w.clone(), "pending")).len() > 0 {
+                let (ns, did, djson) = sr_deliver_watch(mut_state.clone(), mut_i, now)
+                mut_state = ns
+                if did { mut_delivered.push(pj(djson)); mut_any = true }
+            }
+            mut_i += 1
+        }
+        if !mut_any { break }
+    }
+    let out = obj_set(mut_state, "lastTick", obj_of([("now", jnum(now)), ("deliveries", jv_list(mut_delivered))]))
+    compact(out)
+}
+
+pub fn session_runtime_watch_open_json(state_json: str, doc_id: str, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    let wid = jint(st.clone(), "nextWatchId")
+    let w = obj_of([
+        ("id", jnum(wid)), ("docId", jtxt(doc_id.clone())), ("started", jboolv(false)),
+        ("active", jboolv(false)), ("stopped", jboolv(false)), ("pending", jv_list(Vec.new<std.json.Value>())),
+        ("end", jnull()), ("openedAt", jnum(now)), ("lastValueJson", jtxt("null".clone())),
+    ])
+    mut_watches.push(w)
+    let ns = obj_set(st, "watches", jv_list(mut_watches))
+    let ns = obj_set(ns, "nextWatchId", jnum(wid + 1))
+    // update doc pin count
+    let mut_docs = jlist(jget(ns.clone(), "docs"))
+    let di = sr_find_doc(mut_docs.clone(), doc_id.clone())
+    if di >= 0 {
+        let cnt = sr_pin_count_watches(mut_watches, doc_id)
+        mut_docs[di.to_u64()] = obj_set(mut_docs[di.to_u64()].clone(), "watchCount", jnum(cnt))
+        return compact(obj_set(obj_set(ns, "docs", jv_list(mut_docs)), "watchId", jnum(wid)))
+    }
+    compact(obj_set(ns, "watchId", jnum(wid)))
+}
+
+pub fn session_runtime_watch_start_json(state_json: str, watch_id: i64, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    for i in 0..mut_watches.len() {
+        if jint(mut_watches[i].clone(), "id") == watch_id {
+            mut_watches[i] = obj_set(mut_watches[i].clone(), "started", jboolv(true))
+        }
+    }
+    let ns = obj_set(st, "watches", jv_list(mut_watches))
+    session_runtime_tick_json(compact(ns), now)
+}
+
+pub fn session_runtime_watch_ack_json(state_json: str, watch_id: i64, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    for i in 0..mut_watches.len() {
+        if jint(mut_watches[i].clone(), "id") == watch_id {
+            mut_watches[i] = obj_set(mut_watches[i].clone(), "active", jboolv(false))
+        }
+    }
+    let ns = obj_set(st, "watches", jv_list(mut_watches))
+    session_runtime_tick_json(compact(ns), now)
+}
+
+pub fn session_runtime_watch_stop_json(state_json: str, watch_id: i64, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    let mut_events = jlist(jget(st.clone(), "events"))
+    for i in 0..mut_watches.len() {
+        let w = mut_watches[i].clone()
+        if jint(w.clone(), "id") == watch_id && !jbool(w.clone(), "stopped") {
+            let nw = obj_set(w.clone(), "stopped", jboolv(true))
+            let nw = obj_set(nw, "active", jboolv(false))
+            let nw = obj_set(nw, "pending", jv_list(Vec.new<std.json.Value>()))
+            let nw = obj_set(nw, "end", obj_of([("kind", jtxt("ended")), ("at", jnum(now))]))
+            mut_watches[i] = nw
+            mut_events.push(obj_of([("event", jtxt("watch_end")), ("watchId", jnum(watch_id)), ("kind", jtxt("ended")), ("at", jnum(now))]))
+            let did = jstr(w.clone(), "docId")
+            let di = sr_find_doc(mut_docs.clone(), did.clone())
+            if di >= 0 {
+                let cnt = sr_pin_count_watches(mut_watches.clone(), did)
+                mut_docs[di.to_u64()] = obj_set(mut_docs[di.to_u64()].clone(), "watchCount", jnum(cnt))
+            }
+        }
+    }
+    let ns = obj_set(st, "watches", jv_list(mut_watches))
+    let ns = obj_set(ns, "docs", jv_list(mut_docs))
+    let ns = obj_set(ns, "events", jv_list(mut_events))
+    compact(ns)
+}
+
+pub fn session_runtime_close_json(state_json: str, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_watches = jlist(jget(st.clone(), "watches"))
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let mut_events = jlist(jget(st.clone(), "events"))
+    for i in 0..mut_watches.len() {
+        let w = mut_watches[i].clone()
+        if !jbool(w.clone(), "stopped") && jbool(w.clone(), "started") {
+            let nw = obj_set(w.clone(), "stopped", jboolv(true))
+            let nw = obj_set(nw, "active", jboolv(false))
+            let nw = obj_set(nw, "end", obj_of([("kind", jtxt("failed")), ("error", jtxt("session closed")), ("at", jnum(now))]))
+            mut_watches[i] = nw
+        }
+    }
+    for i in 0..mut_observers.len() {
+        let ob = mut_observers[i].clone()
+        if jbool(ob.clone(), "attached") {
+            let mut_calls = jlist(jget(ob.clone(), "calls"))
+            mut_calls.push(obj_of([("kind", jtxt("failed")), ("error", jtxt("session closed")), ("at", jnum(now))]))
+            let nob = obj_set(ob.clone(), "attached", jboolv(false))
+            mut_observers[i] = obj_set(nob, "calls", jv_list(mut_calls))
+        }
+    }
+    mut_events.push(obj_of([("event", jtxt("close")), ("at", jnum(now))]))
+    let ns = obj_set(st, "watches", jv_list(mut_watches))
+    let ns = obj_set(ns, "observers", jv_list(mut_observers))
+    compact(obj_set(ns, "events", jv_list(mut_events)))
+}
+
+pub fn session_runtime_observer_open_json(state_json: str, doc_id: str, address_id: str, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let oid = jint(st.clone(), "nextObserverId")
+    mut_observers.push(obj_of([
+        ("id", jnum(oid)), ("docId", jtxt(doc_id.clone())), ("addressId", jtxt(address_id.clone())),
+        ("attached", jboolv(true)), ("calls", jv_list(Vec.new<std.json.Value>())), ("openedAt", jnum(now)),
+    ]))
+    let ns = obj_set(st, "observers", jv_list(mut_observers))
+    let ns = obj_set(ns, "nextObserverId", jnum(oid + 1))
+    // pin count on doc if present
+    let mut_docs = jlist(jget(ns.clone(), "docs"))
+    let di = sr_find_doc(mut_docs.clone(), doc_id.clone())
+    if di >= 0 {
+        mut_docs[di.to_u64()] = obj_set(mut_docs[di.to_u64()].clone(), "observerCount", jnum(sr_pin_count_observers(mut_observers, doc_id)))
+        return compact(obj_set(obj_set(ns, "docs", jv_list(mut_docs)), "observerId", jnum(oid)))
+    }
+    compact(obj_set(ns, "observerId", jnum(oid)))
+}
+
+pub fn session_runtime_retire_json(state_json: str, doc_id: str, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let mut_events = jlist(jget(st.clone(), "events"))
+    let di = sr_find_doc(mut_docs.clone(), doc_id.clone())
+    let mut_value = "null".clone()
+    if di >= 0 {
+        mut_value = jstr(mut_docs[di.to_u64()].clone(), "valueJson")
+        mut_docs[di.to_u64()] = obj_set(mut_docs[di.to_u64()].clone(), "retired", jboolv(true))
+    }
+    for i in 0..mut_observers.len() {
+        let ob = mut_observers[i].clone()
+        if jstr(ob.clone(), "docId") == doc_id && jbool(ob.clone(), "attached") {
+            let mut_calls = jlist(jget(ob.clone(), "calls"))
+            mut_calls.push(obj_of([
+                ("kind", jtxt("value")), ("valueJson", jtxt(mut_value.clone())),
+                ("opsJson", jtxt("[]".clone())), ("retired", jboolv(true)), ("at", jnum(now)),
+            ]))
+            mut_observers[i] = obj_set(ob, "calls", jv_list(mut_calls))
+        }
+    }
+    mut_events.push(obj_of([("event", jtxt("retire")), ("id", jtxt(doc_id)), ("at", jnum(now))]))
+    let ns = obj_set(st, "docs", jv_list(mut_docs))
+    let ns = obj_set(ns, "observers", jv_list(mut_observers))
+    compact(obj_set(ns, "events", jv_list(mut_events)))
+}
+
+pub fn session_runtime_observer_detach_json(state_json: str, observer_id: i64, now: i64) -> str {
+    let st = pj(state_json)
+    let mut_observers = jlist(jget(st.clone(), "observers"))
+    let mut_docs = jlist(jget(st.clone(), "docs"))
+    for i in 0..mut_observers.len() {
+        let ob = mut_observers[i].clone()
+        if jint(ob.clone(), "id") == observer_id && jbool(ob.clone(), "attached") {
+            mut_observers[i] = obj_set(ob.clone(), "attached", jboolv(false))
+            let did = jstr(ob.clone(), "docId")
+            let di = sr_find_doc(mut_docs.clone(), did.clone())
+            if di >= 0 {
+                mut_docs[di.to_u64()] = obj_set(mut_docs[di.to_u64()].clone(), "observerCount", jnum(sr_pin_count_observers(mut_observers.clone(), did)))
+            }
+        }
+    }
+    let ns = obj_set(st, "observers", jv_list(mut_observers))
+    compact(obj_set(ns, "docs", jv_list(mut_docs)))
+}
+
+/// Real wall-clock wait: uses canonical Blood Clock.now/sleep plus std.sys.TimerHeap
+/// to arm the earliest cache/watch deadline, waits out the delay, then ticks and reports
+/// measured elapsed milliseconds and the fired timer slot.
+pub fn session_runtime_wait_tick_json(state_json: str, delay_ms: i64, do_tick: bool) -> str needs { std.sys.Clock } {
+    let start = now_ms_clock()
+    let cap_ms = if delay_ms < 0 { 0 } else { delay_ms }
+    let mut_wait = cap_ms
+    let mut_state = pj(state_json)
+    if do_tick {
+        let arm = pj(session_runtime_arm_json(state_json.clone(), start))
+        let at_v = jget(arm.clone(), "at")
+        if !(at_v is .Null) {
+            let at = vint(at_v)
+            let due = if at < start { 0 } else { at - start }
+            if due < mut_wait { mut_wait = due }
+        }
+    }
+    let mut_heap = std.sys.TimerHeap.new()
+    let deadline = start + mut_wait
+    // TimerHeap deadlines are u64 nanoseconds throughout this clock domain; use ms values scaled.
+    if deadline >= 0 {
+        std.sys.TimerHeap.set(mut mut_heap, 0u64, .Some((deadline.to_u64()) * 1_000_000u64))
+    }
+    if mut_wait > 0 {
+        std.sys.Clock.sleep(std.time.millis(mut_wait))
+    }
+    let after = now_ms_clock()
+    let mut_fired = false
+    if deadline >= 0 {
+        match std.sys.TimerHeap.pop_due(mut mut_heap, (after.to_u64()) * 1_000_000u64) {
+            .Some(slot) => { if slot == 0u64 { mut_fired = true } },
+            .None => (),
+        }
+    }
+    if do_tick { mut_state = pj(session_runtime_tick_json(compact(mut_state.clone()), after)) }
+    let o = std.json.object()
+    o.push("state", mut_state)
+    o.push("elapsedMs", jnum(after - start))
+    o.push("waitedMs", jnum(mut_wait))
+    o.push("timerFired", jboolv(mut_fired))
+    o.push("next", pj(session_runtime_arm_json(compact(pj(state_json)), after)))
+    compact(o.finish())
+}
+
+// ===========================================================================
+// 3a. Cloudflare Durable Object async task-runner / alarm event loop
+// ===========================================================================
+
+pub fn cloudflare_runner_new_json(heartbeat_ms: i64, max_retries: i64) -> str {
+    let o = std.json.object()
+    o.push("offset", jnum(0))
+    o.push("heartbeatMs", jnum(heartbeat_ms))
+    o.push("maxRetries", jnum(max_retries))
+    o.push("script", jv_list(Vec.new<std.json.Value>()))
+    o.push("nextScript", jnum(0))
+    o.push("alarm", jnull())
+    o.push("lastWake", jnull())
+    o.push("wakes", jv_list(Vec.new<std.json.Value>()))
+    o.push("submissions", jv_list(Vec.new<std.json.Value>()))
+    o.push("tasks", jv_list(Vec.new<std.json.Value>()))
+    o.push("nextTaskId", jnum(1))
+    o.push("log", jv_list(Vec.new<std.json.Value>()))
+    compact(o.finish())
+}
+
+pub fn cloudflare_runner_script_json(state_json: str, responses_json: str) -> str {
+    let st = pj(state_json)
+    let res = pj(responses_json)
+    let ns = obj_set(st, "script", res)
+    compact(obj_set(ns, "nextScript", jnum(0)))
+}
+
+fn cf_find_submission(subs: Vec<std.json.Value>, request_id: str) -> i64 {
+    if request_id.len() == 0 { return -1 }
+    for i in 0..subs.len() {
+        if jstr(subs[i].clone(), "requestId") == request_id { return i.to_i64() }
+    }
+    -1
+}
+fn cf_harness_now(st: std.json.Value, actual_now: i64) -> i64 {
+    actual_now + jint(st.clone(), "offset")
+}
+
+fn cf_wake_of(st: std.json.Value, actual_now: i64) -> std.json.Value {
+    let tasks = jlist(jget(st.clone(), "tasks"))
+    let mut_active = false
+    let mut_at = -1i64
+    let offset = jint(st.clone(), "offset")
+    for i in 0..tasks.len() {
+        let t = tasks[i].clone()
+        let status = jstr(t.clone(), "status")
+        if status == "pending" || status == "running" || status == "hung" {
+            mut_active = true
+        } else if status == "sleeping" {
+            let until = jint(t.clone(), "until")
+            let sleep_at = until - offset
+            if mut_at < 0 || sleep_at < mut_at { mut_at = sleep_at }
+        }
+    }
+    let o = std.json.object()
+    o.push("active", jboolv(mut_active))
+    if mut_at >= 0 { o.push("at", jnum(mut_at)) } else { o.push("at", jnull()) }
+    o.finish()
+}
+
+fn cf_apply_arm(st: std.json.Value, actual_now: i64, force_active: bool) -> std.json.Value {
+    let wake = cf_wake_of(st.clone(), actual_now)
+    let active = jbool(wake.clone(), "active") || force_active
+    let hb = jint(st.clone(), "heartbeatMs")
+    let heartbeat = if active { actual_now + hb } else { -1 }
+    let wake_at = jget(wake.clone(), "at")
+    let sleep = if wake_at is .Null { -1 } else { vint(wake_at) }
+    let mut_at = -1i64
+    if heartbeat >= 0 { mut_at = heartbeat }
+    if sleep >= 0 && (mut_at < 0 || sleep < mut_at) { mut_at = sleep }
+    let alarm = if mut_at < 0 { jnull() } else { jnum(mut_at) }
+    let ns = obj_set(st, "alarm", alarm)
+    // notify lastWake on change
+    let last = jget(ns.clone(), "lastWake")
+    let same = !(last is .Null) && jbool(last.clone(), "active") == jbool(wake.clone(), "active") && (
+        (jget(last.clone(), "at") is .Null && jget(wake.clone(), "at") is .Null) ||
+        (!(jget(last.clone(), "at") is .Null) && !(jget(wake.clone(), "at") is .Null) && jint(last.clone(), "at") == jint(wake.clone(), "at"))
+    )
+    let ns = if same { ns } else {
+        let mut_wakes = jlist(jget(ns.clone(), "wakes"))
+        mut_wakes.push(wake.clone())
+        let n2 = obj_set(ns, "wakes", jv_list(mut_wakes))
+        obj_set(n2, "lastWake", wake)
+    }
+    ns
+}
+
+pub fn cloudflare_runner_submit_json(state_json: str, text: str, request_id: str, actual_now: i64) -> str {
+    let st = pj(state_json)
+    let mut_subs = jlist(jget(st.clone(), "submissions"))
+    let mut_tasks = jlist(jget(st.clone(), "tasks"))
+    let existing = cf_find_submission(mut_subs.clone(), request_id.clone())
+    if existing >= 0 {
+        let o = std.json.object()
+        o.push("state", st.clone())
+        o.push("deduplicated", jboolv(true))
+        o.push("submission", mut_subs[existing.to_u64()].clone())
+        return compact(o.finish())
+    }
+    let sub_id = mut_subs.len().to_i64() + 1
+    let task_id = jint(st.clone(), "nextTaskId")
+    mut_subs.push(obj_of([
+        ("id", jnum(sub_id)), ("requestId", jtxt(request_id.clone())), ("text", jtxt(text.clone())),
+        ("status", jtxt("queued")), ("answer", jnull()), ("taskId", jnum(task_id)),
+    ]))
+    mut_tasks.push(obj_of([
+        ("id", jnum(task_id)), ("submissionId", jnum(sub_id)), ("status", jtxt("pending")),
+        ("attempts", jnum(0)), ("kind", jtxt("turn")),
+    ]))
+    let mut_log = jlist(jget(st.clone(), "log"))
+    mut_log.push(obj_of([("event", jtxt("submit")), ("requestId", jtxt(request_id)), ("taskId", jnum(task_id)), ("at", jnum(cf_harness_now(st.clone(), actual_now)))]))
+    let ns = obj_set(st.clone(), "submissions", jv_list(mut_subs))
+    ns = obj_set(ns, "tasks", jv_list(mut_tasks))
+    ns = obj_set(ns, "nextTaskId", jnum(task_id + 1))
+    ns = obj_set(ns, "log", jv_list(mut_log))
+    // Arm before admitting work: heartbeat fallback; notify active wake.
+    let forced = obj_set(ns, "lastWake", jnull())
+    ns = cf_apply_arm(forced, actual_now, true)
+    let o = std.json.object()
+    o.push("state", ns)
+    o.push("deduplicated", jboolv(false))
+    o.push("submission", obj_of([("id", jnum(sub_id)), ("taskId", jnum(task_id))]))
+    compact(o.finish())
+}
+
+pub fn cloudflare_runner_remind_json(state_json: str, at_harness: i64, actual_now: i64) -> str {
+    let st = pj(state_json)
+    let mut_tasks = jlist(jget(st.clone(), "tasks"))
+    let tid = jint(st.clone(), "nextTaskId")
+    mut_tasks.push(obj_of([
+        ("id", jnum(tid)), ("status", jtxt("sleeping")), ("until", jnum(at_harness)),
+        ("kind", jtxt("reminder")), ("attempts", jnum(0)),
+    ]))
+    let ns = obj_set(st.clone(), "tasks", jv_list(mut_tasks))
+    let ns = obj_set(ns, "nextTaskId", jnum(tid + 1))
+    compact(obj_set(ns, "alarm", jget(cf_apply_arm(ns.clone(), actual_now, false), "alarm")))
+}
+
+fn cf_drive_once(st_in: std.json.Value, actual_now: i64) -> (std.json.Value, bool) {
+    let st = st_in.clone()
+    let mut_tasks = jlist(jget(st.clone(), "tasks"))
+    let mut_subs = jlist(jget(st.clone(), "submissions"))
+    let mut_log = jlist(jget(st.clone(), "log"))
+    let script = jlist(jget(st.clone(), "script"))
+    let mut_next_script = jint(st.clone(), "nextScript")
+    let hnow = cf_harness_now(st.clone(), actual_now)
+    let mut_progress = false
+    for ti in 0..mut_tasks.len() {
+        let t = mut_tasks[ti].clone()
+        let mut_status = jstr(t.clone(), "status")
+        if mut_status == "sleeping" {
+            let until = jint(t.clone(), "until")
+            if hnow >= until {
+                mut_tasks[ti] = obj_of([
+                    ("id", jget(t.clone(), "id")), ("kind", jget(t.clone(), "kind")),
+                    ("status", jtxt("terminal")), ("attempts", jget(t.clone(), "attempts")),
+                    ("result", jnum(hnow)),
+                ])
+                mut_log.push(obj_of([("event", jtxt("task_complete")), ("taskId", jget(t.clone(), "id")), ("at", jnum(hnow))]))
+                mut_progress = true
+            }
+            continue
+        }
+        if mut_status == "pending" || mut_status == "running" {
+            let sub_id = jint(t.clone(), "submissionId")
+            let attempts = jint(t.clone(), "attempts") + 1
+            let resp = if mut_next_script.to_u64() < script.len() {
+                let v = vstr(script[mut_next_script.to_u64()].clone())
+                mut_next_script += 1
+                v
+            } else { "unscripted".clone() }
+            if resp == "hang" {
+                mut_tasks[ti] = obj_of([
+                    ("id", jget(t.clone(), "id")), ("submissionId", jnum(sub_id)),
+                    ("status", jtxt("hung")), ("attempts", jnum(attempts)), ("kind", jget(t.clone(), "kind")),
+                ])
+                for si in 0..mut_subs.len() {
+                    if jint(mut_subs[si].clone(), "id") == sub_id {
+                        mut_subs[si] = obj_set(mut_subs[si].clone(), "status", jtxt("placed"))
+                    }
+                }
+                mut_log.push(obj_of([("event", jtxt("model_hang")), ("taskId", jget(t.clone(), "id")), ("attempt", jnum(attempts))]))
+                mut_progress = true
+                break
+            }
+            mut_tasks[ti] = obj_of([
+                ("id", jget(t.clone(), "id")), ("submissionId", jnum(sub_id)),
+                ("status", jtxt("terminal")), ("attempts", jnum(attempts)), ("kind", jget(t.clone(), "kind")),
+                ("result", jtxt(resp.clone())),
+            ])
+            for si in 0..mut_subs.len() {
+                if jint(mut_subs[si].clone(), "id") == sub_id {
+                    let ns = obj_set(mut_subs[si].clone(), "status", jtxt("done"))
+                    mut_subs[si] = obj_set(ns, "answer", jtxt(resp.clone()))
+                }
+            }
+            mut_log.push(obj_of([("event", jtxt("model_response")), ("taskId", jget(t.clone(), "id")), ("answer", jtxt(resp.clone())), ("attempt", jnum(attempts))]))
+            mut_progress = true
+            continue
+        }
+    }
+    let ns = obj_set(st, "tasks", jv_list(mut_tasks))
+    let ns = obj_set(ns, "submissions", jv_list(mut_subs))
+    let ns = obj_set(ns, "log", jv_list(mut_log))
+    let ns = obj_set(ns, "nextScript", jnum(mut_next_script))
+    (ns, mut_progress)
+}
+
+pub fn cloudflare_runner_drive_json(state_json: str, actual_now: i64, max_steps: i64) -> str {
+    let mut_st = pj(state_json)
+    let mut_steps = 0i64
+    while mut_steps < max_steps {
+        let (ns, prog) = cf_drive_once(mut_st.clone(), actual_now)
+        if !prog { break }
+        mut_st = ns
+        mut_steps += 1
+    }
+    mut_st = cf_apply_arm(mut_st, actual_now, false)
+    let o = std.json.object()
+    o.push("state", mut_st)
+    o.push("steps", jnum(mut_steps))
+    compact(o.finish())
+}
+
+pub fn cloudflare_runner_alarm_json(state_json: str, actual_now: i64, max_steps: i64) -> str {
+    let mut_st = cf_apply_arm(pj(state_json), actual_now, true)
+    // Recover hung/running tasks after eviction: retry attempt keeps measured outcome retry charge.
+    let mut_tasks = jlist(jget(mut_st.clone(), "tasks"))
+    let max_retries = jint(mut_st.clone(), "maxRetries")
+    let mut_log = jlist(jget(mut_st.clone(), "log"))
+    let mut_recovered = false
+    for ti in 0..mut_tasks.len() {
+        let t = mut_tasks[ti].clone()
+        let status = jstr(t.clone(), "status")
+        if status == "hung" || status == "running" {
+            let attempts = jint(t.clone(), "attempts")
+            if attempts > max_retries {
+                mut_tasks[ti] = obj_of([
+                    ("id", jget(t.clone(), "id")), ("submissionId", jget(t.clone(), "submissionId")),
+                    ("status", jtxt("terminal")), ("attempts", jnum(attempts)), ("kind", jget(t.clone(), "kind")),
+                    ("faulted", jtxt("retry limit")),
+                ])
+            } else {
+                mut_tasks[ti] = obj_of([
+                    ("id", jget(t.clone(), "id")), ("submissionId", jget(t.clone(), "submissionId")),
+                    ("status", jtxt("pending")), ("attempts", jnum(attempts)), ("kind", jget(t.clone(), "kind")),
+                    ("recovered", jboolv(true)),
+                ])
+            }
+            mut_log.push(obj_of([("event", jtxt("eviction_recovery")), ("taskId", jget(t.clone(), "id"))]))
+            mut_recovered = true
+        }
+    }
+    mut_st = obj_set(mut_st, "tasks", jv_list(mut_tasks))
+    mut_st = obj_set(mut_st, "log", jv_list(mut_log))
+    let mut_steps = 0i64
+    while mut_steps < max_steps {
+        let (ns, prog) = cf_drive_once(mut_st.clone(), actual_now)
+        if !prog { break }
+        mut_st = ns
+        mut_steps += 1
+    }
+    mut_st = cf_apply_arm(mut_st, actual_now, false)
+    let o = std.json.object()
+    o.push("state", mut_st)
+    o.push("hadWork", jboolv(mut_recovered || mut_steps > 0))
+    o.push("steps", jnum(mut_steps))
+    compact(o.finish())
+}
+
+pub fn cloudflare_runner_evict_json(state_json: str) -> str {
+    let st = pj(state_json)
+    let ns = obj_set(st, "wakes", jv_list(Vec.new<std.json.Value>()))
+    let ns = obj_set(ns, "lastWake", jnull())
+    compact(obj_set(ns, "evicted", jboolv(true)))
+}
+
+pub fn cloudflare_runner_advance_json(state_json: str, ms: i64) -> str {
+    let st = pj(state_json)
+    compact(obj_set(st.clone(), "offset", jnum(jint(st.clone(), "offset") + ms)))
+}
+
+pub fn cloudflare_runner_wake_json(state_json: str, actual_now: i64) -> str {
+    let st = pj(state_json)
+    compact(cf_wake_of(st, actual_now))
+}
+
+pub fn cloudflare_runner_progress_json(state_json: str) -> str {
+    let st = pj(state_json)
+    let tasks = jlist(jget(st.clone(), "tasks"))
+    let subs = jlist(jget(st.clone(), "submissions"))
+    let o = std.json.object()
+    o.push("alarm", jget(st.clone(), "alarm"))
+    o.push("wakes", jget(st.clone(), "wakes"))
+    o.push("tasks", jv_list(tasks))
+    o.push("submissions", jv_list(subs))
+    o.push("log", jget(st.clone(), "log"))
+    compact(o.finish())
+}
+
+// ===========================================================================
+// 3b. IndexedDB async request scheduling / transaction lifecycle
+// ===========================================================================
+
+/// Run a scripted IndexedDB transaction: requests are issued in order, each emits success/error,
+/// requests keep the transaction alive until the explicit commit/end; an unhandled request error
+/// aborts and rolls back every write, while preventDefault lets later requests continue.
+pub fn idb_async_tx_json(state_json: str, script_json: str) -> str {
+    let script = vlist(pj(script_json))
+    let start_state = pj(state_json)
+    let mut_cur = start_state.clone()
+    let mut_events: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_results: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_aborted = false
+    let mut_error = "".clone()
+    let mut_active = true
+    let mut_committed = false
+    let mut_tx_id = 1i64
+    let mut_req_id = 0i64
+    for i in 0..script.len() {
+        let rec = script[i].clone()
+        let kind = jstr(rec.clone(), "op")
+        if kind == "open" {
+            mut_tx_id = if jhas(rec.clone(), "id") { jint(rec.clone(), "id") } else { mut_tx_id }
+            let stores = jget(rec.clone(), "stores")
+            mut_events.push(obj_of([
+                ("event", jtxt("open")), ("txId", jnum(mut_tx_id)), ("stores", stores),
+                ("mode", jtxt(jstr(rec.clone(), "mode"))),
+            ]))
+            continue
+        }
+        if kind == "request" || kind == "abort" || kind == "commit" {
+            if !mut_active { continue }
+        }
+        if kind == "request" {
+            mut_req_id += 1
+            let rid = if jhas(rec.clone(), "requestId") { jint(rec.clone(), "requestId") } else { mut_req_id }
+            let action = jget(rec.clone(), "action")
+            let op_json = compact(action)
+            let r = pj(pi_sessions.durable_lifecycle.idb_transaction_json(compact(mut_cur.clone()), compact(jv_list([action.clone()]))))
+            if jbool(r.clone(), "ok") {
+                mut_cur = jget(r.clone(), "state")
+                mut_results.push(jget(r.clone(), "results"))
+                mut_events.push(obj_of([
+                    ("event", jtxt("request_success")), ("txId", jnum(mut_tx_id)), ("requestId", jnum(rid)),
+                    ("result", jget(r.clone(), "results")),
+                ]))
+            } else {
+                let err = jstr(r.clone(), "error")
+                mut_events.push(obj_of([
+                    ("event", jtxt("request_error")), ("txId", jnum(mut_tx_id)), ("requestId", jnum(rid)),
+                    ("error", jtxt(err.clone())),
+                ]))
+                let prevent = jbool(rec.clone(), "preventDefault")
+                if prevent {
+                    mut_events.push(obj_of([("event", jtxt("error_handled")), ("requestId", jnum(rid))]))
+                } else {
+                    mut_aborted = true
+                    mut_error = err.clone()
+                    mut_active = false
+                    mut_cur = start_state.clone()
+                    mut_events.push(obj_of([("event", jtxt("abort")), ("txId", jnum(mut_tx_id)), ("error", jtxt(err.clone()))]))
+                    break
+                }
+            }
+            let _ = op_json
+        } else if kind == "abort" {
+            mut_aborted = true
+            mut_error = if jhas(rec.clone(), "error") { jstr(rec.clone(), "error") } else { "AbortError: transaction aborted".clone() }
+            mut_active = false
+            mut_cur = start_state.clone()
+            mut_events.push(obj_of([("event", jtxt("abort")), ("txId", jnum(mut_tx_id)), ("error", jtxt(mut_error.clone()))]))
+            break
+        } else if kind == "commit" || kind == "end" {
+            mut_active = false
+            mut_committed = true
+            mut_events.push(obj_of([("event", jtxt("complete")), ("txId", jnum(mut_tx_id))]))
+            break
+        }
+    }
+    if mut_active && !mut_aborted {
+        mut_committed = true
+        mut_events.push(obj_of([("event", jtxt("complete")), ("txId", jnum(mut_tx_id))]))
+    }
+    let o = std.json.object()
+    if mut_aborted {
+        o.push("status", jtxt("aborted"))
+        o.push("error", jtxt(mut_error))
+        o.push("state", start_state.clone())
+    } else {
+        o.push("status", jtxt("committed"))
+        o.push("state", mut_cur)
+    }
+    o.push("committed", jboolv(mut_committed))
+    o.push("results", jv_list(mut_results))
+    o.push("events", jv_list(mut_events))
+    compact(o.finish())
+}
+
+pub fn idb_cursor_events_json(state_json: str, store_name: str, index_name: str, range_json: str, direction: str, limit: i64, script_json: str) -> str {
+    let script = vlist(pj(script_json))
+    let state = pj(state_json)
+    let mut_items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if index_name.len() > 0 {
+        let r = pj(pi_sessions.durable_lifecycle.idb_index_scan_json(compact(state.clone()), store_name.clone(), index_name.clone(), range_json.clone(), direction.clone(), limit))
+        if !jbool(r.clone(), "ok") { return compact(r) }
+        let its = jlist(jget(r, "items"))
+        for i in 0..its.len() { mut_items.push(its[i].clone()) }
+    } else {
+        let stores = jget(state.clone(), "stores")
+        let store_obj = jget(stores, store_name.clone())
+        let recs = jget(store_obj, "records")
+        let r = pj(pi_sessions.durable_lifecycle.idb_scan_json(compact(recs), range_json.clone(), direction.clone(), limit))
+        let its = jlist(jget(r, "items"))
+        for i in 0..its.len() { mut_items.push(its[i].clone()) }
+    }
+    let mut_events: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    mut_events.push(obj_of([("event", jtxt("openCursor"))]))
+    let mut_cur = 0i64
+    let mut_step = 0u64
+    while mut_step < script.len() {
+        let rec = script[mut_step].clone()
+        let op = jstr(rec.clone(), "op")
+        if op == "error" {
+            mut_events.push(obj_of([("event", jtxt("error")), ("error", jtxt(jstr(rec.clone(), "error")))]))
+            break
+        }
+        if op == "abort" {
+            mut_events.push(obj_of([("event", jtxt("abort"))]))
+            break
+        }
+        if op == "continue" || op == "success" {
+            if mut_cur >= mut_items.len().to_i64() {
+                mut_events.push(obj_of([("event", jtxt("cursor_null"))]))
+                break
+            }
+            let item = mut_items[mut_cur.to_u64()].clone()
+            mut_events.push(obj_of([
+                ("event", jtxt("cursor_success")), ("cursorIndex", jnum(mut_cur)),
+                ("key", jget(item.clone(), "key")), ("primaryKey", jget(item.clone(), "primaryKey")),
+                ("value", jget(item.clone(), "value")),
+            ]))
+            if limit >= 0 && mut_cur + 1 >= limit {
+                mut_events.push(obj_of([("event", jtxt("cursor_null"))]))
+                break
+            }
+            mut_cur += 1
+        }
+        mut_step += 1
+    }
+    let o = std.json.object()
+    o.push("ok", jboolv(true))
+    o.push("events", jv_list(mut_events))
+    o.push("items", jv_list(mut_items))
+    compact(o.finish())
+}
+
+pub fn idb_commit_batches_json(state_json: str, batches_json: str, fail_mode: str) -> str {
+    let st = pj(state_json)
+    let batches = vlist(pj(batches_json))
+    let mut_state = st.clone()
+    let mut_receipts: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_stored = 0i64
+    let mut_refused = "".clone()
+    let mut_tx_failed = false
+    for bi in 0..batches.len() {
+        let writes = vlist(batches[bi].clone())
+        // Apply writes by routing to idb_transaction_json operations.
+        let mut_ops: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let mut_batch_error = "".clone()
+        for wi in 0..writes.len() {
+            let w = writes[wi].clone()
+            let ty = jstr(w.clone(), "type")
+            if ty == "conversation" || ty == "entry" || ty == "task" || ty == "submission" {
+                let store = "${ty}s".clone()
+                mut_ops.push(obj_of([("op", jtxt("put")), ("store", jtxt(store)), ("value", jget(w.clone(), "value"))]))
+            } else if ty == "document.create" {
+                let rec = jget(w.clone(), "record")
+                let ops_store = "documents".clone()
+                mut_ops.push(obj_of([("op", jtxt("add")), ("store", jtxt(ops_store)), ("value", rec.clone())]))
+                let content = jget(w.clone(), "content")
+                if !(content is .Null) {
+                    if jstr(content.clone(), "kind") == "delta" {
+                        mut_batch_error = "Document ${jint(rec.clone(), "id")} delta has no base".clone()
+                    }
+                }
+            } else if ty == "document.copy" {
+                let rec = jget(w.clone(), "record")
+                let src = jget(w.clone(), "source")
+                mut_ops.push(obj_of([("op", jtxt("add")), ("store", jtxt("documents")), ("value", rec.clone())]))
+                let _ = src
+            } else if ty == "document.change" {
+                let id = jint(w.clone(), "id")
+                let c = jget(w.clone(), "content")
+                if jstr(c.clone(), "kind") == "delta" {
+                    // verify prior revision exists
+                    let revs = jlist(jget(mut_state.clone(), "revisions"))
+                    let mut_has = false
+                    for ri in 0..revs.len() {
+                        if jint(revs[ri].clone(), "documentId") == id { mut_has = true }
+                    }
+                    if !mut_has { mut_batch_error = "Document ${id} delta has no base".clone() }
+                }
+            } else if ty == "document.retire" {
+                let id = jint(w.clone(), "id")
+                mut_ops.push(obj_of([("op", jtxt("delete")), ("store", jtxt("documents")), ("key", jnum(id))]))
+            }
+        }
+        if fail_mode == "checks" && bi == 1 {
+            mut_tx_failed = true
+            break
+        }
+        if mut_batch_error.len() > 0 {
+            mut_refused = mut_batch_error.clone()
+            break
+        }
+        if mut_ops.len() > 0 {
+            let r = pj(pi_sessions.durable_lifecycle.idb_transaction_json(compact(mut_state.clone()), compact(jv_list(mut_ops))))
+            if !jbool(r.clone(), "ok") {
+                let err = jstr(r.clone(), "error")
+                if fail_mode == "checks" { mut_tx_failed = true; break }
+                mut_refused = err.clone()
+                break
+            }
+            mut_state = jget(r, "state")
+        }
+        if fail_mode == "writes" && bi == 1 { mut_tx_failed = true; break }
+        mut_stored += 1
+        mut_receipts.push(obj_of([("index", jnum(bi.to_i64())), ("seq", jnum((bi + 1).to_i64()))]))
+    }
+    let o = std.json.object()
+    if mut_tx_failed {
+        o.push("kind", jtxt("rejected"))
+        o.push("stored", jnum(0))
+        o.push("state", st)
+        o.push("receipts", jv_list(Vec.new<std.json.Value>()))
+        o.push("error", jtxt("IndexedDbFailure"))
+    } else if mut_refused.len() > 0 {
+        o.push("kind", jtxt("refused"))
+        o.push("stored", jnum(mut_stored))
+        o.push("refused", jtxt(mut_refused))
+        o.push("state", mut_state)
+        o.push("receipts", jv_list(mut_receipts))
+    } else {
+        o.push("kind", jtxt("stored"))
+        o.push("stored", jnum(mut_stored))
+        o.push("state", mut_state)
+        o.push("receipts", jv_list(mut_receipts))
+    }
+    compact(o.finish())
+}
+
+// ===========================================================================
+// 4. Remaining packages/durable/src parity modules
+// ===========================================================================
+
+pub fn scan_start_json(requested_json: str, cursor_json: str, fallback: str) -> str {
+    let req = pj(requested_json)
+    let cur = pj(cursor_json)
+    if !(req is .Null) && req is .Str { value: r } && r != "ascending" && r != "descending" {
+        return "{\"ok\":false,\"error\":\"Invalid scan order: ${r}\"}"
+    }
+    let mut_order = fallback.clone()
+    if req is .Str { value: r } { mut_order = r.clone() }
+    if cur is .Null {
+        let o = std.json.object()
+        o.push("ok", jboolv(true))
+        o.push("order", jtxt(mut_order))
+        o.push("after", jnull())
+        return compact(o.finish())
+    }
+    let after = jget(cur.clone(), "after")
+    if !(after is .Number { .. }) { return "{\"ok\":false,\"error\":\"Invalid storage cursor\"}" }
+    let stored = jget(cur.clone(), "order")
+    if !(stored is .Null) {
+        let s = vstr(stored.clone())
+        if s != "ascending" && s != "descending" { return "{\"ok\":false,\"error\":\"Invalid storage cursor\"}" }
+        mut_order = s.clone()
+    }
+    if req is .Str { value: r } && r != mut_order {
+        return "{\"ok\":false,\"error\":\"The cursor continues a ${mut_order} scan; the query asks for ${r}\"}"
+    }
+    let o = std.json.object()
+    o.push("ok", jboolv(true))
+    o.push("order", jtxt(mut_order))
+    o.push("after", jnum(vint(after)))
+    compact(o.finish())
+}
+
+pub fn next_cursor_json(id: i64, order: str) -> str {
+    "{\"after\":${id},\"order\":${std.json.Value.Str { value: order.clone() }.encode()}}"
+}
+
+pub fn statements_plan_json(rows_json: str, width: i64, max_params: i64) -> str {
+    let rows = vlist(pj(rows_json))
+    let mut_small_count = 0i64
+    let mut_large_count = 0i64
+    let mut_arrays: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_cur_len = 2i64
+    let mut_cur_count = 0i64
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let mut_text = 0i64
+        if row is .List { items } {
+            for ci in 0..items.len() {
+                if items[ci] is .Str { value } { mut_text += value.len().to_i64() }
+            }
+        }
+        let is_large = mut_text > 8 * 1024
+        if is_large {
+            mut_large_count += 1
+        } else {
+            mut_small_count += 1
+            let row_len = compact(row.clone()).len().to_i64()
+            let add = if mut_cur_count > 0 { 1 + row_len } else { row_len }
+            if mut_cur_count > 0 && mut_cur_len + add > 512 * 1024 {
+                mut_arrays.push(jnum(mut_cur_count))
+                mut_cur_len = 2
+                mut_cur_count = 0
+            }
+            if mut_cur_count > 0 { mut_cur_len += 1 }
+            mut_cur_len += row_len
+            mut_cur_count += 1
+        }
+    }
+    if mut_cur_count > 0 { mut_arrays.push(jnum(mut_cur_count)) }
+    // bound inserts: sizes 1,2,4,... while size*rowWidth*2 <= maxParams; then shrink to fit remaining.
+    let mut_bound_sizes: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let width_eff = if width > 0 { width } else { 1 }
+    let mut_size = 1i64
+    while mut_size * 2 * width_eff <= max_params { mut_size *= 2 }
+    let mut_remaining = mut_large_count
+    while mut_remaining > 0 {
+        let mut_fit = mut_size
+        while mut_fit > 1 && mut_fit > mut_remaining { mut_fit = mut_fit / 2 }
+        let take = if mut_fit < mut_remaining { mut_fit } else { mut_remaining }
+        mut_bound_sizes.push(jnum(take))
+        mut_remaining -= take
+    }
+    let o = std.json.object()
+    o.push("smallRows", jnum(mut_small_count))
+    o.push("largeRows", jnum(mut_large_count))
+    o.push("jsonArrays", jv_list(mut_arrays))
+    o.push("boundStatements", jv_list(mut_bound_sizes))
+    o.push("maxArrayCharacters", jnum(512 * 1024))
+    o.push("maxParameters", jnum(max_params))
+    compact(o.finish())
+}
+
+pub fn store_namespace_json(scope_json: str) -> str {
+    let sc = pj(scope_json)
+    let kind = jstr(sc.clone(), "kind")
+    if kind == "session" { return jtxt("session").encode() }
+    if kind == "conversation" { return jtxt("conversation:${jint(sc.clone(), "conversationId")}").encode() }
+    if kind == "task" { return jtxt("task:${jint(sc.clone(), "taskId")}").encode() }
+    jtxt("").encode()
+}
+
+pub fn store_address_json(kind: str, scope_json: str, key_json: str, owner: str) -> str {
+    let sc = pj(scope_json)
+    let sk = jstr(sc.clone(), "kind")
+    let owner_id = if sk == "session" { 0i64 } else if sk == "conversation" { jint(sc.clone(), "conversationId") } else { jint(sc.clone(), "taskId") }
+    let key = pj(key_json)
+    let family = if key is .Null { 0i64 } else { 1i64 }
+    let key_value = if key is .Null { "".clone() } else if key is .Str { value } { value.clone() } else { compact(key.clone()) }
+    let o = std.json.object()
+    o.push("namespace", jtxt(if sk == "session" { "session".clone() } else if sk == "conversation" { "conversation:${owner_id}" } else { "task:${owner_id}" }))
+    o.push("kind", jtxt(kind.clone()))
+    o.push("scopeKind", jtxt(sk.clone()))
+    o.push("ownerId", jnum(owner_id))
+    o.push("family", jnum(family))
+    o.push("key", jtxt(key_value))
+    o.push("owner", jtxt(owner.clone()))
+    compact(o.finish())
+}
+
+pub fn store_alive_at_json(record_json: str, at_json: str) -> str {
+    let rec = pj(record_json)
+    let at = pj(at_json)
+    let retired = jget(rec.clone(), "retiredAt")
+    let created = jint(rec.clone(), "createdAt")
+    let alive = if at is .Str { value: s } && s == "current" {
+        retired is .Null
+    } else {
+        let point = vint(at)
+        created <= point && (retired is .Null || point < vint(retired))
+    }
+    if alive { "true".clone() } else { "false".clone() }
+}
+
+/// Streaming line scanner semantics: start/end byte offsets, first line end, last line start,
+/// selected/first-line decoded byte lengths, BOM stripping. Input is the UTF-8 text (chunks
+/// concatenated); chunks_json may be an array of strings or a single string.
+pub fn line_scan_json(chunks_json: str, start_line: i64, end_line: i64) -> str {
+    if start_line < 0 || end_line <= start_line {
+        return "{\"ok\":false,\"error\":\"RangeError: Invalid line range\"}"
+    }
+    let trimmed = chunks_json.trim()
+    let is_json = trimmed.len() > 0 && (trimmed.byte(0) == '"' || trimmed.byte(0) == '[')
+    let mut_text = chunks_json.clone()
+    if is_json {
+        let p = pj(chunks_json.clone())
+        if p is .Str { value } { mut_text = value.clone() } else {
+            let parts = vlist(pj(chunks_json))
+            let b = std.text.with_capacity(64)
+            for i in 0..parts.len() { b.push(vstr(parts[i].clone())) }
+            mut_text = b.clone()
+        }
+    }
+    let text = mut_text.clone()
+    let bytes = std.bytes.of_str(text.clone())
+    let total = bytes.len()
+    let mut_bom = total >= 3 && bytes.byte(0) == 0xef && bytes.byte(1) == 0xbb && bytes.byte(2) == 0xbf
+    let mut_newlines = 0i64
+    let mut_start: i64 = if start_line == 0 { 0 } else { -1 }
+    let mut_end: i64 = -1
+    let mut_first_line_end: i64 = -1
+    let mut_last_line_start: i64 = -1
+    let mut_line_start = 0i64
+    let mut_i = 0u64
+    while mut_i < total {
+        if bytes.byte(mut_i) == 0x0a {
+            let pos = mut_i.to_i64()
+            if mut_newlines == start_line && mut_first_line_end < 0 { mut_first_line_end = pos }
+            if mut_newlines == end_line - 1 && mut_end < 0 { mut_end = pos }
+            mut_newlines += 1
+            mut_line_start = pos + 1
+            if mut_newlines == start_line { mut_start = mut_line_start }
+            if mut_newlines == end_line - 1 { mut_last_line_start = mut_line_start }
+        }
+        mut_i += 1
+    }
+    if mut_start < 0 { mut_start = total.to_i64() }
+    if mut_end < 0 { mut_end = total.to_i64() }
+    if mut_first_line_end < 0 { mut_first_line_end = total.to_i64() }
+    if mut_last_line_start < 0 { mut_last_line_start = mut_line_start }
+    // selected bytes excluding newline; BOM skipping not needed since selected starts after BOM unless line 0
+    let bom_cut = if mut_bom { 3u64 } else { 0u64 }
+    let sel_start = (mut_start.to_u64()) + if mut_start == 0 { bom_cut } else { 0u64 }
+    let sel_end = mut_end.to_u64()
+    let selected = if sel_end > sel_start { sel_end - sel_start } else { 0u64 }
+    let first_end = (mut_first_line_end.to_u64() + if mut_first_line_end < 0 { 0 } else { 0 })
+    let first_start = (mut_start.to_u64()) + if start_line == 0 { bom_cut } else { 0u64 }
+    let first_bytes = if first_end > first_start { first_end - first_start } else { 0u64 }
+    let o = std.json.object()
+    o.push("ok", jboolv(true))
+    o.push("newlines", jnum(mut_newlines))
+    o.push("start", jnum(mut_start))
+    o.push("end", jnum(mut_end))
+    o.push("firstLineEnd", jnum(mut_first_line_end))
+    o.push("lastLineStart", jnum(mut_last_line_start))
+    o.push("selectedBytes", jnum(selected.to_i64()))
+    o.push("firstLineBytes", jnum(first_bytes.to_i64()))
+    o.push("bom", jboolv(mut_bom))
+    compact(o.finish())
+}
+
+fn ct_lru_use(items: Vec<std.json.Value>, key: i64) -> Option<std.json.Value> {
+    for i in 0..items.len() {
+        if jint(items[i].clone(), "key") == key { return .Some(items[i].clone()) }
+    }
+    .None
+}
+fn ct_lru_put(items: Vec<std.json.Value>, key: i64, val: std.json.Value, capacity: i64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() {
+        if jint(items[i].clone(), "key") != key { out.push(items[i].clone()) }
+    }
+    out.push(obj_of([("key", jnum(key)), ("value", val.clone())]))
+    while out.len().to_i64() > capacity {
+        let trimmed: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 1..out.len() { trimmed.push(out[i].clone()) }
+        return trimmed
+    }
+    out
+}
+
+pub fn conversation_tails_apply_json(state_json: str, writes_json: str, latest_cap: i64, marker_cap: i64) -> str {
+    let mut_st = pj(state_json)
+    let mut_latest = jlist(jget(mut_st.clone(), "latest"))
+    let mut_markers = jlist(jget(mut_st.clone(), "markers"))
+    let writes = vlist(pj(writes_json))
+    for i in 0..writes.len() {
+        let w = writes[i].clone()
+        let ty = jstr(w.clone(), "type")
+        if ty == "conversation" {
+            let val = jget(w.clone(), "value")
+            let has_parent = jhas(val.clone(), "parent") && !(jget(val.clone(), "parent") is .Null)
+            if !has_parent {
+                let id = jint(val.clone(), "id")
+                mut_latest = ct_lru_put(mut_latest, id, jnull(), latest_cap)
+                mut_markers = ct_lru_put(mut_markers, id, jnull(), marker_cap)
+            }
+        } else if ty == "entry" {
+            let e = jget(w.clone(), "value")
+            let cid = jint(e.clone(), "conversationId")
+            let eid = jint(e.clone(), "id")
+            mut_latest = ct_lru_put(mut_latest, cid, jnum(eid), latest_cap)
+            if jhas(e.clone(), "head") && !(jget(e.clone(), "head") is .Null) {
+                mut_markers = ct_lru_put(mut_markers, cid, e, marker_cap)
+            }
+        }
+    }
+    mut_st = obj_set(mut_st, "latest", jv_list(mut_latest))
+    mut_st = obj_set(mut_st, "markers", jv_list(mut_markers))
+    compact(mut_st)
+}
+
+pub fn conversation_tails_read_json(state_json: str, kind: str, conversation_id: i64) -> str {
+    let st = pj(state_json)
+    let list = if kind == "marker" { jlist(jget(st, "markers")) } else { jlist(jget(st, "latest")) }
+    for i in 0..list.len() {
+        if jint(list[i].clone(), "key") == conversation_id { return compact(list[i].clone()) }
+    }
+    "{\"known\":false}".clone()
+}
+
+/// CachedStorage semantics: LRU record sizes, live tasks pinned until terminal, ended tasks
+/// awaited records kept, and reads discarded when an overlapping publication wrote the record.
+pub fn cached_storage_events_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let conv_cap = 4096i64
+    let task_cap = 256i64
+    let sub_cap = 256i64
+    let mut_convs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_tasks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_live: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_awaited: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_subs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_reads: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_hits = 0i64
+    let mut_misses = 0i64
+    let mut_dropped = 0i64
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        let kind = jstr(ev.clone(), "event")
+        if kind == "read_start" {
+            let id = jint(ev.clone(), "id")
+            let rec_ty = jstr(ev.clone(), "type")
+            let mut_hit = false
+            if rec_ty == "conversation" {
+                if ct_lru_use(mut_convs.clone(), id).is_some() { mut_hit = true }
+            } else if rec_ty == "submission" {
+                if ct_lru_use(mut_subs.clone(), id).is_some() { mut_hit = true }
+            } else if rec_ty == "task" {
+                if ct_lru_use(mut_live.clone(), id).is_some() || ct_lru_use(mut_awaited.clone(), id).is_some() || ct_lru_use(mut_tasks.clone(), id).is_some() { mut_hit = true }
+            }
+            if mut_hit { mut_hits += 1 } else { mut_misses += 1 }
+            let mut_found = false
+            for ri in 0..mut_reads.len() {
+                if jint(mut_reads[ri].clone(), "id") == id {
+                    let cnt = jint(mut_reads[ri].clone(), "count") + 1
+                    mut_reads[ri] = obj_of([("id", jnum(id)), ("count", jnum(cnt)), ("version", jget(mut_reads[ri].clone(), "version"))])
+                    mut_found = true
+                }
+            }
+            if !mut_found { mut_reads.push(obj_of([("id", jnum(id)), ("count", jnum(1)), ("version", jnum(0))])) }
+        } else if kind == "read_end" {
+            let id = jint(ev.clone(), "id")
+            let rec_ty = jstr(ev.clone(), "type")
+            let mut_val = jget(ev.clone(), "value")
+            let mut_keep = true
+            let mut_new_reads: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for ri in 0..mut_reads.len() {
+                let rd = mut_reads[ri].clone()
+                if jint(rd.clone(), "id") == id {
+                    if jint(rd.clone(), "version") > 0 { mut_keep = false; mut_dropped += 1 }
+                    let cnt = jint(rd.clone(), "count") - 1
+                    if cnt > 0 { mut_new_reads.push(obj_of([("id", jnum(id)), ("count", jnum(cnt)), ("version", jget(rd.clone(), "version"))])) }
+                } else { mut_new_reads.push(rd) }
+            }
+            mut_reads = mut_new_reads
+            if mut_keep {
+                if rec_ty == "conversation" { mut_convs = ct_lru_put(mut_convs, id, mut_val, conv_cap) }
+                else if rec_ty == "submission" { mut_subs = ct_lru_put(mut_subs, id, mut_val, sub_cap) }
+                else if rec_ty == "task" {
+                    let status = jstr(jget(mut_val.clone(), "state"), "status")
+                    if status == "terminal" { mut_tasks = ct_lru_put(mut_tasks, id, mut_val, task_cap) }
+                    else { mut_live = ct_lru_put(mut_live, id, mut_val, 1_000_000) }
+                }
+            }
+        } else if kind == "publish" {
+            let writes = vlist(jget(ev.clone(), "writes"))
+            for wi in 0..writes.len() {
+                let w = writes[wi].clone()
+                let ty = jstr(w.clone(), "type")
+                if ty == "conversation" || ty == "task" || ty == "submission" {
+                    let val = jget(w.clone(), "value")
+                    let id = jint(val.clone(), "id")
+                    // mark in-flight reads version
+                    for ri in 0..mut_reads.len() {
+                        if jint(mut_reads[ri].clone(), "id") == id {
+                            mut_reads[ri] = obj_set(mut_reads[ri].clone(), "version", jnum(jint(mut_reads[ri].clone(), "version") + 1))
+                        }
+                    }
+                    if ty == "conversation" { mut_convs = ct_lru_put(mut_convs, id, val, conv_cap) }
+                    else if ty == "submission" { mut_subs = ct_lru_put(mut_subs, id, val, sub_cap) }
+                    else {
+                        let status = jstr(jget(val.clone(), "state"), "status")
+                        // remove from live/task lists then place
+                        let mut_live2: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                        for li in 0..mut_live.len() { if jint(mut_live[li].clone(), "key") != id { mut_live2.push(mut_live[li].clone()) } }
+                        mut_live = mut_live2
+                        let mut_tasks2: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                        for ti in 0..mut_tasks.len() { if jint(mut_tasks[ti].clone(), "key") != id { mut_tasks2.push(mut_tasks[ti].clone()) } }
+                        mut_tasks = mut_tasks2
+                        if status == "terminal" {
+                            let awaited_hit = ct_lru_use(mut_awaited.clone(), id).is_some()
+                            if awaited_hit {
+                                let mut_a2: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                                for ai in 0..mut_awaited.len() {
+                                    if jint(mut_awaited[ai].clone(), "key") == id { mut_a2.push(obj_of([("key", jnum(id)), ("value", val.clone())])) }
+                                    else { mut_a2.push(mut_awaited[ai].clone()) }
+                                }
+                                mut_awaited = mut_a2
+                            } else { mut_tasks = ct_lru_put(mut_tasks, id, val, task_cap) }
+                        } else { mut_live = ct_lru_put(mut_live, id, val, 1_000_000) }
+                    }
+                }
+            }
+        } else if kind == "await_task" {
+            let id = jint(ev.clone(), "id")
+            mut_awaited = ct_lru_put(mut_awaited, id, jnull(), 1_000_000)
+        } else if kind == "leave_wait" {
+            let id = jint(ev.clone(), "id")
+            let mut_a2: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for ai in 0..mut_awaited.len() {
+                if jint(mut_awaited[ai].clone(), "key") != id { mut_a2.push(mut_awaited[ai].clone()) }
+            }
+            mut_awaited = mut_a2
+        } else if kind == "stats" { () }
+    }
+    let o = std.json.object()
+    o.push("conversations", jnum(mut_convs.len().to_i64()))
+    o.push("tasks", jnum(mut_tasks.len().to_i64()))
+    o.push("liveTasks", jnum(mut_live.len().to_i64()))
+    o.push("awaited", jnum(mut_awaited.len().to_i64()))
+    o.push("submissions", jnum(mut_subs.len().to_i64()))
+    o.push("hits", jnum(mut_hits))
+    o.push("misses", jnum(mut_misses))
+    o.push("droppedReads", jnum(mut_dropped))
+    compact(o.finish())
+}
+
+pub fn partial_changes_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let mut_text: Vec<std.json.Value> = Vec.new<std.json.Value>() // {contentIndex, field, text}
+    let mut_tools: Vec<std.json.Value> = Vec.new<std.json.Value>() // {contentIndex, raw, snapshot}
+    let mut_plans: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_taken: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        let op = jstr(ev.clone(), "op")
+        if op == "text_delta" || op == "thinking_delta" {
+            let ci = jint(ev.clone(), "contentIndex")
+            let field = if op == "text_delta" { "text".clone() } else { "thinking".clone() }
+            let delta = jstr(ev.clone(), "delta")
+            let mut_found = false
+            for j in 0..mut_text.len() {
+                let it = mut_text[j].clone()
+                if jint(it.clone(), "contentIndex") == ci && jstr(it.clone(), "field") == field {
+                    mut_text[j] = obj_set(it, "text", jtxt("${jstr(mut_text[j].clone(), "text")}${delta}"))
+                    mut_found = true
+                }
+            }
+            if !mut_found { mut_text.push(obj_of([("contentIndex", jnum(ci)), ("field", jtxt(field)), ("text", jtxt(delta))])) }
+        } else if op == "text_end" || op == "thinking_end" {
+            let ci = jint(ev.clone(), "contentIndex")
+            let mut_kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_text.len() {
+                if jint(mut_text[j].clone(), "contentIndex") != ci { mut_kept.push(mut_text[j].clone()) }
+            }
+            mut_text = mut_kept
+        } else if op == "toolcall_start" {
+            let ci = jint(ev.clone(), "contentIndex")
+            let mut_tools2: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let mut_ex = false
+            for j in 0..mut_tools.len() {
+                if jint(mut_tools[j].clone(), "contentIndex") != ci { mut_tools2.push(mut_tools[j].clone()) } else { mut_ex = true }
+            }
+            mut_tools = mut_tools2
+            let _ = mut_ex
+            mut_tools.push(obj_of([("contentIndex", jnum(ci)), ("raw", jtxt("".clone())), ("snapshot", jtxt("{}".clone())), ("committed", jboolv(false))]))
+        } else if op == "toolcall_delta" {
+            let ci = jint(ev.clone(), "contentIndex")
+            let delta = jstr(ev.clone(), "delta")
+            for j in 0..mut_tools.len() {
+                let it = mut_tools[j].clone()
+                if jint(it.clone(), "contentIndex") == ci {
+                    let raw = "${jstr(it.clone(), "raw")}${delta}"
+                    let snap = pi_base.types.parse_or_null(raw.clone())
+                    let mut_n = obj_set(it.clone(), "raw", jtxt(raw.clone()))
+                    if snap is .Object { .. } { mut_n = obj_set(mut_n, "snapshot", jtxt(snap.encode())) }
+                    // drop tracking if root non-object set
+                    if !(snap is .Null) && !(snap is .Object { .. }) {
+                        let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                        for k in 0..mut_tools.len() { if jint(mut_tools[k].clone(), "contentIndex") != ci { kept.push(mut_tools[k].clone()) } }
+                        mut_tools = kept
+                    } else { mut_tools[j] = mut_n }
+                }
+            }
+        } else if op == "toolcall_end" {
+            let ci = jint(ev.clone(), "contentIndex")
+            let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_tools.len() { if jint(mut_tools[j].clone(), "contentIndex") != ci { kept.push(mut_tools[j].clone()) } }
+            mut_tools = kept
+        } else if op == "take" {
+            let fields: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_text.len() { fields.push(mut_text[j].clone()) }
+            let tc: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let mut_new_tools: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_tools.len() {
+                let it = mut_tools[j].clone()
+                tc.push(obj_of([("contentIndex", jget(it.clone(), "contentIndex")), ("snapshot", jtxt(jstr(it.clone(), "snapshot")))]))
+                mut_new_tools.push(obj_set(it, "committed", jboolv(true)))
+            }
+            mut_tools = mut_new_tools
+            mut_text = Vec.new<std.json.Value>()
+            let commit = obj_of([("fields", jv_list(fields)), ("toolCalls", jv_list(tc))])
+            mut_plans.push(commit.clone())
+            mut_taken = vlist(jget(commit.clone(), "fields"))
+        } else if op == "restore" {
+            // restore the last taken fields to pending
+            for j in 0..mut_taken.len() { mut_text.push(mut_taken[j].clone()) }
+            mut_taken = Vec.new<std.json.Value>()
+            // mark tools uncommitted
+            let mut_new_tools: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_tools.len() { mut_new_tools.push(obj_set(mut_tools[j].clone(), "committed", jboolv(false))) }
+            mut_tools = mut_new_tools
+        }
+    }
+    let o = std.json.object()
+    o.push("commits", jv_list(mut_plans))
+    o.push("pendingText", jv_list(mut_text))
+    o.push("trackedTools", jv_list(mut_tools))
+    compact(o.finish())
+}
+
+pub fn run_ends_plan_json(notes_json: str, registry_json: str, settings_json: str) -> str {
+    let notes = vlist(pj(notes_json))
+    let registry = pj(registry_json)
+    let settings = pj(settings_json)
+    let mut_calls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_errors: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if !(registry is .Object { .. }) { return "{\"ok\":false,\"error\":\"registry host failure\"}" }
+    if !(settings is .Object { .. }) { return "{\"ok\":false,\"error\":\"settings host failure\"}" }
+    let extensions = vlist(jget(registry.clone(), "extensions"))
+    for ni in 0..notes.len() {
+        let note = notes[ni].clone()
+        let conv = jint(note.clone(), "conversationId")
+        let selected = vlist(jget(note.clone(), "extensions"))
+        for ei in 0..extensions.len() {
+            let ext = extensions[ei].clone()
+            let name = jstr(ext.clone(), "name")
+            let mut_is_sel = false
+            for si in 0..selected.len() {
+                let s = selected[si].clone()
+                if s is .Str { value } && value == name { mut_is_sel = true }
+                if s is .Object { .. } && jstr(s.clone(), "name") == name { mut_is_sel = true }
+            }
+            if !mut_is_sel { continue }
+            let hooks = vlist(jget(ext.clone(), "hooks"))
+            for hi in 0..hooks.len() {
+                let h = hooks[hi].clone()
+                if jstr(h.clone(), "event") == "run_end" || jstr(h.clone(), "name") == "onRunEnd" {
+                    mut_calls.push(obj_of([
+                        ("conversationId", jnum(conv)), ("extension", jtxt(name.clone())),
+                        ("hook", jtxt("onRunEnd")), ("end", jget(note.clone(), "end")),
+                        ("action", jget(h.clone(), "action")),
+                    ]))
+                }
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("ok", jboolv(true))
+    o.push("calls", jv_list(mut_calls))
+    o.push("errors", jv_list(mut_errors))
+    compact(o.finish())
+}
+
+pub fn registry_reader_events_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let mut_snapshot: std.json.Value = obj_of([("value", jtxt("initial".clone()))])
+    let mut_compose_last_good = mut_snapshot.clone()
+    let mut_listeners: Vec<i64> = Vec.new<i64>()
+    let mut_notify: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_next = 1i64
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        let op = jstr(ev.clone(), "op")
+        if op == "compose_value" {
+            mut_compose_last_good = jget(ev.clone(), "value")
+            mut_snapshot = jget(ev.clone(), "value")
+        } else if op == "compose_fail" {
+            mut_snapshot = mut_compose_last_good.clone()
+        } else if op == "value" {
+            // Chord registry value read advances snapshot; non-reentrant call from listener would throw
+            mut_snapshot = mut_compose_last_good.clone()
+            for li in 0..mut_listeners.len() { mut_notify.push(jnum(mut_listeners[li])) }
+        } else if op == "subscribe" {
+            let id = mut_next
+            mut_next += 1
+            mut_listeners.push(id)
+        } else if op == "detach" {
+            // detach all listeners
+            mut_listeners = Vec.new<i64>()
+        } else if op == "compose_end" {
+            // closing composition does not notify
+        }
+    }
+    let o = std.json.object()
+    o.push("snapshot", mut_snapshot)
+    o.push("listenerNotifies", jv_list(mut_notify))
+    o.push("listeners", jnum(mut_listeners.len().to_i64()))
+    compact(o.finish())
+}
+
+fn pd_split_lines_with_endings(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let mut_start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            out.push(s[mut_start..i + 1].clone())
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < s.len() { out.push(s[mut_start..s.len()].clone()) }
+    out
+}
+
+fn pd_normalize_fuzzy(s: str) -> str {
+    let lines = pd_split_lines_with_endings(s.clone())
+    let b = std.text.with_capacity(s.len())
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let has_nl = line.len() > 0 && line.byte(line.len() - 1) == '\n'
+        let mut_end = line.len()
+        if has_nl { mut_end -= 1 }
+        if mut_end > 0 && line.byte(mut_end - 1) == '\r' { mut_end -= 1 }
+        while mut_end > 0 && (line.byte(mut_end - 1) == ' ' || line.byte(mut_end - 1) == '\t') { mut_end -= 1 }
+        let mut_core = line[0..mut_end].clone()
+        // smart quotes/dashes/spaces common replacements
+        mut_core = mut_core.replace("\u{2018}", "'").replace("\u{2019}", "'").replace("\u{201A}", "'").replace("\u{201B}", "'")
+        mut_core = mut_core.replace("\u{201C}", "\"").replace("\u{201D}", "\"").replace("\u{201E}", "\"").replace("\u{201F}", "\"")
+        mut_core = mut_core.replace("\u{2010}", "-").replace("\u{2011}", "-").replace("\u{2012}", "-").replace("\u{2013}", "-").replace("\u{2014}", "-").replace("\u{2015}", "-").replace("\u{2212}", "-")
+        mut_core = mut_core.replace("\u{00A0}", " ").replace("\u{2002}", " ").replace("\u{2003}", " ").replace("\u{2004}", " ").replace("\u{2005}", " ").replace("\u{2006}", " ").replace("\u{2007}", " ").replace("\u{2008}", " ").replace("\u{2009}", " ").replace("\u{200A}", " ").replace("\u{202F}", " ").replace("\u{205F}", " ").replace("\u{3000}", " ")
+        b.push(mut_core)
+        if has_nl { b.push("\n".clone()) }
+    }
+    b.clone()
+}
+
+pub fn edit_diff_apply_json(original: str, base: str, edits_json: str) -> str {
+    let edits = vlist(pj(edits_json))
+    let mut_content = base.clone()
+    let mut_used_fuzzy = false
+    let mut_error = "".clone()
+    let mut_applied: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_fuzzy_base = pd_normalize_fuzzy(base.clone())
+    let orig_lines = pd_split_lines_with_endings(original.clone())
+    let base_lines = pd_split_lines_with_endings(base.clone())
+    let mut_preserve = orig_lines.len() == base_lines.len()
+    for i in 0..edits.len() {
+        let ed = edits[i].clone()
+        let old = jstr(ed.clone(), "oldText")
+        let new = jstr(ed.clone(), "newText")
+        if old.len() == 0 { mut_error = "edits: oldText must not be empty".clone(); break }
+        let exact_opt: Option<u64> = try { .Some(mut_content.find(old.clone())?) } catch { _ => .None }
+        let mut_idx: i64 = -1
+        let mut_len: i64 = 0
+        let mut_fuzzy = false
+        match exact_opt {
+            .Some(pos) => { mut_idx = pos.to_i64(); mut_len = old.len().to_i64() },
+            .None => {
+                let f_old = pd_normalize_fuzzy(old.clone())
+                let f_content = pd_normalize_fuzzy(mut_content.clone())
+                let fpos_opt: Option<u64> = try { .Some(f_content.find(f_old.clone())?) } catch { _ => .None }
+                match fpos_opt {
+                    .Some(pos) => { mut_idx = pos.to_i64(); mut_len = f_old.len().to_i64(); mut_fuzzy = true; mut_used_fuzzy = true; mut_fuzzy_base = f_content.clone() },
+                    .None => { mut_error = "Edit ${i} oldText not found".clone(); break },
+                }
+            },
+        }
+        let idx_u = mut_idx.to_u64()
+        let end_u = idx_u + mut_len.to_u64()
+        let before_src = if mut_fuzzy { mut_fuzzy_base.clone() } else { mut_content.clone() }
+        let mut_replaced = std.text.with_capacity(mut_content.len() + new.len())
+        if mut_fuzzy {
+            // apply on fuzzy base content positions: map to actual? when line counts align preserve via base
+            let mut_fuzzy_new = std.text.with_capacity(mut_fuzzy_base.len() + new.len())
+            mut_fuzzy_new.push(mut_fuzzy_base[0..idx_u].clone())
+            mut_fuzzy_new.push(new.clone())
+            mut_fuzzy_new.push(mut_fuzzy_base[end_u..mut_fuzzy_base.len()].clone())
+            mut_fuzzy_base = mut_fuzzy_new.clone()
+            mut_content = mut_fuzzy_new
+        } else {
+            mut_replaced.push(mut_content[0..idx_u].clone())
+            mut_replaced.push(new.clone())
+            mut_replaced.push(mut_content[end_u..mut_content.len()].clone())
+            mut_content = mut_replaced.clone()
+        }
+        mut_applied.push(obj_of([("index", jnum(i.to_i64())), ("usedFuzzy", jboolv(mut_fuzzy)), ("indexPos", jnum(mut_idx))]))
+        let _ = mut_preserve
+    }
+    if mut_error.len() > 0 {
+        return compact(obj_of([("ok", jboolv(false)), ("error", jtxt(mut_error.clone()))]))
+    }
+    let o = std.json.object()
+    o.push("ok", jboolv(true))
+    o.push("baseContent", jtxt(base.clone()))
+    o.push("newContent", jtxt(mut_content.clone()))
+    o.push("usedFuzzyMatch", jboolv(mut_used_fuzzy))
+    o.push("edits", jv_list(mut_applied))
+    o.push("detectedEnding", jtxt(if base.clone().contains("\r\n") && (base.find("\r\n") catch { _ => base.len() }) < (base.find("\n") catch { _ => base.len() }) { "\r\n".clone() } else { "\n".clone() }))
+    compact(o.finish())
+}
+
+pub fn image_limits_json(model_json: str) -> str {
+    let model = pj(model_json)
+    let mut_w = 2000i64
+    let mut_h = 2000i64
+    let mut_b = 4718592i64
+    if model is .Object { .. } {
+        let il = jget(model.clone(), "inputLimits")
+        if il is .Object { .. } {
+            let im = jget(il.clone(), "images")
+            if im is .Object { .. } {
+                let rs = jget(im.clone(), "resize")
+                if rs is .Object { .. } {
+                    if jhas(rs.clone(), "maxWidth") { mut_w = jint(rs.clone(), "maxWidth") }
+                    if jhas(rs.clone(), "maxHeight") { mut_h = jint(rs.clone(), "maxHeight") }
+                    if jhas(rs.clone(), "maxBytes") {
+                        let mb = jget(rs.clone(), "maxBytes")
+                        if mb is .Number { value } {
+                            let f = try { std.num.parse_f64(value.text.clone())? } catch { _ => 0.0 }
+                            mut_b = f.to_i64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "{\"maxWidth\":${mut_w},\"maxHeight\":${mut_h},\"maxBytes\":${mut_b}}".clone()
+}
+
+pub fn prepared_notes_json(image_json: str) -> str {
+    let im = pj(image_json)
+    let mut_notes: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let cf = jget(im.clone(), "convertedFrom")
+    if cf is .Str { value } && value.len() > 0 {
+        mut_notes.push(jtxt("Converted from ${value} to ${jstr(im.clone(), "mimeType")}."))
+    }
+    let rs = jget(im.clone(), "resized")
+    if rs is .Object { .. } {
+        let from = jget(rs.clone(), "from")
+        let to = jget(rs.clone(), "to")
+        let fw = jint(from.clone(), "width")
+        let fh = jint(from.clone(), "height")
+        let tw = jint(to.clone(), "width")
+        let th = jint(to.clone(), "height")
+        let mut_scale = "1.00".clone()
+        if tw > 0 {
+            let sf = fw.to_f64() / tw.to_f64()
+            // format 2 decimals
+            let rounded = std.f64.round(sf * 100.0) / 100.0
+            mut_scale = "${rounded}"
+            if mut_scale.contains(".") {
+                let dot = mut_scale.find(".") catch { _ => 0 }
+                let decimals = mut_scale.len() - dot - 1
+                if decimals == 1 { mut_scale = "${mut_scale}0" }
+            } else { mut_scale = "${mut_scale}.00" }
+        }
+        mut_notes.push(jtxt("Resized from ${fw}x${fh} to ${tw}x${th}. Multiply coordinates by ${mut_scale} to map them to the original."))
+    }
+    compact(jv_list(mut_notes))
+}
+
+pub fn base64_length_json(n: i64) -> str {
+    let mut_x = if n < 0 { 0i64 } else { n }
+    "${((mut_x + 2) / 3) * 4}".clone()
+}
+
+pub fn file_mutation_queue_schedule_json(requests_json: str) -> str {
+    let reqs = vlist(pj(requests_json))
+    let keys: Vec<str> = Vec.new<str>()
+    let per_key_count: Vec<i64> = Vec.new<i64>()
+    let mut_start_order: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_complete_order: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    // Each request starts only after previous same-key finish; model sequence per key.
+    for i in 0..reqs.len() {
+        let r = reqs[i].clone()
+        let key = jstr(r.clone(), "key")
+        let id = jstr(r.clone(), "id")
+        let mut_ki: i64 = -1
+        for ki in 0..keys.len() { if keys[ki] == key { mut_ki = ki.to_i64() } }
+        if mut_ki < 0 {
+            keys.push(key.clone()); per_key_count.push(0)
+            mut_ki = keys.len().to_i64() - 1
+        }
+        let prev = per_key_count[mut_ki.to_u64()]
+        per_key_count[mut_ki.to_u64()] = prev + 1
+        mut_start_order.push(obj_of([("id", jtxt(id.clone())), ("key", jtxt(key.clone())), ("afterSameKey", jnum(prev))]))
+        mut_complete_order.push(obj_of([("id", jtxt(id.clone())), ("key", jtxt(key.clone())), ("serial", jnum(prev))]))
+    }
+    let o = std.json.object()
+    o.push("starts", jv_list(mut_start_order))
+    o.push("completions", jv_list(mut_complete_order))
+    compact(o.finish())
+}
+
+pub fn timers_native_plan_json(delay_ms: i64, background: bool, in_workers: bool, has_unref: bool) -> str {
+    let declined = background && (in_workers || !has_unref)
+    let mut_delays: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if !declined {
+        let mut_remaining = if delay_ms < 0 { 0i64 } else { delay_ms }
+        let max_delay = 2147483647i64
+        if mut_remaining == 0 { mut_delays.push(jnum(0)) }
+        while mut_remaining > 0 {
+            let step = if mut_remaining > max_delay { max_delay } else { mut_remaining }
+            mut_delays.push(jnum(step))
+            mut_remaining -= step
+        }
+    }
+    let o = std.json.object()
+    o.push("armed", jboolv(!declined))
+    o.push("declined", jboolv(declined))
+    o.push("delays", jv_list(mut_delays))
+    o.push("unref", jboolv(background))
+    compact(o.finish())
+}
+
+pub fn host_timers_wrap_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let mut_reports: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_arms: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_reported = false
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        let kind = jstr(ev.clone(), "call")
+        let mode = jstr(ev.clone(), "mode")
+        let delay = jint(ev.clone(), "delayMs")
+        if kind == "foreground" {
+            if mode == "ok" {
+                mut_arms.push(obj_of([("armed", jtxt("host")), ("delayMs", jnum(delay)), ("background", jboolv(false))]))
+            } else if mode == "throw" {
+                if !mut_reported { mut_reports.push(jtxt("host setTimer threw")); mut_reported = true }
+                mut_arms.push(obj_of([("armed", jtxt("nativeFallback")), ("delayMs", jnum(delay)), ("background", jboolv(false))]))
+            } else if mode == "decline" {
+                if !mut_reported { mut_reports.push(jtxt("HarnessOptions.setTimer declined a timer that paces work; using setTimeout")); mut_reported = true }
+                mut_arms.push(obj_of([("armed", jtxt("nativeFallback")), ("delayMs", jnum(delay)), ("background", jboolv(false))]))
+            }
+        } else {
+            if mode == "ok" {
+                mut_arms.push(obj_of([("armed", jtxt("host")), ("delayMs", jnum(delay)), ("background", jboolv(true))]))
+            } else if mode == "throw" {
+                mut_reports.push(jtxt("host setTimer threw"))
+                mut_arms.push(obj_of([("armed", jtxt("declined")), ("delayMs", jnum(delay)), ("background", jboolv(true))]))
+            } else if mode == "decline" {
+                mut_arms.push(obj_of([("armed", jtxt("declined")), ("delayMs", jnum(delay)), ("background", jboolv(true))]))
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("reports", jv_list(mut_reports))
+    o.push("arms", jv_list(mut_arms))
+    compact(o.finish())
+}
+
+pub fn path_spellings_json(path: str) -> str {
+    let mut_out: Vec<str> = Vec.new<str>()
+    let mut_add = {
+        let cand = path.clone()
+        let mut_dup = false
+        for i in 0..mut_out.len() { if mut_out[i] == cand { mut_dup = true } }
+        if !mut_dup { mut_out.push(cand) }
+    }
+    let _ = mut_add
+    // plain unicode spaces -> regular space variants
+    let mut_spaced = path.replace("\u{00A0}", " ").replace("\u{2000}", " ").replace("\u{2001}", " ").replace("\u{2002}", " ").replace("\u{2003}", " ").replace("\u{2004}", " ").replace("\u{2005}", " ").replace("\u{2006}", " ").replace("\u{2007}", " ").replace("\u{2008}", " ").replace("\u{2009}", " ").replace("\u{200A}", " ").replace("\u{202F}", " ").replace("\u{205F}", " ").replace("\u{3000}", " ")
+    let mut_add2 = {
+        let mut_dup = false
+        for i in 0..mut_out.len() { if mut_out[i] == mut_spaced { mut_dup = true } }
+        if !mut_dup { mut_out.push(mut_spaced.clone()) }
+    }
+    let _ = mut_add2
+    // narrow no-break space before AM/PM
+    let mut_times = Vec.new<str>()
+    for base in [path.clone(), mut_spaced.clone()] {
+        let forms = [
+            base.clone(),
+            base.replace(" AM.", "\u{202F}AM.").replace(" PM.", "\u{202F}PM.").replace(" am.", "\u{202F}am.").replace(" pm.", "\u{202F}pm."),
+            base.replace("'", "\u{2019}"),
+            base.replace("'", "\u{2019}").replace(" AM.", "\u{202F}AM.").replace(" PM.", "\u{202F}PM."),
+        ]
+        for i in 0..forms.len() {
+            let cand = forms[i].clone()
+            let mut_dup = false
+            for j in 0..mut_out.len() { if mut_out[j] == cand { mut_dup = true } }
+            if !mut_dup { mut_out.push(cand.clone()) }
+        }
+    }
+    let _ = mut_times
+    compact(jv_list({
+        let b = Vec.new<std.json.Value>()
+        for i in 0..mut_out.len() { b.push(jtxt(mut_out[i].clone())) }
+        b
+    }))
+}
+
+// Session keys, errors, identities, entries, define/namespaces, truncate, store rows/queries.
+pub fn session_key_for_write_json(write_json: str) -> str {
+    let w = pj(write_json)
+    let keys: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let ty = jstr(w.clone(), "type")
+    if ty == "conversation" {
+        keys.push(jtxt("conv:${jint(jget(w.clone(), "value"), "id")}"))
+    } else if ty == "entry" {
+        let v = jget(w.clone(), "value")
+        keys.push(jtxt("entry:${jint(v.clone(), "id")}"))
+        keys.push(jtxt("entry-append:${jint(v, "conversationId")}"))
+    } else if ty == "task" {
+        keys.push(jtxt("task:${jint(jget(w.clone(), "value"), "id")}"))
+    } else if ty == "submission" {
+        let v = jget(w.clone(), "value")
+        keys.push(jtxt("sub:${jint(v.clone(), "id")}"))
+        if jhas(v.clone(), "requestId") && !(jget(v.clone(), "requestId") is .Null) {
+            keys.push(jtxt("req:${jint(v.clone(), "conversationId")}:${jstr(v, "requestId")}"))
+        }
+    }
+    compact(jv_list(keys))
+}
+
+pub fn session_scope_key_json(scope_json: str) -> str {
+    let sc = pj(scope_json)
+    let k = jstr(sc.clone(), "kind")
+    if k == "session" { return jtxt("docscope:session").encode() }
+    if k == "conversation" { return jtxt("docscope:c${jint(sc.clone(), "conversationId")}").encode() }
+    jtxt("docscope:t${jint(sc, "taskId")}").encode()
+}
+pub fn session_request_key_json(conversation_id: i64, request_id: str) -> str { "req:${conversation_id}:${request_id}".clone() }
+pub fn session_document_key_json(address_id: str) -> str { "doc:${address_id}".clone() }
+pub fn session_incarnation_key_json(id: i64) -> str { "docid:${id}".clone() }
+pub fn session_owned_key_json(node_json: str) -> str {
+    let v = pj(node_json)
+    if v is .Str { value } { "owned:${value}".clone() } else { "owned:${vint(v)}".clone() }
+}
+
+pub fn error_message_json(value_json: str) -> str {
+    let v = pj(value_json)
+    if v is .Object { .. } && jhas(v.clone(), "message") { return jstr(v, "message") }
+    if v is .Str { value } { return value.clone() }
+    if v is .Null { return "null".clone() }
+    compact(v)
+}
+
+pub fn error_construct_json(name: str, arg_json: str) -> str {
+    let arg = pj(arg_json)
+    let mut_msg = "".clone()
+    let mut_ename = name.clone()
+    if name == "ReadAfterWrite" {
+        mut_msg = "${vstr(arg)} cannot read tables after the first table write"
+    } else if name == "StorageRequestError" {
+        mut_msg = vstr(arg)
+    } else if name == "SessionFailed" {
+        mut_msg = "Session failed after a storage error; close and reopen it"
+        mut_ename = "SessionFailed".clone()
+    } else if name == "ReadOnlySession" {
+        mut_msg = "Read-only Harness: ${vstr(arg)} refused"
+    } else if name == "ConversationBusy" {
+        mut_msg = "Conversation ${vint(arg)} is busy"
+    } else if name == "ConversationIdle" {
+        mut_msg = "Conversation ${vint(arg)} is idle"
+    } else {
+        mut_msg = vstr(arg)
+    }
+    compact(obj_of([("name", jtxt(mut_ename)), ("message", jtxt(mut_msg))]))
+}
+
+pub fn identity_problem_json(what: str, value: str) -> str {
+    if value.len() == 0 && (what == "Request ID" || what == "Document key") {
+        return std.json.Value.Str { value: "${what} must not be empty".clone() }.encode()
+    }
+    if value.contains("\u{0000}") {
+        let quoted = std.json.Value.Str { value: value.clone() }.encode()
+        return std.json.Value.Str { value: "${what} ${quoted} contains a lone surrogate or NUL".clone() }.encode()
+    }
+    "null".clone()
+}
+
+pub fn entry_kind_ok_json(kind: str, entry_json: str) -> bool {
+    let e = pj(entry_json)
+    jstr(e, "kind") == kind
+}
+
+pub fn declared_namespaces_json(extensions_json: str) -> str {
+    let exts = vlist(pj(extensions_json))
+    let names: Vec<str> = Vec.new<str>()
+    let vals: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..exts.len() {
+        let ext = exts[i].clone()
+        let mut_sources: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if jhas(ext.clone(), "namespace") { mut_sources.push(jget(ext.clone(), "namespace")) }
+        let ns_arr = jlist(jget(ext.clone(), "namespaces"))
+        for j in 0..ns_arr.len() { mut_sources.push(ns_arr[j].clone()) }
+        let tools = jlist(jget(ext.clone(), "tools"))
+        for j in 0..tools.len() {
+            if jhas(tools[j].clone(), "namespace") { mut_sources.push(jget(tools[j].clone(), "namespace")) }
+        }
+        for j in 0..mut_sources.len() {
+            let ns = mut_sources[j].clone()
+            let mut_n = ns.clone()
+            if ns is .Str { value } { mut_n = obj_of([("name", jtxt(value.clone()))]) }
+            let nm = jstr(mut_n.clone(), "name")
+            if nm.len() == 0 { continue }
+            let mut_seen = false
+            for k in 0..names.len() { if names[k] == nm { mut_seen = true } }
+            if !mut_seen {
+                names.push(nm.clone())
+                vals.push(mut_n.clone())
+            }
+        }
+    }
+    // insertion sort names + vals by name
+    let n = names.len()
+    let a = 1u64
+    while a < n {
+        let kname = names[a].clone()
+        let kval = vals[a].clone()
+        let j = a
+        let go = true
+        while j > 0 && go {
+            if names[j - 1].clone() > kname {
+                names[j] = names[j - 1].clone()
+                vals[j] = vals[j - 1].clone()
+                j -= 1
+            } else { go = false }
+        }
+        names[j] = kname
+        vals[j] = kval
+        a += 1
+    }
+    compact(jv_list(vals))
+}
+
+pub fn pending_namespaces_json(extensions_json: str) -> str {
+    let ns = jlist(pj(declared_namespaces_json(extensions_json)))
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..ns.len() {
+        if jbool(ns[i].clone(), "pending") { out.push(jtxt(jstr(ns[i].clone(), "name"))) }
+    }
+    compact(jv_list(out))
+}
+
+pub fn format_size_json(bytes: i64) -> str {
+    if bytes < 1024 { return "${bytes}B".clone() }
+    if bytes < 1024 * 1024 {
+        let kb = bytes.to_f64() / 1024.0
+        let tenths = std.f64.round(kb * 10.0).to_i64()
+        let mut_frac = tenths % 10
+        if mut_frac < 0 { mut_frac = -mut_frac }
+        return "${tenths / 10}.${mut_frac}KB"
+    }
+    let mb = bytes.to_f64() / (1024.0 * 1024.0)
+    let tenths = std.f64.round(mb * 10.0).to_i64()
+    let mut_frac = tenths % 10
+    if mut_frac < 0 { mut_frac = -mut_frac }
+    "${tenths / 10}.${mut_frac}MB"
+}
+
+pub fn format_limit_json(bytes: i64) -> str {
+    if bytes >= 1024 && bytes % 1024 == 0 { return "${bytes / 1024}KB" }
+    format_size_json(bytes)
+}
+
+fn tr_split_lines(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if content.len() == 0 { return out }
+    let mut_start = 0u64
+    let i = 0u64
+    while i < content.len() {
+        if content.byte(i) == '\n' {
+            out.push(content[mut_start..i].clone())
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < content.len() { out.push(content[mut_start..content.len()].clone()) }
+    // trailing newline produces no final line (splitLinesForCounting pops empty)
+    out
+}
+
+pub fn truncate_head_json(content_json: str, max_lines: i64, max_bytes: i64) -> str {
+    let content = pj(content_json)
+    let text = if content is .Str { value } { value.clone() } else { content_json.clone() }
+    let lines = tr_split_lines(text.clone())
+    let total_lines = lines.len().to_i64()
+    let total_bytes = std.bytes.of_str(text.clone()).len().to_i64()
+    let mut_ml = if max_lines < 0 { 2000 } else { max_lines }
+    let mut_mb = if max_bytes < 0 { 50 * 1024 } else { max_bytes }
+    if total_lines <= mut_ml && total_bytes <= mut_mb {
+        let o = std.json.object()
+        o.push("content", jtxt(text))
+        o.push("truncated", jboolv(false))
+        o.push("truncatedBy", jnull())
+        o.push("totalLines", jnum(total_lines))
+        o.push("totalBytes", jnum(total_bytes))
+        o.push("outputLines", jnum(total_lines))
+        o.push("outputBytes", jnum(total_bytes))
+        o.push("lastLinePartial", jboolv(false))
+        o.push("firstLineExceedsLimit", jboolv(false))
+        o.push("maxLines", jnum(mut_ml))
+        o.push("maxBytes", jnum(mut_mb))
+        return compact(o.finish())
+    }
+    if total_lines > 0 {
+        let first_bytes = std.bytes.of_str(lines[0].clone()).len().to_i64()
+        if first_bytes > mut_mb {
+            let o = std.json.object()
+            o.push("content", jtxt(""))
+            o.push("truncated", jboolv(true))
+            o.push("truncatedBy", jtxt("bytes"))
+            o.push("totalLines", jnum(total_lines))
+            o.push("totalBytes", jnum(total_bytes))
+            o.push("outputLines", jnum(0))
+            o.push("outputBytes", jnum(0))
+            o.push("lastLinePartial", jboolv(false))
+            o.push("firstLineExceedsLimit", jboolv(true))
+            o.push("maxLines", jnum(mut_ml))
+            o.push("maxBytes", jnum(mut_mb))
+            return compact(o.finish())
+        }
+    }
+    let out_lines: Vec<str> = Vec.new<str>()
+    let mut_out_bytes = 0i64
+    let mut_by = "lines".clone()
+    let mut_i = 0i64
+    while mut_i < lines.len().to_i64() && mut_i < mut_ml {
+        let line = lines[mut_i.to_u64()].clone()
+        let lb = std.bytes.of_str(line.clone()).len().to_i64() + if mut_i > 0 { 1 } else { 0 }
+        if mut_out_bytes + lb > mut_mb { mut_by = "bytes".clone(); break }
+        out_lines.push(line)
+        mut_out_bytes += lb
+        mut_i += 1
+    }
+    if mut_by != "bytes" {
+        if out_lines.len().to_i64() < total_lines { mut_by = "lines".clone() } else { mut_by = "bytes".clone() }
+    }
+    let b = std.text.with_capacity(32)
+    for i in 0..out_lines.len() {
+        if i > 0 { b.push("\n".clone()) }
+        b.push(out_lines[i].clone())
+    }
+    let out_text = b.clone()
+    let out_bytes = std.bytes.of_str(out_text.clone()).len().to_i64()
+    let o = std.json.object()
+    o.push("content", jtxt(out_text))
+    o.push("truncated", jboolv(true))
+    o.push("truncatedBy", jtxt(mut_by))
+    o.push("totalLines", jnum(total_lines))
+    o.push("totalBytes", jnum(total_bytes))
+    o.push("outputLines", jnum(out_lines.len().to_i64()))
+    o.push("outputBytes", jnum(out_bytes))
+    o.push("lastLinePartial", jboolv(false))
+    o.push("firstLineExceedsLimit", jboolv(false))
+    o.push("maxLines", jnum(mut_ml))
+    o.push("maxBytes", jnum(mut_mb))
+    compact(o.finish())
+}
+
+pub fn define_task_check_json(definition_json: str) -> str {
+    let def = pj(definition_json)
+    let name = jstr(def, "name")
+    let prob = pj(identity_problem_json("Task kind", name.clone()))
+    if !(prob is .Null) { return "{\"ok\":false,\"error\":\"TypeError: ${vstr(prob)}\"}" }
+    "{\"ok\":true}".clone()
+}
+
+fn define_has_non_json(schema: std.json.Value) -> str {
+    if schema is .Object { .. } {
+        let ty = jget(schema.clone(), "type")
+        if ty is .Str { value: t } && (t == "bytes" || t == "bigint" || t == "undefined") { return t.clone() }
+        if ty is .List { items } {
+            for i in 0..items.len() {
+                if items[i] is .Str { value: t } && (t == "bytes" || t == "bigint" || t == "undefined") { return t.clone() }
+            }
+        }
+        let keys = ["items","prefixItems","additionalItems","unevaluatedItems","contains","anyOf","oneOf","allOf","not","if","then","else","additionalProperties","unevaluatedProperties","propertyNames","properties","patternProperties","dependentSchemas","dependencies",r"$defs","definitions"]
+        for ki in 0..keys.len() {
+            if jhas(schema.clone(), keys[ki]) {
+                let child = jget(schema.clone(), keys[ki])
+                if child is .List { items } {
+                    for i in 0..items.len() {
+                        let r = define_has_non_json(items[i].clone())
+                        if r.len() > 0 { return r }
+                    }
+                } else if child is .Object { .. } {
+                    if keys[ki] == "properties" || keys[ki] == "patternProperties" || keys[ki] == "dependentSchemas" || keys[ki] == "dependencies" || keys[ki] == r"$defs" || keys[ki] == "definitions" {
+                        if child is .Object { keys: ckeys, values: cvals } {
+                            for i in 0..cvals.len() {
+                                let r = define_has_non_json(cvals[i].clone())
+                                if r.len() > 0 { return r }
+                            }
+                        }
+                    } else {
+                        let r = define_has_non_json(child)
+                        if r.len() > 0 { return r }
+                    }
+                }
+            }
+        }
+    }
+    "".clone()
+}
+
+pub fn define_signal_check_json(definition_json: str) -> str {
+    let def = pj(definition_json)
+    let name = jstr(def.clone(), "name")
+    let version = jint(def.clone(), "version")
+    if name.len() == 0 || name.contains("/") {
+        return compact(obj_of([("ok", jboolv(false)), ("error", jtxt("TypeError: Signal name ${std.json.Value.Str { value: name }.encode()} must be non-empty, without \"/\""))]))
+    }
+    if version < 1 {
+        return compact(obj_of([("ok", jboolv(false)), ("error", jtxt("TypeError: Signal ${name} version must be a positive integer"))]))
+    }
+    let non_json = define_has_non_json(jget(def.clone(), "schema"))
+    if non_json.len() > 0 {
+        return compact(obj_of([("ok", jboolv(false)), ("error", jtxt("TypeError: Signal ${name} schema admits non-JSON values (${non_json})"))]))
+    }
+    compact(obj_of([("ok", jboolv(true)), ("name", jtxt(name)), ("version", jnum(version))]))
+}
+
+pub fn store_table_row_json(write_json: str) -> str {
+    let w = pj(write_json)
+    let ty = jstr(w.clone(), "type")
+    let val = jget(w.clone(), "value")
+    if ty == "conversation" {
+        let owner = jget(val.clone(), "owner")
+        let oc = if owner is .Object { jget(owner.clone(), "conversationId") } else { jnull() }
+        let ot = if owner is .Object { jget(owner.clone(), "taskId") } else { jnull() }
+        return compact(obj_of([
+            ("id", jget(val.clone(), "id")),
+            ("owner_conversation_id", if oc is .Null { jnum(0) } else { oc }),
+            ("owner_task_id", if ot is .Null { jnum(0) } else { ot }),
+            ("record", val),
+        ]))
+    }
+    if ty == "entry" {
+        return compact(obj_of([
+            ("id", jget(val.clone(), "id")), ("conversation_id", jget(val.clone(), "conversationId")),
+            ("commit_seq", jnum(0)), ("record", val),
+        ]))
+    }
+    if ty == "task" {
+        let st = jget(val.clone(), "state")
+        return compact(obj_of([
+            ("id", jget(val.clone(), "id")), ("conversation_id", jget(val.clone(), "conversationId")),
+            ("kind", jget(val.clone(), "kind")), ("status", jget(st, "status")),
+            ("abort_requested", jnum(if jbool(val.clone(), "abortRequested") { 1 } else { 0 })),
+            ("background", jnum(if jbool(val.clone(), "background") { 1 } else { 0 })),
+            ("record", val),
+        ]))
+    }
+    if ty == "submission" {
+        let req = jget(val.clone(), "requestId")
+        return compact(obj_of([
+            ("id", jget(val.clone(), "id")), ("conversation_id", jget(val.clone(), "conversationId")),
+            ("request_id", if req is .Null { jtxt("") } else { req }),
+            ("status", jget(val.clone(), "status")), ("record", val),
+        ]))
+    }
+    "{}".clone()
+}
+
+pub fn store_query_conditions_json(conditions_json: str) -> str {
+    let conds = vlist(pj(conditions_json))
+    let clauses: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let params: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..conds.len() {
+        let c = conds[i].clone()
+        if c is .List { items } {
+            if items.len() >= 3 {
+                let col = vstr(items[0].clone())
+                let op = vstr(items[1].clone())
+                let val = items[2].clone()
+                let sqlop = if op == "eq" { "=" } else if op == "gt" { ">" } else if op == "lt" { "<" } else if op == "gte" { ">=" } else if op == "lte" { "<=" } else { "=" }
+                clauses.push(jtxt("${col} ${sqlop} ?"))
+                params.push(val)
+            }
+        }
+    }
+    compact(obj_of([("clauses", jv_list(clauses)), ("params", jv_list(params))]))
+}
+
+
+// ---------------------------------------------------------------------------
+// index.ts canonical re-export surface: exact exported names and runtime values.
+// ---------------------------------------------------------------------------
+pub const AgentDoc: str = pi_sessions.durable_l3_harness.AGENT_DOC_JSON
+pub const CompactionTask: str = pi_sessions.durable_l3_harness.COMPACTION_TASK_JSON
+pub const GenerationTask: str = pi_sessions.durable_l3_harness.GENERATION_TASK_JSON
+pub const InboxDoc: str = pi_sessions.durable_l3_harness.INBOX_DOC_JSON
+pub const LiveDoc: str = pi_sessions.durable_l3_harness.LIVE_DOC_JSON
+pub const ProviderDoc: str = pi_sessions.durable_l3_harness.PROVIDER_DOC_JSON
+pub const NestedCallDoc: str = pi_sessions.durable_l3_harness.NESTED_CALL_DOC_JSON
+pub const UsageDoc: str = pi_sessions.durable_l3_harness.USAGE_DOC_JSON
+pub const NativeWatchCall: str = "{\"type\":\"NativeWatchCall\",\"typeParameters\":[\"T\"],\"union\":[{\"kind\":\"value\",\"value\":\"T\"},{\"kind\":\"failed\",\"error\":\"unknown\"}]}"
+pub const WatchCall: str = "{\"type\":\"WatchCall\",\"typeParameters\":[\"T\"],\"union\":[{\"kind\":\"value\",\"value\":\"T\",\"ops\":\"readonly Op[]\",\"retired\":\"boolean\"},{\"kind\":\"failed\",\"error\":\"unknown\"}]}"
+pub const WatchEnd: str = "{\"type\":\"WatchEnd\",\"union\":[{\"kind\":\"stopped | aborted | ended\"},{\"kind\":\"listener_error\",\"error\":\"Error\"},{\"kind\":\"failed\",\"error\":\"unknown\"}]}"
+pub const WatchHandle: str = "{\"interface\":\"WatchHandle\",\"typeParameters\":[\"T\"],\"properties\":{\"readonly value\":\"T\",\"start\":\"(listener: (call: WatchCall<T>, context: Context) => Promise<void>) => void\",\"stop\":\"() => Promise<WatchEnd>\",\"readonly closed\":\"Promise<WatchEnd>\"}}"
+pub const DURABLE_INDEX_EXPORTS: [str; 255] = [
+    "NativeWatchCall", "WatchCall", "WatchEnd", "WatchHandle", "defineDoc",
+    "defineDocFamily", "AssistantEntry", "CompactionEntry", "defineEntry", "ResetEntry",
+    "SystemEntry", "ToolResultEntry", "UserEntry", "ConversationBusy", "ConversationIdle",
+    "ReadAfterWrite", "ReadOnlySession", "SessionFailed", "StorageRequestError", "AgentDoc",
+    "configure", "DEFAULT_COMPACTION_POLICY", "DEFAULT_PROGRESS_POLICY", "DEFAULT_RESTART_LIMIT", "DEFAULT_RETRY_POLICY",
+    "CompactionCheckpoint", "CompactionInput", "CompactionTask", "SummaryRequest", "defineExtension",
+    "defineTool", "hook", "hookTask", "section", "wrapSection",
+    "wrapTool", "GenerationCheckpoint", "GenerationInput", "GenerationResult", "GenerationTask",
+    "DEFAULT_HARNESS_IDENTITY", "Harness", "InboxDoc", "InboxItem", "InboxState",
+    "WithdrawnInput", "CompactionFailure", "CompactionStatus", "LiveDoc", "LiveRun",
+    "LiveState", "NestedToolSlot", "NestedToolSummary", "RunFailure", "RunFailureReason",
+    "ToolSlot", "ProviderDoc", "ProviderState", "createRegistry", "registryReader",
+    "BlockedReason", "TaskGraph", "TaskGraphNode", "TaskGraphState", "TaskGraphWatch",
+    "DURABLE_TELEMETRY_SCHEMA", "NestedCallDoc", "NestedCallState", "ToolTask", "ToolTaskCheckpoint",
+    "ToolTaskInput", "ToolTaskResult", "ConversationTranscript", "ConversationTranscriptOptions", "EntryLoader",
+    "TranscriptItem", "TranscriptView", "AfterFailedRun", "AfterToolsDecision", "Agent",
+    "AgentChange", "AgentState", "AnyTask", "CompactionHooks", "CompactionPolicy",
+    "CompactionReason", "CompactionResult", "CompactionSettings", "ContextView", "Conversation",
+    "ConversationAbortOptions", "ConversationAbortResult", "ConversationCreateOptions", "ConversationHandle", "ConversationInit",
+    "ConversationRetryPolicy", "ConversationStreamOptions", "ConversationWatch", "EnvTarget", "Extension",
+    "GenerationHooks", "HarnessInspection", "HarnessOptions", "HarnessSettings", "HookApi",
+    "HookRegistration", "HookResult", "HooksOf", "HookTask", "InputEntry",
+    "InputSubmissionDraft", "ModelRef", "NestedCallOptions", "NestedToolCall", "NestedToolExecutionResult",
+    "ProgressPolicy", "PromptInput", "PromptSection", "QueueMode", "Registry",
+    "RegistryReader", "RegistrySnapshot", "RunCut", "RunEnd", "RunEndApi",
+    "RunSummary", "Settings", "SettledSubmissionRecord", "SettledTask", "Submission",
+    "SubmissionDraft", "TaskInspection", "ToolControl", "ToolDiagnostic", "ToolExecutionApi",
+    "ToolExecutionMode", "ToolExecutionResult", "ToolHookCall", "ToolHooks", "ToolNamespace",
+    "ToolOutcome", "ToolPark", "ToolRegistration", "UserInput", "Wake",
+    "Wrap", "YieldDecision", "recordUsage", "UsageDoc", "UsageState",
+    "ConversationView", "ConversationWindow", "createSession", "defineSignal", "SignalDefinition",
+    "SignalKey", "SignalResult", "SignalState", "SignalToken", "SubmissionSettled",
+    "MemoryStorage", "defineTask", "CheckpointInfo", "CommitChange", "CommitObservation",
+    "CommitObserver", "CommitOptions", "CommitPersistence", "CommitPublication", "CommitResult",
+    "CommonDocDefinition", "ContextEdit", "ConversationDocFamilyToken", "ConversationDocToken", "ConversationId",
+    "ConversationOwnership", "ConversationQuery", "ConversationRecord", "Cursor", "DocDefinition",
+    "DocFamilyDefinition", "DocFamilyToken", "DocToken", "DocumentAddress", "DocumentCommitChange",
+    "DocumentContent", "DocumentCopySource", "DocumentCreate", "DocumentId", "DocumentObserver",
+    "DocumentPoint", "DocumentQuery", "DocumentReader", "DocumentRecord", "DocumentSemantics",
+    "DocumentWatch", "Entry", "EntryDraft", "EntryId", "EntryQuery",
+    "EntryRecord", "HookRunner", "HostCallback", "Id", "JoinPolicy",
+    "JsonObject", "LatestConversationSemantics", "NextTaskState", "Observation", "Observer",
+    "Page", "PhaseHandler", "Report", "ReportFrom", "ReportInfo",
+    "ReportTask", "RewindableConversationDocFamilyToken", "RewindableConversationDocToken", "RewindableConversationSemantics", "RunningTask",
+    "ScanOrder", "Seq", "Session", "SessionDocFamilyToken", "SessionDocToken",
+    "SessionEnd", "SetTimer", "Storage", "StorageWrite", "StoredDocument",
+    "SubmissionCreate", "SubmissionId", "SubmissionNotify", "SubmissionQuery", "SubmissionRecord",
+    "SubmissionSettlement", "TableCommitChange", "Task", "TaskDefinition", "TaskDocFamilyToken",
+    "TaskDocToken", "TaskId", "TaskOptions", "TaskOutcome", "TaskOutcomeError",
+    "TaskOwnership", "TaskQuery", "TaskRecord", "TaskRuntime", "TaskState",
+    "Tx", "TypedEntry", "TypedEntryDraft", "WakeReason", "ROOT_CONVERSATION_ID",
+]
+pub fn durable_index_export_names() -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for i in 0..DURABLE_INDEX_EXPORTS.len() {
+        let name = DURABLE_INDEX_EXPORTS[i].clone()
+        let b = std.text.with_capacity(name.len() + 2)
+        b.push("\"")
+        b.push(name)
+        b.push("\"")
+        parts.push(b)
+    }
+    "[${std.text.join(parts, ",")}]"
+}

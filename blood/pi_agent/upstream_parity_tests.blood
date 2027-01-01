@@ -1,0 +1,409 @@
+namespace pi_agent.upstream_parity
+
+priv fn p(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn content_of(r: std.json.Value) -> str {
+    pi_agent.content_text(pi_agent.j_get(r, "content"))
+}
+
+priv fn default_mock_req(body: str) -> str {
+    let s = "{\"model\":\"mock-model\",\"provider\":\"mock\",\"workspace\":\"/tmp\",\"messages\":[],"
+    s.push(body)
+    s.push("}")
+    s
+}
+
+test "validation gives exact pi-schema style errors and coerces fields" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("up_val")?
+        defer std.test.TempDir.close_quiet(move td)
+        let r = p(pi_agent.execute_tool("write", r#"{"path":"a.txt"}"#, td.path()))
+        assert pi_agent.j_get_bool(r.clone(), "isError", false)
+        let txt = content_of(r)
+        assert txt.contains("Validation failed for tool \"write\":")
+        assert txt.contains("  - content: missing")
+        let r2 = p(pi_agent.execute_tool("grep", r#"{"pattern":"x","limit":"5"}"#, td.path()))
+        assert !pi_agent.j_get_bool(r2, "isError", true)
+        let r3 = p(pi_agent.execute_tool("read", r#"{"path":"a.txt","offset":"bad"}"#, td.path()))
+        assert pi_agent.j_get_bool(r3.clone(), "isError", false)
+        assert content_of(r3).contains("expected number, got string")
+    }
+}
+
+test "all tool definitions include powershell and tool_search surface" {
+    let defs = p(pi_agent.all_tool_definitions_json())
+    if defs is std.json.Value.List { items } {
+        assert items.len() == 8
+        assert pi_agent.j_get_str(items[0], "name", "") == "read"
+        assert pi_agent.j_get_str(items[2], "name", "") == "powershell"
+        assert pi_agent.j_get_str(items[7], "name", "") == "ls"
+    } else { assert false }
+    let ts = p(pi_agent.tool_search_definition_json())
+    assert pi_agent.j_get_str(ts.clone(), "name", "") == "tool_search"
+    assert pi_agent.j_get_str(ts.clone(), "exposure", "") == "model-only"
+    assert pi_agent.j_get_str(ts.clone(), "description", "").contains("# Tool discovery")
+}
+
+test "path candidates resolve Unicode spaces and macOS screenshot spellings" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("up_path")?
+        defer std.test.TempDir.close_quiet(move td)
+        std.sys.Fs.write(std.path.join(td.path(), "会議　メモ.md"), std.bytes.of_str("real"))?
+        std.sys.Fs.write(std.path.join(td.path(), "会議 メモ.md"), std.bytes.of_str("sibling"))?
+        let r = p(pi_agent.run_read(p(r#"{"path":"会議　メモ.md"}"#), td.path()))
+        assert content_of(r) == "real"
+        std.sys.Fs.write(std.path.join(td.path(), "Shot 10.00 AM.txt"), std.bytes.of_str("shot"))?
+        let r2 = p(pi_agent.run_read(p(r#"{"path":"Shot 10.00 AM.txt"}"#), td.path()))
+        assert content_of(r2) == "shot"
+        std.sys.Fs.write(std.path.join(td.path(), "d’écran.txt"), std.bytes.of_str("acc"))?
+        let r3 = p(pi_agent.run_read(p(r#"{"path":"d'écran.txt"}"#), td.path()))
+        assert content_of(r3) == "acc"
+    }
+}
+
+test "edit prepareArguments legacy and string edits preserve CRLF" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("up_edit")?
+        defer std.test.TempDir.close_quiet(move td)
+        let f = std.path.join(td.path(), "f.txt")
+        std.sys.Fs.write(f.clone(), std.bytes.of_str("a\r\nb\r\nc"))?
+        let legacy = "{\"path\":\"f.txt\",\"oldText\":\"b\",\"newText\":\"B\"}"
+        let r = p(pi_agent.execute_tool("edit", legacy, td.path()))
+        assert !pi_agent.j_get_bool(r, "isError", true)
+        assert std.sys.Fs.read_text(f.clone())? == "a\r\nB\r\nc"
+        let prep = pi_agent.prepare_tool_arguments("edit", p(r#"{"path":"f.txt","edits":"[{\"oldText\":\"B\",\"newText\":\"Z\"}]"}"#))
+        assert pi_agent.j_get(prep, "edits").is_array()
+        let r2 = p(pi_agent.execute_tool("edit", r#"{"path":"f.txt","edits":"[{\"oldText\":\"B\",\"newText\":\"Z\"}]"}"#, td.path()))
+        assert !pi_agent.j_get_bool(r2, "isError", true)
+        assert std.sys.Fs.read_text(f)? == "a\r\nZ\r\nc"
+    }
+}
+
+test "bash result carries upstream structuredContent and executor sanitizes" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let r = p(pi_agent.run_bash(p(r#"{"command":"printf out; exit 3"}"#), "/tmp"))
+        assert pi_agent.j_get_bool(r.clone(), "isError", false)
+        let sc = pi_agent.j_get(r.clone(), "structuredContent")
+        assert pi_agent.j_get_str(sc.clone(), "output", "") == "out"
+        assert pi_agent.j_get_u64(sc.clone(), "exit_code", 0) == 3
+        let exec_r = p(pi_agent.execute_bash_json("printf '\\033[31mred\\033[0m\\r\\n'", "/tmp", "{}"))
+        assert pi_agent.j_get_str(exec_r.clone(), "output", "") == "red\n"
+        assert !pi_agent.j_get_bool(exec_r, "truncated", true)
+    }
+}
+
+test "system prompt full options match upstream sections and diffing" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let opts = r#"{"customPrompt":"You are Exact.","cwd":"/tmp","selectedTools":[],"contextFiles":[],"skills":[]}"#
+        let res = p(pi_agent.build_system_prompt_sections_json(opts))
+        assert pi_agent.j_get_bool(res.clone(), "ok", false)
+        assert pi_agent.j_get_str(res.clone(), "prompt", "") == "You are Exact.\n\n<cwd>\n/tmp\n</cwd>"
+        let forced = p(pi_agent.system_prompt_full_json(r#"{"forceSystemPrompt":"exact","cwd":"/tmp"}"#))
+        assert pi_agent.j_get_str(forced.clone(), "prompt", "") == "exact"
+        assert pi_agent.j_get_str(forced, "content", "") == "exact"
+        let model = p(pi_agent.system_prompt_full_json(r#"{"customPrompt":"You are Exact.","cwd":"/tmp","model":{"id":"qwen/qwen4","name":"qwen/qwen4","provider":"openrouter"},"selectedTools":[],"contextFiles":[],"skills":[]}"#))
+        assert pi_agent.j_get_str(model, "prompt", "").contains("<model>\nYou are powered by the model qwen/qwen4 (provider: openrouter).\n</model>\n\n<cwd>")
+        let hidden = p(pi_agent.system_prompt_full_json(r#"{"cwd":"/tmp","selectedTools":["read","bash","run"],"hiddenTools":["read","bash"],"toolSnippets":{"read":"Read files","bash":"Run commands","run":"Run a task"},"toolGuidelines":{"read":["Use read for files."],"run":["Prefer run."]},"skills":[{"name":"s","description":"d","filePath":"/s/SKILL.md"}],"contextFiles":[]}"#))
+        let hp = pi_agent.j_get_str(hidden, "prompt", "")
+        assert hp.contains("- run: Run a task")
+        assert !hp.contains("- read: ")
+        assert !hp.contains("Use read for files.")
+        assert hp.contains("- Prefer run.")
+        assert hp.contains("Load a skill's file when the task matches its description.")
+        let bad = p(pi_agent.build_system_prompt_sections_json(r#"{"cwd":"/tmp","sections":{"preamble":"x"}}"#))
+        assert !pi_agent.j_get_bool(bad.clone(), "ok", true)
+        assert pi_agent.j_get_str(bad, "error", "").contains("Invalid system prompt section name: preamble")
+        let prev = pi_agent.j_get(p(pi_agent.build_system_prompt_sections_json(r#"{"cwd":"/tmp","sections":{"plan_mode":"Plan only."}}"#)), "sections")
+        let cur = pi_agent.j_get(p(pi_agent.build_system_prompt_sections_json(r#"{"cwd":"/tmp","sections":{"plan_mode":"Go."}}"#)), "sections")
+        let diff = p(pi_agent.system_prompt_diff_json(std.json.encode(prev), std.json.encode(cur)))
+        assert pi_agent.j_get_str(diff, "plan_mode", "") == "<plan_mode>\nGo.\n</plan_mode>"
+    }
+}
+
+test "agent loop parallel executes tools with upstream event order" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("up_loop")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\""
+        req.push(td.path())
+        req.push("\",\"messages\":[],\"includeEvents\":true,\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"A\"}},{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"B\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\"}]}")
+        let res = p(pi_agent.run_agent_loop_json(req))
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "a.txt"))? == "A"
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "b.txt"))? == "B"
+        let ev = pi_agent.j_get(res, "events")
+        if ev is std.json.Value.List { items } {
+            let types: Vec<str> = Vec.new<str>()
+            let ids: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let e = p(items[i].as_str() ?? "{}")
+                types.push(pi_agent.j_get_str(e.clone(), "type", ""))
+                if pi_agent.j_get_str(e.clone(), "type", "") == "tool_execution_start" {
+                    ids.push(pi_agent.j_get_str(pi_agent.j_get(e, "data"), "toolCallId", ""))
+                }
+            }
+            // both starts precede the first end
+            let first_end: u64 = 0
+            let second_start: u64 = 0
+            let found_end = false
+            for i in 0..types.len() {
+                if types[i] == "tool_execution_end" && !found_end { first_end = i; found_end = true }
+                if types[i] == "tool_execution_start" && second_start == 0 && i > 0 { second_start = i }
+            }
+            // find second start explicitly
+            let seen_start: u64 = 0
+            for i in 0..types.len() {
+                if types[i] == "tool_execution_start" {
+                    seen_start += 1
+                    if seen_start == 2 { second_start = i }
+                }
+            }
+            assert second_start < first_end
+            assert ids.len() == 2 && ids[0] == "c1" && ids[1] == "c2"
+        } else { assert false }
+    }
+}
+
+test "agent loop length-truncated tool calls are not executed" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("up_len")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\""
+        req.push(td.path())
+        req.push("\",\"messages\":[],\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"nope.txt\",\"content\":\"X\"}}],\"stopReason\":\"length\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"retry\"}],\"stopReason\":\"stop\"}]}")
+        let res = p(pi_agent.run_agent_loop_json(req))
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        let msgs = pi_agent.j_get(res, "messages")
+        let found = false
+        if msgs is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "toolResult" {
+                    assert pi_agent.j_get_bool(items[i].clone(), "isError", false)
+                    assert content_of(items[i].clone()).contains("output token limit")
+                    found = true
+                }
+            }
+        }
+        assert found
+        // file must not exist
+        let exists = try { std.sys.Fs.exists(std.path.join(td.path(), "nope.txt"))? } catch { _ => true }
+        assert !exists
+    }
+}
+
+test "agent loop validation fails tool call before execution" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\"/tmp\",\"messages\":[],\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"/tmp/should-not-write.txt\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\"}]}"
+        let res = p(pi_agent.run_agent_loop_json(req))
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        let msgs = pi_agent.j_get(res, "messages")
+        let found = false
+        if msgs is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "toolResult" {
+                    assert pi_agent.j_get_bool(items[i].clone(), "isError", false)
+                    assert content_of(items[i].clone()).contains("Validation failed for tool \"write\"")
+                    found = true
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "agent loop injects follow-up messages after plain assistant turn" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"messages\":[],\"followUpMessages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"later\"}],\"timestamp\":2}],\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"one\"}],\"stopReason\":\"stop\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"two\"}],\"stopReason\":\"stop\"}]}"
+        let res = p(pi_agent.run_agent_loop_json(req))
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        let msgs = pi_agent.j_get(res, "messages")
+        if msgs is std.json.Value.List { items } {
+            assert items.len() == 3
+            assert pi_agent.j_get_str(items[1].clone(), "role", "") == "user"
+            assert pi_agent.content_text(pi_agent.j_get(items[1].clone(), "content")) == "later"
+        } else { assert false }
+    }
+}
+
+test "proxy SSE reconstructs toolcall metadata and missing terminal error" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+    let model = r#"{"id":"gpt-5.4","api":"openai-responses","provider":"openai"}"#
+    let body = "data: {\"type\":\"start\"}\n\ndata: {\"type\":\"toolcall_start\",\"contentIndex\":0,\"id\":\"call_1\",\"toolName\":\"lookup\"}\n\ndata: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"{\\\"value\\\":\\\"hello\\\"}\"}\n\ndata: {\"type\":\"toolcall_end\",\"contentIndex\":0,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_1\",\"name\":\"lookup\",\"arguments\":{\"value\":\"hello\"},\"namespace\":\"dynamic_tools\"}}\n\ndata: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}\n\n"
+    let out = p(pi_agent.proxy_stream_parse_sse_json(model, body))
+    assert pi_agent.j_get_bool(out.clone(), "ok", false)
+    let msg = pi_agent.j_get(out.clone(), "message")
+    assert pi_agent.j_get_str(msg.clone(), "stopReason", "") == "toolUse"
+    let content = pi_agent.j_get(msg, "content")
+    if content is std.json.Value.List { items } {
+        assert pi_agent.j_get_str(items[0].clone(), "namespace", "") == "dynamic_tools"
+        assert pi_agent.j_get_str(pi_agent.j_get(items[0].clone(), "arguments"), "value", "") == "hello"
+    } else { assert false }
+    let missing = p(pi_agent.proxy_stream_parse_sse_json(model, "data: {\"type\":\"start\"}\n\n"))
+    let mm = pi_agent.j_get(missing, "message")
+    assert pi_agent.j_get_str(mm.clone(), "stopReason", "") == "error"
+    assert pi_agent.j_get_str(mm, "errorMessage", "").contains("Connection closed by proxy server")
+    }
+}
+
+test "compaction nested file ops and unicode token estimation" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+    let msg = r#"{"role":"toolResult","toolCallId":"x","toolName":"codemode","content":[],"nestedCalls":{"calls":[{"id":"x/1","name":"read","arguments":{"path":"a.ts"},"status":"ok"},{"id":"x/2","name":"edit","arguments":{"path":"b.ts"},"status":"ok"},{"id":"x/3","name":"write","argumentsBytes":10,"status":"ok"}]}}"#
+    let (r, m) = pi_agent.extract_file_ops([p(msg)])
+    assert r == ["a.ts"]
+    assert m == ["b.ts"]
+    let est = pi_agent.estimate_tokens_json(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"éééé"}]}"#)
+    assert est == 1
+    let prep = p(pi_agent.prepare_branch_entries_json(r#"[{"type":"message","message":{"role":"user","content":"hello"}},{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}]"#, 1000))
+    if pi_agent.j_get(prep.clone(), "messages") is std.json.Value.List { items } { assert items.len() == 2 }
+    let fail = p(pi_agent.summarize_failure_json(r#"{"stopReason":"length"}"#, "Summarization"))
+    assert fail.as_str() == .Some("Summarization failed: generation hit the token cap and the summary is incomplete")
+    }
+}
+
+test "llama formatting, URL normalization, model kinds and provider catalog" {
+    assert pi_agent.llama_format_bytes(512) == "512 B"
+    assert pi_agent.llama_format_bytes(1024) == "1.00 KiB"
+    assert pi_agent.llama_format_bytes(10240) == "10.0 KiB"
+    match pi_agent.llama_normalize_server_url("http://127.0.0.1:9931/v1/") {
+        .Ok(u) => assert u == "http://127.0.0.1:9931",
+        .Err(_) => assert false,
+    }
+    match pi_agent.llama_normalize_server_url("https://example.com/prefix/v1") {
+        .Ok(u) => assert u == "https://example.com/prefix",
+        .Err(_) => assert false,
+    }
+    match pi_agent.llama_normalize_server_url("file:///tmp/llama") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "Server URL must use http or https",
+    }
+    let catalog = r#"[{"id":"qwen3.8-27b","source":"preset","status":{"value":"unloaded","args":["llama","--hf-repo-draft","z-lab/Qwen3.8-27B-DFlash2-GGUF","--hf-repo","unsloth/Qwen3.8-27B-GGUF"]}},{"id":"gemma-3-12b","source":"preset","status":{"value":"loaded","args":["llama","--hf-repo","ggml-org/gemma-3-12b-it-GGUF"]}},{"id":"my-finetune","source":"models_dir","status":{"value":"unloaded"}},{"id":"unsloth/Qwen3.8-27B-GGUF:Q4_K_M","source":"cache","status":{"value":"unloaded"}},{"id":"z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M","source":"cache","status":{"value":"unloaded"}},{"id":"ggml-org/gemma-3-12b-it-GGUF:Q4_K_M","source":"cache","status":{"value":"unloaded"}},{"id":"ggml-org/gemma-3-12b-it-GGUF:Q8_0","source":"cache","status":{"value":"unloaded"}},{"id":"bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M","source":"cache","status":{"value":"loaded"}}]"#
+    let cls = p(pi_agent.llama_classify_models_json(catalog))
+    if cls is std.json.Value.List { items } {
+        // find qwen preset repo cache entry
+        let found = false
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if pi_agent.j_get_str(it.clone(), "id", "") == "unsloth/Qwen3.8-27B-GGUF:Q4_K_M" {
+                assert pi_agent.j_get_u64(it.clone(), "rank", 0) == 2
+                assert pi_agent.j_get_str(it.clone(), "label", "") == "hf cache · same repo as qwen3.8-27b"
+                found = true
+            }
+            if pi_agent.j_get_str(it.clone(), "id", "") == "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M" {
+                assert pi_agent.j_get_u64(it, "rank", 0) == 3
+            }
+        }
+        assert found
+    } else { assert false }
+    let models = p(pi_agent.llama_provider_models_json(catalog, "http://localhost:9931", r#"{"routerAutoload":true}"#))
+    let chat = pi_agent.j_get(models.clone(), "models")
+    if chat is std.json.Value.List { items } {
+        assert items.len() == 8
+        assert pi_agent.j_get_str(items[0].clone(), "id", "") == "gemma-3-12b"
+        assert pi_agent.j_get_str(items[0].clone(), "baseUrl", "") == "http://localhost:9931/v1"
+        assert pi_agent.j_get_u64(items[0].clone(), "contextWindow", 0) == 128000
+    } else { assert false }
+    let classifiers = pi_agent.j_get(models, "classifiers")
+    if classifiers is std.json.Value.List { items } {
+        assert items.len() == 8
+        assert pi_agent.j_get_str(items[0].clone(), "api", "") == "llama-cpp-classify"
+    } else { assert false }
+    let props = r#"{"chat_template":"{% if enable_thinking %}","chat_template_caps":{"reasoning_effort_levels":["low","medium","xhigh"]}}"#
+    let thinking = p(pi_agent.llama_thinking_from_props_json(props))
+    assert pi_agent.j_get_bool(thinking.clone(), "reasoning", false)
+    let map = pi_agent.j_get(thinking, "thinkingLevelMap")
+    assert pi_agent.j_get_str(map.clone(), "low", "") == "low"
+    assert pi_agent.j_get_str(map.clone(), "xhigh", "") == "xhigh"
+    assert pi_agent.j_get(map, "minimal") is std.json.Value.Null
+}
+
+test "llama Hugging Face parsing and quantization ordering" {
+    let search = p(pi_agent.llama_huggingface_search_json(r#"[{"id":"a/b","downloads":12},{"id":123},{"downloads":9}]"#))
+    if search is std.json.Value.List { items } {
+        assert items.len() == 1
+        assert pi_agent.j_get_str(items[0].clone(), "id", "") == "a/b"
+        assert pi_agent.j_get_u64(items[0].clone(), "downloads", 0) == 12
+    } else { assert false }
+    let details = p(pi_agent.llama_huggingface_details_json(r#"{"id":"owner/repo","gated":"manual","siblings":[{"rfilename":"m-Q8_0.gguf","size":200},{"rfilename":"m-Q4_K_M-00001-of-00002.gguf","size":100},{"rfilename":"mmproj-f16.gguf","size":9},{"rfilename":"m-Q4_K_M-00002-of-00002.gguf","size":50}]}"#, "fallback"))
+    assert pi_agent.j_get_bool(details.clone(), "ok", false)
+    assert pi_agent.j_get_str(details.clone(), "id", "") == "owner/repo"
+    assert pi_agent.j_get_str(details.clone(), "gated", "") == "manual"
+    let qs = pi_agent.j_get(details, "quantizations")
+    if qs is std.json.Value.List { items } {
+        assert items.len() == 2
+        assert pi_agent.j_get_str(items[0].clone(), "name", "") == "Q4_K_M"
+        assert pi_agent.j_get_u64(items[0].clone(), "size", 0) == 150
+    } else { assert false }
+}
+
+test "tool_search BM25 ranking and loading text" {
+    let tools = r#"[{"name":"alpha","description":"Alpha tool","parameters":{}},{"name":"github_get_issue","description":"Get a GitHub issue by number","parameters":{"type":"object","properties":{"number":{"type":"number","description":"Issue number"}}}},{"name":"github_list_repos","description":"List the repositories of a user","parameters":{}},{"name":"omega","description":"Omega tool","parameters":{}}]"#
+    let ranked = p(pi_agent.tool_search_rank_json(tools, "github issue", 1))
+    let names = pi_agent.j_get(ranked, "names")
+    if names is std.json.Value.List { items } {
+        assert items.len() == 1 && items[0].as_str() == .Some("github_get_issue")
+    } else { assert false }
+    let exact = p(pi_agent.tool_search_rank_json(tools, "github_get_issue", 1))
+    if pi_agent.j_get(exact, "names") is std.json.Value.List { items } {
+        assert items[0].as_str() == .Some("github_get_issue")
+    }
+    let none = p(pi_agent.tool_search_rank_json(tools, "weather forecast", 8))
+    if pi_agent.j_get(none, "names") is std.json.Value.List { items } { assert items.len() == 0 }
+    let res = p(pi_agent.run_tool_search(p(r#"{"query":"github issue","limit":1}"#), tools))
+    assert !pi_agent.j_get_bool(res.clone(), "isError", true)
+    assert content_of(res.clone()) == "Loaded 1 tool. They are available from your next call:\n- github_get_issue: Get a GitHub issue by number"
+    let empty = p(pi_agent.run_tool_search(p(r#"{"query":"  "}"#), tools))
+    assert pi_agent.j_get_bool(empty.clone(), "isError", false)
+    assert content_of(empty) == "query must not be empty"
+}
+
+test "nested calls snapshot enforces argument and call limits" {
+    let big_arg = ""
+    for i in 0..9000 { big_arg.push("x") }
+    let calls = "[{\"id\":\"a\",\"name\":\"t\",\"status\":\"ok\",\"arguments\":{\"text\":\"$big_arg\"}}]"
+    let snap = p(pi_agent.nested_calls_snapshot_json(calls))
+    assert !pi_agent.j_get_bool(snap.clone(), "complete", true)
+    if pi_agent.j_get(snap, "calls") is std.json.Value.List { items } {
+        assert items.len() == 1
+        assert pi_agent.j_get(items[0].clone(), "arguments") is std.json.Value.Null
+        assert pi_agent.j_get_u64(items[0].clone(), "argumentsBytes", 0) > 8192
+    } else { assert false }
+    let small = p(pi_agent.nested_calls_snapshot_json(r#"[{"id":"a","name":"t","status":"ok","arguments":{"x":1}}]"#))
+    assert pi_agent.j_get_bool(small, "complete", false)
+}
+
+test "render utilities match upstream formats" {
+    assert pi_agent.replace_tabs("a\tb") == "a   b"
+    assert pi_agent.normalize_display_text("a\rb") == "ab"
+    assert pi_agent.format_read_line_range_json(std.json.Value.Null, std.json.Value.Null) == ""
+    assert pi_agent.format_read_line_range_json(std.json.Value.from_u64(2), std.json.Value.from_u64(3)) == ":2-4"
+    assert pi_agent.format_read_line_range_json(std.json.Value.from_u64(2), std.json.Value.Null) == ":2"
+    assert pi_agent.format_read_line_range_json(p(r#""foo""#), std.json.Value.Null) == ""
+    assert pi_agent.format_tool_duration(4200) == "4.2s"
+    assert pi_agent.format_tool_duration(90000) == "1m 30s"
+    assert pi_agent.format_tool_duration(7384000) == "2h 3m 4s"
+    let full = p(pi_agent.output_accumulator_read_full_json("0123456789", 6))
+    assert pi_agent.j_get_bool(full.clone(), "truncated", false)
+    assert pi_agent.j_get_str(full.clone(), "content", "").contains("bytes omitted")
+    let snap = p(pi_agent.output_accumulator_snapshot_json(r#"["a\nb\nc\nd"]"#, r#"{"maxLines":2}"#))
+    assert pi_agent.j_get_str(pi_agent.j_get(snap.clone(), "truncation"), "content", "") == "c\nd"
+    assert pi_agent.j_get_bool(pi_agent.j_get(snap, "truncation"), "truncated", false)
+    let txt = pi_agent.get_text_output_json(r#"{"content":[{"type":"text","text":"\u001b[31mred\u001b[0m\r\n"},{"type":"image","mimeType":"image/png","data":"x"}]}"#, false)
+    assert txt.contains("red")
+    assert txt.contains("[Image: image/png]")
+}
+
+test "run_tool_call_json applies hooks and validation" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let req = r#"{"toolCall":{"id":"c1","name":"write","arguments":{"path":"/tmp/rtc.txt","content":"x"}},"tools":["write"],"workspace":"/tmp","beforeToolCall":{"block":true,"reason":"denied"}}"#
+        let r = p(pi_agent.run_tool_call_json(req))
+        assert pi_agent.j_get_bool(r.clone(), "isError", false)
+        assert pi_agent.j_get_str(pi_agent.j_get(r, "result"), "content", "") == ""
+        let exists = try { std.sys.Fs.exists("/tmp/rtc.txt")? } catch { _ => false }
+        assert !exists
+        let ok = p(pi_agent.run_tool_call_json(r#"{"toolCall":{"id":"c1","name":"bash","arguments":{"command":"printf ok"}},"tools":["bash"],"workspace":"/tmp","afterToolCall":{"isError":true}}"#))
+        assert pi_agent.j_get_bool(ok.clone(), "isError", false)
+        assert pi_agent.content_text(pi_agent.j_get(pi_agent.j_get(ok, "result"), "content")) == "ok"
+    }
+}

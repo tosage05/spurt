@@ -1,0 +1,225 @@
+namespace pi_sessions.pi_sessions_tests
+
+priv fn write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+priv fn json_get(s: str, key: str) -> str {
+    let parsed = pi_sessions.sessions.parse_json_public(s)
+    match parsed {
+        .Some(v) => {
+            let only = pi_sessions.sessions.json_obj_get(s, key)
+            only
+        }
+        .None => "",
+    }
+}
+
+test "session_dir honours override and encodes workspace" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/pi-sessions-w4-home")
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", "/tmp/pi-sessions-w4-agent")
+        assert pi_sessions.sessions.session_dir("/work/demo", "/custom/sessions") == "/custom/sessions"
+        let d = pi_sessions.sessions.session_dir("/work/demo", "")
+        assert d.contains("/sessions/--work-demo--")
+    }
+    provide { std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        let d = pi_sessions.sessions.session_dir("/home/alice/proj", "")
+        assert d == "/home/alice/.pi/agent/sessions/--home-alice-proj--"
+    }
+}
+
+test "session create append load list fork delete" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let base = "/tmp/pi-sessions-w4-lifecycle"
+        let agent = "${base}/agent"
+        let ws = "${base}/workspace"
+        std.sys.Fs.remove_tree(base) ?? ()
+        std.sys.Fs.make_dir_all(ws) ?? ()
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent)
+
+        let created = pi_sessions.sessions.session_create(ws, "Demo chat", ws)
+        let file = json_get(created, "file")
+        let id = json_get(created, "id")
+        assert file.ends_with(".jsonl")
+        assert file.contains(id)
+        assert (std.sys.Fs.exists(file) ?? false)
+
+        let user_msg = "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello pi\"}],\"timestamp\":1767225600000}}"
+        let appended = pi_sessions.sessions.session_append(file, user_msg)
+        assert appended.contains("\"ok\":true")
+        let bad = pi_sessions.sessions.session_append(file, "{not json")
+        assert bad.contains("\"ok\":false")
+
+        let model_entry = "{\"type\":\"model_change\",\"id\":\"mc1\",\"parentId\":\"m1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"provider\":\"anthropic\",\"modelId\":\"claude-sonnet-4-5\"}"
+        assert (pi_sessions.sessions.session_append(file, model_entry)).contains("\"ok\":true")
+        let think_entry = "{\"type\":\"thinking_level_change\",\"id\":\"th1\",\"parentId\":\"mc1\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"thinkingLevel\":\"high\"}"
+        assert (pi_sessions.sessions.session_append(file, think_entry)).contains("\"ok\":true")
+        let asst_msg = "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"th1\",\"timestamp\":\"2026-01-01T00:00:03Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi there\"}],\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"timestamp\":1767225603000}}"
+        assert (pi_sessions.sessions.session_append(file, asst_msg)).contains("\"ok\":true")
+
+        let loaded = pi_sessions.sessions.session_load(file)
+        assert loaded.contains("\"thinkingLevel\":\"high\"")
+        assert loaded.contains("\"modelId\":\"claude-sonnet-4-5\"")
+        assert loaded.contains("\"provider\":\"anthropic\"")
+        assert loaded.contains("Hello pi")
+        assert loaded.contains("Hi there")
+        assert loaded.contains("\"leafId\":\"m2\"")
+        assert loaded.contains("\"name\":\"Demo chat\"")
+
+        let listed = pi_sessions.sessions.session_list(ws, 10)
+        let arr = std.json.Value.parse(listed) ?? std.json.Value.Null
+        assert arr.is_array() && arr.len() == 1
+        let item = arr.at(0) ?? std.json.Value.Null
+        assert (item.get("firstMessage") ?? std.json.Value.Null).as_str() == .Some("Hello pi")
+        assert (item.get("name") ?? std.json.Value.Null).as_str() == .Some("Demo chat")
+        assert (item.get("messageCount") ?? std.json.Value.Null).as_u64() == .Some(2)
+
+        let forked = pi_sessions.sessions.session_fork(file, ws)
+        assert forked.contains("\"ok\":true")
+        let fork_file = json_get(forked, "file")
+        assert fork_file != file
+        assert (std.sys.Fs.exists(fork_file) ?? false)
+        let fork_text = std.sys.Fs.read_text(fork_file) ?? ""
+        assert fork_text.contains("parentSession")
+        assert fork_text.contains("Hello pi")
+
+        let del1 = pi_sessions.sessions.session_delete(fork_file)
+        assert del1.contains("\"ok\":true")
+        assert !(std.sys.Fs.exists(fork_file) ?? true)
+        let del2 = pi_sessions.sessions.session_delete(file)
+        assert del2.contains("\"ok\":true")
+        std.sys.Fs.remove_tree(base) ?? ()
+    }
+}
+
+test "skills resources and agents hierarchy discovery" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let base = "/tmp/pi-sessions-w4-discovery"
+        let agent = "${base}/agent"
+        let ws = "${base}/workspace"
+        std.sys.Fs.remove_tree(base) ?? ()
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent)
+
+        write_file("${agent}/skills/global-skill/SKILL.md", "---\nname: global-skill\ndescription: A global skill\n---\n# Instructions\n")?
+        write_file("${ws}/.pi/skills/project-skill/SKILL.md", "---\nname: project-skill\ndescription: A project skill\ndisable-model-invocation: true\n---\nBody\n")?
+        write_file("${ws}/.pi/prompts/review.md", "---\ndescription: Review the diff\nargument-hint: \"[path]\"\n---\nReview $1 carefully.\n")?
+        write_file("${ws}/.pi/themes/ocean.json", "{\"name\":\"ocean\",\"colors\":{\"accent\":\"#00aaff\"}}")?
+        write_file("${ws}/.pi/extensions/hello.ts", "export default function() {}")?
+        write_file("${agent}/AGENTS.md", "global instruction")?
+        write_file("${ws}/AGENTS.md", "root instruction")?
+        write_file("${ws}/sub/AGENTS.override.md", "sub override")?
+
+        let skills = pi_sessions.skills.skills_load(ws)
+        let sk = std.json.Value.parse(skills) ?? std.json.Value.Null
+        assert sk.is_array() && sk.len() == 2
+        let s0 = sk.at(0) ?? std.json.Value.Null
+        assert (s0.get("name") ?? std.json.Value.Null).as_str() == .Some("global-skill")
+        assert (s0.get("source") ?? std.json.Value.Null).as_str() == .Some("user")
+        let s1 = sk.at(1) ?? std.json.Value.Null
+        assert (s1.get("name") ?? std.json.Value.Null).as_str() == .Some("project-skill")
+        assert (s1.get("source") ?? std.json.Value.Null).as_str() == .Some("project")
+        assert (s1.get("disableModelInvocation") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+        let prompts = pi_sessions.skills.resources_load(ws, "prompt-templates")
+        let pt = std.json.Value.parse(prompts) ?? std.json.Value.Null
+        assert pt.is_array() && pt.len() == 1
+        let p0 = pt.at(0) ?? std.json.Value.Null
+        assert (p0.get("name") ?? std.json.Value.Null).as_str() == .Some("review")
+        assert (p0.get("description") ?? std.json.Value.Null).as_str() == .Some("Review the diff")
+        assert (p0.get("argumentHint") ?? std.json.Value.Null).as_str() == .Some("[path]")
+
+        let themes = pi_sessions.skills.resources_load(ws, "themes")
+        let th = std.json.Value.parse(themes) ?? std.json.Value.Null
+        assert th.is_array() && th.len() == 1
+        assert ((th.at(0) ?? std.json.Value.Null).get("name") ?? std.json.Value.Null).as_str() == .Some("ocean")
+
+        let exts = pi_sessions.skills.resources_load(ws, "extensions")
+        let ex = std.json.Value.parse(exts) ?? std.json.Value.Null
+        assert ex.is_array() && ex.len() == 1
+        assert ((ex.at(0) ?? std.json.Value.Null).get("name") ?? std.json.Value.Null).as_str() == .Some("hello")
+
+        let agents = pi_sessions.skills.agents_md_load("${ws}/sub")
+        let gi = try { agents.find("global instruction")? } catch { NotFound { .. } => 9999 }
+        let ri = try { agents.find("root instruction")? } catch { NotFound { .. } => 9999 }
+        let si = try { agents.find("sub override")? } catch { NotFound { .. } => 9999 }
+        assert gi < ri && ri < si && si < 9999
+        assert agents.contains("sub override")
+
+        let files = pi_sessions.skills.agents_files_json("${ws}/sub")
+        let fj = std.json.Value.parse(files) ?? std.json.Value.Null
+        assert fj.is_array() && fj.len() == 3
+
+        let formatted = pi_sessions.skills.skills_format_prompt(skills)
+        assert formatted.contains("<name>global-skill</name>")
+        assert !formatted.contains("project-skill")
+        std.sys.Fs.remove_tree(base) ?? ()
+    }
+}
+
+test "export_html self-contained transcript with tool calls" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let base = "/tmp/pi-sessions-w4-export"
+        let agent = "${base}/agent"
+        let ws = "${base}/workspace"
+        std.sys.Fs.remove_tree(base) ?? ()
+        std.sys.Fs.make_dir_all(ws) ?? ()
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent)
+
+        let created = pi_sessions.sessions.session_create(ws, "Export demo", ws)
+        let file = json_get(created, "file")
+        let sid = json_get(created, "id")
+        let user_msg = "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<script>alert(1)</script> & hi\"}],\"timestamp\":1767225600000}}"
+        assert (pi_sessions.sessions.session_append(file, user_msg)).contains("\"ok\":true")
+        let asst = "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Running tool\"},{\"type\":\"toolCall\",\"id\":\"tc1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.txt\"}}],\"provider\":\"anthropic\",\"model\":\"claude\",\"timestamp\":1767225601000}}"
+        assert (pi_sessions.sessions.session_append(file, asst)).contains("\"ok\":true")
+        let tool_res = "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"tc1\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"file contents\"}],\"isError\":false,\"timestamp\":1767225602000}}"
+        assert (pi_sessions.sessions.session_append(file, tool_res)).contains("\"ok\":true")
+        let compaction = "{\"type\":\"compaction\",\"id\":\"c1\",\"parentId\":\"m3\",\"timestamp\":\"2026-01-01T00:00:03Z\",\"summary\":\"Summary text\",\"firstKeptEntryId\":\"m1\",\"tokensBefore\":1234}"
+        assert (pi_sessions.sessions.session_append(file, compaction)).contains("\"ok\":true")
+
+        let out = "${base}/out/report.html"
+        let res = pi_sessions.export.export_html(file, out)
+        assert res.contains("\"ok\":true")
+        assert (std.sys.Fs.exists(out) ?? false)
+        let html = std.sys.Fs.read_text(out) ?? ""
+        assert html.starts_with("<!DOCTYPE html>")
+        assert html.contains("id=\"session-data\" type=\"application/json\"")
+        assert !html.contains("{{CSS}}")
+        assert !html.contains("{{JS}}")
+        assert !html.contains("{{SESSION_DATA}}")
+        assert !html.contains("{{THEME_VARS}}")
+        assert html.contains(pi_sessions.export_assets.TEMPLATE_JS)
+        assert html.contains(pi_sessions.export_assets.MARKED_JS)
+        assert html.contains(pi_sessions.export_assets.MARKED_CJK_FRIENDLY_JS)
+        assert html.contains(pi_sessions.export_assets.HIGHLIGHT_JS)
+        assert html.ends_with("</html>\n")
+        // Session JSON is base64-embedded and decodes to the exact header/entries/leafId shape.
+        let marker = "<script id=\"session-data\" type=\"application/json\">"
+        let start_pos: u64 = html.find(marker) catch { std.NotFound {} => u64.MAX }
+        assert start_pos != u64.MAX
+        let b64_start = start_pos + marker.len()
+        let b64_end: u64 = html.find_from("</script>", b64_start) catch { std.NotFound {} => u64.MAX }
+        assert b64_end != u64.MAX
+        let b64 = html[b64_start..b64_end].clone()
+        let decoded_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard) catch { std.Malformed { .. } => return }
+        let decoded = std.text.from_utf8_lossy(decoded_bytes.view_of())
+        assert decoded.contains("\"header\":{\"type\":\"session\"")
+        assert decoded.contains("\"leafId\":\"c1\"")
+        assert decoded.contains("Summary text")
+        assert decoded.contains("file contents")
+
+        let missing = pi_sessions.export.export_html("${base}/nope.jsonl", out)
+        assert missing.contains("\"ok\":false")
+        assert pi_sessions.export.html_escape("<a>'x'</a>") == "&lt;a&gt;&#039;x&#039;&lt;/a&gt;"
+        std.sys.Fs.remove_tree(base) ?? ()
+    }
+}

@@ -1,0 +1,159 @@
+/// G4 in-Blood QuickJS runtime tests: deterministic start/deliver, inline interrupt budget,
+/// worker static tools, remote/Cloudflare Durable Object caps. Derived from codemode deterministic/sandbox tests.
+namespace pi_mcp.g4_runtime_tests
+
+priv fn parse_v(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn vget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? std.json.Value.Null }
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, k) ?? std.json.Value.Null) }
+priv fn vbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(pi_base.types.obj_get(v, k) ?? std.json.Value.Null, false) }
+priv fn arr_len(v: std.json.Value, k: str) -> u64 { pi_base.types.arr_len(vget(v, k)) }
+priv fn arr_at(v: std.json.Value, k: str, i: u64) -> std.json.Value { pi_base.types.arr_get(vget(v, k), i) ?? .Null }
+
+test "G4 codemode deterministic start deliver ordered and fingerprint" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"data":{"code":"const r = await tools.echo({n:1}); return {r: r, now: Date.now()};","tools":[{"name":"echo","jsName":"echo","description":"Echo"}],"globals":[],"pendingNamespaces":[],"store":{},"deterministic":{"startedAt":1000,"seed":12345}}}"#
+        let start = parse_v(pi_mcp.codemode_runtime.deterministic_start_json(req))
+        assert vbool(start.clone(), "ok")
+        let events = start.clone()
+        let event_count = arr_len(events.clone(), "events")
+        assert event_count >= 2u64
+        let e0 = arr_at(events.clone(), "events", 0u64)
+        assert vstr(e0.clone(), "type") == "started"
+        assert vstr(e0.clone(), "fingerprint").starts_with("quickjs-wasi 3.6.2, quickjs ")
+        assert vstr(e0, "fingerprint").contains(", prelude ")
+        // find call and idle
+        let mut_call_id: i64 = 0
+        let mut_idle_seq: u64 = 999u64
+        for i in 0..event_count {
+            let ev = arr_at(events.clone(), "events", i)
+            if vstr(ev.clone(), "type") == "call" { mut_call_id = pi_base.types.value_as_i64(pi_base.types.obj_get(ev.clone(), "id") ?? .Null, 0) }
+            if vstr(ev.clone(), "type") == "idle" { mut_idle_seq = pi_base.types.value_as_u64(pi_base.types.obj_get(ev, "seq") ?? .Null, 999) }
+        }
+        assert mut_call_id > 0
+        assert mut_idle_seq == 0u64
+        let state = pi_base.types.encode(vget(start, "state"))
+        let delivered = parse_v(pi_mcp.codemode_runtime.deterministic_deliver_json(state, 1u64, 2500.0, mut_call_id, "{\"ok\":true,\"value\":{\"x\":5}}"))
+        assert vbool(delivered.clone(), "ok")
+        let devs_n = arr_len(delivered.clone(), "events")
+        let mut_done = false
+        for i in 0..devs_n {
+            let dev = arr_at(delivered.clone(), "events", i)
+            if vstr(dev.clone(), "type") == "done" {
+                mut_done = true
+                assert vbool(dev.clone(), "ok")
+                assert vstr(dev, "value") == "{\"r\":{\"x\":5},\"now\":2500}"
+            }
+        }
+        assert mut_done
+        // duplicate seq rejected
+        let state2 = pi_base.types.encode(vget(delivered, "state"))
+        let after_done = parse_v(pi_mcp.codemode_runtime.deterministic_deliver_json(state2.clone(), 1u64, 2600.0, mut_call_id, "{\"ok\":true,\"value\":1}"))
+        assert vbool(after_done, "ok")
+        assert arr_len(after_done, "events") == 0u64
+    }
+}
+
+test "G4 codemode deterministic out of order buffers early results" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"data":{"code":"const [a, b] = await Promise.all([tools.a(), tools.b()]); return [a, b];","tools":[{"name":"a","jsName":"a","description":""},{"name":"b","jsName":"b","description":""}],"globals":[],"pendingNamespaces":[],"store":{},"deterministic":{"startedAt":100,"seed":7}}}"#
+        let start = parse_v(pi_mcp.codemode_runtime.deterministic_start_json(req))
+        let event_count = arr_len(start.clone(), "events")
+        let mut_id1: i64 = 0
+        let mut_id2: i64 = 0
+        for i in 0..event_count {
+            let ev = arr_at(start.clone(), "events", i)
+            if vstr(ev.clone(), "type") == "call" {
+                let nm = vstr(ev.clone(), "name")
+                let id = pi_base.types.value_as_i64(pi_base.types.obj_get(ev, "id") ?? .Null, 0)
+                if nm == "a" { mut_id1 = id } else { mut_id2 = id }
+            }
+        }
+        assert mut_id1 > 0 && mut_id2 > 0
+        let state = pi_base.types.encode(vget(start, "state"))
+        // deliver b (seq 2) before a (seq 1)
+        let r2 = parse_v(pi_mcp.codemode_runtime.deterministic_deliver_json(state, 2u64, 150.0, mut_id2, "{\"ok\":true,\"value\":\"B\"}"))
+        assert vbool(r2.clone(), "ok")
+        assert arr_len(r2.clone(), "events") == 0u64
+        let st2 = pi_base.types.encode(vget(r2, "state"))
+        let dup = parse_v(pi_mcp.codemode_runtime.deterministic_deliver_json(st2.clone(), 2u64, 160.0, mut_id2, "{\"ok\":true,\"value\":\"B2\"}"))
+        assert !vbool(dup, "ok")
+        let r1 = parse_v(pi_mcp.codemode_runtime.deterministic_deliver_json(st2, 1u64, 200.0, mut_id1, "{\"ok\":true,\"value\":\"A\"}"))
+        assert vbool(r1.clone(), "ok")
+        let evs_n = arr_len(r1.clone(), "events")
+        let mut_done = false
+        for i in 0..evs_n {
+            let ev = arr_at(r1.clone(), "events", i)
+            if vstr(ev.clone(), "type") == "done" {
+                mut_done = true
+                assert vstr(ev, "value") == "[\"A\",\"B\"]"
+            }
+        }
+        assert mut_done
+    }
+}
+
+test "G4 codemode inline interrupt budget stops runaway script" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"backend":"inline","interruptBudget":1000,"timeoutMs":60000,"data":{"code":"while (true) {}","tools":[],"globals":[],"pendingNamespaces":[],"store":{}}}"#
+        let r = parse_v(pi_mcp.codemode_runtime.sandbox_execute_json(req))
+        assert !vbool(r.clone(), "ok")
+        let err = vget(r, "error")
+        assert vstr(err.clone(), "kind") == "timeout"
+        assert vstr(err, "message") == "Execution exceeded its interrupt budget of 1000"
+    }
+}
+
+test "G4 codemode worker static tool output store writes and cloudflare caps" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"backend":"worker","timeoutMs":5000,"data":{"code":"const r = await tools.calc({}); text(\"hi\"); store(\"k\", r.value); return r.value;","tools":[{"name":"calc","jsName":"calc","description":"","result":{"value":42}}],"globals":[],"pendingNamespaces":[],"store":{}}}"#
+        let r = parse_v(pi_mcp.codemode_runtime.sandbox_execute_json(req))
+        assert vbool(r.clone(), "ok")
+        assert pi_base.types.encode(vget(r.clone(), "value")) == "42"
+        assert arr_len(r.clone(), "output") == 1u64
+        assert vstr(arr_at(r.clone(), "output", 0u64), "text") == "hi"
+        let sw = vget(r, "storeWrites")
+        assert pi_base.types.encode(vget(vget(sw, "set"), "k")) == "42"
+        let cf = parse_v(pi_mcp.codemode_runtime.cloudflare_durable_object_json(
+            r#"{"maxInterruptBudget":500,"maxMemoryLimitBytes":4194304}"#,
+            r#"{"interruptBudget":100000,"data":{"code":"return 7;","tools":[],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":33554432}}"#))
+        assert pi_base.types.value_as_u64(vget(cf.clone(), "maxInterruptBudget"), 0) == 500u64
+        assert pi_base.types.value_as_u64(vget(cf, "maxMemoryLimitBytes"), 0) == 4194304u64
+        let eff = vget(cf, "effective")
+        assert pi_base.types.value_as_u64(vget(eff.clone(), "interruptBudget"), 0) == 500u64
+        assert pi_base.types.value_as_u64(vget(eff, "memoryLimitBytes"), 0) == 4194304u64
+    }
+}
+
+test "G4 codemode remote serve exchange batches output with next call and terminal" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"interruptBudget":900,"data":{"code":"text(\"a\"); const r = await tools.echo({x:1}); text(\"b\"); return r;","tools":[{"name":"echo","jsName":"echo","description":""}],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":4194304}}"#
+        let start = parse_v(pi_mcp.codemode_runtime.remote_serve_start_json(req, 100000i64, 33554432i64))
+        assert vbool(start.clone(), "ok")
+        assert vbool(start.clone(), "hasCall")
+        assert !vbool(start.clone(), "terminal")
+        let exn = arr_len(start.clone(), "exchange")
+        let mut_call_id: i64 = 0
+        let mut_saw_a = false
+        for i in 0..exn {
+            let ev = arr_at(start.clone(), "exchange", i)
+            if vstr(ev.clone(), "type") == "output" { mut_saw_a = true }
+            if vstr(ev.clone(), "type") == "call" { mut_call_id = pi_base.types.value_as_i64(vget(ev, "id"), 0) }
+        }
+        assert mut_saw_a && mut_call_id > 0
+        let state = pi_base.types.encode(vget(start, "state"))
+        let reply = "{\"type\":\"result\",\"id\":${mut_call_id},\"ok\":true,\"payload\":\"\\\"ok\\\"\"}"
+        let r2 = parse_v(pi_mcp.codemode_runtime.remote_serve_reply_json(state, reply))
+        assert vbool(r2.clone(), "ok")
+        assert vbool(r2.clone(), "terminal")
+        assert !vbool(r2, "hasCall")
+        let ex2n = arr_len(r2.clone(), "exchange")
+        let mut_done = false
+        let mut_saw_b = false
+        for i in 0..ex2n {
+            let ev = arr_at(r2.clone(), "exchange", i)
+            if vstr(ev.clone(), "type") == "output" { mut_saw_b = true }
+            if vstr(ev.clone(), "type") == "done" { mut_done = vbool(ev, "ok") }
+        }
+        assert mut_saw_b && mut_done
+    }
+}

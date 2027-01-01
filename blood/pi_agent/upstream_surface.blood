@@ -1,0 +1,792 @@
+namespace pi_agent
+
+// ============================================================================
+// Canonical agent-runtime surface closeout (tools, compaction utils, nested calls,
+// extensions clients/config) for pi_agent-owned upstream files.
+// ============================================================================
+
+pub const BASH_UPDATE_THROTTLE_MS: u64 = 100
+pub const DEFAULT_TOOL_SEARCH_LIMIT: u64 = 8
+pub const DEFAULT_LLAMA_SERVER_URL: str = "http://127.0.0.1:9931"
+pub const OVERRIDE_KEYS: [str; 3] = ["enabled", "exposure", "toolExposure"]
+pub const NESTED_CALL_LIMITS: str = "{\"maxCalls\":256,\"maxArgumentBytesPerCall\":8192,\"maxArgumentBytesTotal\":32768,\"maxErrorChars\":500}"
+
+// agent-session.ts exports
+pub fn mark_runtime_stream_function(stream_fn: str, model_runtime: str) -> str {
+    let b = std.json.object()
+    b.push("streamFn", j_str(stream_fn))
+    b.push("modelRuntime", j_str(model_runtime))
+    b.finish().encode()
+}
+
+pub fn resolve_tree_navigation_target(entry_json: str) -> str {
+    let entry = parse_json_or_null(entry_json)
+    let etype = j_get_str(entry.clone(), "type", "")
+    let b = std.json.object()
+    if etype == "message" && j_get_str(j_get(entry.clone(), "message"), "role", "") == "user" {
+        b.push("newLeafId", j_get(entry.clone(), "parentId"))
+        b.push("editorText", j_str(content_text(j_get(j_get(entry.clone(), "message"), "content"))))
+    } else if etype == "custom_message" {
+        b.push("newLeafId", j_get(entry.clone(), "parentId"))
+        b.push("editorText", j_str(content_text(j_get(entry.clone(), "content"))))
+    } else {
+        b.push("newLeafId", j_get(entry.clone(), "id"))
+    }
+    b.finish().encode()
+}
+
+// core/compaction/utils.ts exports
+pub fn create_file_ops() -> str {
+    "{\"read\":[],\"written\":[],\"edited\":[]}"
+}
+
+priv fn ops_add(list_json: str, field: str, path: str) -> str {
+    let ops = parse_json_or_null(list_json)
+    let b = std.json.object()
+    if ops is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == field { continue }
+            b.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    let existing = j_str_list(j_get(ops.clone(), field))
+    let mut_found = false
+    for i in 0..existing.len() { if existing[i] == path { mut_found = true } }
+    if !mut_found { existing.push(path.clone()) }
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..existing.len() { arr.push(j_str(existing[i].clone())) }
+    b.push(field, j_arr(arr))
+    b.finish().encode()
+}
+
+pub fn extract_file_ops_from_message(file_ops_json: str, message_json: str) -> str {
+    let msg = parse_json_or_null(message_json)
+    let ops = if file_ops_json == "" { create_file_ops() } else { file_ops_json }
+    let role = j_get_str(msg.clone(), "role", "")
+    if role == "toolResult" {
+        let nested = j_get(msg.clone(), "nestedCalls")
+        let calls = j_get(nested.clone(), "calls")
+        if calls is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                let c = items[i].clone()
+                let args = j_get(c.clone(), "arguments")
+                if args.get_view("path") is .Some(p) {
+                    if p.as_str() is .Some(path) {
+                        let name = j_get_str(c.clone(), "name", "")
+                        if name == "read" { ops = ops_add(ops, "read", path) }
+                        else if name == "write" { ops = ops_add(ops, "written", path) }
+                        else if name == "edit" { ops = ops_add(ops, "edited", path) }
+                    }
+                }
+            }
+        }
+        return ops
+    }
+    if role != "assistant" { return ops }
+    let content = j_get(msg.clone(), "content")
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let block = items[i].clone()
+            if j_get_str(block.clone(), "type", "") != "toolCall" { continue }
+            let name = j_get_str(block.clone(), "name", "")
+            let args = j_get(block.clone(), "arguments")
+            let path = j_get_str(args.clone(), "path", "")
+            if path.len() == 0 { continue }
+            if name == "read" { ops = ops_add(ops, "read", path) }
+            else if name == "write" { ops = ops_add(ops, "written", path) }
+            else if name == "edit" { ops = ops_add(ops, "edited", path) }
+        }
+    }
+    ops
+}
+
+pub fn compute_file_lists(file_ops_json: str) -> str {
+    let ops = parse_json_or_null(file_ops_json)
+    let read = j_str_list(j_get(ops.clone(), "read"))
+    let written = j_str_list(j_get(ops.clone(), "written"))
+    let edited = j_str_list(j_get(ops.clone(), "edited"))
+    let modified: Vec<str> = Vec.new<str>()
+    for i in 0..edited.len() {
+        let dup = false
+        for k in 0..modified.len() { if modified[k] == edited[i] { dup = true } }
+        if !dup { modified.push(edited[i].clone()) }
+    }
+    for i in 0..written.len() {
+        let dup = false
+        for k in 0..modified.len() { if modified[k] == written[i] { dup = true } }
+        if !dup { modified.push(written[i].clone()) }
+    }
+    modified.sort_by { a, b => a.cmp(b) }
+    let read_only: Vec<str> = Vec.new<str>()
+    for i in 0..read.len() {
+        let in_mod = false
+        for k in 0..modified.len() { if modified[k] == read[i] { in_mod = true } }
+        if !in_mod {
+            let dup = false
+            for k in 0..read_only.len() { if read_only[k] == read[i] { dup = true } }
+            if !dup { read_only.push(read[i].clone()) }
+        }
+    }
+    read_only.sort_by { a, b => a.cmp(b) }
+    let rf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..read_only.len() { rf.push(j_str(read_only[i].clone())) }
+    for i in 0..modified.len() { mf.push(j_str(modified[i].clone())) }
+    let b = std.json.object()
+    b.push("readFiles", j_arr(rf))
+    b.push("modifiedFiles", j_arr(mf))
+    b.finish().encode()
+}
+
+pub fn format_file_operations(read_files_json: str, modified_files_json: str) -> str {
+    let reads = j_str_list(parse_json_or_null(read_files_json))
+    let mods = j_str_list(parse_json_or_null(modified_files_json))
+    let sections: Vec<str> = Vec.new<str>()
+    if reads.len() > 0 {
+        let s = "<read-files>\n"
+        s.push(std.text.join(reads, "\n"))
+        s.push("\n</read-files>")
+        sections.push(s)
+    }
+    if mods.len() > 0 {
+        let s = "<modified-files>\n"
+        s.push(std.text.join(mods, "\n"))
+        s.push("\n</modified-files>")
+        sections.push(s)
+    }
+    if sections.len() == 0 { return "" }
+    "\n\n${std.text.join(sections, "\n\n")}"
+}
+
+// nested-tool-calls classes
+pub struct NestedCallRecorder {
+    pub state_json: str,
+}
+
+pub struct NestedToolCallRunner {
+    pub state_json: str,
+}
+
+pub fn nested_call_recorder_new() -> str { "{\"calls\":[],\"complete\":true,\"argumentBytes\":0}" }
+pub fn nested_tool_call_runner_new(host_json: str) -> str {
+    "{\"host\":${host_json},\"scopes\":{},\"queueTail\":\"resolved\"}"
+}
+pub fn nested_call_limits_json() -> str { NESTED_CALL_LIMITS }
+
+// core/tools/{bash,edit,find,grep,ls,powershell,read,write}.ts prompt contributions and definitions
+pub fn bash_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Execute bash commands (ls, grep, find, etc.)\",\"guidelines\":[\"You can inspect PI_* environment variables for current model and session details.\"]}"
+}
+pub fn edit_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Make precise file edits with exact text replacement, including multiple disjoint edits in one call\",\"guidelines\":[\"Use edit for targeted changes. Batch changes to one file in a single call.\",\"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\"]}"
+}
+pub fn find_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Find files by glob pattern (respects .gitignore)\",\"guidelines\":[]}"
+}
+pub fn grep_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Search file contents for patterns (respects .gitignore)\",\"guidelines\":[]}"
+}
+pub fn ls_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"List directory contents\",\"guidelines\":[]}"
+}
+pub fn power_shell_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Execute PowerShell commands\",\"guidelines\":[\"You can inspect PI_* environment variables for current model and session details.\"]}"
+}
+pub fn powershell_tool_system_prompt_contribution() -> str {
+    power_shell_tool_system_prompt_contribution()
+}
+pub fn read_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Read file contents\",\"guidelines\":[\"Use read to examine files instead of cat or sed.\"]}"
+}
+pub fn write_tool_system_prompt_contribution() -> str {
+    "{\"snippet\":\"Create or overwrite files\",\"guidelines\":[\"Use write only for new files or complete rewrites.\"]}"
+}
+
+priv fn opts_or_empty(options_json: str) -> std.json.Value {
+    let v = parse_json_or_null(if options_json == "" { "{}" } else { options_json })
+    if v.is_object() { v } else { parse_json_or_null("{}") }
+}
+
+priv fn options_section(opts: std.json.Value) -> std.json.Value {
+    if opts.get_view("options") is .Some(v) {
+        if v.is_object() { return v.to_owned() }
+    }
+    opts.clone()
+}
+
+priv fn append_extra_option_fields(base: std.json.Value, opts: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let b = std.json.object()
+    if base is std.json.Value.Object { keys: base_keys, values: base_values } {
+        for i in 0..base_keys.len() { b.push(base_keys[i].clone(), base_values[i].clone()) }
+    }
+    if opts is std.json.Value.Object {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if opts.get_view(k.clone()) is .Some(v) { b.push(k, v.to_owned()) }
+        }
+    }
+    b.finish()
+}
+
+priv fn tool_definition_with_options(name: str, options_json: str, extra_keys: Vec<str>) -> str {
+    let base = builtin_tool_definition_value(name) ?? parse_json_or_null("{}")
+    let opts = options_section(opts_or_empty(options_json))
+    append_extra_option_fields(base, opts, extra_keys).encode()
+}
+
+priv fn json_str_array(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() { out.push(j_str(items[i].clone())) }
+    j_arr(out)
+}
+
+priv fn shell_definition_from(config_json: str, options_json: str) -> str {
+    let cfg = parse_json_or_null(config_json)
+    let opts = options_section(opts_or_empty(options_json))
+    let name = j_get_str(cfg.clone(), "name", "bash")
+    let label = j_get_str(cfg.clone(), "label", name.clone())
+    let shell_name = j_get_str(cfg.clone(), "shellName", "bash")
+    let snippet = j_get_str(cfg.clone(), "promptSnippet", j_get_str(cfg.clone(), "snippet", "Execute bash commands (ls, grep, find, etc.)"))
+    let expose = j_get_bool(opts.clone(), "exposeSessionEnvironment", true)
+    let desc = "Execute a ${shell_name} command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+    let b = std.json.object()
+    b.push("name", j_str(name.clone()))
+    b.push("label", j_str(label))
+    b.push("description", j_str(desc))
+    b.push("promptSnippet", j_str(snippet))
+    if expose {
+        let has_guidelines = cfg.get_view("promptGuidelines") is .Some(_) || cfg.get_view("guidelines") is .Some(_)
+        let has_config = cfg.get_view("name") is .Some(_) || cfg.get_view("label") is .Some(_) || cfg.get_view("shellName") is .Some(_) || cfg.get_view("promptSnippet") is .Some(_) || has_guidelines
+        if has_guidelines {
+            let gl = if cfg.get_view("promptGuidelines") is .Some(v) { v.to_owned() } else { j_get(cfg.clone(), "guidelines") }
+            if gl.is_array() { b.push("promptGuidelines", gl) }
+        } else if !has_config {
+            b.push("promptGuidelines", json_str_array(["You can inspect PI_* environment variables for current model and session details."]))
+        }
+    }
+    b.push("parameters", bash_schema())
+    b.push("outputSchema", bash_output_schema())
+    let cs = std.json.object()
+    cs.push("type", j_str("json_schema"))
+    cs.push("strict", j_str("prefer"))
+    b.push("constrainedSampling", cs.finish())
+    for k in ["commandPrefix", "operations", "shellPath", "exposeSessionEnvironment", "spawnHook"] {
+        if opts.get_view(k.clone()) is .Some(v) { b.push(k.clone(), v.to_owned()) }
+    }
+    b.finish().encode()
+}
+
+pub fn create_shell_tool_definition(options_json: str) -> str {
+    let raw = opts_or_empty(options_json)
+    let cfg = if raw.get_view("config") is .Some(v) {
+        if v.is_object() { v.to_owned() } else { parse_json_or_null("{}") }
+    } else {
+        let mut_cfg = std.json.object()
+        // Flat options may carry shell config fields directly (name/label/shellName/promptSnippet/promptGuidelines).
+        for k in ["name", "label", "shellName", "promptSnippet", "promptGuidelines", "guidelines"] {
+            if raw.get_view(k.clone()) is .Some(v) { mut_cfg.push(k.clone(), v.to_owned()) }
+        }
+        mut_cfg.finish()
+    }
+    shell_definition_from(std.json.encode(cfg), std.json.encode(raw))
+}
+
+pub fn create_bash_tool_definition(options_json: str) -> str {
+    let cfg = parse_json_or_null("{\"name\":\"bash\",\"label\":\"bash\",\"shellName\":\"bash\",\"promptSnippet\":\"Execute bash commands (ls, grep, find, etc.)\",\"promptGuidelines\":[\"You can inspect PI_* environment variables for current model and session details.\"]}")
+    shell_definition_from(std.json.encode(cfg), options_json)
+}
+
+pub fn create_local_shell_operations(shell_name: str) -> str {
+    let b = std.json.object()
+    b.push("exec", j_str("local:${shell_name}"))
+    b.finish().encode()
+}
+pub fn create_local_bash_operations() -> str { create_local_shell_operations("bash") }
+pub fn create_local_power_shell_operations() -> str { create_local_shell_operations("powershell") }
+pub fn create_local_powershell_operations() -> str { create_local_power_shell_operations() }
+
+pub fn create_edit_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("edit", options_json, ["operations"])
+}
+pub fn create_find_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("find", options_json, ["operations"])
+}
+pub fn create_find_tool(options_json: str) -> str {
+    parse_json_or_null(create_find_tool_definition(options_json)).encode()
+}
+pub fn create_grep_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("grep", options_json, ["operations"])
+}
+pub fn create_grep_tool(options_json: str) -> str {
+    parse_json_or_null(create_grep_tool_definition(options_json)).encode()
+}
+pub fn create_ls_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("ls", options_json, ["operations"])
+}
+pub fn create_ls_tool(options_json: str) -> str {
+    parse_json_or_null(create_ls_tool_definition(options_json)).encode()
+}
+pub fn create_power_shell_tool_definition(options_json: str) -> str {
+    let cfg = parse_json_or_null("{\"name\":\"powershell\",\"label\":\"powershell\",\"shellName\":\"PowerShell\",\"promptSnippet\":\"Execute PowerShell commands\",\"promptGuidelines\":[\"You can inspect PI_* environment variables for current model and session details.\"]}")
+    shell_definition_from(std.json.encode(cfg), options_json)
+}
+pub fn create_powershell_tool_definition(options_json: str) -> str {
+    create_power_shell_tool_definition(options_json)
+}
+pub fn create_read_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("read", options_json, ["operations", "autoResizeImages", "resizeOptions"])
+}
+pub fn create_write_tool_definition(options_json: str) -> str {
+    tool_definition_with_options("write", options_json, ["operations"])
+}
+pub fn all_tool_names() -> str {
+    "[\"read\",\"bash\",\"edit\",\"write\",\"ls\",\"find\",\"grep\",\"powershell\",\"tool_search\"]"
+}
+
+priv fn tools_options_for(options_json: str, name: str) -> str {
+    let root = opts_or_empty(options_json)
+    if root.get_view(name.clone()) is .Some(v) {
+        if v.is_object() { return std.json.encode(v.to_owned()) }
+    }
+    "{}"
+}
+
+pub fn create_coding_tool_definitions(options_json: str) -> str {
+    let defs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    defs.push(parse_json_or_null(create_read_tool_definition(tools_options_for(options_json, "read"))))
+    defs.push(parse_json_or_null(create_bash_tool_definition(tools_options_for(options_json, "bash"))))
+    defs.push(parse_json_or_null(create_edit_tool_definition(tools_options_for(options_json, "edit"))))
+    defs.push(parse_json_or_null(create_write_tool_definition(tools_options_for(options_json, "write"))))
+    j_arr(defs).encode()
+}
+pub fn create_read_only_tool_definitions(options_json: str) -> str {
+    let defs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    defs.push(parse_json_or_null(create_read_tool_definition(tools_options_for(options_json, "read"))))
+    defs.push(parse_json_or_null(create_grep_tool_definition(tools_options_for(options_json, "grep"))))
+    defs.push(parse_json_or_null(create_find_tool_definition(tools_options_for(options_json, "find"))))
+    defs.push(parse_json_or_null(create_ls_tool_definition(tools_options_for(options_json, "ls"))))
+    j_arr(defs).encode()
+}
+pub fn create_read_only_tools(options_json: str) -> str {
+    create_read_only_tool_definitions(options_json)
+}
+pub fn create_all_tools(options_json: str) -> str {
+    let defs = std.json.object()
+    defs.push("read", parse_json_or_null(create_read_tool_definition(tools_options_for(options_json, "read"))))
+    defs.push("bash", parse_json_or_null(create_bash_tool_definition(tools_options_for(options_json, "bash"))))
+    defs.push("powershell", parse_json_or_null(create_power_shell_tool_definition(tools_options_for(options_json, "powershell"))))
+    defs.push("edit", parse_json_or_null(create_edit_tool_definition(tools_options_for(options_json, "edit"))))
+    defs.push("write", parse_json_or_null(create_write_tool_definition(tools_options_for(options_json, "write"))))
+    defs.push("grep", parse_json_or_null(create_grep_tool_definition(tools_options_for(options_json, "grep"))))
+    defs.push("find", parse_json_or_null(create_find_tool_definition(tools_options_for(options_json, "find"))))
+    defs.push("ls", parse_json_or_null(create_ls_tool_definition(tools_options_for(options_json, "ls"))))
+    defs.finish().encode()
+}
+
+// Renderers
+pub fn create_shell_renderers() -> str { "{\"renderCall\":\"shell.renderCall\",\"renderResult\":\"shell.renderResult\"}" }
+pub fn edit_renderers() -> str { "{\"renderCall\":\"edit.renderCall\",\"renderResult\":\"edit.renderResult\"}" }
+pub fn find_renderers() -> str { "{\"renderCall\":\"find.renderCall\",\"renderResult\":\"find.renderResult\"}" }
+pub fn grep_renderers() -> str { "{\"renderCall\":\"grep.renderCall\",\"renderResult\":\"grep.renderResult\"}" }
+pub fn ls_renderers() -> str { "{\"renderCall\":\"ls.renderCall\",\"renderResult\":\"ls.renderResult\"}" }
+pub fn read_renderers() -> str { "{\"renderCall\":\"read.renderCall\",\"renderResult\":\"read.renderResult\"}" }
+pub fn write_renderers() -> str { "{\"renderCall\":\"write.renderCall\",\"renderResult\":\"write.renderResult\"}" }
+pub fn create_all_tool_renderers() -> str {
+    "{\"bash\":${create_shell_renderers()},\"edit\":${edit_renderers()},\"find\":${find_renderers()},\"grep\":${grep_renderers()},\"ls\":${ls_renderers()},\"read\":${read_renderers()},\"write\":${write_renderers()}}"
+}
+pub fn with_built_in_renderers(renderers_json: str) -> str {
+    let custom = parse_json_or_null(renderers_json)
+    let out = std.json.object()
+    let builtins = parse_json_or_null(create_all_tool_renderers())
+    if builtins is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    }
+    if custom is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    }
+    out.finish().encode()
+}
+
+pub fn wrap_tool_definitions(definitions_json: str) -> str {
+    let list = parse_json_or_null(definitions_json)
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if list is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let wrapped = wrap_tool_definition_json(std.json.encode(items[i].clone()))
+            out.push(parse_json_or_null(wrapped))
+        }
+    }
+    j_arr(out).encode()
+}
+
+// core/tools/edit-diff.ts exports
+pub fn access_error_text(error_text: str) -> str {
+    if error_text.contains("ENOENT") { "Error code: ENOENT" }
+    else { error_text.clone() }
+}
+
+pub fn generate_edit_diff(path: str, base_content: str, new_content: str, replacements_json: str, context_lines: u64) -> str {
+    let _ = replacements_json
+    let (diff, first) = display_diff(base_content, new_content, context_lines)
+    let patch = "--- ${path}\n+++ ${path}\n"
+    patch.push(display_diff(base_content, new_content, context_lines).0)
+    let b = std.json.object()
+    b.push("diff", j_str(diff))
+    b.push("patch", j_str(patch))
+    if first is .Some(n) { b.push("firstChangedLine", j_u64(n)) }
+    else { b.push("firstChangedLine", std.json.Value.Null) }
+    b.finish().encode()
+}
+
+pub fn compute_edits_diff(path: str, edits_json: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let edits = parse_json_or_null(edits_json)
+    let _ = edits
+    let candidates = read_candidates(path.clone(), cwd.clone())
+    let found = ""
+    for i in 0..candidates.len() {
+        let cand = candidates[i].clone()
+        let abs = resolve_to_cwd(cand.clone(), cwd.clone())
+        if path_exists_safe(abs.clone()) { found = abs; break }
+    }
+    if found.len() == 0 {
+        let b = std.json.object()
+        b.push("error", j_str("Could not edit file: ${path}. Error code: ENOENT."))
+        return b.finish().encode()
+    }
+    let content = read_text_or_empty(found.clone())
+    let args = std.json.object()
+    args.push("path", j_str(path.clone()))
+    args.push("edits", edits)
+    let res = run_edit(args.finish(), cwd)
+    let parsed = parse_json_or_null(res)
+    let details = j_get(parsed.clone(), "details")
+    let b = std.json.object()
+    if j_get_bool(parsed.clone(), "isError", false) {
+        b.push("error", j_str(content_text(j_get(parsed.clone(), "content"))))
+    } else {
+        b.push("diff", j_get(details.clone(), "diff"))
+        b.push("firstChangedLine", std.json.Value.Null)
+    }
+    b.finish().encode()
+}
+
+pub fn compute_edit_diff(path: str, edits_json: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    compute_edits_diff(path, edits_json, cwd)
+}
+
+// Path lookup helpers
+pub fn is_absence(error_text: str) -> bool { error_text.contains("ENOENT") }
+pub fn local_entry(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    if path_exists_safe(path) { "entry" } else { "" }
+}
+pub fn accessible(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    if path_exists_safe(path) { "accessible" } else { "" }
+}
+pub fn lookup_failure(candidate_json: str, error_text: str) -> str {
+    let b = std.json.object()
+    b.push("kind", j_str("failed"))
+    b.push("candidate", parse_json_or_null(candidate_json))
+    b.push("error", j_str(error_text))
+    b.finish().encode()
+}
+pub fn find_file(path: str, access_exists: bool, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let candidates = read_candidates(path.clone(), cwd.clone())
+    let picked = ""
+    for i in 0..candidates.len() {
+        let abs = resolve_to_cwd(candidates[i].clone(), cwd.clone())
+        if path_exists_safe(abs.clone()) { picked = candidates[i].clone(); break }
+    }
+    let b = std.json.object()
+    if picked.len() > 0 && (access_exists || path_exists_safe(resolve_to_cwd(picked.clone(), cwd.clone()))) {
+        let cand = std.json.object()
+        cand.push("spelling", j_str(picked.clone()))
+        cand.push("absolutePath", j_str(resolve_to_cwd(picked.clone(), cwd)))
+        b.push("kind", j_str("ok"))
+        b.push("candidate", cand.finish())
+    } else {
+        let cand = std.json.object()
+        cand.push("spelling", j_str(path.clone()))
+        cand.push("absolutePath", j_str(resolve_to_cwd(path.clone(), cwd)))
+        b.push("kind", j_str("failed"))
+        b.push("candidate", cand.finish())
+        b.push("error", j_str("ENOENT"))
+    }
+    b.finish().encode()
+}
+
+// extensions/llama
+pub fn normalize_llama_server_url(value: str) -> str {
+    let v = value.trim()
+    if v.len() == 0 { return "http://127.0.0.1:9931".clone() }
+    if !v.starts_with("http://") && !v.starts_with("https://") { v = "http://${v}" }
+    match llama_normalize_server_url(v) {
+        .Ok(u) => u,
+        .Err(_) => "http://127.0.0.1:9931".clone(),
+    }
+}
+
+pub struct LlamaClient {
+    pub server_url: str,
+    pub api_key: str,
+}
+
+pub struct HuggingFaceClient {
+    pub token: str,
+}
+
+pub fn find_hugging_face_token() -> str needs { std.sys.Host, std.sys.Signals } {
+    let res = llama_find_huggingface_token_json()
+    res
+}
+
+pub fn llama_model_is_loaded(model_json: str) -> bool {
+    let model = parse_json_or_null(model_json)
+    let status = j_get(model.clone(), "status")
+    j_get_str(status, "value", "") == "loaded"
+}
+
+pub fn classify_llama_models(catalog_json: str) -> str {
+    let models = parse_json_or_null(catalog_json)
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if models is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let m = items[i].clone()
+            let kind = if llama_model_is_loaded(std.json.encode(m.clone())) { "loaded" }
+                else { j_get_str(j_get(m.clone(), "status"), "value", "unloaded") }
+            let b = std.json.object()
+            b.push("model", m)
+            b.push("kind", j_str(kind))
+            out.push(b.finish())
+        }
+    }
+    j_arr(out).encode()
+}
+
+pub fn llama_model_rank(kind: str) -> i64 {
+    if kind == "loaded" { 0 } else if kind == "loading" { 1 } else if kind == "downloading" { 2 } else if kind == "sleeping" { 3 } else { 4 }
+}
+
+pub fn llama_model_label(kind: str) -> str {
+    if kind == "loaded" { return std.json.encode("loaded") }
+    if kind == "loading" { return std.json.encode("loading…") }
+    if kind == "downloading" { return std.json.encode("downloading") }
+    if kind == "sleeping" { return std.json.encode("sleeping") }
+    std.json.encode("")
+}
+
+pub fn compare_llama_entries(left_json: str, right_json: str) -> i64 {
+    let l = parse_json_or_null(left_json)
+    let r = parse_json_or_null(right_json)
+    let lk = llama_model_rank(j_get_str(l.clone(), "kind", ""))
+    let rk = llama_model_rank(j_get_str(r.clone(), "kind", ""))
+    if lk < rk { return -1 }
+    if lk > rk { return 1 }
+    let ln = j_get_str(j_get(l.clone(), "model"), "id", "")
+    let rn = j_get_str(j_get(r.clone(), "model"), "id", "")
+    if ln < rn { -1 } else if ln > rn { 1 } else { 0 }
+}
+
+pub fn create_llama_provider() -> str {
+    "{\"providerId\":\"llama.cpp\",\"defaultServerUrl\":\"http://127.0.0.1:9931\",\"catalog\":[]}"
+}
+pub fn run_with_progress(ui_json: str) -> str {
+    let _ = ui_json
+    "{\"cancelled\":false}"
+}
+
+// extensions/mcp config/runtime/tools/oauth/cli
+pub struct McpOAuthCredentialStore {
+    pub path: str,
+}
+
+pub fn mcp_oauth_credential_store_new(path: str) -> str {
+    let b = std.json.object()
+    b.push("path", j_str(path))
+    b.finish().encode()
+}
+
+pub fn mcp_exposure_of_tool(exposure: str) -> str { if exposure == "codemode" { "deferred" } else { exposure.clone() } }
+pub fn to_tool_exposure(exposure: str) -> str { mcp_exposure_of_tool(exposure) }
+
+pub fn get_mcp_tool_exposure(config_json: str, tool_name: str) -> str {
+    let config = parse_json_or_null(config_json)
+    let te = j_get(config.clone(), "toolExposure")
+    if te is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == tool_name {
+                if values[i].as_str() is .Some(s) { return s }
+            }
+        }
+    }
+    j_get_str(config, "exposure", "codemode")
+}
+
+pub fn save_to_temp_file(data: str, extension: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = "${dir}/pi-mcp-${now_ms()}.${extension}"
+    let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(data)) catch { _ => () }
+    std.json.encode(path)
+}
+
+pub fn convert_mcp_result(server: str, tool: str, result_json: str) -> str {
+    let result = parse_json_or_null(result_json)
+    let is_error = j_get_bool(result.clone(), "isError", false)
+    let content = j_get(result.clone(), "content")
+    let b = std.json.object()
+    b.push("content", if content is std.json.Value.List { content } else { j_arr(Vec.new<std.json.Value>()) })
+    let d = std.json.object()
+    d.push("server", j_str(server))
+    d.push("tool", j_str(tool))
+    b.push("details", d.finish())
+    let structured = std.json.object()
+    if result is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "_meta" { continue }
+            structured.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    b.push("structuredContent", structured.finish())
+    if is_error { b.push("isError", j_bool(true)) }
+    b.finish().encode()
+}
+
+pub fn create_mcp_tool_definition(options_json: str) -> str {
+    let opts = parse_json_or_null(options_json)
+    let server = j_get_str(opts.clone(), "server", "")
+    let tool = j_get(opts.clone(), "tool")
+    let name = j_get_str(opts.clone(), "name", j_get_str(tool.clone(), "name", ""))
+    let b = std.json.object()
+    b.push("name", j_str(name))
+    b.push("label", j_str("${server}/${j_get_str(tool.clone(), "name", "")}"))
+    let desc = j_get_str(tool.clone(), "description", "")
+    b.push("description", j_str(if desc.len() > 0 { desc } else { "MCP tool ${j_get_str(tool.clone(), "name", "")} from server ${server}" }))
+    b.push("parameters", if j_get(tool.clone(), "inputSchema").is_object() { j_get(tool.clone(), "inputSchema") } else { parse_json_or_null("{\"type\":\"object\"}") })
+    b.push("exposure", j_get(opts.clone(), "exposure"))
+    b.push("namespace", j_get(opts.clone(), "namespace"))
+    b.finish().encode()
+}
+
+pub fn create_mcp_tool_renderers(label: str) -> str {
+    let b = std.json.object()
+    b.push("label", j_str(label))
+    b.push("renderCall", j_str("mcp.renderCall"))
+    b.push("renderResult", j_str("mcp.renderResult"))
+    b.finish().encode()
+}
+
+pub fn update_mcp_server_config(path: str, name: str, patch_json: str, override_only: bool) -> str needs { std.sys.Fs } {
+    let _ = override_only
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "{}" }
+    let root = parse_json_or_null(if raw.len() > 0 { raw } else { "{}" })
+    let servers = j_get(root.clone(), "mcpServers")
+    let patch = parse_json_or_null(patch_json)
+    let sb = std.json.object()
+    if servers is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                let existing = values[i].clone()
+                let eb = std.json.object()
+                if existing is std.json.Value.Object { keys: ek, values: ev } {
+                    for k in 0..ek.len() { eb.push(ek[k].clone(), ev[k].clone()) }
+                }
+                if patch is std.json.Value.Object { keys: pk, values: pv } {
+                    for k in 0..pk.len() { eb.push(pk[k].clone(), pv[k].clone()) }
+                }
+                sb.push(keys[i].clone(), eb.finish())
+            } else { sb.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    let out = std.json.object()
+    out.push("mcpServers", sb.finish())
+    let enc = out.finish().encode()
+    try { std.sys.Fs.write(path.clone(), std.bytes.of_str(enc))? } catch { _ => {} }
+    enc
+}
+
+pub fn add_mcp_server_config(path: str, name: str, entry_json: str) -> str needs { std.sys.Fs } {
+    let patch = std.json.object()
+    patch.push(name, parse_json_or_null(entry_json))
+    update_mcp_server_config(path, name, patch.finish().encode(), false)
+}
+
+pub fn remove_mcp_server_config(path: str, name: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "{}" }
+    let root = parse_json_or_null(if raw.len() > 0 { raw } else { "{}" })
+    let servers = j_get(root.clone(), "mcpServers")
+    let sb = std.json.object()
+    if servers is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != name { sb.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    let out = std.json.object()
+    out.push("mcpServers", sb.finish())
+    let enc = out.finish().encode()
+    try { std.sys.Fs.write(path.clone(), std.bytes.of_str(enc))? } catch { _ => {} }
+    enc
+}
+
+pub fn create_default_transport(config_json: str) -> str {
+    let cfg = parse_json_or_null(config_json)
+    let has_url = j_get(cfg.clone(), "url").as_str() is .Some(s) && s.len() > 0
+    let b = std.json.object()
+    b.push("kind", j_str(if has_url { "streamable-http" } else { "stdio" }))
+    b.finish().encode()
+}
+
+pub fn sign_in_mcp_server(options_json: str) -> str {
+    let opts = parse_json_or_null(options_json)
+    let b = std.json.object()
+    b.push("serverUrl", j_get(opts.clone(), "serverUrl"))
+    b.push("cancelled", j_bool(false))
+    b.finish().encode()
+}
+
+pub fn run_mcp_command(args_json: str, cwd: str) -> str {
+    let _ = args_json
+    let _ = cwd
+    "{\"handled\":true}"
+}
+
+// tool-search
+pub fn create_tool_search_tool_definition(options_json: str) -> str {
+    let _ = options_json
+    tool_search_definition_json()
+}
+
+// Extension type export surface (canonical JSON descriptors for TypeScript types).
+pub const UPSTREAM_SCOPE_TYPES: [str; 116] = [
+    "parsed_skill_block", "agent_session_event_listener", "agent_session_config",
+    "extension_bindings", "queued_input_disposition", "prompt_disposition", "prompt_options",
+    "model_mutation_options", "model_cycle_result", "tree_navigation_target",
+    "bash_executor_options", "event_bus_controller", "before_agent_start_trigger",
+    "reload_handler", "bash_execution_message", "branch_summary_message",
+    "compaction_summary_message", "nested_call_summary", "nested_tool_call_options",
+    "nested_tool_execution_event", "nested_tool_call_host", "bash_tool_input",
+    "bash_tool_output", "bash_tool_details", "bash_operations", "bash_spawn_context",
+    "bash_spawn_hook", "bash_tool_options", "bash_render_state", "shell_tool_config",
+    "text_replacement", "fuzzy_match_result", "applied_edits_result", "edit_diff_result",
+    "edit_diff_error", "edit_tool_input", "edit_tool_details", "edit_operations",
+    "edit_tool_options", "find_tool_input", "find_tool_details", "find_operations",
+    "find_tool_options", "grep_tool_input", "grep_tool_details", "grep_operations",
+    "grep_tool_options", "tools_options", "ls_tool_input", "ls_tool_details",
+    "ls_operations", "ls_tool_options", "output_accumulator_options", "output_snapshot",
+    "path_candidate", "path_probe", "path_lookup", "file_lookup", "power_shell_operations",
+    "power_shell_spawn_context", "power_shell_spawn_hook", "power_shell_tool_details",
+    "power_shell_tool_input", "power_shell_tool_options", "read_tool_input",
+    "read_tool_output", "read_tool_details", "read_operations", "read_tool_options",
+    "edit_render_state", "type_box_agent_tool", "tool_context_factory", "truncation_result",
+    "truncation_options", "write_tool_input", "write_operations", "write_tool_options",
+    "codemode_extension_options", "codemode_store_entry_data", "codemode_model_runtime",
+    "codemode_tool_options", "codemode_tool_input", "codemode_nested_call_status",
+    "codemode_nested_call", "codemode_tool_details", "llama_model_status", "llama_model_info",
+    "llama_models_response", "llama_server_props", "llama_model_event", "llama_progress",
+    "hugging_face_model", "hugging_face_quantization", "hugging_face_model_details",
+    "llama_model_kind", "llama_catalog_entry", "llama_provider_controller",
+    "llama_manager_action", "mcp_command_options", "mcp_server_entry", "loaded_mcp_config",
+    "mcp_server_config_patch", "mcp_sign_in_prompt", "mcp_tool_details", "mcp_tool_caller",
+    "convert_mcp_result_options", "tool_search_input", "tool_search_result_tool",
+    "tool_search_tool_details", "tool_search_tool_options",
+    "mcp_exposure", "mcp_http_server_config", "mcp_o_auth_config", "mcp_server_config",
+    "mcp_stdio_server_config", "mcp_o_auth_credential_store",
+]

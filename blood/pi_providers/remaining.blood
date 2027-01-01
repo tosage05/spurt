@@ -1,0 +1,807 @@
+/// Remaining pure packages/ai/src modules ported 1:1:
+/// api/constrained-sampling.ts, api/strict-tool-rejections.ts, api/openai-prompt-cache.ts,
+/// api/openai-completions-reasoning.ts, plus session resource cleanup bookkeeping.
+namespace pi_providers.remaining
+
+pub const OPENAI_COMPLETIONS_REASONING_FIELDS: [str; 3] = ["reasoning_content", "reasoning", "reasoning_text"]
+pub const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: u64 = 64
+pub const STRICT_TOOL_MAX_SESSIONS: u64 = 10_000
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn jbool(v: std.json.Value, key: str) -> bool { pi_providers.media.val_bool(v, key, false) }
+
+// ---------- openai-prompt-cache.ts ----------
+
+fn slice_chars(text: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if count >= max_chars { return text[0..i].clone() }
+        count += 1u64
+        i += d.len
+    }
+    text.clone()
+}
+
+/// clampOpenAIPromptCacheKey: undefined passes undefined; longer than 64 code points truncates.
+pub fn clamp_openai_prompt_cache_key_json(key_json: str) -> str {
+    let v = jparse(key_json)
+    if v.is_null() { return "null".clone() }
+    if v.as_str() is .Some(s) { return std.json.encode(slice_chars(s.clone(), OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH)) }
+    "null".clone()
+}
+
+pub fn clamp_openai_prompt_cache_key(key: str) -> str {
+    let chars = std.text.char_count(key)
+    if chars <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH { return key.clone() }
+    slice_chars(key, OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH)
+}
+
+// ---------- strict-tool-rejections.ts ----------
+
+pub fn strict_tool_rejection_reason(message: str) -> str {
+    for m in ["The compiled grammar is too large", "Too many strict tools (", "Schemas contains too many parameters with union types ("] {
+        if message.contains(m) { return "strict_tool_limits_exceeded" }
+    }
+    if message.contains("is not supported, because it is not a JSON Schema keyword") { return "strict_tool_schema_unsupported" }
+    ""
+}
+
+pub fn strict_sessions_new() -> str { "[]".clone() }
+
+fn str_list_v(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+pub fn strict_sessions_mark(state_json: str, session_id: str) -> str {
+    if session_id.len() == 0 { return state_json.clone() }
+    let ids = str_list_v(jparse(state_json))
+    let out = std.text.with_capacity(64)
+    out.push("[")
+    let first = true
+    let present = false
+    for s in ids.clone() {
+        if s == session_id { present = true }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(s))
+    }
+    if !present {
+        if !first { out.push(",") }
+        out.push(std.json.encode(session_id))
+    }
+    // Keep insertion order, dropping the oldest beyond the cap.
+    let all = str_list_v(jparse("${out}]"))
+    let mut_trim = all
+    while mut_trim.len() > STRICT_TOOL_MAX_SESSIONS {
+        let next: Vec<str> = Vec.new()
+        for i in 1..mut_trim.len() { next.push(mut_trim[i].clone()) }
+        mut_trim = next
+    }
+    let outp = std.text.with_capacity(64)
+    outp.push("[")
+    let mut_f = true
+    for s in mut_trim {
+        if !mut_f { outp.push(",") }
+        mut_f = false
+        outp.push(std.json.encode(s))
+    }
+    outp.push("]")
+    outp
+}
+
+pub fn strict_sessions_has(state_json: str, session_id: str) -> bool {
+    if session_id.len() == 0 { return false }
+    for s in str_list_v(jparse(state_json)) {
+        if s == session_id { return true }
+    }
+    false
+}
+
+pub fn strict_sessions_cleanup(state_json: str, session_id: str) -> str {
+    let ids = str_list_v(jparse(state_json))
+    let out = std.text.with_capacity(64)
+    out.push("[")
+    let first = true
+    for s in ids {
+        if session_id.len() > 0 && s == session_id { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(s))
+    }
+    out.push("]")
+    out
+}
+
+// ---------- openai-completions-reasoning.ts ----------
+
+fn is_reasoning_field(field: str) -> bool {
+    for f in OPENAI_COMPLETIONS_REASONING_FIELDS {
+        if field == f { return true }
+    }
+    false
+}
+
+fn valid_common_detail(d: std.json.Value) -> bool {
+    if !d.is_object() { return false }
+    if d.get_view("id") is .Some(x) {
+        if !x.is_null() && x.as_str() is .None { return false }
+    }
+    if d.get_view("format") is .Some(x) {
+        if !x.is_null() && x.as_str() is .None { return false }
+    }
+    if d.get_view("index") is .Some(x) {
+        if !x.is_null() && x.as_f64() is .None && x.as_u64() is .None && x.as_i64() is .None { return false }
+    }
+    true
+}
+
+fn is_valid_detail(d: std.json.Value) -> bool {
+    if !valid_common_detail(d.clone()) { return false }
+    let t = jstr(d.clone(), "type")
+    if t == "reasoning.summary" {
+        return d.get_view("summary") is .Some(x) && x.as_str() is .Some(_)
+    }
+    if t == "reasoning.encrypted" {
+        return d.get_view("data") is .Some(x) && x.as_str() is .Some(_)
+    }
+    if t == "reasoning.text" {
+        if !(d.get_view("text") is .Some(x) && x.as_str() is .Some(_)) { return false }
+        if d.get_view("signature") is .Some(sg) {
+            return sg.is_null() || sg.as_str() is .Some(_)
+        }
+        return true
+    }
+    false
+}
+
+fn parse_detail_json(detail: std.json.Value) -> std.json.Value {
+    if is_valid_detail(detail.clone()) { return detail.clone() }
+    if valid_common_detail(detail.clone()) && jstr(detail.clone(), "type") == "reasoning.text" {
+        let text_missing = match detail.get_view("text") { .None => true, .Some(x) => x.is_null() }
+        let sig = detail.get_view("signature") ?? std.json.Value.Null
+        if text_missing && sig.as_str() is .Some(s) && s.len() > 0 {
+            let with_text = set_field(detail, "text", .Str { value: "".clone() })
+            return with_text
+        }
+    }
+    std.json.Value.Null
+}
+
+fn set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == key { out.push(key.clone(), value.clone()); found = true } else { out.push(keys[i].clone(), values[i].clone()) }
+        }
+        if !found { out.push(key.clone(), value.clone()) }
+        return out.finish()
+    }
+    v.clone()
+}
+
+pub fn parse_openai_reasoning_detail_json(detail_json: str) -> str {
+    std.json.Value.encode(parse_detail_json(jparse(detail_json)))
+}
+
+pub fn decode_thinking_signature_json(signature_json: str) -> str {
+    let v = jparse(signature_json)
+    if v.as_str() is .None { return "null".clone() }
+    let signature = v.as_str() ?? ""
+    if signature.len() == 0 { return "null".clone() }
+    if is_reasoning_field(signature.clone()) {
+        return "{\"kind\":\"field\",\"field\":${std.json.encode(signature)}}".clone()
+    }
+    let first = signature[0..1].clone()
+    if first == "[" {
+        let parsed = jparse(signature)
+        if parsed is .List { items } {
+            if items.len() == 0 { return "null".clone() }
+            for i in 0..items.len() {
+                if !is_valid_detail(items[i].clone()) { return "null".clone() }
+            }
+            return "{\"kind\":\"details\",\"details\":${std.json.Value.encode(parsed)}}".clone()
+        }
+        return "null".clone()
+    }
+    if first == "{" {
+        let parsed = jparse(signature)
+        if !parsed.is_object() { return "null".clone() }
+        let opaque_v = parsed.get_view("reasoning_opaque") ?? std.json.Value.Null
+        if opaque_v.as_str() is .None { return "null".clone() }
+        let opaque = opaque_v.as_str() ?? ""
+        if opaque.len() == 0 { return "null".clone() }
+        if parsed.get_view("field") is .None || (parsed.get_view("field") ?? std.json.Value.Null).is_null() {
+            return "{\"kind\":\"opaque\",\"opaque\":${std.json.encode(opaque)}}".clone()
+        }
+        let field_v = parsed.get_view("field") ?? std.json.Value.Null
+        if field_v.as_str() is .Some(field) && is_reasoning_field(field.clone()) {
+            return "{\"kind\":\"opaque\",\"field\":${std.json.encode(field)},\"opaque\":${std.json.encode(opaque)}}".clone()
+        }
+        return "null".clone()
+    }
+    "null".clone()
+}
+
+pub fn encode_thinking_signature_json(signature_json: str) -> str {
+    let v = jparse(signature_json)
+    let kind = jstr(v.clone(), "kind")
+    if kind == "field" {
+        return std.json.encode(jstr(v, "field"))
+    }
+    if kind == "details" {
+        return std.json.encode(std.json.Value.encode(v.get_view("details") ?? std.json.Value.Null))
+    }
+    if kind == "opaque" {
+        let field_v = v.get_view("field") ?? std.json.Value.Null
+        let opaque = jstr(v, "opaque")
+        if field_v.as_str() is .Some(f) {
+            return std.json.encode("{\"field\":${std.json.encode(f)},\"reasoning_opaque\":${std.json.encode(opaque)}}")
+        }
+        return std.json.encode("{\"reasoning_opaque\":${std.json.encode(opaque)}}")
+    }
+    "".clone()
+}
+
+fn append_detail(details: std.json.Value, detail: std.json.Value) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if details is .List { items: existing } {
+        for i in 0..existing.len() { items.push(existing[i].clone()) }
+    }
+    let has_last = items.len() > 0
+    let last = if has_last { items[items.len() - 1].clone() } else { std.json.Value.Null }
+    let d_idx = detail.get_view("index") ?? std.json.Value.Null
+    let l_idx = last.get_view("index") ?? std.json.Value.Null
+    let same_index = has_last && (d_idx.is_null() || l_idx.is_null() || same_index_val(d_idx.clone(), l_idx.clone()))
+    let dtype = jstr(detail.clone(), "type")
+    let ltype = jstr(last.clone(), "type")
+    if same_index && dtype == "reasoning.text" && ltype == "reasoning.text" {
+        let new_text = "${jstr(last.clone(), "text")}${jstr(detail.clone(), "text")}"
+        let merged = set_field(last.clone(), "text", .Str { value: new_text })
+        let lsig = jstr(last.clone(), "signature")
+        let dsig = jstr(detail.clone(), "signature")
+        if lsig.len() == 0 && dsig.len() > 0 {
+            merged = set_field(merged, "signature", .Str { value: dsig })
+        }
+        merged = fill_missing(merged, detail)
+        items[items.len() - 1] = merged
+    } else if same_index && dtype == "reasoning.summary" && ltype == "reasoning.summary" {
+        let new_summary = "${jstr(last.clone(), "summary")}${jstr(detail.clone(), "summary")}"
+        let merged = fill_missing(set_field(last.clone(), "summary", .Str { value: new_summary }), detail)
+        items[items.len() - 1] = merged
+    } else {
+        items.push(detail.clone())
+    }
+    std.json.Value.List { items: items }
+}
+
+fn same_index_val(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_u64() is .Some(x) && b.as_u64() is .Some(y) { return x == y }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x == y }
+    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { return x == y }
+    false
+}
+
+fn fill_missing(target: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let mut_out = target.clone()
+    for k in ["id", "format", "index"] {
+        let tv = mut_out.get_view(k) ?? std.json.Value.Null
+        let sv = source.get_view(k) ?? std.json.Value.Null
+        let target_missing = tv.is_null()
+        let source_present = !sv.is_null()
+        if target_missing && source_present { mut_out = set_field(mut_out, k, sv) }
+    }
+    mut_out
+}
+
+pub fn append_openai_reasoning_detail_json(details_json: str, detail_json: str) -> str {
+    let detail = parse_detail_json(jparse(detail_json))
+    if detail.is_null() { return details_json.clone() }
+    std.json.Value.encode(append_detail(jparse(details_json), detail))
+}
+
+pub fn decode_legacy_tool_call_reasoning_detail_json(thought_signature_json: str) -> str {
+    let v = jparse(thought_signature_json)
+    if v.as_str() is .None { return "null".clone() }
+    let sig = v.as_str() ?? ""
+    if !sig.starts_with("{") { return "null".clone() }
+    let parsed = jparse(sig)
+    if is_valid_detail(parsed.clone()) && jstr(parsed.clone(), "type") == "reasoning.encrypted" {
+        let idv = parsed.get_view("id") ?? std.json.Value.Null
+        let datav = parsed.get_view("data") ?? std.json.Value.Null
+        if idv.as_str() is .Some(id) && id.len() > 0 && datav.as_str() is .Some(data) && data.len() > 0 {
+            return std.json.Value.encode(parsed)
+        }
+    }
+    "null".clone()
+}
+
+// ---------- constrained-sampling.ts ----------
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+fn schema_allows_null(schema: std.json.Value) -> bool {
+    if !schema.is_object() { return false }
+    let t = schema.get_view("type") ?? std.json.Value.Null
+    if t.as_str() is .Some("null") { return true }
+    if t is .List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some("null") { return true } }
+    }
+    let c = schema.get_view("const") ?? std.json.Value.Null
+    if c.is_null() && schema.get_view("const") is .Some(_) { return true }
+    let e = schema.get_view("enum") ?? std.json.Value.Null
+    if e is .List { items } {
+        for i in 0..items.len() { if items[i].is_null() { return true } }
+    }
+    if schema.get_view("anyOf") is .Some(ao) && ao.is_array() {
+        for i in 0..ao.len() {
+            if ao.at_view(i) is .Some(v) && schema_allows_null(v) { return true }
+        }
+    }
+    false
+}
+
+fn structured_schema(schema: std.json.Value) -> bool {
+    if !schema.is_object() { return false }
+    let t = schema.get_view("type") ?? std.json.Value.Null
+    let types: Vec<str> = Vec.new<str>()
+    if t.as_str() is .Some(s) { types.push(s.clone()) }
+    if t is .List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some(s) { types.push(s.clone()) } }
+    }
+    for s in types {
+        if s == "object" || s == "array" { return true }
+    }
+    schema.get_view("properties") is .Some(_) || schema.get_view("items") is .Some(_)
+}
+
+const UNSUPPORTED_KEYS: [str; 16] = ["$$ref", "$$defs", "definitions", "allOf", "oneOf", "patternProperties", "dependentSchemas", "dependencies", "unevaluatedProperties", "propertyNames", "contains", "prefixItems", "not", "if", "then", "else"]
+
+struct StrictErr {
+    message: str = ""
+    failed: bool = false
+}
+
+fn strict_fail(e: StrictErr, msg: str) -> StrictErr {
+    StrictErr { message: msg.clone(), failed: true }
+}
+
+fn err_json(msg: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode(msg)}}".clone()
+}
+
+fn node_strict_json_with_checks(schema_json: str, check_keys: std.json.Value) -> str {
+    let schema = jparse(schema_json)
+    if !schema.is_object() { return err_json("boolean schemas are unsupported") }
+    for key in UNSUPPORTED_KEYS {
+        if schema.get_view(key) is .Some(_) { return err_json("${key} schemas are unsupported") }
+    }
+    if check_keys.is_array() {
+        if schema is .Object { keys, values } {
+            let ci: u64 = 0
+            while ci < keys.len() {
+                let ck = keys[ci].clone()
+                let cv = values[ci].clone()
+                let mut_rejected = false
+                let ci2: u64 = 0
+                while ci2 < check_keys.len() {
+                    if check_keys.at_view(ci2) is .Some(rule) {
+                        if rule.as_str() is .Some(rule_key) {
+                            if rule_key == ck { mut_rejected = true }
+                        } else if rule.is_object() && jstr(rule.clone(), "key") == ck {
+                            if rule.get_view("value") is .None {
+                                mut_rejected = true
+                            } else if std.json.Value.encode(rule.get_view("value") ?? std.json.Value.Null) == std.json.Value.encode(cv.clone()) {
+                                mut_rejected = true
+                            }
+                        }
+                    }
+                    ci2 += 1
+                }
+                if mut_rejected {
+                    return err_json("${ck}: ${std.json.Value.encode(cv.clone())} is unsupported")
+                }
+                ci += 1
+            }
+        }
+    }
+    let has_type = schema.get_view("type") is .Some(_)
+    let has_anyof = schema.get_view("anyOf") is .Some(_)
+    let has_enum = schema.get_view("enum") is .Some(_)
+    if !has_type && !has_anyof && !has_enum { return err_json("schemas without a type are unsupported") }
+    let mut_out = schema.clone()
+    if has_anyof {
+        let ao = schema.get_view("anyOf") ?? std.json.Value.Null
+        if !ao.is_array() || ao.len() == 0 { return err_json("anyOf must contain at least one schema") }
+        let new_ao_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let i = 0u64
+        while i < ao.len() {
+            let variant = ao.at_view(i) ?? std.json.Value.Null
+            if structured_schema(variant.clone()) { return err_json("object and array unions are unsupported") }
+            let res_json = node_strict_json_with_checks(std.json.Value.encode(variant), check_keys.clone())
+            let res = jparse(res_json)
+            if !jbool(res.clone(), "ok") { return res_json }
+            new_ao_items.push((res.get_view("schema") ?? std.json.Value.Null).to_owned())
+            i += 1u64
+        }
+        mut_out = set_field(mut_out, "anyOf", std.json.Value.List { items: new_ao_items.clone() })
+    }
+    if schema.get_view("items") is .Some(iv) {
+        if iv.is_array() { return err_json("tuple schemas are unsupported") }
+        let res_json = node_strict_json_with_checks(std.json.Value.encode(iv), check_keys.clone())
+        let res = jparse(res_json)
+        if !jbool(res.clone(), "ok") { return res_json }
+        mut_out = set_field(mut_out, "items", res.get_view("schema") ?? std.json.Value.Null)
+    }
+    let is_obj_schema = (schema.get_view("type") ?? std.json.Value.Null).as_str() is .Some("object")
+    if schema.get_view("properties") is .Some(_) && !is_obj_schema { return err_json("properties require type object") }
+    if !is_obj_schema { return "{\"ok\":true,\"schema\":${std.json.Value.encode(mut_out)}}".clone() }
+    if schema.get_view("additionalProperties") is .Some(ap) {
+        if !(ap.as_bool() is .Some(false)) { return err_json("schema-valued or true additionalProperties is unsupported") }
+    }
+    let props_v = schema.get_view("properties") ?? std.json.Value.Null
+    let props_keys: Vec<str> = Vec.new()
+    if !props_v.is_null() {
+        if !props_v.is_object() { return err_json("object properties must be a schema map") }
+        if props_v is .Object { keys, values } {
+            let i = 0u64
+            while i < keys.len() { props_keys.push(keys[i].clone()); i += 1u64 }
+        }
+    }
+    let req_list: Vec<str> = Vec.new()
+    if schema.get_view("required") is .Some(_) {
+        let rv = schema.get_view("required") ?? std.json.Value.Null
+        if !rv.is_array() { return err_json("object required must be a string array") }
+        let i = 0u64
+        while i < rv.len() {
+            let item = rv.at_view(i) ?? std.json.Value.Null
+            if item.as_str() is .Some(strval) { req_list.push(strval.clone()) } else { return err_json("object required must be a string array") }
+            i += 1u64
+        }
+    }
+    for r in req_list.clone() {
+        let mut_found = false
+        for k in props_keys.clone() { if k == r { mut_found = true } }
+        if !mut_found { return err_json("required contains an unknown property") }
+    }
+    if props_v is .Object { keys, values } {
+        let mut_props = std.json.object()
+        let i = 0u64
+        while i < keys.len() {
+            let key = keys[i].clone()
+            let res_json = node_strict_json_with_checks(std.json.Value.encode(values[i].clone()), check_keys.clone())
+            let res = jparse(res_json)
+            if !jbool(res.clone(), "ok") { return res_json }
+            let nv: std.json.Value = (res.get_view("schema") ?? std.json.Value.Null).to_owned()
+            let mut_required = false
+            for r in req_list.clone() { if r == key { mut_required = true } }
+            if !mut_required && !schema_allows_null(nv.clone()) {
+                let ao_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                ao_items.push(nv.clone())
+                let null_obj = std.json.object()
+                null_obj.push("type", .Str { value: "null".clone() })
+                ao_items.push(null_obj.finish())
+                let wrapper = std.json.object()
+                wrapper.push("anyOf", std.json.Value.List { items: ao_items.clone() })
+                mut_props.push(key, wrapper.finish())
+            } else {
+                mut_props.push(key, nv.clone())
+            }
+            i += 1u64
+        }
+        mut_out = set_field(mut_out, "properties", mut_props.finish())
+    }
+    let req_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in props_keys { req_items.push(.Str { value: k.clone() }) }
+    mut_out = set_field(mut_out, "required", std.json.Value.List { items: req_items.clone() })
+    mut_out = set_field(mut_out, "additionalProperties", .Bool { value: false })
+    "{\"ok\":true,\"schema\":${std.json.Value.encode(mut_out)}}".clone()
+}
+
+/// makeStrictJsonSchema(schema): clone and enforce strict subset (no extra keyword checks).
+pub fn make_strict_json_schema_json(schema_json: str) -> str {
+    make_strict_json_schema_with_check_json(schema_json, "[]")
+}
+
+/// makeStrictJsonSchema(schema, isUnsupportedKeyword) with JSON rule list check.
+pub fn make_strict_json_schema_with_check_json(schema_json: str, check_keys_json: str) -> str {
+    let schema = jparse(schema_json)
+    if !schema.is_object() { return err_json("boolean schemas are unsupported") }
+    let mut_checks = jparse(check_keys_json)
+    if !mut_checks.is_array() { mut_checks = jparse("[]") }
+    let res_json = node_strict_json_with_checks(std.json.Value.encode(schema), mut_checks)
+    let res = jparse(res_json.clone())
+    if !jbool(res.clone(), "ok") { return res_json }
+    let out = res.get_view("schema") ?? std.json.Value.Null
+    if !((out.get_view("type") ?? std.json.Value.Null).as_str() is .Some("object")) {
+        return err_json("root schema must have type object")
+    }
+    res_json
+}
+
+/// prefersJsonSchemaStrictSampling(tool).
+pub fn prefers_json_schema_strict_sampling(tool_json: str) -> bool {
+    let tool = jparse(tool_json)
+    let cs = tool.get_view("constrainedSampling") ?? std.json.Value.Null
+    jstr(cs.clone(), "type") == "json_schema" && jstr(cs, "strict") == "prefer"
+}
+
+/// getJsonSchemaToolParameters(tool, strict).
+pub fn get_json_schema_tool_parameters_json(tool_json: str, strict: bool) -> str {
+    let tool = jparse(tool_json)
+    let params = tool.get_view("parameters") ?? std.json.Value.Null
+    if strict {
+        let res = jparse(make_strict_json_schema_json(std.json.Value.encode(params)))
+        if jbool(res.clone(), "ok") { return std.json.Value.encode(res.get_view("schema") ?? std.json.Value.Null) }
+    }
+    std.json.Value.encode(params)
+}
+
+// ---------- grammar constrained sampling ----------
+
+pub fn get_grammar_tool_input_json(tool_name: str, arguments_json: str, input_property: str) -> str {
+    let args = jparse(arguments_json)
+    let iv = args.get_view(input_property) ?? std.json.Value.Null
+    if iv.as_str() is .Some(s) { return "{\"ok\":true,\"input\":${std.json.encode(s)}}".clone() }
+    "{\"ok\":false,\"error\":${std.json.encode("Grammar tool call \"${tool_name}\" requires argument \"${input_property}\" to be a string.")}}".clone()
+}
+
+fn grammar_start(buffer: std.json.Value, input_property: str) -> (str, std.json.Value) {
+    if jbool(buffer.clone(), "started") { return ("".clone(), buffer.clone()) }
+    let nb = set_field(buffer, "started", .Bool { value: true })
+    let q = std.json.encode(input_property)
+    ("{${q}:\"".clone(), nb)
+}
+
+fn json_string_inner(s: str) -> str {
+    let enc = std.json.encode(s)
+    if enc.len() >= 2 { return enc[1..enc.len() - 1].clone() }
+    "".clone()
+}
+
+/// appendGrammarToolInputJsonDelta: state {input,started,closed,inputDelta} -> {ok,delta?} or error.
+pub fn grammar_tool_input_append_json(buffer_json: str, input_property: str, input_delta: str) -> str {
+    let buffer = jparse(buffer_json)
+    if jbool(buffer.clone(), "closed") {
+        return "{\"ok\":false,\"error\":${std.json.encode("grammar tool input for property \"${input_property}\" changed after it was closed")}}".clone()
+    }
+    if input_delta.len() == 0 {
+        return "{\"ok\":true,\"state\":${std.json.Value.encode(buffer)}}".clone()
+    }
+    let (start, nb) = grammar_start(buffer, input_property)
+    let old_input = jstr(nb.clone(), "input")
+    let nb2 = set_field(nb, "input", .Str { value: "${old_input}${input_delta}" })
+    let delta = "${start}${json_string_inner(input_delta)}"
+    let out = std.text.with_capacity(delta.len() + 128)
+    out.push("{\"ok\":true,\"delta\":")
+    out.push(std.json.encode(delta))
+    out.push(",\"state\":")
+    out.push(std.json.Value.encode(nb2))
+    out.push("}")
+    out
+}
+
+pub fn grammar_tool_input_close_json(buffer_json: str, input_property: str, final_input_json: str) -> str {
+    let buffer = jparse(buffer_json)
+    let final_v = jparse(final_input_json)
+    let final_opt: Option<str> = if final_v.as_str() is .Some(s) { Option.Some(s.clone()) } else { Option.None }
+    if jbool(buffer.clone(), "closed") {
+        match final_opt {
+            .None => return "{\"ok\":true,\"state\":${std.json.Value.encode(buffer)}}".clone(),
+            .Some(f) => {
+                let old = jstr(buffer.clone(), "input")
+                if f == old { return "{\"ok\":true,\"state\":${std.json.Value.encode(buffer)}}".clone() }
+                return "{\"ok\":false,\"error\":${std.json.encode("grammar tool input for property \"${input_property}\" changed after it was closed")}}".clone()
+            },
+        }
+    }
+    let old = jstr(buffer.clone(), "input")
+    match final_opt {
+        .Some(f) => {
+            if !f.starts_with(old.clone()) {
+                return "{\"ok\":false,\"error\":${std.json.encode("grammar tool input for property \"${input_property}\" changed non-monotonically")}}".clone()
+            }
+        },
+        .None => (),
+    }
+    let rest = match final_opt.clone() {
+        .Some(f) => f[old.len()..].clone(),
+        .None => "".clone(),
+    }
+    let mut_nb = match final_opt { .Some(f) => set_field(buffer.clone(), "input", .Str { value: f }), .None => buffer.clone() }
+    let (start, nb2) = grammar_start(mut_nb, input_property)
+    let nb3 = set_field(nb2, "closed", .Bool { value: true })
+    let delta = "${start}${json_string_inner(rest)}\"}"
+    let out = std.text.with_capacity(delta.len() + 128)
+    out.push("{\"ok\":true,\"delta\":")
+    out.push(std.json.encode(delta))
+    out.push(",\"state\":")
+    out.push(std.json.Value.encode(nb3))
+    out.push("}")
+    out
+}
+
+fn grammar_error(msg: str) -> str { "{\"ok\":false,\"error\":${std.json.encode(msg)}}".clone() }
+
+/// resolveGrammarConstrainedSamplingProperties(schema): object schema exactly one required string property.
+pub fn grammar_tool_input_property_json(schema_json: str) -> str {
+    let schema = jparse(schema_json)
+    if jstr(schema.clone(), "type") != "object" {
+        return grammar_error("grammar constrained sampling requires an object parameter schema")
+    }
+    let req = schema.get_view("required") ?? std.json.Value.Null
+    if !req.is_array() || req.len() != 1 {
+        return grammar_error("grammar constrained sampling requires exactly one required string property")
+    }
+    let prop_v = req.at_view(0) ?? std.json.Value.Null
+    if prop_v.as_str() is .None {
+        return grammar_error("grammar constrained sampling requires exactly one required string property")
+    }
+    let prop = prop_v.as_str() ?? ""
+    let props = schema.get_view("properties") ?? std.json.Value.Null
+    if props.get_view(prop.clone()) is .None {
+        return grammar_error("grammar constrained sampling requires a properties entry for ${prop}")
+    }
+    let prop_schema = props.get_view(prop.clone()) ?? std.json.Value.Null
+    if prop_schema.get_view("type") is .Some(tv) && !((tv.as_str() is .Some("string"))) {
+        return grammar_error("grammar constrained sampling property ${prop} must have type string")
+    }
+    "{\"ok\":true,\"inputProperty\":${std.json.encode(prop)}}".clone()
+}
+
+// ---------- residual constrained-sampling exports ----------
+
+pub fn unsupported_strict_schema_keyword_check_type_json() -> str {
+    r#"{"kind":"type","name":"UnsupportedStrictSchemaKeywordCheck","signature":"(key: string, value: unknown) => boolean"}"#.clone()
+}
+
+pub fn grammar_tool_input_json_buffer_type_json() -> str {
+    r#"{"kind":"interface","name":"GrammarToolInputJsonBuffer","fields":{"input":{"type":"string","required":true},"started":{"type":"boolean","required":true},"closed":{"type":"boolean","required":true}}}"#.clone()
+}
+
+pub fn append_grammar_tool_input_json_delta(buffer_json: str, input_property: str, input_delta: str) -> str {
+    grammar_tool_input_append_json(buffer_json, input_property, input_delta)
+}
+
+pub fn close_grammar_tool_input_json(buffer_json: str, input_property: str, final_input_json: str) -> str {
+    grammar_tool_input_close_json(buffer_json, input_property, final_input_json)
+}
+
+fn grammar_config_resolve(tool: std.json.Value) -> Result<str, str> {
+    let config = tool.get_view("constrainedSampling") ?? std.json.Value.Null
+    if !config.is_object() || jstr(config.clone(), "type") != "grammar" {
+        return .Ok("null".clone())
+    }
+    let variants = config.get_view("variants") ?? std.json.Value.Null
+    let lark = jstr(variants.clone(), "openai_lark")
+    let regex = jstr(variants, "openai_regex")
+    let has_lark = lark.trim().len() > 0
+    let has_regex = regex.trim().len() > 0
+    let tool_name = jstr(tool.clone(), "name")
+    if !has_lark && !has_regex {
+        return .Err("Tool \"${tool_name}\" cannot use grammar constrained sampling: no supported grammar variant was provided.".clone())
+    }
+    let schema = tool.get_view("parameters") ?? std.json.Value.Null
+    let prop_res = grammar_tool_input_property_json(std.json.Value.encode(schema.clone()))
+    let prop_doc = jparse(prop_res)
+    if !jbool(prop_doc.clone(), "ok") {
+        return .Err("Tool \"${tool_name}\" cannot use grammar constrained sampling: ${jstr(prop_doc, "error")}.".clone())
+    }
+    let prop = jstr(prop_doc, "inputProperty")
+    let format = if has_lark { "lark" } else { "regex" }
+    let definition = if has_lark { lark } else { regex }
+    let out = std.text.with_capacity(prop.len() + definition.len() + 64)
+    out.push("{\"format\":")
+    out.push(std.json.encode(format))
+    out.push(",\"definition\":")
+    out.push(std.json.encode(definition))
+    out.push(",\"inputProperty\":")
+    out.push(std.json.encode(prop))
+    out.push("}")
+    .Ok(out)
+}
+
+/// resolveGrammarConstrainedSampling(tool, supportsOpenAIGrammarTools) -> {ok,value|null|grammar}.
+pub fn resolve_grammar_constrained_sampling_json(tool_json: str, supports_openai_grammar_tools: bool) -> str {
+    let tool = jparse(tool_json)
+    let config = tool.get_view("constrainedSampling") ?? std.json.Value.Null
+    if !config.is_object() || jstr(config, "type") != "grammar" {
+        return "{\"ok\":true,\"value\":null}".clone()
+    }
+    if !supports_openai_grammar_tools {
+        return "{\"ok\":true,\"value\":null}".clone()
+    }
+    match grammar_config_resolve(tool) {
+        .Ok(value_json) => "{\"ok\":true,\"value\":${value_json}}".clone(),
+        .Err(msg) => "{\"ok\":false,\"error\":${std.json.encode(msg)}}".clone(),
+    }
+}
+
+pub fn resolve_grammar_constrained_sampling(tool_json: str, supports_openai_grammar_tools: bool) -> str {
+    resolve_grammar_constrained_sampling_json(tool_json, supports_openai_grammar_tools)
+}
+
+/// resolveJsonSchemaStrictSampling(tool, supportsStrictMode, unsupportedKeywordCheckJson)
+/// -> {ok:true,value:true|false|null} or {ok:false,error:<exact message>}.
+pub fn resolve_json_schema_strict_sampling_json(tool_json: str, supports_strict_mode: bool, check_keys_json: str) -> str {
+    let tool = jparse(tool_json)
+    let config = tool.get_view("constrainedSampling") ?? std.json.Value.Null
+    if !config.is_object() || jstr(config.clone(), "type") != "json_schema" {
+        return "{\"ok\":true,\"value\":null}".clone()
+    }
+    let tool_name = jstr(tool.clone(), "name")
+    let required = jstr(config.clone(), "strict") == "require"
+    if supports_strict_mode {
+        let params = tool.get_view("parameters") ?? std.json.Value.Null
+        let res_json = make_strict_json_schema_with_check_json(std.json.Value.encode(params), check_keys_json)
+        let res = jparse(res_json.clone())
+        if jbool(res.clone(), "ok") {
+            return "{\"ok\":true,\"value\":true}".clone()
+        }
+        if !required {
+            return "{\"ok\":true,\"value\":null}".clone()
+        }
+        let err = jstr(res, "error")
+        return "{\"ok\":false,\"error\":${std.json.encode("Tool \"${tool_name}\" requires JSON-schema constrained sampling, but ${err}.")}}".clone()
+    }
+    if required {
+        return "{\"ok\":false,\"error\":${std.json.encode("Tool \"${tool_name}\" requires JSON-schema constrained sampling, but strict tools are unsupported.")}}".clone()
+    }
+    "{\"ok\":true,\"value\":null}".clone()
+}
+
+pub fn resolve_json_schema_strict_sampling(tool_json: str, supports_strict_mode: bool, check_keys_json: str) -> str {
+    resolve_json_schema_strict_sampling_json(tool_json, supports_strict_mode, check_keys_json)
+}
+
+/// createGrammarToolInputProperties(tools, supportsOpenAIGrammarTools)
+/// -> {ok:true,properties:{name:inputProperty}} or {ok:false,error}.
+pub fn create_grammar_tool_input_properties_json(tools_json: str, supports_openai_grammar_tools: bool) -> str {
+    let tools = jparse(tools_json)
+    let map = std.json.object()
+    if tools.is_array() {
+        let i: u64 = 0
+        while i < tools.len() {
+            if tools.at_view(i) is .Some(t) {
+                let res_json = resolve_grammar_constrained_sampling_json(std.json.Value.encode(t.to_owned()), supports_openai_grammar_tools)
+                let res = jparse(res_json)
+                if !jbool(res.clone(), "ok") {
+                    return "{\"ok\":false,\"error\":${std.json.encode(jstr(res, "error"))}}".clone()
+                }
+                let val = res.get_view("value") ?? std.json.Value.Null
+                if val.is_object() {
+                    map.push(jstr(t.to_owned(), "name"), val.get_view("inputProperty") ?? std.json.Value.Null)
+                }
+            }
+            i += 1
+        }
+    }
+    "{\"ok\":true,\"properties\":${std.json.Value.encode(map.finish())}}".clone()
+}
+
+pub fn create_grammar_tool_input_properties(tools_json: str, supports_openai_grammar_tools: bool) -> str {
+    create_grammar_tool_input_properties_json(tools_json, supports_openai_grammar_tools)
+}
+
+// ---------- strict-tool-rejections.ts residual exports ----------
+
+/// markStrictToolsRejected(sessionId): stateful Blood seam over strict sessions set.
+pub fn mark_strict_tools_rejected(state_json: str, session_id: str) -> str {
+    strict_sessions_mark(state_json, session_id)
+}
+
+/// haveStrictToolsBeenRejected(sessionId) over the same state seam.
+pub fn have_strict_tools_been_rejected(state_json: str, session_id: str) -> bool {
+    strict_sessions_has(state_json, session_id)
+}

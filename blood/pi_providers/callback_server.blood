@@ -1,0 +1,1117 @@
+/// Loopback OAuth redirect server, manual/browser race helpers and app redirect catching
+/// (packages/ai/src/auth/oauth/callback-server.ts).
+namespace pi_providers.callback_server
+
+pub enum CallbackOutcome { Ok { value: str }, Err { message: str } }
+
+pub struct CallbackServer {
+    listener: std.os.Fd
+    port: u16 = 0
+    provider_name: str = ""
+    path: str = ""
+    state: Option<str> = Option.None
+    redirect_host: str = ""
+    redirect_uri: str = ""
+    claimed: bool = false
+    settled: bool = false
+    cancelled: bool = false
+    closed: bool = false
+    result: Option<str> = Option.None
+    error: Option<str> = Option.None
+    last_target: str = ""
+}
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+
+fn jnum_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_i64() is .Some(n) && n >= 0 { return n.to_u64() }
+        if x.as_f64() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    fallback
+}
+
+fn query_decode(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    std.enc.push_percent_decode_form_lossy(mut out, s.clone())
+    out
+}
+
+fn target_pathname(target: str) -> str {
+    let end = target.len()
+    for sep in ["?", "#"] {
+        try { let idx = target.find(sep)?; if idx < end { end = idx } } catch { std.NotFound { .. } => () }
+    }
+    target[0..end].clone()
+}
+
+fn header_has_header(raw: str, needle: str) -> bool {
+    raw.contains(needle)
+}
+
+fn send_page(fd: std.os.Fd, status: u16, html: str) -> () needs { std.sys.Net } {
+    let reason = match status {
+        200u16 => "OK",
+        400u16 => "Bad Request",
+        404u16 => "Not Found",
+        409u16 => "Conflict",
+        502u16 => "Bad Gateway",
+        _ => "Error",
+    }
+    let resp = std.text.with_capacity(html.len() + 160)
+    resp.push("HTTP/1.1 ")
+    resp.push_u64(status.to_u64())
+    resp.push(" ")
+    resp.push(reason)
+    resp.push("\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: ")
+    resp.push_u64(html.len())
+    resp.push("\r\nconnection: close\r\n\r\n")
+    resp.push(html)
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(resp).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn CallbackServer.redirect_uri(s: CallbackServer) -> str { s.redirect_uri.clone() }
+pub fn CallbackServer.port(s: CallbackServer) -> u16 { s.port }
+pub fn CallbackServer.last_request_target(s: CallbackServer) -> str { s.last_target.clone() }
+
+pub fn CallbackServer.cancel(mut s: CallbackServer) {
+    if !s.claimed && !s.settled {
+        s.cancelled = true
+        s.settled = true
+    }
+}
+
+pub fn CallbackServer.close(move s: CallbackServer) needs { std.sys.Net } {
+    // Drop any accepted-but-idle browser connections, then close the listener.
+    let loops = 0u64
+    while loops < 64u64 {
+        let acc = try { std.sys.Net.accept_nonblocking(s.listener)? } catch { std.sys.IoError { .. } => { break } }
+        std.sys.Net.close_quiet(move acc)
+        loops += 1
+    }
+    std.sys.Net.close_quiet(move s.listener)
+}
+
+/// Start a loopback callback HTTP server. options: {providerName, host, port?, path, redirectHost?,
+/// state?, timeoutMs?}. Fails on EADDRINUSE (never silently picks another port).
+pub fn start_oauth_callback_server(options_json: str) -> Result<CallbackServer, str> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let opts = jparse(options_json)
+    if !opts.is_object() { return .Err("Invalid callback server options") }
+    if jstr(opts.clone(), "aborted") == "true" { return .Err("Login cancelled") }
+    let provider_name = jstr(opts.clone(), "providerName")
+    let host_in = jstr(opts.clone(), "host")
+    let host = if host_in.len() == 0 { "127.0.0.1".clone() } else { host_in }
+    let port_u64 = jnum_u64(opts.clone(), "port", 0)
+    if port_u64 > 65535u64 { return .Err("Invalid port") }
+    let port = port_u64.to_u16()
+    let path = jstr(opts.clone(), "path")
+    if path.len() == 0 { return .Err("Missing callback path") }
+    let state: Option<str> = if opts.get_view("state") is .Some(sv) {
+        if sv.as_str() is .Some(s) { Option.Some(s.clone()) } else { Option.None }
+    } else { Option.None }
+    let addr = if host == "::1" || host == "[::1]" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), port)
+    }
+    let listen_res: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16i32 })?)
+    } catch { e => {
+        match e.kind {
+            std.sys.IoKind.Other { code } => {
+                if code == 98i32 || code == 10048i32 { .Err("EADDRINUSE") } else { .Err("listen failed") }
+            },
+            _ => .Err("listen failed"),
+        }
+    } }
+    let listener = match listen_res {
+        .Ok(fd) => fd,
+        .Err(msg) => return .Err(msg),
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => port }
+    let rh_in = jstr(opts.clone(), "redirectHost")
+    let redirect_host = if rh_in.len() == 0 { host.clone() } else { rh_in }
+    let host_text = if redirect_host.contains(":") && !redirect_host.starts_with("[") { "[${redirect_host}]" } else { redirect_host.clone() }
+    let redirect_uri = "http://${host_text}:${bound_port}${path}"
+    let timeout = jnum_u64(opts, "timeoutMs", 0)
+    let server = CallbackServer {
+        listener,
+        port: bound_port,
+        provider_name,
+        path,
+        state,
+        redirect_host,
+        redirect_uri,
+        claimed: false,
+        settled: false,
+        cancelled: false,
+        closed: false,
+        result: Option.None,
+        error: Option.None,
+        last_target: "",
+    }
+    let _ = timeout
+    .Ok(server)
+}
+
+fn read_http_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while bytes.len() < 65536u64 && std.sys.Clock.now() < deadline {
+        let got = try { std.sys.Net.recv_upto(fd, mut bytes, 4096u64)? } catch { std.sys.IoError { .. } => break }
+        if got == 0 { break }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if text.contains("\r\n\r\n") || text.contains("\n\n") { break }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn handle_connection(mut s: CallbackServer, move conn: std.os.Fd, complete: (str, str) -> CallbackOutcome) needs { std.sys.Net, std.sys.Clock } {
+    let req = read_http_request(conn)
+    let lines = req.split("\n")
+    let mut_method = ""
+    let mut_target = "/"
+    if lines.len() > 0 {
+        let parts = lines[0].trim().clone().split_whitespace()
+        if parts.len() >= 2 {
+            mut_method = parts[0].clone()
+            mut_target = parts[1].clone()
+        }
+    }
+    let pathname = target_pathname(mut_target.clone())
+    if mut_method != "GET" || pathname != s.path {
+        send_page(conn, 404u16, pi_providers.oauth_page.oauth_error_html("Callback route not found.", .None))
+        let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let full_target = if mut_target.starts_with("/") { "http://localhost${mut_target}" } else { mut_target.clone() }
+    if s.state is .Some(expected_state) {
+        let got_state = pi_providers.oauth.query_param(full_target.clone(), "state")
+        if got_state != expected_state {
+            send_page(conn, 400u16, pi_providers.oauth_page.oauth_error_html("State mismatch.", .None))
+            let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+    }
+    if s.claimed || s.settled {
+        send_page(conn, 409u16, pi_providers.oauth_page.oauth_error_html("This sign-in has already been handled.", .None))
+        let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let error_param = pi_providers.oauth.query_param(full_target.clone(), "error")
+    if error_param.len() > 0 {
+        let desc = pi_providers.oauth.query_param(full_target.clone(), "error_description")
+        let detail = if desc.len() > 0 { desc } else { error_param.clone() }
+        send_page(conn, 400u16, pi_providers.oauth_page.oauth_error_html("${s.provider_name} authorization failed.", Option.Some(detail.clone())))
+        let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move conn)
+        s.settled = true
+        s.error = Option.Some("${s.provider_name} authorization failed: ${detail}")
+        return
+    }
+    let code = pi_providers.oauth.query_param(full_target.clone(), "code")
+    if code.len() == 0 {
+        send_page(conn, 400u16, pi_providers.oauth_page.oauth_error_html("Missing authorization code.", .None))
+        let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    s.claimed = true
+    s.last_target = full_target.clone()
+    let outcome = complete(code, s.redirect_uri.clone())
+    match outcome {
+        CallbackOutcome.Ok { value } => {
+            let msg = "Signed in to ${s.provider_name}. You may now close this page."
+            send_page(conn, 200u16, pi_providers.oauth_page.oauth_success_html(msg))
+            let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move conn)
+            s.settled = true
+            s.result = Option.Some(value)
+        },
+        CallbackOutcome.Err { message } => {
+            send_page(conn, 502u16, pi_providers.oauth_page.oauth_error_html("${s.provider_name} sign-in failed.", Option.Some(message.clone())))
+            let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move conn)
+            s.settled = true
+            s.error = Option.Some(message)
+        },
+    }
+}
+
+/// Wait for one browser callback or timeout/cancel. Returns Ok(Some(value)) on completion,
+/// Ok(None) when cancelled before any callback claimed it, Err(message) on failure/timeout/close.
+pub fn CallbackServer.wait(mut s: CallbackServer, complete: (str, str) -> CallbackOutcome, timeout_ms: u64) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Clock } {
+    if s.cancelled { return .Ok(Option.None) }
+    if s.closed { return .Err("OAuth callback server closed") }
+    let deadline = if timeout_ms > 0 { std.sys.Clock.now() + timeout_ms * 1_000_000u64 } else { std.u64.MAX }
+    while !s.settled {
+        if s.cancelled { return .Ok(Option.None) }
+        if s.closed { return .Err("OAuth callback server closed") }
+        if timeout_ms > 0 && std.sys.Clock.now() >= deadline {
+            return .Err("${s.provider_name} sign-in timed out")
+        }
+        let acc_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(s.listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        match acc_opt {
+            Option.Some(conn) => handle_connection(mut s, move conn, complete),
+            Option.None => std.time.sleep(std.time.millis(5)),
+        }
+    }
+    let err_opt = s.error.clone()
+    if err_opt is .Some(e) { return .Err(e) }
+    let res_opt = s.result.clone()
+    if res_opt is .Some(v) { return .Ok(Option.Some(v)) }
+    .Ok(Option.None)
+}
+
+/// Default `complete` echo used by tests and flows that exchange later.
+pub fn complete_passthrough(code: str, _redirect_uri: str) -> CallbackOutcome {
+    CallbackOutcome.Ok { value: code.clone() }
+}
+
+/// authorizationCodeFromRedirect as a Result with exact error strings.
+pub fn authorization_code_from_redirect(address: str, provider_name: str, state: Option<str>) -> Result<str, str> {
+    let state_text = match state {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let err = pi_providers.oauth.authorization_code_from_redirect(address, provider_name, state_text)
+    if err.starts_with("__ERR__") { return .Err(err[7..].clone()) }
+    .Ok(err)
+}
+
+fn accepts_matches(accepts: std.json.Value, uri: str) -> bool {
+    if !accepts.is_object() { return false }
+    let kind = jstr(accepts.clone(), "type")
+    if kind == "any" { return uri.starts_with("https://") || uri.starts_with("http://localhost:") || uri.starts_with("http://127.0.0.1:") }
+    if kind == "exact" { return uri == jstr(accepts, "uri") }
+    if kind == "loopback" {
+        let (scheme, authority, host, path, _q) = pi_providers.oauth.parse_url_parts_pub(uri)
+        if scheme != "http" { return false }
+        if host != "localhost" && host != "127.0.0.1" { return false }
+        // Explicit port required.
+        let colon = try { authority.find(":")? } catch { std.NotFound { .. } => return false }
+        if authority.len() <= colon + 1u64 { return false }
+        let want_path = jstr(accepts, "path")
+        if want_path.len() > 0 && path != want_path { return false }
+        return true
+    }
+    false
+}
+
+pub fn redirect_accepts(accepts_json: str, uri: str) -> bool {
+    accepts_matches(jparse(accepts_json), uri)
+}
+
+/// catchOAuthRedirectInApp: validate an app-caught redirect against accepts/state and extract code.
+/// options: {providerName, accepts, state?, address, redirectUri?}. Returns
+/// {caught:true, code, redirectUri} or {caught:false} / {error}.
+pub fn catch_oauth_redirect_in_app(json: str) -> str {
+    let opts = jparse(json)
+    let accepts = opts.get_view("accepts") ?? std.json.Value.Null
+    let address = jstr(opts.clone(), "address")
+    let redirect_uri = jstr(opts.clone(), "redirectUri")
+    if accepts.is_object() && !accepts_matches(accepts, redirect_uri.clone()) {
+        return "{\"caught\":false}".clone()
+    }
+    let state: Option<str> = if opts.get_view("state") is .Some(sv) && sv.as_str() is .Some(st) { Option.Some(st.clone()) } else { Option.None }
+    match authorization_code_from_redirect(address, jstr(opts.clone(), "providerName"), state) {
+        .Ok(code) => {
+            let out = "{\"caught\":true,\"code\":"
+            out.push(std.json.encode(code))
+            out.push(",\"redirectUri\":")
+            out.push(std.json.encode(redirect_uri))
+            out.push("}")
+            out
+        },
+        .Err(e) => {
+            let out = "{\"error\":"
+            out.push(std.json.encode(e))
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// waitForCallbackOrManualInput pure race decision: callback result wins if present; otherwise
+/// manual prompt result (input or error). callback_json: {"type":"callback","value":...} or null.
+/// manual_json: {"input":...} or {"error":...}. Returns the same union or {"error":...}.
+pub fn wait_for_callback_or_manual_input(callback_json: str, manual_json: str) -> str {
+    let cb = jparse(callback_json)
+    let manual = jparse(manual_json)
+    if cb.is_object() && jstr(cb.clone(), "type") == "callback" {
+        let out = "{\"type\":\"callback\",\"value\":"
+        out.push(std.json.Value.encode(cb.get_view("value") ?? std.json.Value.Null))
+        out.push("}")
+        return out
+    }
+    if manual.is_object() {
+        if manual.get_view("error") is .Some(ev) {
+            let out = "{\"error\":"
+            out.push(std.json.Value.encode(ev.to_owned()))
+            out.push("}")
+            return out
+        }
+        let input = jstr(manual, "input")
+        let out = "{\"type\":\"manual\",\"input\":"
+        out.push(std.json.encode(input))
+        out.push("}")
+        return out
+    }
+    "{\"type\":\"manual\",\"input\":\"\"}".clone()
+}
+
+/// Best-effort browser launch orchestration (open xdg-open/open/rundll32).
+pub fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    let target = std.os.target()
+    let cmd = if target is .MacOs { std.sys.command("open") }
+        else if target is .Windows { std.sys.command("rundll32") }
+        else { std.sys.command("xdg-open") }
+    if target is .Windows { cmd.args.push("url.dll,FileProtocolHandler") }
+    cmd.args.push(url.clone())
+    cmd.cwd = "/"
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let sp = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let child_opt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, sp)?) } catch { std.sys.IoError { .. } => Option.None }
+    match child_opt {
+        Option.Some(child) => {
+            let det = child.detach()
+            match move det {
+                Result.Ok(_) => true,
+                Result.Err(std.sys.IoDetachError { child: ch, .. }) => { std.sys.IoChild.abort(ch); false },
+            }
+        },
+        Option.None => false,
+    }
+}
+
+// ---------- Provider OAuth login orchestration (browser/copy-code/device) ----------
+
+pub struct OAuthLoginSession {
+    flow: str = ""
+    method: str = ""
+    verifier: str = ""
+    challenge: str = ""
+    state: str = ""
+    auth_url: str = ""
+    instructions: str = ""
+    prompt_type: str = ""
+    prompt_message: str = ""
+    prompt_placeholder: str = ""
+    redirect_uri: str = ""
+    callback: Option<CallbackServer> = Option.None
+    opts_json: str = "{}"
+    notifications_json: str = "[]"
+    device_json: str = ""
+    nonce: str = ""
+    dpop_key_json: str = ""
+    client_json: str = ""
+    timeout_ms: u64 = 0
+}
+
+fn oauth_msg_json(typ: str, message: str) -> str {
+    let out = "{\"type\":${std.json.encode(typ)},\"message\":${std.json.encode(message)}}"
+    out
+}
+
+fn oauth_auth_notification(url: str, instructions: str) -> str {
+    let out = std.text.with_capacity(url.len() + instructions.len() + 96)
+    out.push("{\"type\":\"auth_url\",\"url\":")
+    out.push(std.json.encode(url))
+    if instructions.len() > 0 {
+        out.push(",\"instructions\":")
+        out.push(std.json.encode(instructions))
+    }
+    out.push("}")
+    out
+}
+
+fn pkce_parts() -> (str, str) needs { std.sys.Random } {
+    let pk = pi_providers.oauth.generate_pkce()
+    let v = jparse(pk)
+    (jstr(v.clone(), "verifier"), jstr(v, "challenge"))
+}
+
+fn callback_host_from(opts: std.json.Value) -> str {
+    let env = opts.get_view("env") ?? std.json.Value.Null
+    let env_host = jstr(env, "PI_OAUTH_CALLBACK_HOST")
+    if env_host.len() > 0 { return env_host }
+    let direct = jstr(opts, "callbackHost")
+    if direct.len() > 0 { return direct }
+    "127.0.0.1".clone()
+}
+
+fn callback_opts_json(provider_name: str, host: str, port: u16, path: str, redirect_host: str, state: str, timeout_ms: u64) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("{\"providerName\":")
+    out.push(std.json.encode(provider_name))
+    out.push(",\"host\":")
+    out.push(std.json.encode(host))
+    out.push(",\"port\":")
+    out.push_u64(port.to_u64())
+    out.push(",\"path\":")
+    out.push(std.json.encode(path))
+    if redirect_host.len() > 0 {
+        out.push(",\"redirectHost\":")
+        out.push(std.json.encode(redirect_host))
+    }
+    if state.len() > 0 {
+        out.push(",\"state\":")
+        out.push(std.json.encode(state))
+    }
+    if timeout_ms > 0 {
+        out.push(",\"timeoutMs\":")
+        out.push_u64(timeout_ms)
+    }
+    out.push("}")
+    out
+}
+
+fn start_callback_try(provider_name: str, host: str, port: u16, path: str, redirect_host: str, state: str, timeout_ms: u64) -> Result<CallbackServer, str> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    start_oauth_callback_server(callback_opts_json(provider_name, host, port, path, redirect_host, state, timeout_ms))
+}
+
+
+
+fn pi_base_types_obj_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        let found = false
+        let i = 0u64
+        while i < keys.len() {
+            if keys[i] == key { out.push(key.clone(), value.clone()); found = true } else { out.push(keys[i].clone(), values[i].clone()) }
+            i += 1u64
+        }
+        if !found { out.push(key.clone(), value) }
+        return out.finish()
+    }
+    v.clone()
+}
+
+fn has_uuid_shape(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    let i = 0u64
+    while i < 36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else {
+            let hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !hex { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn random_uuid_v4() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16u64) ?? []
+    let buf: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < 16u64 {
+        let b: u8 = if i < raw.len() { raw[i] } else { 0u8 }
+        buf.push(b)
+        i += 1u64
+    }
+    // RFC 4122 variant/version bits, matching crypto.randomUUID().
+    buf[6u8] = (buf[6u8] & 0x0f) | 0x40
+    buf[8u8] = (buf[8u8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(buf.view_of())
+    "${hex[0..8]}${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..24]}-${hex[24..32]}"
+}
+
+fn device_notif_json(dev_json: str, prefer_complete: bool) -> str {
+    let dev = jparse(dev_json)
+    let uc = jstr(dev.clone(), "userCode")
+    let mut_vu = jstr(dev.clone(), "verificationUri")
+    if prefer_complete && jstr(dev.clone(), "verificationUriComplete").len() > 0 {
+        mut_vu = jstr(dev.clone(), "verificationUriComplete")
+    }
+    let interval_present = dev.get_view("intervalSeconds") is .Some(_)
+    let expires_present = dev.get_view("expiresInSeconds") is .Some(_)
+    let out = std.text.with_capacity(320)
+    out.push("[{\"type\":\"device_code\",\"userCode\":")
+    out.push(std.json.encode(uc))
+    out.push(",\"verificationUri\":")
+    out.push(std.json.encode(mut_vu))
+    if interval_present { out.push(",\"intervalSeconds\":"); out.push_u64(jnum_u64(dev.clone(), "intervalSeconds", 0)) }
+    if expires_present { out.push(",\"expiresInSeconds\":"); out.push_u64(jnum_u64(dev, "expiresInSeconds", 0)) }
+    out.push("}]")
+    out
+}
+
+fn radius_discover_authorization_endpoint(gateway: str) -> str needs { http.Client } {
+    let req0 = http.ClientRequest.get("${gateway}/v1/oauth")
+    let req0d = match pi_providers.utils.with_fetch_default_headers(req0) {
+        .Ok(r) => r,
+        .Err(err) => return "Invalid Radius OAuth config from ${gateway}".clone(),
+    }
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try { .Ok(req0d.with_header("accept", "application/json")?) } catch { err => .Err(err) }
+    let req = match req_res {
+        .Ok(r) => r,
+        .Err(_) => return "Invalid Radius OAuth config from ${gateway}".clone(),
+    }
+    let res: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e.describe()) }
+    match res {
+        .Err(e) => "Could not load Radius OAuth config from ${gateway}: ${e}".clone(),
+        .Ok(r) => {
+            let text = try { r.text()? } catch { http.ClientError.Request { .. } => "".clone(), http.ClientError.Response { .. } => "".clone() }
+            if r.status < 200u16 || r.status >= 300u16 {
+                return "Could not load Radius OAuth config from ${gateway}: ${r.status.to_u64()} ${text}"
+            }
+            let doc = jparse(text)
+            let endpoint = jstr(doc, "authorizationEndpoint")
+            if endpoint.len() == 0 { return "Invalid Radius OAuth config from ${gateway}".clone() }
+            let trusted = pi_providers.oauth.trusted_http_url(endpoint)
+            if trusted == "null" { return "Invalid Radius OAuth config from ${gateway}".clone() }
+            trusted
+        },
+    }
+}
+
+/// Start a provider-specific OAuth login session. options_json carries method ("browser"|"copy_code"|
+/// "device_code"), flow options (agentName/deviceId/clientId/clientSecret/env/timeoutMs) and optional
+/// selected method. Browser flows start the loopback callback server with provider-exact host/port/path,
+/// preferred-port fallback rules, PKCE, state and exact notifications/prompt metadata.
+pub fn start_oauth_login(flow: str, options_json: str) -> Result<OAuthLoginSession, str> needs { std.sys.Net, std.sys.Random, std.sys.Clock, http.Client } {
+    let opts = jparse(options_json)
+    if !opts.is_object() { return .Err("Invalid OAuth login options") }
+    let method_in = jstr(opts.clone(), "method")
+    let cb_host = callback_host_from(opts.clone())
+    let timeout_ms = jnum_u64(opts.clone(), "timeoutMs", 0)
+    if flow == "anthropic" {
+        let method = if method_in.len() == 0 { "browser".clone() } else { method_in }
+        if method != "browser" && method != "copy_code" {
+            return .Err("Unknown Anthropic login method: ${method}")
+        }
+        let (verifier, challenge) = pkce_parts()
+        if method == "copy_code" {
+            let redirect_uri = "https://platform.claude.com/oauth/code/callback".clone()
+            let url_info = pi_providers.oauth.build_authorization_url("anthropic", verifier.clone(), challenge.clone(), redirect_uri.clone(), opts.clone())
+            let url_doc = jparse(url_info)
+            if url_doc.get_view("error") is .Some(_) { return .Err(jstr(url_doc, "error")) }
+            let auth_url = jstr(url_doc, "url")
+            let instructions = "Complete login in your browser, then copy the code Anthropic shows and paste it here.".clone()
+            let notif = "[${oauth_auth_notification(auth_url.clone(), instructions.clone())}]"
+            let session = OAuthLoginSession {
+                flow: "anthropic".clone(), method: method, verifier: verifier.clone(), challenge,
+                state: verifier, auth_url, instructions,
+                prompt_type: "manual_code".clone(),
+                prompt_message: "Paste the code Anthropic shows after you sign in:".clone(),
+                prompt_placeholder: "code#state".clone(),
+                redirect_uri, callback: Option.None, opts_json: options_json.clone(),
+                notifications_json: notif, device_json: "", nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+            }
+            return .Ok(session)
+        }
+        let preferred = start_callback_try("Anthropic", cb_host.clone(), 53692u16, "/callback", "localhost", verifier.clone(), timeout_ms)
+        let chosen: Result<CallbackServer, str> = match preferred {
+            .Ok(srv) => .Ok(srv),
+            .Err(_) => start_callback_try("Anthropic", cb_host.clone(), 0u16, "/callback", "localhost", verifier.clone(), timeout_ms),
+        }
+        let chosen_pair: (str, Option<CallbackServer>) = match chosen {
+            .Ok(srv) => {
+                let ru = CallbackServer.redirect_uri(srv)
+                (ru, Option.Some(srv))
+            },
+            .Err(_) => ("http://localhost:53692/callback".clone(), Option.None),
+        }
+        let mut_redirect = chosen_pair.0
+        let mut_cb = chosen_pair.1
+        let url_info = pi_providers.oauth.build_authorization_url("anthropic", verifier.clone(), challenge.clone(), mut_redirect.clone(), opts.clone())
+        let url_doc = jparse(url_info)
+        if url_doc.get_view("error") is .Some(_) {
+            let old_cb = move mut_cb
+            match old_cb {
+                Option.None => (),
+                Option.Some(srv) => CallbackServer.close(move srv),
+            }
+            return .Err(jstr(url_doc, "error"))
+        }
+        let auth_url = jstr(url_doc.clone(), "url")
+        let instructions = jstr(url_doc, "instructions")
+        let notif = "[${oauth_auth_notification(auth_url.clone(), instructions.clone())}]"
+        let session = OAuthLoginSession {
+            flow: "anthropic".clone(), method, verifier: verifier.clone(), challenge,
+            state: verifier, auth_url, instructions,
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Complete login in your browser, or paste the authorization code / redirect URL here:".clone(),
+            prompt_placeholder: mut_redirect.clone(),
+            redirect_uri: mut_redirect, callback: mut_cb, opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "openai-codex" {
+        let method = if method_in.len() == 0 { "browser".clone() } else { method_in }
+        if method == "device_code" {
+            let dev_res = pi_providers.oauth.start_device_authorization("openai-codex", opts.clone())
+            let dev = jparse(dev_res)
+            if dev.get_view("error") is .Some(ev) {
+                let msg = if ev.as_str() is .Some(s) { s.clone() } else { std.json.Value.encode(ev.to_owned()) }
+                return .Err(msg)
+            }
+            let uc = jstr(dev.clone(), "userCode")
+            let vu = jstr(dev.clone(), "verificationUri")
+            let interval = jnum_u64(dev.clone(), "intervalSeconds", 5)
+            let exp = jnum_u64(dev.clone(), "expiresInSeconds", 900)
+            let notif = std.text.with_capacity(220)
+            notif.push("[{\"type\":\"device_code\",\"userCode\":")
+            notif.push(std.json.encode(uc))
+            notif.push(",\"verificationUri\":")
+            notif.push(std.json.encode(vu))
+            notif.push(",\"intervalSeconds\":")
+            notif.push_u64(interval)
+            notif.push(",\"expiresInSeconds\":")
+            notif.push_u64(exp)
+            notif.push("}]")
+            let session = OAuthLoginSession {
+                flow: "openai-codex".clone(), method, verifier: "".clone(), challenge: "".clone(),
+                state: "".clone(), auth_url: "".clone(), instructions: "".clone(),
+                prompt_type: "".clone(), prompt_message: "".clone(), prompt_placeholder: "".clone(),
+                redirect_uri: "https://auth.openai.com/deviceauth/callback".clone(),
+                callback: Option.None, opts_json: options_json.clone(),
+                notifications_json: notif, device_json: dev_res, nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+            }
+            return .Ok(session)
+        }
+        if method != "browser" {
+            return .Err("Unknown OpenAI Codex login method: ${method}")
+        }
+        let (verifier, challenge) = pkce_parts()
+        let raw = std.sys.Random.bytes(16u64) ?? []
+        let bv: Vec<u8> = Vec.new()
+        let bi: u64 = 0
+        while bi < raw.len() { bv.push(raw[bi]); bi += 1u64 }
+        let state = std.enc.hex_str(bv)
+        let redirect_uri = "http://localhost:1455/auth/callback".clone()
+        let url_info = pi_providers.oauth.build_authorization_url("openai-codex", state.clone(), challenge.clone(), redirect_uri.clone(), opts.clone())
+        let url_doc = jparse(url_info)
+        if url_doc.get_view("error") is .Some(_) { return .Err(jstr(url_doc, "error")) }
+        let callback_res = start_callback_try("OpenAI", cb_host.clone(), 1455u16, "/auth/callback", "", state.clone(), timeout_ms)
+        let mut_cb: Option<CallbackServer> = match callback_res {
+            .Ok(srv) => Option.Some(srv),
+            .Err(_) => Option.None,
+        }
+        let auth_url = jstr(url_doc.clone(), "url")
+        let instructions = jstr(url_doc, "instructions")
+        let notif = "[${oauth_auth_notification(auth_url.clone(), instructions.clone())}]"
+        let session = OAuthLoginSession {
+            flow: "openai-codex".clone(), method, verifier, challenge, state,
+            auth_url, instructions,
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Complete login in your browser, or paste the authorization code / redirect URL here:".clone(),
+            prompt_placeholder: redirect_uri.clone(),
+            redirect_uri, callback: mut_cb, opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "google-ai-ultra" {
+        let method = if method_in.len() == 0 { "browser".clone() } else { method_in }
+        if method != "browser" { return .Err("Unknown Google AI Ultra login method: ${method}") }
+        let client_id = jstr(opts.clone(), "clientId")
+        let client_secret = jstr(opts.clone(), "clientSecret")
+        if client_id.len() == 0 { return .Err("Missing Google AI Ultra clientId".clone()) }
+        let (verifier, challenge) = pkce_parts()
+        let state = pi_providers.dpop.random_token(32u64)
+        let nonce = pi_providers.dpop.random_token(32u64)
+        let dpop_key = pi_providers.dpop.create_dpop_key_json()
+        let cb_timeout = if timeout_ms > 0 { timeout_ms } else { 600000u64 }
+        let callback_res = start_callback_try("Google AI Ultra plan", "127.0.0.1", 0u16, "/oauth2callback", "127.0.0.1", state.clone(), cb_timeout)
+        let cb = match callback_res {
+            .Ok(srv) => srv,
+            .Err(e) => return .Err(e),
+        }
+        let redirect_uri = CallbackServer.redirect_uri(cb)
+        let params = pi_providers.oauth.pairs_from([
+            "client_id", client_id.clone(),
+            "redirect_uri", redirect_uri.clone(),
+            "response_type", "code",
+            "scope", "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+            "code_challenge", challenge.clone(),
+            "code_challenge_method", "S256",
+            "state", state.clone(),
+            "nonce", nonce.clone(),
+        ])
+        let auth_url = pi_providers.oauth.build_query("https://accounts.google.com/o/oauth2/v2/auth", params)
+        let notif = std.text.with_capacity(512)
+        notif.push("[")
+        notif.push(oauth_auth_notification(auth_url.clone(), ""))
+        notif.push(",{\"type\":\"info\",\"message\":\"Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses.\",\"links\":[{\"label\":\"Unpaid Services terms\",\"url\":\"https://ai.google.dev/gemini-api/terms#unpaid-services\"}]}]")
+        let client_json = "{\"clientId\":${std.json.encode(client_id)},\"clientSecret\":${std.json.encode(client_secret)}}"
+        let session = OAuthLoginSession {
+            flow: "google-ai-ultra".clone(), method, verifier, challenge, state,
+            auth_url, instructions: "".clone(),
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Continue with Google in your browser. If the browser is on another machine, paste the final URL from its address bar here:".clone(),
+            prompt_placeholder: redirect_uri.clone(),
+            redirect_uri, callback: Option.Some(cb), opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce, dpop_key_json: dpop_key, client_json, timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "openai-chatgpt" {
+        let device_id = jstr(opts.clone(), "deviceId")
+        if device_id.len() == 0 || !has_uuid_shape(device_id.clone()) { return .Err("Sign in with ChatGPT requires a device ID (UUID) for this installation".clone()) }
+        let (verifier, challenge) = pkce_parts()
+        let state = pi_providers.dpop.random_token(32u64)
+        let nonce = pi_providers.dpop.random_token(32u64)
+        let redirect_uri = "http://127.0.0.1:1455/auth/callback".clone()
+        let url_info = pi_providers.oauth.build_authorization_url("openai-chatgpt", state.clone(), challenge.clone(), redirect_uri.clone(), opts.clone())
+        let url_doc = jparse(url_info)
+        if url_doc.get_view("error") is .Some(_) { return .Err(jstr(url_doc, "error")) }
+        let auth_url0 = jstr(url_doc.clone(), "url")
+        let callback_res = start_callback_try("ChatGPT", cb_host.clone(), 1455u16, "/auth/callback", "", state.clone(), timeout_ms)
+        let cb = match callback_res {
+            .Ok(srv) => srv,
+            .Err(e) => {
+                if e == "EADDRINUSE" {
+                    return .Err("Port 1455 is in use, probably by an unfinished login in another pi session or by the Codex CLI. Cancel that login and try again.".clone())
+                }
+                return .Err(e)
+            },
+        }
+        let auth_url = "${auth_url0}&nonce=${pi_providers.oauth.percent_encode(nonce.clone())}"
+        let instructions = "Complete sign-in in your browser. If the callback does not complete, paste the final redirect URL here.".clone()
+        let notif = "[${oauth_auth_notification(auth_url.clone(), instructions.clone())}]"
+        let session = OAuthLoginSession {
+            flow: "openai-chatgpt".clone(), method: if method_in.len() == 0 { "browser".clone() } else { method_in },
+            verifier, challenge, state, auth_url, instructions,
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Complete login in your browser, or paste the final redirect URL here:".clone(),
+            prompt_placeholder: redirect_uri.clone(),
+            redirect_uri, callback: Option.Some(cb), opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce, dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "openrouter" {
+        let method = if method_in.is_empty() { "browser".clone() } else { method_in }
+        if method != "browser" { return .Err("Unknown OpenRouter login method: ${method}") }
+        let (verifier, challenge) = pkce_parts()
+        let cb_path = "/oauth/callback/${random_uuid_v4()}"
+        let cb_res = start_callback_try("OpenRouter", cb_host.clone(), 0u16, cb_path, "", "", 300000u64)
+        let cb = match cb_res { .Ok(srv) => srv, .Err(e) => return .Err(e) }
+        let redirect_uri = CallbackServer.redirect_uri(cb)
+        let url_info = pi_providers.oauth.build_authorization_url("openrouter", "", challenge.clone(), redirect_uri.clone(), jparse("{\"callbackUrl\":${std.json.encode(redirect_uri)}}"))
+        let url_doc = jparse(url_info)
+        if url_doc.get_view("error") is .Some(_) { CallbackServer.close(move cb); return .Err(jstr(url_doc, "error")) }
+        let auth_url = jstr(url_doc.clone(), "url")
+        let instructions = jstr(url_doc, "instructions")
+        let notif = std.text.with_capacity(512)
+        notif.push("[")
+        notif.push(oauth_msg_json("progress", "Listening for OpenRouter OAuth callback on ${redirect_uri}"))
+        notif.push(",")
+        notif.push(oauth_auth_notification(auth_url.clone(), instructions.clone()))
+        notif.push("]")
+        let session = OAuthLoginSession {
+            flow: "openrouter".clone(), method, verifier, challenge, state: "".clone(),
+            auth_url, instructions,
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Complete sign-in in your browser, or paste the authorization code / redirect URL here:".clone(),
+            prompt_placeholder: redirect_uri.clone(),
+            redirect_uri, callback: Option.Some(cb), opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "radius" {
+        let method = if method_in.len() == 0 { "browser".clone() } else { method_in }
+        if method != "browser" && method != "device-code" {
+            return .Err("Unknown Radius login method: ${method}")
+        }
+        let mut_gateway = jstr(opts.clone(), "gateway")
+        if mut_gateway.len() == 0 { mut_gateway = "https://radius.pi.dev".clone() }
+        mut_gateway = pi_providers.support.normalize_radius_gateway_url(mut_gateway)
+        if method == "device-code" {
+            let mut_dev_opts = opts.clone()
+            mut_dev_opts = pi_base_types_obj_set(mut_dev_opts, "gateway", .Str { value: mut_gateway })
+            let dev_json = pi_providers.oauth.start_device_authorization("radius", mut_dev_opts)
+            let dev = jparse(dev_json)
+            if dev.get_view("error") is .Some(ev) {
+                let msg = if ev.as_str() is .Some(s) { s.clone() } else { std.json.Value.encode(ev.to_owned()) }
+                return .Err(msg)
+            }
+            let notif = device_notif_json(dev_json.clone(), false)
+            let session = OAuthLoginSession {
+                flow: "radius".clone(), method, verifier: "".clone(), challenge: "".clone(),
+                state: "".clone(), auth_url: "".clone(), instructions: "".clone(),
+                prompt_type: "".clone(), prompt_message: "".clone(), prompt_placeholder: "".clone(),
+                redirect_uri: "".clone(), callback: Option.None, opts_json: options_json.clone(),
+                notifications_json: notif, device_json: dev_json, nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+            }
+            return .Ok(session)
+        }
+        let (verifier, challenge) = pkce_parts()
+        let state = random_uuid_v4()
+        let mut_endpoint = jstr(opts.clone(), "authorizationEndpoint")
+        if mut_endpoint.len() == 0 {
+            mut_endpoint = radius_discover_authorization_endpoint(mut_gateway.clone())
+            if !mut_endpoint.starts_with("http://") && !mut_endpoint.starts_with("https://") {
+                return .Err(mut_endpoint)
+            }
+        }
+        let preferred = start_callback_try("Radius", "127.0.0.1", 1456u16, "/oauth/callback", "", state.clone(), timeout_ms)
+        let cb = match preferred {
+            .Ok(srv) => srv,
+            .Err(_) => match start_callback_try("Radius", "127.0.0.1", 0u16, "/oauth/callback", "", state.clone(), timeout_ms) {
+                .Ok(srv) => srv,
+                .Err(e) => return .Err(e),
+            },
+        }
+        let redirect_uri = CallbackServer.redirect_uri(cb)
+        let product = jstr(opts.clone(), "product")
+        let mut_build_opts = "{\"authorizationEndpoint\":${std.json.encode(mut_endpoint)}}".clone()
+        if product.len() > 0 {
+            mut_build_opts = std.json.Value.encode(pi_base_types_obj_set(jparse(mut_build_opts), "product", .Str { value: product }))
+        }
+        let url_info = pi_providers.oauth.build_authorization_url("radius", state.clone(), challenge.clone(), redirect_uri.clone(), jparse(mut_build_opts))
+        let url_doc = jparse(url_info)
+        if url_doc.get_view("error") is .Some(_) { CallbackServer.close(move cb); return .Err(jstr(url_doc, "error")) }
+        let auth_url = jstr(url_doc.clone(), "url")
+        let instructions = jstr(url_doc, "instructions")
+        let notif = std.text.with_capacity(512)
+        notif.push("[")
+        notif.push(oauth_msg_json("progress", "Listening for OAuth callback on ${redirect_uri}"))
+        notif.push(",")
+        notif.push(oauth_auth_notification(auth_url.clone(), instructions.clone()))
+        notif.push("]")
+        let session = OAuthLoginSession {
+            flow: "radius".clone(), method, verifier, challenge, state,
+            auth_url, instructions,
+            prompt_type: "manual_code".clone(),
+            prompt_message: "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:".clone(),
+            prompt_placeholder: redirect_uri.clone(),
+            redirect_uri, callback: Option.Some(cb), opts_json: options_json.clone(),
+            notifications_json: notif, device_json: "", nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    if flow == "github-copilot" || flow == "kimi-coding" || flow == "meta" || flow == "xai" {
+        let method = if method_in.len() == 0 { "device_code".clone() } else { method_in }
+        if method != "device_code" { return .Err("Unknown ${flow} login method: ${method}") }
+        let dev_opts = pi_base_types_obj_set(opts.clone(), "gateway", .Str { value: pi_providers.support.normalize_radius_gateway_url(jstr(opts.clone(), "gateway")) })
+        let dev_json = pi_providers.oauth.start_device_authorization(flow.clone(), opts.clone())
+        let dev = jparse(dev_json)
+        if dev.get_view("error") is .Some(ev) {
+            let msg = if ev.as_str() is .Some(s) { s.clone() } else { std.json.Value.encode(ev.to_owned()) }
+            return .Err(msg)
+        }
+        let prefer_complete = flow == "kimi-coding" || flow == "xai"
+        let notif = device_notif_json(dev_json.clone(), prefer_complete)
+        let redirect_uri = if flow == "github-copilot" { "".clone() }
+            else if flow == "kimi-coding" { "".clone() }
+            else if flow == "meta" { "https://api.meta.ai/muse-code/key".clone() }
+            else { "https://auth.x.ai/oauth2/token".clone() }
+        let session = OAuthLoginSession {
+            flow: flow.clone(), method, verifier: "".clone(), challenge: "".clone(),
+            state: "".clone(), auth_url: "".clone(), instructions: "".clone(),
+            prompt_type: if flow == "github-copilot" { "text".clone() } else { "".clone() },
+            prompt_message: if flow == "github-copilot" { "GitHub Enterprise URL/domain (blank for github.com)".clone() } else { "".clone() },
+            prompt_placeholder: if flow == "github-copilot" { "company.ghe.com".clone() } else { "".clone() },
+            redirect_uri, callback: Option.None, opts_json: options_json.clone(),
+            notifications_json: notif, device_json: dev_json, nonce: "", dpop_key_json: "", client_json: "", timeout_ms,
+        }
+        return .Ok(session)
+    }
+    .Err("Unknown OAuth login flow: ${flow}")
+}
+
+pub fn oauth_login_notifications(s: OAuthLoginSession) -> str { s.notifications_json.clone() }
+
+pub fn oauth_login_prompt_json(s: OAuthLoginSession) -> str {
+    if s.prompt_type.len() == 0 { return "null".clone() }
+    let out = std.text.with_capacity(256)
+    out.push("{\"type\":")
+    out.push(std.json.encode(s.prompt_type))
+    out.push(",\"message\":")
+    out.push(std.json.encode(s.prompt_message))
+    out.push(",\"placeholder\":")
+    out.push(std.json.encode(s.prompt_placeholder))
+    out.push("}")
+    out
+}
+
+pub fn oauth_login_wait_callback(mut s: OAuthLoginSession, timeout_ms: u64) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Clock } {
+    let old_cb = move s.callback
+    match old_cb {
+        Option.None => {
+            s.callback = Option.None
+            .Err("OAuth callback server not started".clone())
+        },
+        Option.Some(srv) => {
+            let res = CallbackServer.wait(mut srv, complete_passthrough, timeout_ms)
+            s.callback = Option.Some(srv)
+            res
+        },
+    }
+}
+
+/// Close the session's loopback callback server if any.
+pub fn close_oauth_login(move s: OAuthLoginSession) needs { std.sys.Net } {
+    let OAuthLoginSession { callback: old_cb, .. } = s
+    match old_cb {
+        Option.None => (),
+        Option.Some(srv) => CallbackServer.close(move srv),
+    }
+}
+
+fn submit_error(msg: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
+}
+
+/// Accept callback or manual authorization input for a started session, validate state exactly like the
+/// provider, and exchange the authorization code for a credential.
+/// input_json: `{"type":"callback","value":code}` or `{"type":"manual","input":text}` or `{"input":text}`.
+pub fn oauth_login_submit_input(move s: OAuthLoginSession, input_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Net } {
+    let input = jparse(input_json)
+    let typ = jstr(input.clone(), "type")
+    let mut_code = ""
+    let mut_state = s.state.clone()
+    let mut_cb_redirect = s.redirect_uri.clone()
+    if s.method == "device_code" || s.method == "device-code" {
+        let finished = oauth_login_device_finish(move s, input_json)
+        return finished
+    }
+    if typ == "callback" {
+        mut_code = jstr(input.clone(), "value")
+        if s.flow == "anthropic" { mut_state = s.verifier.clone(); mut_cb_redirect = s.redirect_uri.clone() }
+    } else {
+        let raw = if typ == "manual" { jstr(input.clone(), "input") } else { jstr(input.clone(), "input") }
+        if s.flow == "google-ai-ultra" {
+            let res = authorization_code_from_redirect(raw, "Google AI Ultra plan", Option.Some(s.state.clone()))
+            match res {
+                .Ok(c) => {
+                    let session_json = "{\"verifier\":${std.json.encode(s.verifier)},\"nonce\":${std.json.encode(s.nonce)},\"dpopKey\":${s.dpop_key_json},\"redirectUri\":${std.json.encode(s.redirect_uri)}}"
+                    let cred = pi_providers.dpop.google_ai_ultra_finish_sign_in(s.client_json.clone(), c, session_json)
+                    close_oauth_login(move s)
+                    let doc = jparse(cred)
+                    if doc.get_view("error") is .Some(e) {
+                        let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+                        return submit_error(msg)
+                    }
+                    return "{\"ok\":true,\"credential\":${cred}}"
+                },
+                .Err(e) => { close_oauth_login(move s); return submit_error(e) },
+            }
+        }
+        let parsed = jparse(pi_providers.oauth.parse_authorization_input(raw))
+        let pcode = jstr(parsed.clone(), "code")
+        let pstate = jstr(parsed.clone(), "state")
+        if s.flow == "anthropic" {
+            if pstate.len() > 0 && pstate != s.verifier { close_oauth_login(move s); return submit_error("OAuth state mismatch") }
+            mut_state = if pstate.len() > 0 { pstate } else { s.verifier.clone() }
+            mut_code = pcode
+        } else if s.flow == "openai-codex" {
+            if pstate.len() > 0 && pstate != s.state { close_oauth_login(move s); return submit_error("State mismatch") }
+            mut_state = s.state.clone()
+            mut_code = pcode
+        } else if s.flow == "openai-chatgpt" {
+            if pstate.len() == 0 { close_oauth_login(move s); return submit_error("Missing OAuth state") }
+            if pstate != s.state { close_oauth_login(move s); return submit_error("OAuth state mismatch") }
+            if pcode.len() == 0 { close_oauth_login(move s); return submit_error("Missing authorization code") }
+            let raw_url = raw.trim().clone()
+            let cid = pi_providers.oauth.query_param(raw_url.clone(), "client_id").trim().clone()
+            if cid.len() == 0 { close_oauth_login(move s); return submit_error("OpenAI OAuth registration callback did not contain an issued client ID") }
+            mut_code = pcode
+            mut_state = s.state.clone()
+            // Exchange needs issued clientId; stash below through opts path.
+            let exchange_opts = "{\"clientId\":${std.json.encode(cid)}}"
+            let cred = pi_providers.oauth.exchange_code("openai-chatgpt", mut_code.clone(), s.verifier.clone(), mut_state, s.redirect_uri.clone(), jparse(exchange_opts))
+            close_oauth_login(move s)
+            let doc = jparse(cred)
+            if doc.get_view("error") is .Some(e) {
+                let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+                return submit_error(msg)
+            }
+            return "{\"ok\":true,\"credential\":${cred}}"
+        } else {
+            mut_code = pcode
+        }
+    }
+    if mut_code.len() == 0 { close_oauth_login(move s); return submit_error("Missing authorization code") }
+    let cred = pi_providers.oauth.exchange_code(s.flow.clone(), mut_code, s.verifier.clone(), mut_state, mut_cb_redirect, jparse(s.opts_json.clone()))
+    close_oauth_login(move s)
+    let doc = jparse(cred)
+    if doc.get_view("error") is .Some(e) {
+        let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+        return submit_error(msg)
+    }
+    "{\"ok\":true,\"credential\":${cred}}"
+}
+
+/// Finish a device-flow login session using a completed poll result (`value` or direct
+/// {authorizationCode, codeVerifier} object). Exchanges at the provider device redirect URI.
+pub fn oauth_login_device_finish(move s: OAuthLoginSession, poll_result_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Net } {
+    let result = jparse(poll_result_json)
+    if jstr(result.clone(), "status") == "failed" {
+        let msg = jstr(result.clone(), "message")
+        let err_msg = if msg.len() > 0 { msg } else { "Device login failed".clone() }
+        close_oauth_login(move s)
+        return submit_error(err_msg)
+    }
+    let mut_val = if result.get_view("value") is .Some(v) { v.to_owned() } else { result.clone() }
+    if s.flow == "openai-codex" {
+        let ac = jstr(mut_val.clone(), "authorizationCode")
+        let cv = jstr(mut_val, "codeVerifier")
+        if ac.len() == 0 || cv.len() == 0 { close_oauth_login(move s); return submit_error("Invalid device login result") }
+        let cred = pi_providers.oauth.exchange_code(s.flow.clone(), ac, cv, "".clone(), "https://auth.openai.com/deviceauth/callback".clone(), jparse(s.opts_json.clone()))
+        close_oauth_login(move s)
+        let doc = jparse(cred)
+        if doc.get_view("error") is .Some(e) {
+            let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+            return submit_error(msg)
+        }
+        return "{\"ok\":true,\"credential\":${cred}}"
+    }
+    if s.flow == "github-copilot" {
+        let token = if mut_val.as_str() is .Some(t) { t.clone() } else { jstr(mut_val.clone(), "access") }
+        if token.len() == 0 { close_oauth_login(move s); return submit_error("Invalid device login result") }
+        let opts = jparse(s.opts_json.clone())
+        let enterprise = jstr(opts, "enterpriseDomain")
+        let cred = pi_providers.copilot.finish_login(token, enterprise)
+        close_oauth_login(move s)
+        let doc = jparse(cred.clone())
+        if doc.get_view("error") is .Some(e) {
+            let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+            return submit_error(msg)
+        }
+        if doc.get_view("type") is .None {
+            return submit_error(cred)
+        }
+        return "{\"ok\":true,\"credential\":${cred}}"
+    }
+    if s.flow == "meta" {
+        let identity = if mut_val.as_str() is .Some(t) { t.clone() } else { jstr(mut_val.clone(), "access") }
+        if identity.len() == 0 { close_oauth_login(move s); return submit_error("Invalid device login result") }
+        let cred = pi_providers.oauth.mint_meta_api_key(identity)
+        close_oauth_login(move s)
+        let doc = jparse(cred.clone())
+        if doc.get_view("error") is .Some(e) {
+            let msg = if e.as_str() is .Some(x) { x.clone() } else { std.json.Value.encode(e.to_owned()) }
+            return submit_error(msg)
+        }
+        return "{\"ok\":true,\"credential\":${cred}}"
+    }
+    if s.flow == "kimi-coding" || s.flow == "xai" || s.flow == "radius" {
+        if mut_val.is_object() && jstr(mut_val.clone(), "type") == "oauth" {
+            let cred = std.json.Value.encode(mut_val)
+            close_oauth_login(move s)
+            return "{\"ok\":true,\"credential\":${cred}}"
+        }
+        close_oauth_login(move s)
+        return submit_error("Invalid device login result")
+    }
+    close_oauth_login(move s)
+    submit_error("Invalid device login result")
+}

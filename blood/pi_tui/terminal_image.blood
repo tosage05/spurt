@@ -1,0 +1,802 @@
+/// pi_tui.terminal_image — exact port of packages/tui/src/terminal-image.ts
+/// (pi v1.12.0, 145f6b3a): capability detection, Kitty/iTerm2 line handling,
+/// metadata registry, cell sizing, PNG/JPEG/GIF/WebP dimension decoders.
+namespace pi_tui.terminal_image
+
+const KITTY_PREFIX: str = "\x1b_G"
+const ITERM2_PREFIX: str = "\x1b]1337;File="
+
+priv fn obj_set(obj: str, key: str, raw: str) -> str {
+    let needle = "\"${key}\":"
+    let pos = idx_of(obj, needle)
+    if pos >= 0 {
+        let vstart = pos.to_u64() + needle.len()
+        let vend = vstart
+        let depth: u64 = 0
+        while vend < obj.len() {
+            let ch = obj.byte(vend)
+            if ch == 123 || ch == 91 { depth += 1 }
+            if ch == 125 || ch == 93 { if depth == 0 { break }; depth -= 1 }
+            if depth == 0 && (ch == 44 || ch == 125) { break }
+            vend += 1
+        }
+        let r: str = obj[vstart..vend]
+        let head: str = obj[0..vstart]
+        let tail: str = obj[vend..]
+        let out: str = "${head}${raw}${tail}"
+        return out
+    }
+    let cut = obj.len() - 1
+    let head: str = obj[0..cut]
+    let tail: str = obj[cut..]
+    let out: str = "${head},\"${key}\":${raw}${tail}"
+    out
+}
+
+/// str.find returning -1 when absent (upstream indexOf).
+priv fn idx_of(s: str, needle: str) -> i64 {
+    try { (s.find(needle)?).to_i64() } catch { std.NotFound { .. } => -1 }
+}
+
+priv fn idx_from(s: str, needle: str, from: u64) -> i64 {
+    try { (s.find_from(needle, from)?).to_i64() } catch { std.NotFound { .. } => -1 }
+}
+
+// =============================================================================
+// State / capability detection (env JSON -> exact upstream cascade)
+// =============================================================================
+
+pub fn state_new(cell_width_px: u64, cell_height_px: u64) -> str {
+    "{\"cellWidthPx\":${cell_width_px},\"cellHeightPx\":${cell_height_px},\"images\":\"\",\"trueColor\":false,\"hyperlinks\":false,\"registry\":[],\"generation\":0,\"maxRows\":0}"
+}
+
+/// Upstream `detectCapabilities` / `detectCapabilitiesFromEnvironment`.
+/// `env_json` holds terminal env vars; `tmux_forwards_hyperlink` is the tmux probe result.
+pub fn detect_capabilities(env_json: str, tmux_forwards_hyperlink: bool) -> str {
+    let env = pi_tui.terminal.jparse(env_json)
+    let term_program = std.text.lower(pi_tui.terminal.jstr(env, "TERM_PROGRAM"))
+    let terminal_emulator = std.text.lower(pi_tui.terminal.jstr(env, "TERMINAL_EMULATOR"))
+    let term = std.text.lower(pi_tui.terminal.jstr(env, "TERM"))
+    let color_term = std.text.lower(pi_tui.terminal.jstr(env, "COLORTERM"))
+    let has_true_color_hint = color_term == "truecolor" || color_term == "24bit" || term.ends_with("-direct")
+    let is_windows_console = pi_tui.terminal.jstr(env, "PLATFORM") == "win32"
+
+    let images: str = ""
+    let true_color = false
+    let hyperlinks = false
+    let has_tmux = !pi_tui.terminal.jstr(env, "TMUX").is_empty() || term.starts_with("tmux")
+
+    if has_tmux {
+        true_color = has_true_color_hint
+        hyperlinks = tmux_forwards_hyperlink
+    } else if term.starts_with("screen") {
+        true_color = term.ends_with("-direct")
+    } else if term_program == "herdr" {
+        images = "kitty"
+        true_color = has_true_color_hint
+        hyperlinks = true
+    } else if term_program == "rex" {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if term_program == "orca" && pi_tui.terminal.jstr(env, "ORCA_IMAGE_PROTOCOL") == "kitty" {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if !pi_tui.terminal.jstr(env, "KITTY_WINDOW_ID").is_empty() || term_program == "kitty" {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if term_program == "ghostty" || term.contains("ghostty") || !pi_tui.terminal.jstr(env, "GHOSTTY_RESOURCES_DIR").is_empty() {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if !pi_tui.terminal.jstr(env, "WEZTERM_PANE").is_empty() || term_program == "wezterm" {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if term_program == "warpterminal" || !pi_tui.terminal.jstr(env, "WARP_SESSION_ID").is_empty() ||
+              !pi_tui.terminal.jstr(env, "WARP_TERMINAL_SESSION_UUID").is_empty() {
+        images = "kitty"
+        true_color = true
+        hyperlinks = true
+    } else if !pi_tui.terminal.jstr(env, "ITERM_SESSION_ID").is_empty() || term_program == "iterm.app" {
+        images = "iterm2"
+        true_color = true
+        hyperlinks = true
+    } else if !pi_tui.terminal.jstr(env, "WT_SESSION").is_empty() {
+        true_color = true
+        hyperlinks = true
+    } else if term_program == "alacritty" || term.starts_with("alacritty") ||
+              !pi_tui.terminal.jstr(env, "ALACRITTY_WINDOW_ID").is_empty() ||
+              term_program == "vscode" || term_program == "zed" {
+        true_color = true
+        hyperlinks = true
+    } else if terminal_emulator == "jetbrains-jediterm" {
+        true_color = true
+    } else if is_windows_console {
+        true_color = true
+    } else {
+        true_color = has_true_color_hint
+    }
+
+    // Environment overrides (PI_HYPERLINKS, PI_IMAGE_PROTOCOL, PI_TRUE_COLOR)
+    let hl = pi_tui.terminal.jstr(env, "PI_HYPERLINKS")
+    if hl == "1" { hyperlinks = true }
+    if hl == "0" { hyperlinks = false }
+    let ip = pi_tui.terminal.jstr(env, "PI_IMAGE_PROTOCOL")
+    if ip == "kitty" || ip == "iterm2" { images = ip }
+    if ip == "none" || ip == "0" { images = "" }
+    let tc = pi_tui.terminal.jstr(env, "PI_TRUE_COLOR")
+    if tc == "1" { true_color = true }
+    if tc == "0" { true_color = false }
+
+    let img_json = if images.is_empty() { "null" } else { pi_tui.terminal.jquote(images) }
+    "{\"images\":${img_json},\"trueColor\":${if true_color { "true" } else { "false" }},\"hyperlinks\":${if hyperlinks { "true" } else { "false" }}}"
+}
+
+pub fn terminal_color_mode(caps_json: str) -> str {
+    if pi_tui.terminal.jbool(pi_tui.terminal.jparse(caps_json), "trueColor") { "truecolor" } else { "256color" }
+}
+
+/// Upstream `isImageLine`.
+pub fn is_image_line(line: str) -> bool {
+    line.contains(KITTY_PREFIX) || line.contains(ITERM2_PREFIX)
+}
+
+/// Extract `\x1b_G([^;]*);` controls from line, returning "" when absent.
+priv fn kitty_controls(line: str) -> str {
+    let start = idx_of(line, KITTY_PREFIX)
+    let semi = idx_from(line, ";", start.to_u64() + 3)
+    if semi > start + 3 { let r: str = line[start.to_u64() + 3..semi.to_u64()]; r.clone() } else { "" }
+}
+
+priv fn find_kitty_control_value(controls: str, key: str) -> str {
+    let parts = controls.split(",")
+    for p in parts {
+        if p.starts_with("${key}=") { let eq = idx_of(p, "=")
+            let r: str = p[eq.to_u64() + 1..]
+            return r.clone() }
+    }
+    ""
+}
+
+/// Upstream `getImageLineExtent` as JSON (or "null").
+pub fn get_image_line_extent(line: str, registry_json: str, max_rows: u64) -> str {
+    let ks = idx_of(line, KITTY_PREFIX)
+    if ks >= 0 {
+        let controls = kitty_controls(line)
+        let cv = find_kitty_control_value(controls, "c")
+        let columns: Option<u64> = .None
+        if !cv.is_empty() {
+            columns = .Some(std.num.parse_u64(cv) catch { _ => 0 })
+        } else {
+            let id = find_kitty_control_value(controls, "i")
+            if !id.is_empty() {
+                let m = metadata_by_id(registry_json, std.num.parse_u64(id) catch { _ => 0 })
+                if !m.is_empty() { columns = .Some(pi_tui.terminal.ju64(pi_tui.terminal.jparse(m), "columns")) }
+            }
+        }
+        let rows = get_kitty_image_placement_rows(line, registry_json, max_rows)
+        let r = if rows >= 0 { rows } else { 1 }
+        let start_col = pi_tui.terminal.vis_width(line[0..ks.to_u64()])
+        let end_col = match columns { .Some(c) => start_col + c, .None => 0x7fffffffffffffff }
+        let ec = if columns is .None { "null" } else { "${end_col}" }
+        return "{\"firstRow\":0,\"lastRow\":${r - 1},\"startCol\":${start_col},\"endCol\":${ec}}"
+    }
+    let is_ = idx_of(line, ITERM2_PREFIX)
+    if is_ < 0 { return "null" }
+    let before = line[0..is_.to_u64()]
+    let move_up = last_cursor_up(before)
+    let after: str = line[is_.to_u64()..]
+    let after = after.clone()
+    let cv = find_iterm2_width(after)
+    let prefix_len = match move_up { .Some((n, idx)) => idx, .None => before.len() }
+    let start_col = pi_tui.terminal.vis_width(line[0..prefix_len])
+    let first_row = match move_up { .Some((n, _)) => -(n.to_i64()), .None => 0 }
+    let inf = cv.is_empty()
+    let end_col = if inf { 0x7fffffffffffffff } else { start_col + (std.num.parse_u64(cv) catch { _ => 0 }) }
+    let ec = if inf { "null" } else { "${end_col}" }
+    "{\"firstRow\":${first_row},\"lastRow\":0,\"startCol\":${start_col},\"endCol\":${ec}}"
+}
+
+priv fn last_cursor_up(s: str) -> Option<(u64, u64)> {
+    let idx = idx_of(s, "\x1b[")
+    let found: Option<(u64, u64)> = .None
+    let pos = idx
+    while pos >= 0 && (pos + 2).to_u64() < s.len() {
+        if s[pos.to_u64()..].starts_with("\x1b[") {
+            let j = pos + 2
+            while j >= 0 && j.to_u64() < s.len() && s.byte(j.to_u64()) >= 48 && s.byte(j.to_u64()) <= 57 { j += 1 }
+            if j > pos + 2 && j >= 0 && j.to_u64() < s.len() && s.byte(j.to_u64()) == 65 {
+                let n = std.num.parse_u64(s[pos.to_u64() + 2..j.to_u64()]) catch { _ => 0 }
+                found = .Some((n, pos.to_u64()))
+                break
+            }
+        }
+        pos = idx_from(s, "\x1b[", pos.to_u64() + 1)
+    }
+    found
+}
+
+priv fn find_iterm2_width(s: str) -> str {
+    let parts = s.split(";")
+    for p in parts {
+        if p.starts_with("width=") {
+            let eq = idx_of(p, "=")
+            let v = p[eq.to_u64() + 1..]
+            let end: u64 = 0
+            while end < v.len() {
+                let b = v.byte(end)
+                if (b < 48 || b > 57) && b != 46 { break }
+                end += 1
+            }
+            if end > 0 && end < v.len() && (v.byte(end) == 58 || v.byte(end) == 59) { let r: str = v[0..end]
+            return r.clone() }
+        }
+    }
+    ""
+}
+
+/// Upstream `stripImageSequences`.
+pub fn strip_image_sequences(line: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i..].starts_with("\x1b_G") {
+            let end = idx_from(line, "\x1b\\", i + 3)
+            if end >= 0 { i = end.to_u64() + 2; continue }
+        }
+        if line[i..].starts_with("\x1b]1337;File=") {
+            let end = idx_from(line, "\x07", i + 13)
+            if end >= 0 {
+                let before = line[0..i]
+                let up = last_cursor_up(before)
+                let start = match up { .Some((_, idx)) => idx, .None => i }
+                out = out.clone()
+                // Remove any already-emitted cursor-up prefix immediately preceding this sequence.
+                let trimmed = if out.ends_with("\x1b[") || out.contains("\x1b[") {
+                    // exact upstream regex only strips `ESC [ <digits> A` at end
+                    strip_trailing_cursor_up(out.clone())
+                } else { out.clone() }
+                out = trimmed
+                i = end.to_u64() + 1
+                continue
+            }
+        }
+        out.push_scalar(std.text.decode_char(line, i).c)
+        i += std.text.decode_char(line, i).len
+    }
+    out
+}
+
+priv fn strip_trailing_cursor_up(s: str) -> str {
+    let up = last_cursor_up(s)
+    match up {
+        .Some((_, idx)) => {
+            if idx + 4 == s.len() || s[idx..].contains("A") && s.byte(s.len() - 1) == 65 {
+                s[0..idx].clone()
+            } else { s }
+        },
+        .None => s,
+    }
+}
+
+pub fn allocate_image_id() -> u64 needs { std.sys.Random } {
+    let v = std.rand.below(0x7fffffff) catch { _ => 0 }
+    v + 1
+}
+
+// =============================================================================
+// Kitty metadata registry (state-driven, exact upstream semantics)
+// =============================================================================
+
+pub fn state_set_cell_dimensions(state_json: str, width_px: u64, height_px: u64) -> str {
+    let v = obj_set(state_json.clone(), "cellWidthPx", "${width_px}")
+    obj_set(v, "cellHeightPx", "${height_px}")
+}
+
+pub fn state_set_capabilities(state_json: str, caps_json: str) -> str {
+    let c = pi_tui.terminal.jparse(caps_json)
+    let img = pi_tui.terminal.jstr(c, "images")
+    let tc = pi_tui.terminal.jbool(c, "trueColor")
+    let hl = pi_tui.terminal.jbool(c, "hyperlinks")
+    let v = obj_set(state_json.clone(), "images", pi_tui.terminal.jquote(img))
+    v = obj_set(v, "trueColor", if tc { "true" } else { "false" })
+    obj_set(v, "hyperlinks", if hl { "true" } else { "false" })
+}
+
+pub fn register_kitty_image_metadata(state_json: str, metadata_json: str) -> str {
+    let gen = pi_tui.terminal.ju64(pi_tui.terminal.jparse(state_json.clone()), "generation") + 1
+    let reg = pi_tui.terminal.jarr(pi_tui.terminal.jparse(state_json.clone()), "registry")
+    let m = pi_tui.terminal.jparse(metadata_json)
+    let id = pi_tui.terminal.ju64(m, "imageId")
+    let rows = pi_tui.terminal.ju64(m, "rows")
+    let out: Vec<std.json.Value> = []
+    for e in reg { if pi_tui.terminal.ju64(e, "imageId") != id { out.push(e.clone()) } }
+    let entry = obj_set(metadata_json.clone(), "transmissionGeneration", "${gen}")
+    out.push(std.json.Value.parse(entry) catch { _ => std.json.Value.Null })
+    if out.len() > 1000 { let _ = out.remove(0) catch { _ => std.json.Value.Null } }
+    let cur_max = pi_tui.terminal.ju64(pi_tui.terminal.jparse(state_json.clone()), "maxRows")
+    let max_rows = if rows > cur_max { rows } else { cur_max }
+    let v = obj_set(state_json.clone(), "generation", "${gen}")
+    v = obj_set(v, "maxRows", "${max_rows}")
+    let arr: Vec<str> = []
+    for e in out { arr.push(e.encode()) }
+    obj_set(v, "registry", "[${std.text.join(arr, ",")}]")
+}
+
+pub fn state_registry(state_json: str) -> str {
+    pi_tui.terminal.jget(pi_tui.terminal.jparse(state_json.clone()), "registry").encode()
+}
+
+pub fn get_max_kitty_image_rows(state_json: str) -> u64 {
+    pi_tui.terminal.ju64(pi_tui.terminal.jparse(state_json), "maxRows")
+}
+
+priv fn metadata_by_id(registry_json: str, image_id: u64) -> str {
+    for e in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(registry_json)) {
+        if pi_tui.terminal.ju64(e, "imageId") == image_id { return e.encode() }
+    }
+    ""
+}
+
+pub fn get_kitty_image_metadata(line: str, registry_json: str) -> str {
+    let controls = kitty_controls(line)
+    if controls.is_empty() { return "null" }
+    let id = find_kitty_control_value(controls, "i")
+    if id.is_empty() { return "null" }
+    let m = metadata_by_id(registry_json, std.num.parse_u64(id) catch { _ => 0 })
+    if m.is_empty() { return "null" }
+    let v = pi_tui.terminal.jparse(m)
+    "{\"imageId\":${pi_tui.terminal.ju64(v, "imageId")},\"columns\":${pi_tui.terminal.ju64(v, "columns")},\"rows\":${pi_tui.terminal.ju64(v, "rows")},\"widthPx\":${pi_tui.terminal.ju64(v, "widthPx")},\"heightPx\":${pi_tui.terminal.ju64(v, "heightPx")}}"
+}
+
+priv fn explicit_kitty_rows(controls: str) -> i64 {
+    let v = find_kitty_control_value(controls, "r")
+    if v.is_empty() { return -1 }
+    let r = std.num.parse_u64(v) catch { _ => 0 }
+    if r > 0 { r.to_i64() } else { -1 }
+}
+
+/// Upstream `getKittyImagePlacementRows` as i64 (-1 when undefined).
+pub fn get_kitty_image_placement_rows(line: str, registry_json: str, max_rows: u64) -> i64 {
+    let controls = kitty_controls(line)
+    if controls.is_empty() { return -1 }
+    let er = explicit_kitty_rows(controls)
+    if er >= 0 { return er }
+    let _ = max_rows
+    let id = find_kitty_control_value(controls, "i")
+    if id.is_empty() { return -1 }
+    let m = metadata_by_id(registry_json, std.num.parse_u64(id) catch { _ => 0 })
+    if m.is_empty() { return -1 }
+    pi_tui.terminal.ju64(pi_tui.terminal.jparse(m), "rows").to_i64()
+}
+
+/// Upstream `getKittyImagePlacement` as JSON (or "null").
+pub fn get_kitty_image_placement(line: str, registry_json: str) -> str {
+    let start = idx_of(line, KITTY_PREFIX)
+    if start < 0 { return "null" }
+    let controls = kitty_controls(line)
+    let id = find_kitty_control_value(controls, "i")
+    if id.is_empty() { return "null" }
+    let metadata = metadata_by_id(registry_json, std.num.parse_u64(id) catch { _ => 0 })
+    if metadata.is_empty() { return "null" }
+
+    let command_start: i64 = start
+    let command_controls: str = ""
+    command_controls.push(controls)
+    let transmission_end: i64 = -1
+    while true {
+        let term = idx_from(line, "\x1b\\", command_start.to_u64() + 3)
+        if term < 0 { return "null" }
+        transmission_end = term + 2
+        if !command_controls.split(",").contains("m=1") { break }
+        command_start = transmission_end
+        if command_start.to_u64() >= line.len() || !line[command_start.to_u64()..].starts_with(KITTY_PREFIX) { return "null" }
+        let cs = idx_from(line, ";", command_start.to_u64() + 3)
+        if cs < 0 { return "null" }
+        let cc: str = ""
+        cc.push(line[command_start.to_u64() + 3..cs.to_u64()])
+        command_controls = cc
+    }
+    let keep: Vec<str> = []
+    let keys: Vec<str> = ["i", "p", "x", "y", "w", "h", "X", "Y", "c", "r", "C", "U", "z", "P", "Q", "H", "V"]
+    for c in controls.split(",") {
+        let key = c.split("=")[0]
+        if keys.contains(key) { keep.push(c.clone()) }
+    }
+    let seq = "\x1b_Ga=p,q=2,${std.text.join(keep, ",")}\x1b\\"
+    let te = transmission_end.to_u64()
+    let m = pi_tui.terminal.jparse(metadata)
+    let rows = explicit_kitty_rows(controls)
+    let final_rows = if rows >= 0 { rows.to_u64() } else { pi_tui.terminal.ju64(m, "rows") }
+    let est = pi_tui.terminal.ju64(m, "widthPx") * pi_tui.terminal.ju64(m, "heightPx") * 4
+    let repl = "${line[0..start.to_u64()]}${seq}${line[te..]}"
+    "{\"imageId\":${pi_tui.terminal.ju64(m, "imageId")},\"transmissionGeneration\":${pi_tui.terminal.ju64(m, "transmissionGeneration")},\"transmissionBytes\":${transmission_end - command_start},\"estimatedDecodedBytes\":${est},\"rows\":${final_rows},\"sequence\":${pi_tui.terminal.jquote(seq)},\"replacementLine\":${pi_tui.terminal.jquote(repl)}}"
+}
+
+/// Upstream `cropKittyImageLine`.
+pub fn crop_kitty_image_line(line: str, hidden_rows: u64, visible_rows: u64, registry_json: str) -> str {
+    let meta = get_kitty_image_metadata(line, registry_json)
+    if meta == "null" { return line.clone() }
+    let start = idx_of(line, KITTY_PREFIX)
+    if start < 0 { return line.clone() }
+    let m = pi_tui.terminal.jparse(meta)
+    let rows = pi_tui.terminal.ju64(m, "rows")
+    if hidden_rows >= rows || visible_rows == 0 { return line.clone() }
+    let remain = rows - hidden_rows
+    let cropped = if visible_rows < remain { visible_rows } else { remain }
+    if hidden_rows == 0 && cropped == rows { return line.clone() }
+    let height_px = pi_tui.terminal.ju64(m, "heightPx")
+    let source_y = (height_px * hidden_rows) / rows
+    let source_end = (height_px * (hidden_rows + cropped) + rows - 1) / rows
+    let cap = if source_end < height_px { source_end } else { height_px }
+    let sh = cap.saturating_sub(source_y)
+    let src_h = if sh > 1 { sh } else { 1 }
+    let controls = kitty_controls(line)
+    let out: Vec<str> = []
+    for c in controls.split(",") {
+        if !c.starts_with("y=") && !c.starts_with("h=") && !c.starts_with("r=") { out.push(c.clone()) }
+    }
+    out.push("y=${source_y}")
+    out.push("h=${src_h}")
+    out.push("r=${cropped}")
+    let semi = idx_from(line, ";", start.to_u64() + 3)
+    "${line[0..start.to_u64()]}\x1b_G${std.text.join(out, ",")};${line[semi.to_u64() + 1..]}"
+}
+
+// =============================================================================
+// Image cell sizing (terminal-image.ts:553-604)
+// =============================================================================
+
+priv fn choose_less_distorted_cell_count(upper: u64, ideal: f64) -> u64 {
+    if upper <= 1 { return upper }
+    let lower = upper - 1
+    let ud = (upper.to_f64() / ideal).max(ideal / upper.to_f64())
+    let ld = (lower.to_f64() / ideal).max(ideal / lower.to_f64())
+    if ld < ud { lower } else { upper }
+}
+
+/// Upstream `calculateImageCellSize` -> JSON `{columns,rows}`.
+pub fn calculate_image_cell_size(width_px: u64, height_px: u64, max_width_cells: u64,
+                                 max_height_cells: Option<u64>, cell_w: u64, cell_h: u64,
+                                 optimize_aspect_ratio: bool) -> str {
+    let max_w = if max_width_cells > 1 { max_width_cells } else { 1 }
+    let max_h: Option<u64> = match max_height_cells { .Some(h) => .Some(if h > 1 { h } else { 1 }), .None => .None }
+    let iw = if width_px > 1 { width_px } else { 1 }
+    let ih = if height_px > 1 { height_px } else { 1 }
+    let cw = cell_w.to_f64()
+    let ch = cell_h.to_f64()
+    let width_scale = (max_w.to_f64() * cw) / iw.to_f64()
+    let height_scale = match max_h { .Some(h) => (h.to_f64() * ch) / ih.to_f64(), .None => width_scale }
+    let scale = width_scale.min(height_scale)
+    let scaled_w = iw.to_f64() * scale
+    let scaled_h = ih.to_f64() * scale
+    let c0 = (scaled_w / cw).ceil().to_u64()
+    let c1 = if c0 > 1 { c0 } else { 1 }
+    let columns = if c1 < max_w { c1 } else { max_w }
+    let height_rows = scaled_h / ch
+    let r0 = height_rows.ceil().to_u64()
+    let rows = if r0 > 1 { r0 } else { 1 }
+    match max_h { .Some(h) => { if rows > h { rows = h } }, .None => {} }
+    if optimize_aspect_ratio {
+        if width_scale <= height_scale {
+            let ideal_rows = (columns.to_f64() * cw * ih.to_f64()) / (iw.to_f64() * ch)
+            rows = choose_less_distorted_cell_count(rows, ideal_rows)
+        } else {
+            let ideal_columns = (rows.to_f64() * ch * iw.to_f64()) / (ih.to_f64() * cw)
+            columns = choose_less_distorted_cell_count(columns, ideal_columns)
+        }
+    }
+    "{\"columns\":${columns},\"rows\":${rows}}"
+}
+
+pub fn calculate_image_rows(width_px: u64, height_px: u64, target_width_cells: u64,
+                            cell_w: u64, cell_h: u64) -> u64 {
+    let s = calculate_image_cell_size(width_px, height_px, target_width_cells, .None, cell_w, cell_h, false)
+    pi_tui.terminal.ju64(pi_tui.terminal.jparse(s), "rows")
+}
+
+// =============================================================================
+// Base64 image dimension decoders (terminal-image.ts:605-745)
+// =============================================================================
+
+priv fn decode_b64(base64_data: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(std.bytes.of_str(base64_data), std.enc.Base64.Standard) catch { _ => [] }
+}
+
+priv fn dims_or_null(w: u64, h: u64) -> str {
+    "{\"widthPx\":${w},\"heightPx\":${h}}"
+}
+
+pub fn get_png_dimensions(base64_data: str) -> str {
+    let b = decode_b64(base64_data)
+    if b.len() < 24 { return "null" }
+    if b[0] != 0x89 || b[1] != 0x50 || b[2] != 0x4e || b[3] != 0x47 { return "null" }
+    let w = (b[16].to_u64() << 24) | (b[17].to_u64() << 16) | (b[18].to_u64() << 8) | b[19].to_u64()
+    let h = (b[20].to_u64() << 24) | (b[21].to_u64() << 16) | (b[22].to_u64() << 8) | b[23].to_u64()
+    dims_or_null(w, h)
+}
+
+pub fn get_jpeg_dimensions(base64_data: str) -> str {
+    let b = decode_b64(base64_data)
+    if b.len() < 2 { return "null" }
+    if b[0] != 0xff || b[1] != 0xd8 { return "null" }
+    let offset: u64 = 2
+    while offset < b.len() - 9 {
+        if b[offset] != 0xff { offset += 1; continue }
+        let marker = b[offset + 1]
+        if marker >= 0xc0 && marker <= 0xc2 {
+            let h = (b[offset + 5].to_u64() << 8) | b[offset + 6].to_u64()
+            let w = (b[offset + 7].to_u64() << 8) | b[offset + 8].to_u64()
+            return dims_or_null(w, h)
+        }
+        if offset + 3 >= b.len() { return "null" }
+        let length = (b[offset + 2].to_u64() << 8) | b[offset + 3].to_u64()
+        if length < 2 { return "null" }
+        offset += 2 + length
+    }
+    "null"
+}
+
+pub fn get_gif_dimensions(base64_data: str) -> str {
+    let b = decode_b64(base64_data)
+    if b.len() < 10 { return "null" }
+    let sig = std.text.from_utf8_lossy(b[0..6])
+    if sig != "GIF87a" && sig != "GIF89a" { return "null" }
+    let w = b[6].to_u64() | (b[7].to_u64() << 8)
+    let h = b[8].to_u64() | (b[9].to_u64() << 8)
+    dims_or_null(w, h)
+}
+
+pub fn get_webp_dimensions(base64_data: str) -> str {
+    let b = decode_b64(base64_data)
+    if b.len() < 30 { return "null" }
+    let riff = std.text.from_utf8_lossy(b[0..4])
+    let webp = std.text.from_utf8_lossy(b[8..12])
+    if riff != "RIFF" || webp != "WEBP" { return "null" }
+    let chunk = std.text.from_utf8_lossy(b[12..16])
+    if chunk == "VP8 " {
+        if b.len() < 30 { return "null" }
+        let w = ((b[26].to_u64() | (b[27].to_u64() << 8)) & 0x3fff)
+        let h = ((b[28].to_u64() | (b[29].to_u64() << 8)) & 0x3fff)
+        return dims_or_null(w, h)
+    } else if chunk == "VP8L" {
+        if b.len() < 25 { return "null" }
+        let bits = b[21].to_u64() | (b[22].to_u64() << 8) | (b[23].to_u64() << 16) | (b[24].to_u64() << 24)
+        return dims_or_null((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+    } else if chunk == "VP8X" {
+        if b.len() < 30 { return "null" }
+        let w = (b[24].to_u64() | (b[25].to_u64() << 8) | (b[26].to_u64() << 16)) + 1
+        let h = (b[27].to_u64() | (b[28].to_u64() << 8) | (b[29].to_u64() << 16)) + 1
+        return dims_or_null(w, h)
+    }
+    "null"
+}
+
+pub fn get_image_dimensions(base64_data: str, mime_type: str) -> str {
+    if mime_type == "image/png" { return get_png_dimensions(base64_data) }
+    if mime_type == "image/jpeg" { return get_jpeg_dimensions(base64_data) }
+    if mime_type == "image/gif" { return get_gif_dimensions(base64_data) }
+    if mime_type == "image/webp" { return get_webp_dimensions(base64_data) }
+    "null"
+}
+
+// =============================================================================
+// renderImage / imageFallback (terminal-image.ts:746-848)
+// =============================================================================
+
+/// Upstream `renderImage` -> JSON `{sequence,columns,rows,imageId?,state}` or "null".
+pub fn render_image(base64_data: str, width_px: u64, height_px: u64, state_json: str,
+                    max_width_cells: u64, max_height_cells: Option<u64>,
+                    image_id: Option<u64>, move_cursor: bool, preserve_aspect_ratio: bool) -> str {
+    let caps = pi_tui.terminal.jparse(state_json)
+    let protocol = pi_tui.terminal.jstr(caps, "images")
+    if protocol.is_empty() { return "null" }
+    let cw = pi_tui.terminal.ju64(caps, "cellWidthPx")
+    let ch = pi_tui.terminal.ju64(caps, "cellHeightPx")
+    let size = calculate_image_cell_size(width_px, height_px, max_width_cells, max_height_cells, cw, ch, protocol == "kitty")
+    let columns = pi_tui.terminal.ju64(pi_tui.terminal.jparse(size), "columns")
+    let rows = pi_tui.terminal.ju64(pi_tui.terminal.jparse(size), "rows")
+    let state = state_json.clone()
+    if protocol == "kitty" {
+        match image_id {
+            .Some(id) => {
+                let meta = "{\"imageId\":${id},\"columns\":${columns},\"rows\":${rows},\"widthPx\":${width_px},\"heightPx\":${height_px}}"
+                state = register_kitty_image_metadata(state, meta)
+            },
+            .None => {},
+        }
+        let seq = pi_tui.upstream_extra.encode_kitty(base64_data, columns, rows,
+            match image_id { .Some(id) => id, .None => 0 }, move_cursor)
+        return "{\"sequence\":${pi_tui.terminal.jquote(seq)},\"columns\":${columns},\"rows\":${rows},\"imageId\":${match image_id { .Some(id) => id, .None => 0 }},\"state\":${pi_tui.terminal.jquote(state)}}"
+    }
+    if protocol == "iterm2" {
+        let seq = pi_tui.upstream_extra.encode_iterm2(base64_data, "${columns}", "auto", "", true)
+        return "{\"sequence\":${pi_tui.terminal.jquote(seq)},\"columns\":${columns},\"rows\":${rows},\"imageId\":0,\"state\":${pi_tui.terminal.jquote(state)}}"
+    }
+    let _ = preserve_aspect_ratio
+    "null"
+}
+
+/// Upstream `imageFallback`.
+pub fn image_fallback(mime_type: str, width_px: Option<u64>, height_px: Option<u64>,
+                      filename: str, caps_json: str, home: str) -> str {
+    let parts: Vec<str> = []
+    if !filename.is_empty() {
+        let display = filename.clone()
+        if !home.is_empty() && (filename == home || filename.starts_with("${home}/") || filename.starts_with("${home}\\")) {
+            let rest: str = filename[home.len()..]
+            display = "~${rest}"
+        }
+        if pi_tui.terminal.jbool(pi_tui.terminal.jparse(caps_json), "hyperlinks") && filename.starts_with("/") {
+            parts.push(pi_tui.upstream_extra.hyperlink(display, "file://${filename}"))
+        } else {
+            parts.push(display)
+        }
+    }
+    parts.push("[${mime_type}]")
+    match (width_px, height_px) {
+        (.Some(w), .Some(h)) => parts.push("${w}x${h}"),
+        _ => {},
+    }
+    "[Image: ${std.text.join(parts, " ")}]"
+}
+
+// =============================================================================
+// Cached capability API (exact upstream getCapabilities / getCellDimensions /
+// getTerminalColorMode / resetCapabilitiesCache / setCapabilityOverrides)
+// =============================================================================
+
+priv struct CapsCache {
+    initialized: bool
+    caps_json: str
+    overrides_json: str
+    cell_width_px: u64
+    cell_height_px: u64
+}
+
+priv fn caps_cache_handle() -> u64 {
+    let candidate = std.hot.box_new<CapsCache>(CapsCache {
+        initialized: false,
+        caps_json: "{}",
+        overrides_json: "{}",
+        cell_width_px: 9,
+        cell_height_px: 18,
+    })
+    while candidate % 2u64 == 0u64 {
+        std.hot.box_drop<CapsCache>(candidate)
+        candidate = std.hot.box_new<CapsCache>(CapsCache {
+            initialized: false,
+            caps_json: "{}",
+            overrides_json: "{}",
+            cell_width_px: 9,
+            cell_height_px: 18,
+        })
+    }
+    let latched = std.sync.latch_process_seed(candidate)
+    if latched == candidate { return candidate }
+    std.hot.box_drop<CapsCache>(candidate)
+    latched
+}
+
+priv fn env_json() -> str needs { std.sys.Env } {
+    let keys: [str; 23] = [
+        "TERM_PROGRAM", "TERMINAL_EMULATOR", "TERM", "COLORTERM", "TMUX",
+        "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID",
+        "WARP_TERMINAL_SESSION_UUID", "ITERM_SESSION_ID", "WT_SESSION",
+        "ALACRITTY_WINDOW_ID", "ORCA_IMAGE_PROTOCOL", "PI_HYPERLINKS",
+        "PI_IMAGE_PROTOCOL", "PI_TRUE_COLOR", "PLATFORM", "ITERM_PROFILE",
+        "LC_TERMINAL", "TERM_SESSION_ID", "WT_PROFILE_ID", "KITTY_PID",
+    ]
+    let pairs: Vec<(str, str)> = []
+    for k in keys {
+        match std.sys.Env.var(k) {
+            .Some(v) => pairs.push((k.clone(), pi_tui.terminal.jquote(v))),
+            .None => (),
+        }
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+/// Upstream `getCapabilities()`: cached auto-detection merged with explicit overrides.
+pub fn get_capabilities() -> str needs { std.sys.Env } {
+    let handle = caps_cache_handle()
+    let state = std.hot.with_box<CapsCache, str>(handle, { s => s.caps_json.clone() })
+    let initialized = std.hot.with_box<CapsCache, bool>(handle, { s => s.initialized })
+    if initialized { return state }
+    let overrides = std.hot.with_box<CapsCache, str>(handle, { s => s.overrides_json.clone() })
+    let ov = pi_tui.terminal.jparse(overrides)
+    let hl_override = pi_tui.terminal.jget(ov, "hyperlinks")
+    let hl = if hl_override.is_null() { false } else { pi_tui.terminal.jbool(ov, "hyperlinks") }
+    let detected = detect_capabilities(env_json(), hl)
+    let merged = obj_set(obj_set(obj_set(detected,
+        "\"images\":",
+        if pi_tui.terminal.jget(ov, "images").is_null() { "" } else { pi_tui.terminal.jstr(ov, "images") }),
+        "\"trueColor\":",
+        if pi_tui.terminal.jget(ov, "trueColor").is_null() { "" } else { if pi_tui.terminal.jbool(ov, "trueColor") { "true" } else { "false" } }),
+        "\"hyperlinks\":",
+        if hl_override.is_null() { "" } else { if pi_tui.terminal.jbool(ov, "hyperlinks") { "true" } else { "false" } })
+    // Reconstruct merged JSON cleanly using pairs.
+    let d = pi_tui.terminal.jparse(detected)
+    let img = if pi_tui.terminal.jget(ov, "images").is_null() { pi_tui.terminal.jstr(d, "images") } else { pi_tui.terminal.jstr(ov, "images") }
+    let tc = if pi_tui.terminal.jget(ov, "trueColor").is_null() { pi_tui.terminal.jbool(d, "trueColor") } else { pi_tui.terminal.jbool(ov, "trueColor") }
+    let hlink = if hl_override.is_null() { pi_tui.terminal.jbool(d, "hyperlinks") } else { pi_tui.terminal.jbool(ov, "hyperlinks") }
+    let final_caps = pi_tui.terminal.jobj([
+        ("images", if img.is_empty() { "null" } else { pi_tui.terminal.jquote(img) }),
+        pi_tui.terminal.jbool_field("trueColor", tc),
+        pi_tui.terminal.jbool_field("hyperlinks", hlink),
+    ])
+    let _ = merged
+    let _ = std.hot.with_box_mut<CapsCache, bool>(handle, { mut s =>
+        s.initialized = true
+        s.caps_json = final_caps.clone()
+        true
+    })
+    final_caps
+}
+
+/// Upstream `getCellDimensions()`.
+pub fn get_cell_dimensions() -> str {
+    let h = caps_cache_handle()
+    let w = std.hot.with_box<CapsCache, u64>(h, { s => s.cell_width_px })
+    let ht = std.hot.with_box<CapsCache, u64>(h, { s => s.cell_height_px })
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jnum_field("widthPx", w),
+        pi_tui.terminal.jnum_field("heightPx", ht),
+    ])
+}
+
+/// Upstream `setCellDimensions(dims)`.
+pub fn set_cell_dimensions(dims_json: str) {
+    let d = pi_tui.terminal.jparse(dims_json)
+    let w = pi_tui.terminal.ju64(d, "widthPx")
+    let ht = pi_tui.terminal.ju64(d, "heightPx")
+    let _ = std.hot.with_box_mut<CapsCache, bool>(caps_cache_handle(), { mut s =>
+        s.cell_width_px = w
+        s.cell_height_px = ht
+        true
+    })
+}
+
+/// Upstream `getTerminalColorMode(capabilities = getCapabilities())`.
+pub fn get_terminal_color_mode_default() -> str needs { std.sys.Env } {
+    terminal_color_mode(get_capabilities())
+}
+
+/// Upstream `resetCapabilitiesCache()`.
+pub fn reset_capabilities_cache() {
+    let _ = std.hot.with_box_mut<CapsCache, bool>(caps_cache_handle(), { mut s =>
+        s.initialized = false
+        s.caps_json = "{}"
+        true
+    })
+}
+
+/// Upstream `setCapabilityOverrides(overrides)`.
+pub fn set_capability_overrides(overrides_json: str) {
+    let h = caps_cache_handle()
+    let prev = std.hot.with_box<CapsCache, str>(h, { s => s.overrides_json.clone() })
+    let p = pi_tui.terminal.jparse(prev)
+    let o = pi_tui.terminal.jparse(overrides_json)
+    let same = pi_tui.terminal.jstr(p, "images") == pi_tui.terminal.jstr(o, "images") &&
+        pi_tui.terminal.jbool(p, "trueColor") == pi_tui.terminal.jbool(o, "trueColor") &&
+        pi_tui.terminal.jbool(p, "hyperlinks") == pi_tui.terminal.jbool(o, "hyperlinks")
+    if same { return }
+    let _ = std.hot.with_box_mut<CapsCache, bool>(h, { mut s =>
+        s.overrides_json = overrides_json.clone()
+        s.initialized = false
+        s.caps_json = "{}"
+        true
+    })
+}
+
+/// Upstream `setCapabilities(caps)` (test helper).
+pub fn set_capabilities(caps_json: str) {
+    let _ = std.hot.with_box_mut<CapsCache, bool>(caps_cache_handle(), { mut s =>
+        s.initialized = true
+        s.caps_json = caps_json.clone()
+        true
+    })
+}

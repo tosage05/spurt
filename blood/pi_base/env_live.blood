@@ -1,0 +1,1212 @@
+/// Live + pure port of packages/env/src modules: connection stderr/framing, remote path resolution,
+/// daemon-commands validation, terminal/process/watch/list-files/file-search/http protocol rules,
+/// and real ssh orchestration (detectPlatform, scanHostKey, deployDaemon, host-key files, launch).
+namespace pi_base.env_live
+
+pub const MAX_FRAME: u64 = 16 * 1024 * 1024
+pub const STDERR_TAIL_CHARS: u64 = 2000
+pub const STDERR_TAIL_LINES: u64 = 20
+pub const READ_CHUNK: u64 = 256 * 1024
+pub const WRITE_CHUNK: u64 = 1024 * 1024
+pub const WRITE_FILE_CHUNK: u64 = 512 * 1024
+pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647
+pub const HTTP_MAX_BODY: u64 = 16 * 1024 * 1024 - 64 * 1024
+pub const HTTP_WINDOW: u64 = 1024 * 1024
+pub const HTTP_GRANT_STEP: u64 = HTTP_WINDOW / 4
+pub const WATCH_RECONNECT_FIRST_MS: u64 = 1000
+pub const WATCH_RECONNECT_MAX_MS: u64 = 30_000
+pub const SSH_TIMEOUT_MS: u64 = 60_000
+pub const UPLOAD_TIMEOUT_MS: u64 = 300_000
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+fn vnum(v: std.json.Value, key: str) -> Option<f64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_f64(value.text.clone()) catch { _ => return .None }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 0 }
+}
+
+fn hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i + 1 < bs.len {
+        out.push((hex_nibble(bs[i]).to_u64() * 16 + hex_nibble(bs[i + 1]).to_u64()).to_u8())
+        i += 2
+    }
+    out
+}
+
+fn hex_encode(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..(b >> 4) + 1].clone())
+        out.push(digits[(b & 15)..(b & 15) + 1].clone())
+    }
+    out
+}
+
+fn bytes_to_str_lossy(bytes: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() { b.push_byte(bytes[i]) }
+    let raw = b.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(raw)
+}
+
+fn char_count(s: str, max_units: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if count >= max_units { return count }
+        count += 1
+        i += d.len
+    }
+    count
+}
+
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c.to_u64() > 0xFFFF { n += 2 } else { n += 1 }
+        i += d.len
+    }
+    n
+}
+
+fn utf16_tail(s: str, max_units: u64) -> str {
+    let total = utf16_len(s.clone())
+    if total <= max_units { return s.clone() }
+    let target = total - max_units
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u = if d.c.to_u64() > 0xFFFF { 2u64 } else { 1u64 }
+        if count + u > target { break }
+        count += u
+        i += d.len
+    }
+    s[i..].clone()
+}
+
+fn strip_stderr(text: str) -> str {
+    // Remove ANSI/terminal escape sequences (ESC CSI/OSC and 2-char escapes), normalize CR, then drop C0/C1
+    // controls except newline and tab, matching Node's stripVTControlCharacters + connection.ts filter.
+    let cleaned = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let cp = d.c.to_u64()
+        if cp == 0x1b {
+            if i + d.len >= text.len() { i += d.len; continue }
+            let nd = std.text.decode_char(text, i + d.len)
+            let ncp = nd.c.to_u64()
+            if ncp == 0x5b {
+                i += d.len + nd.len
+                while i < text.len() {
+                    let sd = std.text.decode_char(text, i)
+                    let scp = sd.c.to_u64()
+                    i += sd.len
+                    if scp >= 0x40 && scp <= 0x7e { break }
+                }
+            } else if ncp == 0x5d {
+                i += d.len + nd.len
+                while i < text.len() {
+                    let sd = std.text.decode_char(text, i)
+                    let scp = sd.c.to_u64()
+                    i += sd.len
+                    if scp == 0x07 { break }
+                    if scp == 0x1b && i < text.len() && text.byte(i) == 0x5c { i += 1; break }
+                }
+            } else {
+                i += d.len + nd.len
+            }
+            continue
+        }
+        if cp == 0x0d {
+            cleaned.push("\n")
+            if i + d.len < text.len() && text.byte(i + d.len) == 0x0a { i += 1 }
+            i += d.len
+            continue
+        }
+        cleaned.push(text[i..i + d.len].clone())
+        i += d.len
+    }
+    let out = std.text.with_capacity(cleaned.len())
+    let j: u64 = 0
+    while j < cleaned.len() {
+        let d = std.text.decode_char(cleaned, j)
+        let cp = d.c.to_u64()
+        if cp == 0x0a || cp == 0x09 || (cp >= 0x20 && cp < 0x7f) || cp > 0x9f {
+            out.push(cleaned[j..j + d.len].clone())
+        }
+        j += d.len
+    }
+    out
+}
+
+fn trim_end_line(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let pos = end - 1
+        while pos > 0 && (s.byte(pos) & 0xC0) == 0x80 { pos -= 1 }
+        let d = std.text.decode_char(s, pos)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { break }
+        end = pos
+    }
+    s[0..end].clone()
+}
+
+/// Session stderr tail accumulation: keeps the last 2000 UTF-16 units before `hello`.
+pub fn stderr_tail_append(current: str, text: str) -> str {
+    utf16_tail("${current}${text}", STDERR_TAIL_CHARS)
+}
+
+/// Exact `withStderr(message, stderrTail)` from connection.ts.
+pub fn connection_with_stderr(message: str, stderr_tail: str) -> str {
+    let cleaned = strip_stderr(stderr_tail)
+    let raw_lines = cleaned.split("\n")
+    let lines: Vec<str> = Vec.new()
+    for i in 0..raw_lines.len() {
+        let t = trim_end_line(raw_lines[i].clone())
+        if t.len() > 0 { lines.push(t) }
+    }
+    if lines.len() == 0 { return message.clone() }
+    let start = if lines.len() > STDERR_TAIL_LINES { lines.len() - STDERR_TAIL_LINES } else { 0 }
+    let kept: Vec<str> = Vec.new()
+    for i in start..lines.len() { kept.push(lines[i].clone()) }
+    "${message}\nremote stderr:\n${std.text.join(kept, "\n")}"
+}
+
+// ---------------------------------------------------------------------------
+// Connection stream framing
+// ---------------------------------------------------------------------------
+
+/// Create connection stream state: `{synced:false, bufferHex:""}`.
+pub fn connection_state_new_json() -> str {
+    "{\"synced\":false,\"bufferHex\":\"\"}"
+}
+
+/// Feed daemon stdout bytes (hex) with the connection's hex token. Returns
+/// `{state, outputs:[{kind:"log"|"frame"|"error", ...}]}`.
+pub fn connection_feed_json(state_json: str, token: str, chunk_hex: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let mut_synced = vbool(state.clone(), "synced") ?? false
+    let buffer = hex_decode(vstr(state, "bufferHex") ?? "")
+    let chunk = hex_decode(chunk_hex)
+    for i in 0..chunk.len() { buffer.push(chunk[i]) }
+    let outputs: Vec<str> = Vec.new()
+    let marker = "PI-ENV ${token}\n"
+    let marker_bytes = std.bytes.of_str(marker)
+    if !mut_synced {
+        let mut_idx: i64 = -1
+        let all_text = bytes_to_str_lossy(buffer.clone())
+        let search_from: u64 = 0
+        let _ = search_from
+        // ASCII token marker; search byte sequence safely
+        let mb: [u8] = marker_bytes
+        if buffer.len() >= mb.len {
+            let mut_i: u64 = 0
+            while mut_i + mb.len <= buffer.len() {
+                let mut_ok = true
+                for j in 0..mb.len {
+                    if buffer[mut_i + j] != mb[j] { mut_ok = false; break }
+                }
+                if mut_ok { mut_idx = mut_i.to_i64(); break }
+                mut_i += 1
+            }
+        }
+        if mut_idx < 0 {
+            if buffer.len() > 1024 * 1024 {
+                let keep: Vec<u8> = Vec.new()
+                let start = buffer.len() - mb.len
+                for j in start..buffer.len() { keep.push(buffer[j]) }
+                buffer.clear()
+                for j in 0..keep.len() { buffer.push(keep[j]) }
+            }
+            let out = std.json.object()
+            let st = std.json.object()
+            st.push("synced", .Bool { value: false })
+            st.push("bufferHex", .Str { value: hex_encode(buffer) })
+            out.push("state", st.finish())
+            out.push("outputs", parse_opt("[]") ?? .Null)
+            return compact(out.finish())
+        }
+        let idx = mut_idx.to_u64()
+        if idx > 0 {
+            let noise_bytes: Vec<u8> = Vec.new()
+            for j in 0..idx { noise_bytes.push(buffer[j]) }
+            let noise = bytes_to_str_lossy(noise_bytes)
+            if noise.trim().len() > 0 {
+                let o = std.json.object()
+                o.push("kind", .Str { value: "log" })
+                o.push("text", .Str { value: noise.trim().clone() })
+                outputs.push(compact(o.finish()))
+            }
+        }
+        let cut = idx + mb.len
+        let rest: Vec<u8> = Vec.new()
+        for j in cut..buffer.len() { rest.push(buffer[j]) }
+        buffer.clear()
+        for j in 0..rest.len() { buffer.push(rest[j]) }
+        mut_synced = true
+        let _ = all_text
+    }
+    while buffer.len() >= 4 {
+        let length = (buffer[0].to_u64() << 24) | (buffer[1].to_u64() << 16) | (buffer[2].to_u64() << 8) | buffer[3].to_u64()
+        if length < 9 || length > MAX_FRAME {
+            let o = std.json.object()
+            o.push("kind", .Str { value: "error" })
+            o.push("message", .Str { value: "Corrupt frame from pi-env" })
+            o.push("code", .Str { value: "unknown" })
+            o.push("lost", .Bool { value: true })
+            outputs.push(compact(o.finish()))
+            let out = std.json.object()
+            let st = std.json.object()
+            st.push("synced", .Bool { value: mut_synced })
+            st.push("bufferHex", .Str { value: hex_encode(buffer) })
+            out.push("state", st.finish())
+            let out_arr: Vec<str> = Vec.new()
+            for i in 0..outputs.len() { out_arr.push(outputs[i].clone()) }
+            out.push("outputs", parse_opt("[${std.text.join(out_arr, ",")}]") ?? .Null)
+            return compact(out.finish())
+        }
+        if buffer.len() < 4 + length { break }
+        let mut_ftype = buffer[4]
+        let id = (buffer[5].to_u64() << 24) | (buffer[6].to_u64() << 16) | (buffer[7].to_u64() << 8) | buffer[8].to_u64()
+        let json_len = (buffer[9].to_u64() << 24) | (buffer[10].to_u64() << 16) | (buffer[11].to_u64() << 8) | buffer[12].to_u64()
+        let mut_corrupt = false
+        let mut_json = "".clone()
+        if 9 + json_len > length { mut_corrupt = true }
+        if !mut_corrupt {
+            let body_bytes: Vec<u8> = Vec.new()
+            for j in 13..13 + json_len { body_bytes.push(buffer[j]) }
+            let text = bytes_to_str_lossy(body_bytes)
+            let parsed = parse_opt(text)
+            if parsed is .Some(v) && is_obj(v.clone()) {
+                mut_json = compact(v)
+            } else {
+                mut_corrupt = true
+            }
+        }
+        if mut_corrupt {
+            let o = std.json.object()
+            o.push("kind", .Str { value: "error" })
+            o.push("message", .Str { value: "Corrupt frame from pi-env" })
+            o.push("code", .Str { value: "unknown" })
+            o.push("lost", .Bool { value: true })
+            outputs.push(compact(o.finish()))
+            let out = std.json.object()
+            let st = std.json.object()
+            st.push("synced", .Bool { value: mut_synced })
+            st.push("bufferHex", .Str { value: hex_encode(buffer) })
+            out.push("state", st.finish())
+            let out_arr2: Vec<str> = Vec.new()
+            for i in 0..outputs.len() { out_arr2.push(outputs[i].clone()) }
+            out.push("outputs", parse_opt("[${std.text.join(out_arr2, ",")}]") ?? .Null)
+            return compact(out.finish())
+        }
+        let payload: Vec<u8> = Vec.new()
+        for j in 13 + json_len..4 + length { payload.push(buffer[j]) }
+        let frame = std.json.object()
+        frame.push("kind", .Str { value: "frame" })
+        frame.push("type", .Number { value: std.json.Number { text: "${mut_ftype}" } })
+        frame.push("id", .Number { value: std.json.Number { text: "${id}" } })
+        frame.push("json", .Str { value: mut_json })
+        frame.push("payloadHex", .Str { value: hex_encode(payload) })
+        outputs.push(compact(frame.finish()))
+        let rest: Vec<u8> = Vec.new()
+        for j in 4 + length..buffer.len() { rest.push(buffer[j]) }
+        buffer.clear()
+        for j in 0..rest.len() { buffer.push(rest[j]) }
+    }
+    let out = std.json.object()
+    let st = std.json.object()
+    st.push("synced", .Bool { value: mut_synced })
+    st.push("bufferHex", .Str { value: hex_encode(buffer) })
+    out.push("state", st.finish())
+    out.push("outputs", parse_opt("[${std.text.join(outputs, ",")}]") ?? .Null)
+    compact(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// remote-env path resolution (Node path rules on remote platform)
+// ---------------------------------------------------------------------------
+
+fn is_win_abs(p: str) -> bool {
+    if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '\\' || p.byte(2) == '/')
+        && ((p.byte(0) >= 'a' && p.byte(0) <= 'z') || (p.byte(0) >= 'A' && p.byte(0) <= 'Z')) { return true }
+    p.starts_with("\\\\") || p.starts_with("//")
+}
+
+fn posix_normalize(p: str) -> str {
+    let lead = p.starts_with("/")
+    let segs = p.split("/")
+    let out: Vec<str> = Vec.new()
+    for i in 0..segs.len() {
+        let s = segs[i].clone()
+        if s.len() == 0 || s == "." { continue }
+        if s == ".." {
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push(s)
+    }
+    let res = if lead { "/" } else { "" }.clone()
+    "${res}${std.text.join(out, "/")}"
+}
+
+fn win_normalize(p: str) -> str {
+    let s = p.replace("/", "\\")
+    let mut_drive = "".clone()
+    let mut_rest = s.clone()
+    if s.len() >= 2 && s.byte(1) == ':' {
+        mut_drive = s[0..2].clone()
+        mut_rest = s[2..].clone()
+    } else if s.starts_with("\\\\") {
+        mut_drive = "\\\\".clone()
+        mut_rest = s[2..].clone()
+    }
+    let lead = mut_rest.starts_with("\\")
+    let segs = mut_rest.split("\\")
+    let out: Vec<str> = Vec.new()
+    for i in 0..segs.len() {
+        let seg = segs[i].clone()
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." { if out.len() > 0 { out.truncate(out.len() - 1) }; continue }
+        out.push(seg)
+    }
+    let body = std.text.join(out, "\\")
+    if mut_drive == "\\\\" { "\\\\${body}" }
+    else if lead { "${mut_drive}\\${body}" }
+    else if body.len() > 0 { "${mut_drive}${body}" }
+    else { "${mut_drive}" }
+}
+
+fn posix_join(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if b.len() == 0 { return a.clone() }
+    if a.ends_with("/") { "${a}${b}" } else { "${a}/${b}" }
+}
+
+fn win_join(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if b.len() == 0 { return a.clone() }
+    if a.ends_with("\\") || a.ends_with("/") { "${a}${b}" } else { "${a}\\${b}" }
+}
+
+/// `remotePath`: Node path rules of the remote system (`win32` or `posix`).
+pub fn remote_path_flavor_from_info(info_json: str) -> str {
+    let info = parse_opt(info_json) ?? .Null
+    let os = vstr(info, "os") ?? "linux"
+    if os == "windows" || os == "win32" { "win32".clone() } else { "posix".clone() }
+}
+
+pub fn remote_path_sep(flavor: str) -> str {
+    if flavor == "win32" { "\\".clone() } else { "/".clone() }
+}
+
+pub fn remote_path_normalize(flavor: str, path: str) -> str {
+    if flavor == "win32" { win_normalize(path) } else { posix_normalize(path) }
+}
+
+pub fn remote_path_is_absolute(flavor: str, path: str) -> bool {
+    if flavor == "win32" { is_win_abs(path) } else { path.starts_with("/") }
+}
+
+fn posix_basename(path: str) -> str {
+    if path.len() == 0 { return "".clone() }
+    let mut_end = path.len()
+    while mut_end > 1 && path.byte(mut_end - 1) == '/' { mut_end -= 1 }
+    let s = path[0..mut_end].clone()
+    if s == "/" { return "".clone() }
+    let idx = s.rfind("/") catch { std.NotFound { .. } => u64.MAX }
+    if idx == u64.MAX { s } else { s[idx + 1..].clone() }
+}
+
+fn win_basename(path: str) -> str {
+    if path.len() == 0 { return "".clone() }
+    let s = path.replace("/", "\\")
+    let mut_end = s.len()
+    while mut_end > 0 && s.byte(mut_end - 1) == '\\' { mut_end -= 1 }
+    if mut_end == 0 { return "".clone() }
+    let t = s[0..mut_end].clone()
+    if t.len() == 2 && t.byte(1) == ':' { return "".clone() }
+    if t.len() == 3 && t.byte(1) == ':' && t.byte(2) == '\\' { return "".clone() }
+    let idx = t.rfind("\\") catch { std.NotFound { .. } => u64.MAX }
+    if idx == u64.MAX { t } else { t[idx + 1..].clone() }
+}
+
+pub fn remote_path_basename(flavor: str, path: str) -> str {
+    if flavor == "win32" { win_basename(path) } else { posix_basename(path) }
+}
+
+fn posix_dirname(path: str) -> str {
+    if path.len() == 0 { return ".".clone() }
+    let mut_end = path.len()
+    while mut_end > 1 && path.byte(mut_end - 1) == '/' { mut_end -= 1 }
+    let s = path[0..mut_end].clone()
+    let idx = s.rfind("/") catch { std.NotFound { .. } => u64.MAX }
+    if idx == u64.MAX { return ".".clone() }
+    if idx == 0 { return "/".clone() }
+    let d = s[0..idx].clone()
+    while d.len() > 1 && d.byte(d.len() - 1) == '/' { d = d[0..d.len() - 1].clone() }
+    d
+}
+
+fn win_dirname(path: str) -> str {
+    if path.len() == 0 { return ".".clone() }
+    let s = path.replace("/", "\\")
+    let mut_end = s.len()
+    while mut_end > 1 && s.byte(mut_end - 1) == '\\' { mut_end -= 1 }
+    let t = s[0..mut_end].clone()
+    let idx = t.rfind("\\") catch { std.NotFound { .. } => u64.MAX }
+    if idx == u64.MAX {
+        if t.len() >= 2 && t.byte(1) == ':' { return t[0..2].clone() }
+        return ".".clone()
+    }
+    if idx == 0 { return "\\".clone() }
+    let d = t[0..idx].clone()
+    while d.len() > 1 && d.byte(d.len() - 1) == '\\' { d = d[0..d.len() - 1].clone() }
+    if d.len() == 2 && d.byte(1) == ':' { return d }
+    d
+}
+
+pub fn remote_path_dirname(flavor: str, path: str) -> str {
+    if flavor == "win32" { win_dirname(path) } else { posix_dirname(path) }
+}
+
+pub fn remote_path_join(flavor: str, parts_json: str) -> str {
+    let parts = parse_opt(parts_json) ?? .Null
+    let vals: Vec<str> = Vec.new()
+    if parts is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { vals.push(value.clone()) }
+        }
+    }
+    if vals.len() == 0 { return ".".clone() }
+    let joined = if flavor == "win32" {
+        let acc = vals[0].clone()
+        for i in 1..vals.len() { acc = win_join(acc, vals[i].clone()) }
+        acc
+    } else {
+        let acc = vals[0].clone()
+        for i in 1..vals.len() { acc = posix_join(acc, vals[i].clone()) }
+        acc
+    }
+    let norm = remote_path_normalize(flavor, joined)
+    if norm.len() == 0 { ".".clone() } else { norm }
+}
+
+/// `RemoteExecutionEnv.#resolve(path)` for `hello` info JSON and cwd:
+/// returns resolved path or `{ok:false,error}`? Returns plain path string.
+pub fn remote_resolve_path(info_json: str, cwd: str, path: str) -> str {
+    let info = parse_opt(info_json) ?? .Null
+    let os = vstr(info.clone(), "os") ?? "linux"
+    let windows = os == "windows" || os == "win32"
+    let home = vstr(info.clone(), "home") ?? ""
+    let mut_p = path.clone()
+    if mut_p == "~" {
+        mut_p = home.clone()
+    } else if mut_p.starts_with("~/") || (windows && mut_p.starts_with("~\\")) {
+        let rest = if mut_p.len() > 2 { mut_p[2..].clone() } else { "" }
+        mut_p = if windows { win_join(home.clone(), rest) } else { posix_join(home.clone(), rest) }
+    } else if mut_p.starts_with("file://") {
+        let raw = mut_p[7..].clone()
+        let uri_s = raw.clone()
+        if uri_s.starts_with("localhost/") {
+            uri_s = uri_s.replace("localhost", "")
+        }
+        if uri_s.starts_with("/") {
+            if windows && uri_s.len() >= 3 && uri_s.byte(1) == ':' {
+                let decoded = percent_decode_simple(uri_s.clone())
+                mut_p = win_normalize(decoded.replace("/", "\\"))
+            } else {
+                mut_p = percent_decode_simple(uri_s)
+            }
+        }
+    }
+    if windows {
+        if is_win_abs(mut_p.clone()) { return win_normalize(mut_p) }
+        // drive-relative on another drive
+        if mut_p.len() >= 2 && mut_p.byte(1) == ':' {
+            let drv = mut_p[0..2].clone()
+            let cwd_drv = if cwd.len() >= 2 { cwd[0..2].clone() } else { "" }
+            let base = if std.text.ascii_lower_str(drv.clone()) != std.text.ascii_lower_str(cwd_drv.clone()) {
+                let drive_cwds = vget(info.clone(), "driveCwds") ?? .Null
+                let b = vstr(drive_cwds.clone(), std.text.ascii_upper_str(drv.clone())) ?? vstr(drive_cwds, drv.clone()) ?? (vstr(info.clone(), "cwd") ?? cwd.clone())
+                let b_drv = if b.len() >= 2 { b[0..2].clone() } else { "" }
+                if std.text.ascii_lower_str(b_drv.clone()) != std.text.ascii_lower_str(drv.clone()) && b.len() >= 3 && b.byte(2) == '\\' {
+                    b = "${drv}\\"
+                }
+                b
+            } else { cwd.clone() }
+            let drive_rel = mut_p[2..].clone()
+            return win_normalize(win_join(base, drive_rel))
+        }
+        return win_normalize(win_join(cwd, mut_p))
+    }
+    if mut_p.starts_with("/") { return posix_normalize(mut_p) }
+    posix_normalize(posix_join(cwd, mut_p))
+}
+
+fn percent_decode_simple(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len {
+        if bs[i] == '%' && i + 2 < bs.len {
+            let h = hex_nibble(bs[i + 1]).to_u64()
+            let l = hex_nibble(bs[i + 2]).to_u64()
+            out.push_byte((h * 16 + l).to_u8())
+            i += 3
+        } else {
+            out.push_byte(bs[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.to_str() catch { std.Malformed { .. } => "" })
+}
+
+// ---------------------------------------------------------------------------
+// daemon-commands.ts request validation
+// ---------------------------------------------------------------------------
+
+/// Build daemon `exec` request JSON or `{ok:false,code,message}`.
+pub fn daemon_exec_request_json(command_json: str, options_json: str, cwd: str, shell_path: str) -> str {
+    let cmd_v = parse_opt(command_json) ?? .Null
+    let opts = parse_opt(options_json) ?? .Null
+    if is_obj(opts.clone()) {
+        if vget(opts.clone(), "timeout") is .Some(tv) {
+            match tv {
+                .Number { value } => {
+                    let f = std.num.parse_f64(value.text.clone()) catch { _ => -1.0 }
+                    if f.is_nan() || f.is_infinite() || f <= 0.0 {
+                        return "{\"ok\":false,\"code\":\"timeout\",\"message\":\"Invalid timeout: must be a finite number of seconds\"}"
+                    }
+                    if f * 1000.0 > MAX_TIMEOUT_MS.to_f64() {
+                        return "{\"ok\":false,\"code\":\"timeout\",\"message\":\"Invalid timeout: maximum is 2147483.647 seconds\"}"
+                    }
+                },
+                _ => return "{\"ok\":false,\"code\":\"timeout\",\"message\":\"Invalid timeout: must be a finite number of seconds\"}",
+            }
+        }
+    }
+    let inherit_env = if vbool(opts.clone(), "inheritEnv") is .Some(x) { x } else { true }
+    let env_parts: Vec<str> = Vec.new()
+    if vget(opts.clone(), "env") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } { env_parts.push("${jstr(keys[i].clone())}:${jstr(value)}") }
+        }
+    }
+    let mut_req = std.json.object()
+    if cmd_v is .Str { value } {
+        mut_req.push("command", .Str { value: value.clone() })
+    } else if cmd_v is .List { items } {
+        let argv: Vec<str> = Vec.new()
+        for i in 0..items.len() { if items[i] is .Str { value } { argv.push(jstr(value.clone())) } else { return "{\"ok\":false,\"code\":\"invalid\",\"message\":\"argv must contain strings\"}" } }
+        mut_req.push("argv", parse_opt("[${std.text.join(argv, ",")}]") ?? .Null)
+    } else {
+        return "{\"ok\":false,\"code\":\"invalid\",\"message\":\"command must be a string or array of strings\"}"
+    }
+    mut_req.push("cwd", .Str { value: cwd.clone() })
+    mut_req.push("env", parse_opt("{${std.text.join(env_parts, ",")}}") ?? .Null)
+    mut_req.push("inheritEnv", .Bool { value: inherit_env })
+    if shell_path.len() > 0 { mut_req.push("shellPath", .Str { value: shell_path.clone() }) }
+    if is_obj(opts.clone()) {
+        if vget(opts.clone(), "timeout") is .Some(.Number { value: tv }) {
+            let f = std.num.parse_f64(tv.text.clone()) catch { _ => 0.0 }
+            mut_req.push("timeoutMs", .Number { value: std.json.Number { text: "${(f * 1000.0).to_i64()}" } })
+        }
+        if vget(opts.clone(), "spill") is .Some(sp) { mut_req.push("spill", sp) }
+        if vget(opts, "window") is .Some(w) { mut_req.push("window", w) }
+    }
+    "{\"ok\":true,\"request\":${compact(mut_req.finish())}}"
+}
+
+// ---------------------------------------------------------------------------
+// process / terminal / watch / list-files / file-search / http pure rules
+// ---------------------------------------------------------------------------
+
+pub fn process_write_chunks_json(byte_len: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    let offset: u64 = 0
+    while offset < byte_len {
+        let end = if offset + WRITE_CHUNK < byte_len { offset + WRITE_CHUNK } else { byte_len }
+        let o = std.json.object()
+        o.push("offset", .Number { value: std.json.Number { text: "${offset}" } })
+        o.push("length", .Number { value: std.json.Number { text: "${end - offset}" } })
+        parts.push(compact(o.finish()))
+        offset = end
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn terminal_open_request_json(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let req = std.json.object()
+    if vstr(opts.clone(), "cwd") is .Some(c) { req.push("cwd", .Str { value: c }) }
+    if vget(opts.clone(), "argv") is .Some(a) { req.push("argv", a) }
+    if vget(opts.clone(), "env") is .Some(e) { req.push("env", e) }
+    if vget(opts.clone(), "inheritEnv") is .Some(i) { req.push("inheritEnv", i) }
+    if vget(opts.clone(), "cols") is .Some(c) { req.push("cols", c) }
+    if vget(opts.clone(), "rows") is .Some(r) { req.push("rows", r) }
+    if vget(opts, "keep") is .Some(k) { req.push("keep", k) }
+    compact(req.finish())
+}
+
+pub fn watch_reconnect_delay_ms(attempt_json: str) -> u64 {
+    let v = parse_opt(attempt_json) ?? .Null
+    let delay = vnum(v, "delay") ?? WATCH_RECONNECT_FIRST_MS.to_f64()
+    let ms = delay.to_u64()
+    if ms < WATCH_RECONNECT_FIRST_MS { WATCH_RECONNECT_FIRST_MS } else if ms > WATCH_RECONNECT_MAX_MS { WATCH_RECONNECT_MAX_MS } else { ms }
+}
+
+pub fn watch_next_delay_ms(current: u64) -> u64 {
+    let next = current * 2
+    if next > WATCH_RECONNECT_MAX_MS { WATCH_RECONNECT_MAX_MS } else { next }
+}
+
+/// Decode daemon `watch` event JSON into delivered `FileChange` JSON.
+pub fn watch_event_change_json(event_json: str) -> str {
+    let ev = parse_opt(event_json) ?? .Null
+    let mode = vstr(ev.clone(), "mode") ?? ""
+    let mut_mode = mode
+    match vstr(ev.clone(), "kind") {
+        .Some(k) => {
+            if k == "change" {
+                if vbool(ev.clone(), "overflow") is .Some(true) { return "{\"kind\":\"overflow\"}" }
+                return compact(pi_base.types.obj_of([
+                    ("kind", pi_base.types.jstr("paths")),
+                    ("paths", vget(ev, "paths") ?? pi_base.types.jlist_empty()),
+                ]))
+            }
+            if k == "error" {
+                let code = if vstr(ev.clone(), "code") is .Some("permission_denied") { "permission_denied" } else { "invalid" }
+                return compact(pi_base.types.obj_of([
+                    ("kind", pi_base.types.jstr("failed")),
+                    ("error", pi_base.types.obj_of([
+                        ("code", pi_base.types.jstr(code)),
+                        ("message", pi_base.types.jstr(vstr(ev, "message") ?? "")),
+                    ])),
+                ]))
+            }
+        },
+        .None => (),
+    }
+    "null"
+}
+
+/// Validate listFiles options; error message or empty string when valid.
+pub fn list_files_options_error_json(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    if !is_obj(opts.clone()) { return "".clone() }
+    for key in ["maxEntries", "maxBytes", "timeoutMs"] {
+        if vget(opts.clone(), key.clone()) is .Some(v) {
+            match v {
+                .Number { value } => {
+                    let f = std.num.parse_f64(value.text.clone()) catch { _ => -1.0 }
+                    if f != f.floor() || f < 0.0 || f > 9007199254740991.0 {
+                        return "${key} must be a non-negative safe integer"
+                    }
+                },
+                _ => return "${key} must be a non-negative safe integer",
+            }
+        }
+    }
+    "".clone()
+}
+
+/// Decode the daemon's listFiles record payload (`kind byte`, UTF-8 path, NUL) from hex bytes.
+pub fn list_files_decode_payload_json(payload_hex: str, truncated: bool) -> str {
+    let bytes = hex_decode(payload_hex)
+    let entries: Vec<str> = Vec.new()
+    let mut_start: u64 = 0
+    while mut_start < bytes.len() {
+        let mut_end = mut_start
+        while mut_end < bytes.len() && bytes[mut_end] != 0 { mut_end += 1 }
+        if mut_end >= bytes.len() { break }
+        if mut_end > mut_start {
+            let kind_byte = bytes[mut_start].to_u64()
+            let kind = if kind_byte == 102u64 { "file" } else if kind_byte == 100u64 { "directory" } else if kind_byte == 108u64 { "symlink" } else { "" }
+            if kind.len() > 0 {
+                let pbytes: Vec<u8> = Vec.new()
+                for j in mut_start + 1..mut_end { pbytes.push(bytes[j]) }
+                let p = bytes_to_str_lossy(pbytes)
+                entries.push(compact(pi_base.types.obj_of([
+                    ("path", pi_base.types.jstr(p)),
+                    ("kind", pi_base.types.jstr(kind)),
+                ])))
+            }
+        }
+        mut_start = mut_end + 1
+    }
+    "{\"entries\":[${std.text.join(entries, ",")}],\"truncated\":${if truncated { "true" } else { "false" }}}"
+}
+
+pub fn file_search_options_error_json(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    if is_obj(opts.clone()) {
+        if vget(opts.clone(), "maxEntries") is .Some(v) {
+            match v {
+                .Number { value } => {
+                    let f = std.num.parse_f64(value.text.clone()) catch { _ => -1.0 }
+                    if f != f.floor() || f < 1.0 || f > 9007199254740991.0 {
+                        return "maxEntries must be a positive safe integer".clone()
+                    }
+                },
+                _ => return "maxEntries must be a positive safe integer".clone(),
+            }
+        }
+    }
+    "".clone()
+}
+
+/// Validate an HTTP request body size; returns error message or empty.
+pub fn http_body_error_json(byte_len: u64) -> str {
+    if byte_len > HTTP_MAX_BODY { return "Request bodies are at most ${HTTP_MAX_BODY} bytes" }
+    ""
+}
+
+/// Header lists for an HTTP redirect from `from_url` to `to_url` with status and method:
+/// returns `{method,dropBodyHeaders:bool,dropCredentialHeaders:bool,errorMessage}`.
+pub fn http_redirect_plan_json(status: u64, method: str, from_url: str, to_url: str, redirect_mode: str) -> str {
+    let mut_method = method.clone()
+    let mut_drop_body = false
+    let mut_drop_cred = false
+    let mut_error = "".clone()
+    let is_redirect = status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64
+    if is_redirect && redirect_mode != "manual" {
+        if redirect_mode == "error" {
+            mut_error = "Redirect not followed".clone()
+        } else if ((status == 301u64 || status == 302u64) && method == "POST") || (status == 303u64 && method != "HEAD") {
+            mut_method = if method == "HEAD" { "HEAD".clone() } else { "GET".clone() }
+            mut_drop_body = true
+        }
+        if origin_of(from_url) != origin_of(to_url) { mut_drop_cred = true }
+    }
+    compact(pi_base.types.obj_of([
+        ("isRedirect", pi_base.types.jbool(is_redirect)),
+        ("method", pi_base.types.jstr(mut_method)),
+        ("dropBodyHeaders", pi_base.types.jbool(mut_drop_body)),
+        ("dropCredentialHeaders", pi_base.types.jbool(mut_drop_cred)),
+        ("error", pi_base.types.jstr(mut_error)),
+    ]))
+}
+
+fn origin_of(url: str) -> str {
+    let scheme_end = url.find("://") catch { std.NotFound { .. } => return "" }
+    let after = url[scheme_end + 3..].clone()
+    let slash = after.find("/") catch { std.NotFound { .. } => after.len() }
+    "${std.text.ascii_lower_str(url[0..scheme_end].clone())}://${after[0..slash].clone()}"
+}
+
+// ---------------------------------------------------------------------------
+// Live SSH orchestration (ssh.ts)
+// ---------------------------------------------------------------------------
+
+fn spawn_ssh_run(ssh_program: str, args_json: str, command: str, stdin_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let args_v = parse_opt(args_json) ?? .Null
+    let cmd = std.sys.command(ssh_program)
+    if args_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { std.sys.arg(mut cmd, value.clone()) }
+        }
+    }
+    std.sys.arg(mut cmd, command.clone())
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { kind, .. } => {
+            return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":\"failed starting ssh\",\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\"}"
+        },
+    }
+    let stdin = hex_decode(stdin_hex)
+    if stdin.len() > 0 {
+        let _ = try { child.write_all(stdin.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    child.close_stdin()
+    let limit_ns = timeout_ms * 1_000_000
+    let wr: Option<std.sys.Exit> = try { child.wait_within(limit_ns)? } catch { std.sys.IoError { .. } => Option.None }
+    let out = if wr is .Some(_) {
+        try { child.close()? } catch { std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+    } else {
+        child.abort()
+        std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true, elapsed_ms: 0 }
+    }
+    if out.timed_out {
+        return "{\"ok\":false,\"kind\":\"timeout\",\"message\":\"ssh did not finish within ${timeout_ms / 1000} s\",\"exitCode\":null,\"stdout\":${jstr(out.stdout)},\"stderr\":${jstr(out.stderr)}}"
+    }
+    let code: i64 = match out.status {
+        .Code { code: c } => c.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        _ => 1,
+    }
+    if code == 0 {
+        return "{\"ok\":true,\"kind\":\"ok\",\"message\":\"\",\"exitCode\":0,\"stdout\":${jstr(out.stdout)},\"stderr\":${jstr(out.stderr)}}"
+    }
+    let stderr = out.stderr
+    let kind = if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") { "host_key_changed" }
+        else if stderr.contains("Host key verification failed") || stderr.contains("host key is known") { "host_key_unknown" }
+        else { "ssh_error" }
+    let message = if kind == "host_key_changed" { "The host key of the host changed; remove the old key to continue" }
+        else if kind == "host_key_unknown" { "The host key of the host is not trusted yet" }
+        else { "ssh failed with exit code ${code}: ${out.stderr.trim()}" }
+    "{\"ok\":false,\"kind\":${jstr(kind)},\"message\":${jstr(message)},\"exitCode\":${code},\"stdout\":${jstr(out.stdout)},\"stderr\":${jstr(stderr)}}"
+}
+
+fn target_field(target: std.json.Value, key: str, default_v: str) -> str {
+    vstr(target.clone(), key) ?? default_v
+}
+
+fn run_ssh_target(target_json: str, command: str, stdin_hex: str, args_override_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let target = parse_opt(target_json) ?? .Null
+    let ssh_program = target_field(target.clone(), "ssh", "ssh")
+    let args_json = if args_override_json.len() > 0 {
+        args_override_json
+    } else {
+        let full = parse_opt(pi_base.env_extra.ssh_arguments_json(target_json.clone(), "true", "null")) ?? .Null
+        if vbool(full.clone(), "ok") is .Some(false) {
+            return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr(vstr(full, "message") ?? "Invalid ssh target")},\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\"}"
+        }
+        compact(vget(full, "args") ?? .Null)
+    }
+    spawn_ssh_run(ssh_program, args_json, command, stdin_hex, timeout_ms)
+}
+
+/// `detectPlatform(target)`: POSIX probe, Windows probe fallback, MINGW re-probe, Windows shell check.
+pub fn ssh_detect_platform_json(target_json: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let target = parse_opt(target_json) ?? .Null
+    let host = target_field(target.clone(), "host", "")
+    let r1 = run_ssh_target(target_json.clone(), pi_base.env_extra.POSIX_PROBE, "", "", SSH_TIMEOUT_MS)
+    let r1v = parse_opt(r1) ?? .Null
+    let mut_probe_out = vstr(r1v.clone(), "stdout") ?? ""
+    let mut_probe = pi_base.types.parse_or_null(pi_base.env_extra.parse_probe_json(host.clone(), mut_probe_out))
+    let mut_ok = vbool(mut_probe.clone(), "ok") ?? false
+    if !mut_ok {
+        let r2 = run_ssh_target(target_json.clone(), pi_base.env_extra.WINDOWS_PROBE_SCRIPT, "", "", SSH_TIMEOUT_MS)
+        let r2v = parse_opt(r2) ?? .Null
+        let o2 = vstr(r2v.clone(), "stdout") ?? ""
+        mut_probe = pi_base.types.parse_or_null(pi_base.env_extra.parse_probe_json(host.clone(), o2))
+        mut_ok = vbool(mut_probe.clone(), "ok") ?? false
+        if !mut_ok {
+            let kind = vstr(r2v.clone(), "kind") ?? "ssh_error"
+            if kind == "host_key_changed" || kind == "host_key_unknown" || kind == "timeout" {
+                return "{\"ok\":false,\"kind\":${jstr(kind)},\"message\":${jstr(vstr(r2v, "message") ?? "ssh failed")}}"
+            }
+            let kind1 = vstr(r1v.clone(), "kind") ?? "ssh_error"
+            if kind1 == "host_key_changed" || kind1 == "host_key_unknown" || kind1 == "timeout" {
+                return "{\"ok\":false,\"kind\":${jstr(kind1)},\"message\":${jstr(vstr(r1v, "message") ?? "ssh failed")}}"
+            }
+            return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr(vstr(r2v, "message") ?? "ssh probe failed")}}"
+        }
+    }
+    let probe = vget(mut_probe, "probe") ?? .Null
+    let system = vstr(probe.clone(), "system") ?? ""
+    let mut_probe_final = probe
+    if system.starts_with("MINGW") || system.starts_with("MSYS") || system.starts_with("CYGWIN") {
+        let r3 = run_ssh_target(target_json.clone(), pi_base.env_extra.WINDOWS_PROBE_SCRIPT, "", "", SSH_TIMEOUT_MS)
+        let r3v = parse_opt(r3) ?? .Null
+        let o3 = vstr(r3v.clone(), "stdout") ?? ""
+        let p3 = pi_base.types.parse_or_null(pi_base.env_extra.parse_probe_json(host.clone(), o3))
+        if !(vbool(p3.clone(), "ok") ?? false) {
+            return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr(vstr(r3v, "message") ?? "ssh probe failed")}}"
+        }
+        mut_probe_final = vget(p3, "probe") ?? .Null
+    }
+    if vstr(mut_probe_final.clone(), "system") is .Some("Windows") {
+        let osr = run_ssh_target(target_json.clone(), "echo %OS%", "", "", SSH_TIMEOUT_MS)
+        let osv = parse_opt(osr) ?? .Null
+        let is_cmd = (vstr(osv, "stdout") ?? "").contains("Windows_NT")
+        mut_probe_final = pi_base.types.obj_set(mut_probe_final, "shellIsCmd", .Bool { value: is_cmd })
+    }
+    let plat_json = pi_base.env_extra.platform_from_probe_json(host.clone(), compact(mut_probe_final))
+    let pv = parse_opt(plat_json) ?? .Null
+    if !(vbool(pv.clone(), "ok") ?? false) {
+        return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr(vstr(pv, "message") ?? "unsupported remote system")}}"
+    }
+    "{\"ok\":true,\"kind\":\"ok\",\"remote\":${compact(pv)}}"
+}
+
+/// `scanHostKey(target)`: accept-new against a temporary known_hosts, read lines and `ssh-keygen -lf` fingerprints.
+pub fn ssh_scan_host_key_json(target_json: str, ssh_keygen_program: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let target = parse_opt(target_json) ?? .Null
+    let host = target_field(target.clone(), "host", "")
+    let tmp_base = match std.sys.Env.var("TMPDIR") { .Some(t) => if t.len() > 0 { t } else { "/tmp".clone() }, .None => "/tmp".clone() }
+    let rand = std.sys.Random.bytes(8) catch { _ => Vec.new() }
+    let rhex = hex_encode(rand)
+    let dir = "${tmp_base}/pi-env-hostkey-${rhex}"
+    let scanned = "${dir}/known_hosts"
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let scan_args = parse_opt(pi_base.env_extra.ssh_arguments_json(target_json.clone(), "false", jstr(scanned.clone()))) ?? .Null
+    let args_json = compact(vget(scan_args, "args") ?? .Null)
+    let r = run_ssh_target(target_json.clone(), "exit 0", "", args_json, SSH_TIMEOUT_MS)
+    let rv = parse_opt(r) ?? .Null
+    let kind = vstr(rv.clone(), "kind") ?? ""
+    if !(vbool(rv.clone(), "ok") ?? false) && kind != "ssh_error" && kind != "host_key_unknown" {
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        return "{\"ok\":false,\"kind\":${jstr(kind)},\"message\":${jstr(vstr(rv, "message") ?? "scan failed")}}"
+    }
+    let lines_text = try { std.sys.Fs.read_text(scanned.clone())? } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+    let lines = lines_text.split("\n")
+    let kept: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        if lines[i].trim().len() > 0 { kept.push(lines[i].trim().clone()) }
+    }
+    if kept.len() == 0 {
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr("No host key received from ${host}")}}"
+    }
+    let fp_r = spawn_ssh_run(ssh_keygen_program, "[\"-lf\",${jstr(scanned.clone())}]", "", "", SSH_TIMEOUT_MS)
+    let fpv = parse_opt(fp_r) ?? .Null
+    let fp_lines = (vstr(fpv.clone(), "stdout") ?? "").split("\n")
+    let fps: Vec<str> = Vec.new()
+    for i in 0..fp_lines.len() {
+        if fp_lines[i].trim().len() > 0 { fps.push(jstr(fp_lines[i].trim().clone())) }
+    }
+    let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let lines_json: Vec<str> = Vec.new()
+    for i in 0..kept.len() { lines_json.push(jstr(kept[i].clone())) }
+    "{\"ok\":true,\"kind\":\"ok\",\"lines\":[${std.text.join(lines_json, ",")}],\"fingerprints\":[${std.text.join(fps, ",")}]}"
+}
+
+/// `deployDaemon(target, remote, binary)`: hash, check remote, upload atomically if missing. Returns remote path.
+pub fn ssh_deploy_daemon_json(target_json: str, remote_json: str, binary_path: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let target = parse_opt(target_json) ?? .Null
+    let host = target_field(target.clone(), "host", "")
+    let remote = parse_opt(remote_json) ?? .Null
+    let platform = vstr(remote.clone(), "platform") ?? ""
+    let arch = vstr(remote.clone(), "arch") ?? ""
+    let home = vstr(remote.clone(), "home") ?? ""
+    let data_home = match vstr(remote.clone(), "dataHome") { .Some(d) => d, .None => "".clone() }
+    let _ = arch
+    let bytes = try { std.sys.Fs.read(binary_path.clone())? } catch {
+        std.sys.IoError { .. } => return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr("No pi-env daemon at ${binary_path}")}}",
+    }
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    let sha = std.enc.hex_str(digest)
+    let tools_dir = pi_base.util.remote_tools_dir(platform.clone(), home.clone(), data_home.clone())
+    let fname = pi_base.env_extra.deployed_daemon_relative_filename(platform.clone(), sha.clone())
+    let file = if platform == "windows" { "${tools_dir}\\${fname}" } else { "${tools_dir}/${fname}" }
+    // Check hash remotely
+    let check_cmd = if platform == "windows" {
+        let q = pi_base.env_extra.quote_powershell(file.clone())
+        let enc = pi_base.env_extra.powershell_encoded_command("$$f = ${q}; if ((Test-Path -LiteralPath $$f) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $$f).Hash.ToLower() -eq '${sha}')) { 'present' } else { 'missing' }")
+        enc
+    } else {
+        let posix_hash = pi_base.env_extra.posix_hash_snippet()
+        let qf = pi_base.env_extra.quote_posix(file.clone())
+        let script = "${posix_hash}; f=${qf}; if [ -f \"$$f\" ] && [ \"$$(hash \"$$f\")\" = ${sha} ]; then echo present; elif [ \"$$(hash /dev/null)\" = none ]; then echo nohash; else echo missing; fi"
+        "sh -c ${pi_base.env_extra.quote_posix(script)}"
+    }
+    let cr = run_ssh_target(target_json.clone(), check_cmd, "", "", SSH_TIMEOUT_MS)
+    let crv = parse_opt(cr) ?? .Null
+    if !(vbool(crv.clone(), "ok") ?? false) {
+        return "{\"ok\":false,\"kind\":${jstr(vstr(crv.clone(), "kind") ?? "ssh_error")},\"message\":${jstr(vstr(crv, "message") ?? "ssh failed")}}"
+    }
+    let cout = vstr(crv, "stdout") ?? ""
+    let clines = cout.split("\n")
+    let mut_state = "missing".clone()
+    for i in 0..clines.len() {
+        let t = clines[i].trim().clone()
+        if t == "present" || t == "nohash" || t == "missing" { mut_state = t }
+    }
+    if mut_state == "present" { return "{\"ok\":true,\"kind\":\"ok\",\"path\":${jstr(file)},\"deployed\":false}" }
+    if mut_state == "nohash" { return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":${jstr("${host} has no sha256sum, shasum or openssl to verify pi-env")}}" }
+    if platform == "windows" {
+        let qf = pi_base.env_extra.quote_powershell(file.clone())
+        let script = "$$ErrorActionPreference = 'Stop'; $$f = ${qf}; $$d = Split-Path -Parent $$f; New-Item -ItemType Directory -Force -Path $$d | Out-Null; $$t = Join-Path $$d ('.pi-env-' + [guid]::NewGuid().ToString() + '.tmp'); $$text = New-Object System.Text.StringBuilder; foreach ($$line in $$input) { if ($$line -eq 'PI-ENV-END') { break }; [void]$$text.Append($$line) }; $$bytes = [Convert]::FromBase64String($$text.ToString()); $$out = [IO.File]::Open($$t, 'CreateNew', 'Write', 'None'); $$out.Write($$bytes, 0, $$bytes.Length); $$out.Close(); if ((Get-FileHash -Algorithm SHA256 -LiteralPath $$t).Hash.ToLower() -ne '${sha}') { Remove-Item -LiteralPath $$t; throw 'pi-env upload is corrupt' }; for ($$i = 0; ; $$i++) { try { Move-Item -Force -LiteralPath $$t -Destination $$f; break } catch { if ($$i -ge 20) { throw }; Start-Sleep -Milliseconds 250 } }; Get-ChildItem -LiteralPath $$d -Filter 'pi-env-*.exe' | Where-Object { $$_.FullName -ne $$f } | ForEach-Object { Remove-Item -LiteralPath $$_.FullName -ErrorAction SilentlyContinue }; 'deployed'"
+        let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        let wrapped = std.text.with_capacity(b64.len() + b64.len() / 76 + 16)
+        let mut_i: u64 = 0
+        while mut_i < b64.len() {
+            let end = if mut_i + 76 < b64.len() { mut_i + 76 } else { b64.len() }
+            wrapped.push(b64[mut_i..end].clone())
+            wrapped.push("\n")
+            mut_i = end
+        }
+        wrapped.push("PI-ENV-END\n")
+        let enc = pi_base.env_extra.powershell_encoded_command(script)
+        let ur = run_ssh_target(target_json.clone(), enc, hex_of_bytes_for_upload(wrapped), "", UPLOAD_TIMEOUT_MS)
+        let urv = parse_opt(ur) ?? .Null
+        if !(vbool(urv.clone(), "ok") ?? false) {
+            return "{\"ok\":false,\"kind\":${jstr(vstr(urv.clone(), "kind") ?? "ssh_error")},\"message\":${jstr(vstr(urv, "message") ?? "upload failed")}}"
+        }
+        return "{\"ok\":true,\"kind\":\"ok\",\"path\":${jstr(file)},\"deployed\":true}"
+    }
+    let posix_hash = pi_base.env_extra.posix_hash_snippet()
+    let qf = pi_base.env_extra.quote_posix(file.clone())
+    let upload = "set -e\n${posix_hash}\nf=${qf}\nd=$$(dirname \"$$f\")\nmkdir -p \"$$d\"\nchmod 700 \"$$d\"\nt=$$(mktemp \"$$d/.pi-env.XXXXXX\")\ncat > \"$$t\"\nif [ \"$$(hash \"$$t\")\" != ${sha} ]; then rm -f \"$$t\"; echo \"pi-env upload is corrupt\" >&2; exit 1; fi\nchmod 700 \"$$t\"\nmv -f \"$$t\" \"$$f\"\nfor old in \"$$d\"/pi-env-*; do [ \"$$old\" = \"$$f\" ] || rm -f \"$$old\"; done\necho deployed"
+    let ur = run_ssh_target(target_json.clone(), "sh -c ${pi_base.env_extra.quote_posix(upload)}", hex_encode(bytes), "", UPLOAD_TIMEOUT_MS)
+    let urv = parse_opt(ur) ?? .Null
+    if !(vbool(urv.clone(), "ok") ?? false) {
+        return "{\"ok\":false,\"kind\":${jstr(vstr(urv.clone(), "kind") ?? "ssh_error")},\"message\":${jstr(vstr(urv, "message") ?? "upload failed")}}"
+    }
+    "{\"ok\":true,\"kind\":\"ok\",\"path\":${jstr(file)},\"deployed\":true}"
+}
+
+fn hex_of_bytes_for_upload(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.text.with_capacity(bytes.len() * 2)
+    let digits = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..(b >> 4) + 1].clone())
+        out.push(digits[(b & 15)..(b & 15) + 1].clone())
+    }
+    out
+}
+
+/// `acceptHostKey` file update using the pure line merge (atomic temp+rename). Returns `{ok,error?}`.
+pub fn ssh_accept_host_key_file_json(target_json: str, lines_json: str) -> str needs { std.sys.Fs } {
+    let target = parse_opt(target_json) ?? .Null
+    let alias = target_field(target.clone(), "hostKeyAlias", "")
+    let path = target_field(target, "knownHostsFile", "")
+    let existing_text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => "".clone(), std.Malformed { .. } => "".clone() }
+    let existing_lines: Vec<str> = Vec.new()
+    let parts = existing_text.split("\n")
+    for i in 0..parts.len() { if parts[i].len() > 0 { existing_lines.push(parts[i].clone()) } }
+    let ex_parts: Vec<str> = Vec.new()
+    for i in 0..existing_lines.len() { ex_parts.push(jstr(existing_lines[i].clone())) }
+    let existing_json = "[${std.text.join(ex_parts, ",")}]"
+    let res_json = pi_base.env_extra.accept_host_key_lines_json(existing_json, alias, lines_json)
+    let res = parse_opt(res_json) ?? .Null
+    if !(vbool(res.clone(), "ok") ?? false) { return res_json }
+    let lines_v = vget(res.clone(), "lines") ?? .Null
+    let out = "".clone()
+    if lines_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push("${value}\n") }
+        }
+    }
+    let parent = pi_base.types.dirname(path.clone())
+    if parent.len() > 0 && parent != "." { let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } }
+    let wrote = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(out))?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { "{\"ok\":true}" } else { "{\"ok\":false,\"message\":\"failed to write known hosts\"}" }
+}
+
+pub fn ssh_forget_host_key_file_json(target_json: str) -> str needs { std.sys.Fs } {
+    let target = parse_opt(target_json) ?? .Null
+    let alias = target_field(target.clone(), "hostKeyAlias", "")
+    let path = target_field(target, "knownHostsFile", "")
+    let existing_text = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => "".clone(), std.Malformed { .. } => "".clone() }
+    let existing_lines: Vec<str> = Vec.new()
+    let parts = existing_text.split("\n")
+    for i in 0..parts.len() { if parts[i].len() > 0 { existing_lines.push(parts[i].clone()) } }
+    let ex_parts: Vec<str> = Vec.new()
+    for i in 0..existing_lines.len() { ex_parts.push(jstr(existing_lines[i].clone())) }
+    let existing_json = "[${std.text.join(ex_parts, ",")}]"
+    let res_json = pi_base.env_extra.forget_host_key_lines_json(existing_json, alias)
+    let lines_v = parse_opt(res_json) ?? .Null
+    let out = "".clone()
+    if lines_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push("${value}\n") }
+        }
+    }
+    let wrote = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { "{\"ok\":true}" } else { "{\"ok\":false,\"message\":\"failed to write known hosts\"}" }
+}
+
+/// Remote daemon launch command (exact `launchCommand` from ssh.ts, including Windows path checks).
+pub fn ssh_launch_command_json(remote_json: str, file_json: str, login_shell: bool) -> str {
+    let remote = parse_opt(remote_json) ?? .Null
+    let file_v = parse_opt(file_json) ?? .Null
+    let file = match file_v { .Str { value } => value, _ => "" }
+    let platform = vstr(remote.clone(), "platform") ?? ""
+    if platform == "windows" {
+        let shell = vstr(remote.clone(), "shell") ?? "powershell"
+        if shell == "powershell" { return jstr("& ${pi_base.env_extra.quote_powershell(file.clone())}") }
+        let specials = "&<>()@^|%!\""
+        for i in 0..file.len() {
+            let b = file.byte(i)
+            if b < 0x20 || b == 0x7f || specials.contains(file[i..i + 1].clone()) {
+                return jstr("cmd.exe cannot start pi-env at ${jstr(file.clone())}: the path has characters it interprets")
+            }
+        }
+        if file.contains(" ") { return jstr("\"${file}\"") }
+        return jstr(file)
+    }
+    if login_shell { return jstr("exec \"$$SHELL\" -lc 'exec \"$$0\" \"$$@\"' ${pi_base.env_extra.quote_posix(file.clone())}") }
+    jstr(pi_base.env_extra.quote_posix(file))
+}
+
+/// `runDaemon`: run deployed daemon once over ssh; returns `{ok,stdout,stderr,exitCode,kind,message}`.
+pub fn ssh_run_daemon_json(target_json: str, remote_json: str, file: str, args_json: str, stdin: str, timeout_ms: u64, login_shell: bool) -> str needs { std.sys.Process, std.sys.Clock } {
+    let remote = parse_opt(remote_json) ?? .Null
+    let platform = vstr(remote.clone(), "platform") ?? ""
+    let args_v = parse_opt(args_json) ?? .Null
+    let quoted: Vec<str> = Vec.new()
+    if args_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                if platform == "windows" {
+                    let ok = value.len() > 0
+                    for j in 0..value.len() {
+                        let b = value.byte(j)
+                        let alnum = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == ':' || b == '/' || b == '=' || b == '@' || b == '+' || b == '-'
+                        if !alnum { return "{\"ok\":false,\"kind\":\"ssh_error\",\"message\":\"Arguments must be plain words on Windows\",\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\"}" }
+                    }
+                    quoted.push(value.clone())
+                } else {
+                    quoted.push(pi_base.env_extra.quote_posix(value.clone()))
+                }
+            }
+        }
+    }
+    let launch_raw = parse_opt(ssh_launch_command_json(remote_json, jstr(file.clone()), login_shell)) ?? .Null
+    let launch = match launch_raw { .Str { value } => value, _ => "" }
+    let command = if quoted.len() > 0 { "${launch} ${std.text.join(quoted, " ")}" } else { launch }
+    let tmo = if timeout_ms > 0 { timeout_ms } else { SSH_TIMEOUT_MS }
+    run_ssh_target(target_json, command, hex_of_bytes_for_upload(stdin), "", tmo)
+}

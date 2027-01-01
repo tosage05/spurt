@@ -1,0 +1,616 @@
+/// Live multi-phase task scheduler, cancellation, retries/restarts and crash recovery.
+/// Port of packages/durable/src/harness/scheduler.ts runtime state transitions and recovery rules.
+namespace pi_sessions.durable_scheduler
+
+pub const DEFAULT_RESTART_LIMIT: u64 = 3
+
+priv fn pj(s: str) -> std.json.Value { pi_base.types.parse_or_null(s) }
+priv fn jget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? .Null }
+priv fn jstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(jget(v, k)) }
+priv fn jstr_v(v: std.json.Value) -> str { pi_base.types.value_as_str(v) }
+priv fn jint(v: std.json.Value, k: str) -> i64 { pi_base.types.value_as_i64(jget(v, k), 0) }
+priv fn jint_v(v: std.json.Value) -> i64 { pi_base.types.value_as_i64(v, 0) }
+priv fn jbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(jget(v, k), false) }
+priv fn jhas(v: std.json.Value, k: str) -> bool { pi_base.types.obj_has(v, k) }
+priv fn jstr_q(s: str) -> std.json.Value { pi_base.types.jstr(s.clone()) }
+priv fn jnum(n: i64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "${n}" } } }
+priv fn jlist_v(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    pi_base.types.jlist(b)
+}
+
+priv fn obj_set(v: std.json.Value, k: str, val: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_set(v.clone(), k.clone(), val)
+}
+
+priv fn obj_del(v: std.json.Value, k: str) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != k { o.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    o.finish()
+}
+
+priv fn vlist(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+fn compact_val(v: std.json.Value) -> str { v.encode() }
+
+priv fn tasks_map(state: std.json.Value) -> std.json.Value {
+    let t = jget(state.clone(), "tasks")
+    if t is .Object { .. } { t } else { std.json.object().finish() }
+}
+
+priv fn task_get(state: std.json.Value, id: i64) -> std.json.Value {
+    jget(tasks_map(state), "${id}")
+}
+
+priv fn task_put(state: std.json.Value, id: i64, rec: std.json.Value) -> std.json.Value {
+    let tasks = tasks_map(state)
+    let mut_t = obj_set(tasks, "${id}", rec)
+    let out = std.json.object()
+    if state is .Object { keys, values } {
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == "tasks" { out.push("tasks", mut_t.clone()); found = true }
+            else { out.push(keys[i].clone(), values[i].clone()) }
+        }
+        if !found { out.push("tasks", mut_t) }
+    } else { out.push("tasks", mut_t) }
+    out.finish()
+}
+
+priv fn def_for(defs: std.json.Value, kind: str) -> std.json.Value {
+    let items = vlist(jget(defs.clone(), "tasks"))
+    for i in 0..items.len() {
+        if jstr(items[i].clone(), "name") == kind { return items[i].clone() }
+    }
+    // defs may itself be an object map kind -> definition
+    if defs is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == kind { return values[i].clone() } }
+    }
+    std.json.Value.Null
+}
+
+pub fn task_create_json(state_json: str, definition_json: str, id: i64, conversation_id: i64, input_json: str, options_json: str) -> str {
+    let state = pj(state_json)
+    let def = pj(definition_json)
+    let initial = jget(def, "initial")
+    let opts = pj(options_json)
+    let owner_v = if jhas(opts.clone(), "owner") { jget(opts.clone(), "owner") } else { std.json.Value.Null }
+    let rec = std.json.object()
+    rec.push("id", jnum(id))
+    rec.push("conversationId", jnum(conversation_id))
+    rec.push("kind", jstr_q(jstr(def.clone(), "name")))
+    rec.push("version", jnum(jint(def.clone(), "version")))
+    rec.push("input", pj(input_json))
+    rec.push("background", std.json.Value.Bool { value: jbool(opts.clone(), "background") })
+    rec.push("abortRequested", std.json.Value.Bool { value: false })
+    if !(owner_v is .Null) { rec.push("owner", owner_v) }
+    let st = std.json.object()
+    st.push("status", jstr_q("pending"))
+    st.push("checkpoint", initial)
+    rec.push("state", st.finish())
+    if jhas(opts.clone(), "owner") {
+        let ov = jget(opts, "owner")
+        if ov is .Object { rec.push("owner", ov) }
+    }
+    let next = task_put(state, id, rec.finish())
+    next.encode()
+}
+
+fn inner_fit(record: std.json.Value, def: std.json.Value, kind: str, version: i64) -> (str, str) {
+    if def is .Null || !(def is .Object { .. }) { return ("blocked", "missing_task") }
+    let dv = jint(def.clone(), "version")
+    if dv == version { return ("fits", "") }
+    if dv < version { return ("blocked", "task_too_old") }
+    if !jhas(def.clone(), "migrate") { return ("blocked", "migration_failed") }
+    ("fits", "")
+}
+
+fn blocked_reason(record: std.json.Value, defs: std.json.Value) -> (std.json.Value, str) {
+    if record is .Null { return (std.json.Value.Null, "") }
+    let def = def_for(defs.clone(), jstr(record.clone(), "kind"))
+    let state = jget(record.clone(), "state")
+    let status = jstr(state.clone(), "status")
+    let fit = inner_fit(record.clone(), def, jstr(record.clone(), "kind"), jint(record.clone(), "version"))
+    if fit.0 == "blocked" {
+        if status == "running" || status == "completing" || status == "terminal" { return (std.json.Value.Null, "") }
+        if jbool(record.clone(), "abortRequested") && jstr(record.clone(), "abortReason").len() == 0 {
+            return (std.json.Value.Null, "")
+        }
+        return (jstr_q(fit.1), "")
+    }
+    (std.json.Value.Null, "")
+}
+
+fn migrate_record(record: std.json.Value, def: std.json.Value) -> (std.json.Value, str) {
+    let rv = jint(record.clone(), "version")
+    let dv = jint(def.clone(), "version")
+    if dv == rv { return (record.clone(), "") }
+    let mig = jget(def.clone(), "migrate")
+    if !(mig is .Object { .. }) {
+        return (record.clone(), "Task ${jstr(record.clone(), "kind")} version ${dv} has no migration from ${rv}")
+    }
+    let mut_rec = record.clone()
+    if mig is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let v = values[i].clone()
+            if k == "input" { mut_rec = obj_set(mut_rec, "input", v) }
+            else if k == "checkpoint" {
+                let st = jget(mut_rec.clone(), "state")
+                mut_rec = obj_set(mut_rec, "state", obj_set(st, "checkpoint", v))
+            }
+        }
+    }
+    mut_rec = obj_set(mut_rec, "version", jnum(dv))
+    (mut_rec, "")
+}
+
+fn strip_terminal(rec: std.json.Value, outcome: std.json.Value, now: i64) -> std.json.Value {
+    let mut_r = rec.clone()
+    let started = jget(mut_r.clone(), "startedAt")
+    mut_r = obj_del(mut_r, "memos")
+    mut_r = obj_del(mut_r, "restarts")
+    mut_r = obj_del(mut_r, "abortRequested")
+    mut_r = obj_del(mut_r, "abortReason")
+    let st = std.json.object()
+    st.push("status", jstr_q("terminal"))
+    st.push("outcome", outcome)
+    mut_r = obj_set(mut_r, "state", st.finish())
+    mut_r = obj_set(mut_r, "endedAt", jnum(now))
+    if started is .Null { mut_r = obj_set(mut_r, "startedAt", jnum(now)) }
+    mut_r
+}
+
+fn status_of(rec: std.json.Value) -> str { jstr(jget(rec, "state"), "status") }
+
+fn task_has_live_children(state: std.json.Value, id: i64) -> bool {
+    let tasks = tasks_map(state)
+    if tasks is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let child = values[i].clone()
+            if jint(jget(child.clone(), "owner"), "taskId") == id && !(jstr(jget(child.clone(), "state"), "status") == "terminal") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn join_ready(state: std.json.Value, st: std.json.Value) -> bool {
+    let on = vlist(jget(st.clone(), "on"))
+    let policy = jstr(st.clone(), "policy")
+    if on.len() == 0 { return true }
+    let mut_term = 0u64
+    let mut_completed = 0u64
+    for i in 0..on.len() {
+        let tid = jint_v(on[i].clone())
+        let rec = task_get(state.clone(), tid)
+        let status = status_of(rec.clone())
+        if status == "terminal" {
+            mut_term += 1
+            let out = jget(jget(rec, "state"), "outcome")
+            if jstr(out, "status") == "completed" { mut_completed += 1 }
+        }
+    }
+    if policy == "all" { return mut_completed == on.len() }
+    if policy == "any" { return mut_term > 0 }
+    // allSettled (default)
+    mut_term == on.len()
+}
+
+fn checkpoint_eq(a: std.json.Value, b: std.json.Value) -> bool { a.encode() == b.encode() }
+
+fn sleep_due(rec: std.json.Value, now: i64) -> bool {
+    let st = jget(rec.clone(), "state")
+    if jstr(st.clone(), "status") != "sleeping" { return false }
+    let until = jget(st.clone(), "until")
+    if !(until is .Null) && jint_v(until) <= now { return true }
+    // A delivered signal memo keyed pi.signal.<name>/<key> wakes.
+    let memos = jget(rec, "memos")
+    if memos is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i].starts_with("pi.signal.") {
+                let mv = values[i].clone()
+                if !jbool(mv.clone(), "expired") && !jbool(mv, "consumed") { return true }
+            }
+        }
+    }
+    false
+}
+
+fn apply_memos(rec: std.json.Value, memo_json: std.json.Value) -> std.json.Value {
+    if !(memo_json is .Object { .. }) { return rec.clone() }
+    let mut_rec = rec.clone()
+    let mut_memos = jget(mut_rec.clone(), "memos")
+    if !(mut_memos is .Object { .. }) { mut_memos = std.json.object().finish() }
+    if memo_json is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let v = values[i].clone()
+            if v is .Null { continue }
+            if !jhas(mut_memos.clone(), k.clone()) {
+                mut_memos = obj_set(mut_memos, k, v)
+            }
+        }
+    }
+    obj_set(mut_rec, "memos", mut_memos)
+}
+
+fn handler_call(handler: str -> str from { handler }, req: std.json.Value) -> std.json.Value {
+    let raw = pj(handler(req.encode()))
+    raw
+}
+
+fn extract_state(resp: std.json.Value) -> std.json.Value {
+    if resp is .Object { .. } && jhas(resp.clone(), "kind") {
+        let kind = jstr(resp.clone(), "kind")
+        if kind == "commit" || kind == "progress" {
+            return jget(resp, "state")
+        }
+        if kind == "terminal" || kind == "waiting" || kind == "sleeping" { return resp.clone() }
+        return std.json.Value.Null
+    }
+    if resp is .Object { .. } && jhas(resp.clone(), "status") { return resp.clone() }
+    std.json.Value.Null
+}
+
+fn fault(rec: std.json.Value, message: str, now: i64) -> std.json.Value {
+    let outcome = std.json.object()
+    outcome.push("status", jstr_q("faulted"))
+    let err = std.json.object()
+    err.push("message", jstr_q(message))
+    outcome.push("error", err.finish())
+    strip_terminal(rec, outcome.finish(), now)
+}
+
+fn step_task(state_json: str, defs: std.json.Value, handler: str -> str from { handler }, id: i64, now: i64) -> (std.json.Value, u64) {
+    let state = pj(state_json)
+    let rec = task_get(state.clone(), id)
+    if rec is .Null { return (state, 0) }
+    let st = jget(rec.clone(), "state")
+    let status = jstr(st.clone(), "status")
+    if status == "terminal" { return (state, 0) }
+    let def = def_for(defs.clone(), jstr(rec.clone(), "kind"))
+    let fit = inner_fit(rec.clone(), def.clone(), jstr(rec.clone(), "kind"), jint(rec.clone(), "version"))
+    if fit.0 == "blocked" {
+        if jbool(rec.clone(), "abortRequested") {
+            let outcome = std.json.object()
+            outcome.push("status", jstr_q("orphaned"))
+            outcome.push("reason", jstr_q(fit.1))
+            let next_rec = strip_terminal(rec.clone(), outcome.finish(), now)
+            return (task_put(state, id, next_rec), 1)
+        }
+        return (state, 0)
+    }
+    let mut_rec = rec.clone()
+    // Migrate old record once it is fitted.
+    if jint(mut_rec.clone(), "version") != jint(def.clone(), "version") {
+        let (migrated, merr) = migrate_record(mut_rec.clone(), def.clone())
+        if merr.len() > 0 { return (state, 0) }
+        mut_rec = migrated
+        let state_mig = task_put(state, id, mut_rec.clone())
+        return (state_mig, 1)
+    }
+    // Finalize completing once children are gone.
+    if status == "completing" {
+        if !task_has_live_children(state.clone(), id) {
+            let outcome = jget(st, "outcome")
+            let next_rec = strip_terminal(mut_rec, outcome, now)
+            return (task_put(state, id, next_rec), 1)
+        }
+        return (state, 0)
+    }
+    // Join readiness for a waiting task.
+    let mut_active = status == "pending" || status == "running"
+    if status == "waiting" {
+        if !join_ready(state.clone(), st.clone()) { return (state, 0) }
+        mut_active = true
+    }
+    if status == "sleeping" {
+        if !sleep_due(mut_rec.clone(), now) { return (state, 0) }
+        mut_active = true
+    }
+    if !mut_active { return (state, 0) }
+
+    let mut_mode = if jbool(mut_rec.clone(), "abortRequested") { "abort" } else { "run" }
+    let mut_started = mut_rec.clone()
+    let started = jget(mut_started.clone(), "startedAt")
+    if started is .Null { mut_started = obj_set(mut_started, "startedAt", jnum(now)) }
+    let mut_iter = 0u64
+    let mut_changed = true
+    while mut_iter < 256 && mut_changed {
+        mut_iter += 1
+        let cur = task_get(task_put(state, id, mut_started.clone()), id)
+        let cur_st = jget(cur.clone(), "state")
+        let cur_status = jstr(cur_st.clone(), "status")
+        let phase = jstr(jget(cur_st.clone(), "checkpoint"), "phase")
+        let mut_req = obj_set(cur.clone(), "phase", jstr_q(phase.clone()))
+        mut_req = obj_set(mut_req, "mode", jstr_q(mut_mode.clone()))
+        mut_req = obj_set(mut_req, "now", jnum(now))
+        let resp = handler_call(handler, mut_req)
+        if resp is .Object { .. } && jstr(resp.clone(), "kind") == "throw" {
+            let msg = jstr(resp, "error")
+            let next_rec = fault(cur.clone(), msg, now)
+            let state2 = task_put(state, id, next_rec)
+            return (state2, 1)
+        }
+        let resp_memo = if resp is .Object { jget(resp.clone(), "memo") } else { std.json.Value.Null }
+        let mut_cur = apply_memos(cur.clone(), resp_memo)
+        let next_state = extract_state(resp)
+        if next_state is .Null {
+            // Commit without state (document-only) or undefined: no durable progress.
+            let msg = "Task ${jstr(cur.clone(), "kind")} phase ${phase} returned without durable progress"
+            let next_rec = fault(mut_cur, msg, now)
+            return (task_put(state, id, next_rec), 1)
+        }
+        let next_status = jstr(next_state.clone(), "status")
+        mut_started = mut_cur
+        if mut_mode == "abort" {
+            if next_status == "terminal" {
+                let outcome = jget(next_state, "outcome")
+                let next_rec = strip_terminal(mut_started, outcome, now)
+                return (task_put(state, id, next_rec), 1)
+            }
+            // Abort handler without terminal commits progress: run it again.
+            mut_started = obj_set(mut_started, "state", next_state)
+            mut_changed = true
+            continue
+        }
+        if next_status == "terminal" {
+            let outcome = jget(next_state.clone(), "outcome")
+            let mut_final = strip_terminal(mut_started, outcome, now)
+            // Hold terminal outcome as completing while owned child tasks remain live.
+            if task_has_live_children(state.clone(), id) {
+                let comp = std.json.object()
+                comp.push("status", jstr_q("completing"))
+                comp.push("outcome", jget(jget(mut_final.clone(), "state"), "outcome"))
+                mut_final = obj_set(mut_final, "state", comp.finish())
+                mut_final = obj_del(mut_final, "endedAt")
+            }
+            return (task_put(state, id, mut_final), 1)
+        }
+        // Check whether durable progress was made: status or checkpoint must change.
+        let prev_status = status_of(mut_started.clone())
+        let prev_cp = jget(jget(mut_started.clone(), "state"), "checkpoint")
+        let new_cp = jget(next_state.clone(), "checkpoint")
+        let progressed = next_status != prev_status || next_status == "waiting" || next_status == "sleeping"
+            || !checkpoint_eq(prev_cp, new_cp)
+        if !progressed {
+            let msg = "Task ${jstr(mut_started.clone(), "kind")} phase ${phase} returned without durable progress"
+            let next_rec = fault(mut_started.clone(), msg, now)
+            return (task_put(state, id, next_rec), 1)
+        }
+        // Validate sleeping/waiting basics.
+        if next_status == "sleeping" {
+            if !jhas(next_state.clone(), "until") && !jhas(next_state.clone(), "signals") {
+                let msg = "Task ${id} cannot sleep without until or signals"
+                let next_rec = fault(mut_started.clone(), msg, now)
+                return (task_put(state, id, next_rec), 1)
+            }
+        }
+        mut_started = obj_set(mut_started, "state", next_state)
+        if next_status == "waiting" || next_status == "sleeping" || next_status == "pending" {
+            return (task_put(state, id, mut_started), 1)
+        }
+        if next_status == "running" {
+            // Continue same invocation in the phase named by the new checkpoint.
+            continue
+        }
+        mut_changed = false
+    }
+    (task_put(state, id, mut_started), 1)
+}
+
+/// Drive all runnable tasks until quiescent. `handler` receives a JSON request and returns
+/// a state object or `{kind:"commit",state}`; `{kind:"throw",error}` faults the phase.
+pub fn scheduler_drive_json(state_json: str, definitions_json: str, now: i64, handler: str -> str from { handler }) -> str {
+    let defs = pj(definitions_json)
+    let mut_state = pj(state_json)
+    let mut_round = 0u64
+    let mut_more = true
+    while mut_round < 4096 && mut_more {
+        mut_round += 1
+        mut_more = false
+        let tasks = tasks_map(mut_state.clone())
+        if tasks is .Object { keys, values } {
+            // Sort ids numerically ascending.
+            let ids: Vec<i64> = Vec.new<i64>()
+            for i in 0..keys.len() { ids.push(parse_id(keys[i].clone())) }
+            sort_i64(mut ids)
+            for ii in 0..ids.len() {
+                let id = ids[ii]
+                let (next, changed) = step_task(mut_state.encode(), defs.clone(), handler, id, now)
+                if changed > 0 { mut_more = true }
+                mut_state = next
+            }
+        }
+    }
+    mut_state.encode()
+}
+
+fn parse_id(s: str) -> i64 {
+    let t = s.trim()
+    let acc: i64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { acc = acc * 10 + (c - '0').to_i64() } else { break }
+    }
+    acc
+}
+
+fn sort_i64(mut v: Vec<i64>) {
+    let n = v.len()
+    let a = 1u64
+    while a < n {
+        let key = v[a]
+        let j = a
+        let go = true
+        while j > 0 && go {
+            if v[j - 1] > key { v[j] = v[j - 1]; j -= 1 } else { go = false }
+        }
+        v[j] = key
+        a += 1
+    }
+}
+
+/// Open recovery pass: running invocations are cut off (pending, restarts + 1), preserving
+/// startedAt, checkpoint and memos; terminal/completing/other statuses unchanged.
+pub fn scheduler_open_json(state_json: str, now: i64, restart_limit: i64) -> str {
+    let state = pj(state_json)
+    let tasks = tasks_map(state.clone())
+    let mut_state = state.clone()
+    if tasks is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = parse_id(keys[i].clone())
+            let rec = values[i].clone()
+            let st = jget(rec.clone(), "state")
+            if jstr(st, "status") == "running" {
+                let mut_next = rec.clone()
+                let restarts = jint(rec.clone(), "restarts") + 1
+                let limit = if restart_limit <= 0 { DEFAULT_RESTART_LIMIT.to_i64() } else { restart_limit }
+                if restarts >= limit {
+                    let out = std.json.object()
+                    out.push("status", jstr_q("faulted"))
+                    let err = std.json.object()
+                    let msg = if jbool(rec.clone(), "abortRequested") {
+                        "Abort handler of task ${id} (${jstr(rec.clone(), "kind")}) was cut off ${restarts} times"
+                    } else {
+                        "Task ${id} (${jstr(rec.clone(), "kind")}) was cut off ${restarts} times without progress"
+                    }
+                    err.push("message", jstr_q(msg))
+                    out.push("error", err.finish())
+                    mut_state = task_put(mut_state, id, strip_terminal(rec.clone(), out.finish(), now))
+                } else {
+                    let prev_cp = jget(st.clone(), "checkpoint")
+                    let next_st = std.json.object()
+                    next_st.push("status", jstr_q("pending"))
+                    next_st.push("checkpoint", prev_cp)
+                    mut_next = obj_set(mut_next, "state", next_st.finish())
+                    mut_next = obj_set(mut_next, "restarts", jnum(restarts))
+                    mut_state = task_put(mut_state, id, mut_next)
+                }
+            }
+        }
+    }
+    let _ = state
+    mut_state.encode()
+}
+
+/// Mark a task for abort. A terminal task returns `terminal`; a task blocked by a missing
+/// definition with no active run settles directly as `orphaned` and returns `marked`.
+pub fn scheduler_mark_abort_json(state_json: str, definitions_json: str, task_id: i64, now: i64) -> (str, str) {
+    let state = pj(state_json)
+    let defs = pj(definitions_json)
+    let rec = task_get(state.clone(), task_id)
+    if rec is .Null { return (state.encode(), "not_found") }
+    let status = status_of(rec.clone())
+    if status == "terminal" { return (state.encode(), "terminal") }
+    let mut_rec = obj_set(rec.clone(), "abortRequested", std.json.Value.Bool { value: true })
+    let def = def_for(defs, jstr(rec.clone(), "kind"))
+    let fit = inner_fit(rec.clone(), def, jstr(rec.clone(), "kind"), jint(rec.clone(), "version"))
+    if fit.0 == "blocked" && status != "running" {
+        let out = std.json.object()
+        out.push("status", jstr_q("orphaned"))
+        out.push("reason", jstr_q(fit.1))
+        let next_rec = strip_terminal(mut_rec, out.finish(), now)
+        return (task_put(state, task_id, next_rec).encode(), "marked")
+    }
+    (task_put(state, task_id, mut_rec).encode(), "marked")
+}
+
+/// Deliver a typed signal value to a task's memos (idempotent duplicate/closed handling).
+pub fn scheduler_deliver_signal_json(state_json: str, task_id: i64, signal_name: str, key: str, value_json: str, now: i64) -> (str, str) {
+    let state = pj(state_json)
+    let rec = task_get(state.clone(), task_id)
+    if rec is .Null { return (state.encode(), "not_found") }
+    let status = status_of(rec.clone())
+    if status == "terminal" || status == "completing" || jbool(rec.clone(), "abortRequested") {
+        return (state.encode(), "closed")
+    }
+    let name = "pi.signal.${signal_name}/${key}"
+    let memos = jget(rec.clone(), "memos")
+    if jhas(memos.clone(), name.clone()) {
+        return (state.encode(), if jbool(jget(memos, name), "expired") { "closed" } else { "duplicate" })
+    }
+    let mut_memo = std.json.object()
+    mut_memo.push("version", jnum(1))
+    mut_memo.push("value", pj(value_json))
+    let mut_memos = if memos is .Object { .. } { memos } else { std.json.object().finish() }
+    let next = obj_set(rec, "memos", obj_set(mut_memos, name, mut_memo.finish()))
+    let _ = now
+    (task_put(state, task_id, next).encode(), "delivered")
+}
+
+/// Compute the wake descriptor `{active, at?}` for host alarms/timers.
+pub fn scheduler_wake_json(state_json: str, now: i64) -> str {
+    let state = pj(state_json)
+    let tasks = tasks_map(state.clone())
+    let mut_active = false
+    let mut_at: i64 = -1
+    if tasks is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let rec = values[i].clone()
+            let st = jget(rec.clone(), "state")
+            let status = jstr(st.clone(), "status")
+            if status == "terminal" { continue }
+            if status == "sleeping" {
+                let until = jget(st.clone(), "until")
+                if !(until is .Null) {
+                    let at = jint_v(until)
+                    if at <= now { mut_active = true }
+                    else if mut_at < 0 || at < mut_at { mut_at = at }
+                } else if sleep_due(rec.clone(), now) { mut_active = true }
+            } else if status == "waiting" {
+                if join_ready(state.clone(), st.clone()) { mut_active = true }
+                else {
+                    // waiting on live tasks: scheduler may be active if those are runnable; conservative active
+                    mut_active = true
+                }
+            } else if status == "completing" {
+                if !task_has_live_children(state.clone(), jint(rec.clone(), "id")) { mut_active = true }
+            } else {
+                // pending/running: blocked tasks without abort intent do not need a wake
+                let defs = std.json.object().finish()
+                let _ = defs
+                mut_active = true
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("active", std.json.Value.Bool { value: mut_active })
+    if mut_at >= 0 { o.push("at", jnum(mut_at)) }
+    o.finish().encode()
+}
+
+/// Crash simulation helper: dropped commits leave a task `running` with an active invocation;
+/// reopen through `scheduler_open_json` restores pending/restart accounting.
+pub fn scheduler_crash_task_json(state_json: str, task_id: i64, started_at: i64) -> str {
+    let state = pj(state_json)
+    let rec = task_get(state.clone(), task_id)
+    if rec is .Null { return state.encode() }
+    let mut_rec = obj_set(rec, "startedAt", jnum(started_at))
+    let st = jget(mut_rec.clone(), "state")
+    let next_st = obj_set(st, "status", jstr_q("running"))
+    mut_rec = obj_set(mut_rec, "state", next_st)
+    task_put(state, task_id, mut_rec).encode()
+}
+
+/// Whether an invocation may still call runtime operations; invocation ended after terminal.
+pub fn scheduler_check_active_json(state_json: str, task_id: i64) -> str {
+    let state = pj(state_json)
+    let rec = task_get(state, task_id)
+    if rec is .Null { return "{\"active\":false,\"error\":\"Task ${task_id} is terminal\"}" }
+    if status_of(rec.clone()) == "terminal" { return "{\"active\":false,\"error\":\"Task ${task_id} is terminal\"}" }
+    "{\"active\":true}"
+}

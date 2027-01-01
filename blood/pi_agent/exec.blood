@@ -1,0 +1,490 @@
+namespace pi_agent
+
+// ============================================================================
+// Shell output sanitization
+// ============================================================================
+
+pub fn sanitize_output(raw: str) -> str {
+    // Strip ANSI escape sequences first.
+    let src = std.bytes.of_str(raw)
+    let dst = std.bytes.Bytes.with_capacity(src.len() + 8)
+    let pend: ansi.Pending = .None
+    ansi.strip_into(src, mut pend, .All, mut dst)
+    let stripped = std.text.from_utf8_lossy(dst.view_of())
+    let out = ""
+    let i: u64 = 0
+    while i < stripped.len() {
+        let d = std.text.decode_char(stripped, i)
+        let n = d.len
+        let cp: u32 = d.c
+        let code = cp.to_u64()
+        let keep = if code == 9 || code == 10 { true }
+            else if code < 0x20 { false }
+            else if code >= 0xFFF9 && code <= 0xFFFB { false }
+            else { true }
+        if keep {
+            out.push(stripped[i..i + n].clone())
+        }
+        i = i + n
+    }
+    out
+}
+
+// ============================================================================
+// Shell execution helpers
+// ============================================================================
+
+pub struct BashExecResult {
+    pub output: str,
+    pub full_output: str,
+    pub exit_code: i64,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+pub fn build_shell_env(env_json: str) -> std.Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    if env_json == "" { return .None }
+    let parsed = try { std.json.Value.parse(env_json)? } catch { _ => return .None }
+    if !parsed.is_object() { return .None }
+    let overrides: Vec<(str, str)> = Vec.new<(str, str)>()
+    if parsed is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let v = values[i].as_str() ?? ""
+            // type of value: string or number/bool converted
+            let sv = if values[i].as_str() is .Some(s) { s }
+                else if values[i].as_bool() is .Some(b) { if b { "true" } else { "false" } }
+                else if values[i].as_i64() is .Some(n) { let t = ""; t.push_i64(n); t }
+                else if values[i].as_u64() is .Some(n) { let t = ""; t.push_u64(n); t }
+                else { "" }
+            overrides.push((k.clone(), sv))
+        }
+    }
+    if overrides.len() == 0 { return .None }
+    let over_set: Set<str> = Set.new<str>()
+    for j in 0..overrides.len() { over_set.insert(overrides[j].0.clone()) }
+    let entries: Vec<str> = Vec.new<str>()
+    for j in 0..overrides.len() {
+        let line = ""
+        line.push(overrides[j].0.clone())
+        line.push("=")
+        line.push(overrides[j].1.clone())
+        entries.push(line)
+    }
+    let current = ToolEnv.vars()
+    for j in 0..current.len() {
+        let k = current[j].0.clone()
+        if !over_set.contains(k) {
+            let line = ""
+            line.push(k)
+            line.push("=")
+            line.push(current[j].1.clone())
+            entries.push(line)
+        }
+    }
+    .Some(entries)
+}
+
+pub fn exit_code_of(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+fn shell_command_tool(script: str) -> std.sys.Command needs { ToolEnv } {
+    match std.path.host_flavor() {
+        .Posix => {
+            let cmd: std.sys.Command = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, script)
+            cmd
+        },
+        .Windows => {
+            let comspec = ToolEnv.var("ComSpec") ?? ToolEnv.var("COMSPEC") ?? {
+                let root = ToolEnv.var("SystemRoot") ?? ToolEnv.var("SYSTEMROOT") ?? "C:\\Windows"
+                std.path.join_in(std.path.PathFlavor.Windows, std.path.trim_dir_in(std.path.PathFlavor.Windows, root), "System32\\cmd.exe")
+            }
+            std.sys.Command.win_shell(comspec, script)
+        },
+    }
+}
+
+pub fn execute_shell(command: str, cwd: str, timeout_ms: u64, env_json: str) -> BashExecResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let cmd = shell_command_tool(command)
+    let workdir = if cwd == "" { "." } else { cwd }
+    std.sys.in_dir(mut cmd, workdir)
+    if build_shell_env(env_json) is .Some(entries) { cmd.env = .Some(entries) }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return BashExecResult { output: "Working directory does not exist: $workdir", full_output: "", exit_code: 1, cancelled: false, timed_out: false, truncated: false } }
+    let raw_out = ""
+    let code: i64 = 0
+    let timed_out = false
+    if timeout_ms > 0 {
+        let wr = try { child.wait_within(timeout_ms * 1000000)? } catch { _ => .None }
+        if wr is .Some(exit) {
+            let out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+            raw_out = out.stdout
+            code = exit_code_of(if out.status == .Unknown { exit } else { out.status })
+        } else {
+            timed_out = true
+            let buf = std.bytes.Bytes.with_capacity(4096)
+            try { let _n = child.read_stdout_within(mut buf, 1000000)? } catch { _ => {} }
+            let partial = std.text.from_utf8_lossy(buf.view_of())
+            raw_out = partial
+            code = -1
+            abort_child(move child)
+        }
+    } else {
+        let out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+        raw_out = out.stdout
+        code = exit_code_of(out.status)
+    }
+    let san = raw_out.clone()
+    let tr = truncate_tail(san, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    BashExecResult {
+        output: tr.content.clone(), full_output: san, exit_code: code,
+        cancelled: false, timed_out, truncated: tr.truncated,
+    }
+}
+
+// abort helper on IoChild (consumes); separated so catch blocks stay simple.
+fn abort_child(move c: std.sys.IoChild) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    c.abort()
+}
+
+pub fn bash_result_json(res: BashExecResult) -> str {
+    let b = std.json.object()
+    b.push("exitCode", j_i64(res.exit_code))
+    b.push("output", j_str(res.output))
+    b.push("cancelled", j_bool(res.cancelled))
+    b.push("truncated", j_bool(res.truncated))
+    b.push("timedOut", j_bool(res.timed_out))
+    b.finish().encode()
+}
+
+pub fn bash_run(command: str, cwd: str, timeout_ms: u64, env_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let res = execute_shell(command, cwd, timeout_ms, env_json)
+    bash_result_json(res)
+}
+
+// ============================================================================
+// bash tool
+// ============================================================================
+
+pub fn temp_output_path() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let dir = temp_dir_env()
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let name = "pi-bash-$pid-$now.log"
+    std.path.join(dir, name)
+}
+
+pub fn save_full_output(text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let path = temp_output_path()
+    try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text))?
+        .Ok(path)
+    } catch { _ => .Err("Could not write temporary file") }
+}
+
+fn format_timeout_secs(ms: u64) -> str {
+    let out = ""
+    let whole = ms / 1000
+    let rem = ms % 1000
+    out.push_u64(whole)
+    if rem > 0 {
+        out.push(".")
+        let digits = ""
+        let r = rem
+        digits.push_u64(r / 100 + 0)
+        digits.push_u64((r / 10) % 10)
+        digits.push_u64(r % 10)
+        let trimmed = digits.clone()
+        while trimmed.ends_with("0") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+        out.push(trimmed)
+    }
+    out
+}
+
+fn last_line_bytes(s: str) -> u64 {
+    if s.len() == 0 { return 0 }
+    let trimmed = if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == '\n' { pos = i + 1 }
+        i += 1
+    }
+    trimmed.len() - pos
+}
+
+fn build_bash_structured(full_output: str, exit_code: i64, truncated_model: bool, full_path: Option<str>, full_err: Option<str>, wall_tenths: u64) -> str {
+    let max_bytes: u64 = 1048576
+    let out = ""
+    let tr = false
+    if full_output.len() <= max_bytes {
+        out = full_output.clone()
+    } else {
+        let head_bytes = max_bytes / 2
+        let tail_bytes = max_bytes - head_bytes
+        let head_cut = std.text.floor_char_boundary(full_output.clone(), head_bytes)
+        let start = full_output.len() - tail_bytes
+        let mut_tail = start
+        while mut_tail < full_output.len() && !full_output.is_char_boundary(mut_tail) { mut_tail += 1 }
+        let omitted = full_output.len() - head_cut - (full_output.len() - mut_tail)
+        out = full_output[0..head_cut].clone()
+        out.push("\n\n[... $omitted bytes omitted ...]\n\n")
+        out.push(full_output[mut_tail..].clone())
+        tr = true
+    }
+    let b = std.json.object()
+    b.push("output", j_str(out))
+    b.push("truncated", j_bool(tr))
+    if tr {
+        if full_path is .Some(p) { b.push("full_output_path", j_str(p)) }
+        if full_err is .Some(e) { b.push("full_output_error", j_str(e)) }
+    }
+    b.push("exit_code", j_i64(exit_code))
+    b.push("wall_time_seconds", std.json.Value.from_f64(wall_tenths.to_f64() / 10.0))
+    b.finish().encode()
+}
+
+pub fn run_bash(args: std.json.Value, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let command = j_get_str(args.clone(), "command", "")
+    if command == "" { return json_result_err("command is required") }
+    let timeout_ms: u64 = 0
+    let timeout_secs_valid = true
+    if args.get_view("timeout") is .Some(tv) {
+        if tv.as_f64() is .Some(f) {
+            if f <= 0.0 || f != f { return json_result_err("Invalid timeout: must be a finite number of seconds") }
+            if f * 1000.0 > 2147483647.0 { return json_result_err("Invalid timeout: maximum is 2147483.647 seconds") }
+            timeout_ms = (f * 1000.0).to_u64()
+        } else if tv.as_i64() is .Some(i) {
+            if i <= 0 { return json_result_err("Invalid timeout: must be a finite number of seconds") }
+            timeout_ms = i.to_u64() * 1000
+        } else if tv.as_u64() is .Some(u) {
+            if u == 0 { return json_result_err("Invalid timeout: must be a finite number of seconds") }
+            if u * 1000 > 2147483647 { return json_result_err("Invalid timeout: maximum is 2147483.647 seconds") }
+            timeout_ms = u * 1000
+        } else {
+            timeout_secs_valid = false
+        }
+    }
+    let _ = timeout_secs_valid
+    let started = now_ms()
+    let res = execute_shell(command, workspace, timeout_ms, "")
+    let ended = now_ms()
+    let wall_tenths = if ended >= started { (ended - started) / 100 } else { 0 }
+    let out_text = if res.output == "" { "(no output)" } else { res.output.clone() }
+    let text = out_text.clone()
+    let details_json = ""
+    let b = std.json.object()
+    let has_details = false
+    let out_tr = truncate_tail(res.full_output.clone(), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let full_path_opt: Option<str> = .None
+    let full_err_opt: Option<str> = .None
+    if res.truncated {
+        let saved = save_full_output(res.full_output.clone())
+        let full_msg = match saved {
+            .Ok(p) => {
+                b.push("fullOutputPath", j_str(p.clone()))
+                full_path_opt = .Some(p.clone())
+                "Full output: $p"
+            }
+            .Err(e) => {
+                b.push("fullOutputError", j_str(e.clone()))
+                full_err_opt = .Some(e.clone())
+                "Could not save the full output: $e"
+            }
+        }
+        let start_line = out_tr.total_lines - out_tr.output_lines + 1
+        let end_line = out_tr.total_lines
+        if out_tr.last_line_partial {
+            let s = format_size(out_tr.output_bytes)
+            let llb = format_size(last_line_bytes(res.full_output.clone()))
+            text.push("\n\n[Showing last $s of line $start_line (line is $llb). $full_msg]")
+        } else if out_tr.truncated_by == "lines" {
+            text.push("\n\n[Showing lines ${start_line}-${end_line} of ${out_tr.total_lines}. $full_msg]")
+        } else {
+            let lim = format_size(DEFAULT_MAX_BYTES)
+            text.push("\n\n[Showing lines ${start_line}-${end_line} of ${out_tr.total_lines} ($lim limit). $full_msg]")
+        }
+        b.push("truncation", tr_details(out_tr))
+        has_details = true
+    }
+    if has_details { details_json = b.finish().encode() }
+    let structured = build_bash_structured(res.full_output.clone(), res.exit_code, res.truncated, full_path_opt, full_err_opt, wall_tenths)
+    if res.timed_out {
+        let secs = format_timeout_secs(timeout_ms)
+        let msg = ""
+        if res.output.len() > 0 { msg.push(res.output.clone()); msg.push("\n\n") }
+        msg.push("Command timed out after $secs seconds")
+        let enc = std.json.encode(msg)
+        if details_json == "" {
+            return "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true,\"structuredContent\":$structured}"
+        }
+        return "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true,\"details\":$details_json,\"structuredContent\":$structured}"
+    }
+    if res.exit_code != 0 {
+        let msg = text.clone()
+        msg.push("\n\nCommand exited with code ${res.exit_code}")
+        let enc = std.json.encode(msg)
+        if details_json == "" {
+            return "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true,\"structuredContent\":$structured}"
+        }
+        return "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true,\"details\":$details_json,\"structuredContent\":$structured}"
+    }
+    let enc = std.json.encode(text)
+    if details_json == "" {
+        return "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":false,\"structuredContent\":$structured}"
+    }
+    "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":false,\"details\":$details_json,\"structuredContent\":$structured}"
+}
+
+pub fn execute_bash_json(command: str, cwd: str, options_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let options = parse_json_or_null(options_json)
+    let timeout_ms = j_opt_u64(options.clone(), "timeout") ?? 0
+    let cancelled = j_get_bool(options.clone(), "cancelled", false)
+    let res = execute_shell(command, cwd, timeout_ms, "")
+    let cleaned = sanitize_output(res.full_output.clone())
+    let tr = truncate_tail(cleaned.clone(), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let out = if tr.truncated { tr.content.clone() } else { cleaned.clone() }
+    let b = std.json.object()
+    b.push("output", j_str(out))
+    b.push("cancelled", j_bool(cancelled || res.cancelled))
+    b.push("truncated", j_bool(tr.truncated))
+    let ec: Option<i64> = if res.timed_out || cancelled || res.cancelled { .None } else { .Some(res.exit_code) }
+    if ec is .Some(e) { b.push("exitCode", j_i64(e)) } else { b.push("exitCode", std.json.Value.Null) }
+    if tr.truncated {
+        match save_full_output(cleaned.clone()) {
+            .Ok(p) => b.push("fullOutputPath", j_str(p)),
+            .Err(e) => b.push("fullOutputError", j_str(e)),
+        }
+    }
+    b.finish().encode()
+}
+
+// ============================================================================
+// Generic exec (exec.ts)
+// ============================================================================
+
+pub fn exec_command_json(command: str, args_json: str, cwd: str, options_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let args = try { std.json.Value.parse(args_json)? } catch { _ => std.json.Value.Null }
+    let arg_vec: Vec<str> = Vec.new<str>()
+    if args is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { arg_vec.push(s) }
+        }
+    }
+    let opts = try { std.json.Value.parse(options_json)? } catch { _ => std.json.Value.Null }
+    let timeout_ms = j_opt_u64(opts.clone(), "timeout") ?? 0
+    let max_buffer = j_opt_u64(opts.clone(), "maxBuffer") ?? 268435456
+    if opts.get_view("maxBuffer") is .Some(mbv) {
+        let mut_valid_mb = true
+        let mut_mb: i64 = 268435456
+        if mbv.as_i64() is .Some(n) { mut_mb = n }
+        else if mbv.as_u64() is .Some(n) { if n <= 9223372036854775807 { mut_mb = n.to_i64() } else { mut_valid_mb = false } }
+        else { mut_valid_mb = false }
+        if !mut_valid_mb || mut_mb < 0 || mut_mb > 268435456 {
+            let eb = std.json.object()
+            eb.push("stdout", j_str(""))
+            eb.push("stderr", j_str("maxBuffer must be an integer between 0 and 268435456 bytes"))
+            eb.push("code", j_i64(1))
+            eb.push("killed", j_bool(false))
+            eb.push("truncated", j_bool(false))
+            eb.push("error", j_str("maxBuffer must be an integer between 0 and 268435456 bytes"))
+            return eb.finish().encode()
+        }
+        max_buffer = mut_mb.to_u64()
+    }
+    let cmd = std.sys.command(command)
+    for i in 0..arg_vec.len() { std.sys.arg(mut cmd, arg_vec[i].clone()) }
+    let work = if cwd == "" { "." } else { cwd }
+    std.sys.in_dir(mut cmd, work)
+    let sp = std.sys.SpawnOptions.piped()
+    let child = try { std.sys.spawn_io(cmd, sp)? } catch { _ => {
+        return "{\"stdout\":\"\",\"stderr\":\"spawn failed\",\"code\":1,\"killed\":false,\"truncated\":false}"
+    } }
+    let killed = false
+    let out = std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    if timeout_ms > 0 {
+        let wr = try { child.wait_within(timeout_ms * 1000000)? } catch { _ => .None }
+        if wr is .Some(_) {
+            out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+        } else {
+            killed = true
+            out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+        }
+    } else {
+        out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+    }
+    let stdout_full = out.stdout.clone()
+    let stderr_full = out.stderr.clone()
+    let truncated = stdout_full.len() > max_buffer || stderr_full.len() > max_buffer
+    let stdout = if stdout_full.len() > max_buffer {
+        let cut = std.text.floor_char_boundary(stdout_full, max_buffer)
+        stdout_full[0..cut].clone()
+    } else { stdout_full.clone() }
+    let stderr = if stderr_full.len() > max_buffer {
+        let cut = std.text.floor_char_boundary(stderr_full, max_buffer)
+        stderr_full[0..cut].clone()
+    } else { stderr_full.clone() }
+    let mut_code = if out.status == .Unknown {
+        if killed { 143i64 } else { 1i64 }
+    } else { exit_code_of(out.status) }
+    if killed && mut_code == 0 { mut_code = 143 }
+    if truncated && mut_code == 0 { mut_code = 1 }
+    let b = std.json.object()
+    b.push("stdout", j_str(stdout))
+    b.push("stderr", j_str(stderr))
+    b.push("code", j_i64(mut_code))
+    b.push("killed", j_bool(killed || truncated))
+    b.push("truncated", j_bool(truncated))
+    b.finish().encode()
+}
+
+// ============================================================================
+// In-memory event bus (event-bus.ts) backed by a file under temp for cross-call
+// ============================================================================
+
+pub fn event_bus_channel_file() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let pid = std.sys.Process.pid()
+    std.path.join(temp_dir_env(), "pi-event-bus-$pid.jsonl")
+}
+
+pub fn event_bus_emit(channel: str, data_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let line = ""
+    line.push("{\"channel\":")
+    line.push(std.json.encode(channel))
+    line.push(",\"data\":")
+    line.push(if data_json == "" { "null" } else { data_json.clone() })
+    line.push("}\n")
+    let path = event_bus_channel_file()
+    let existing = read_text_or_empty(path)
+    let out = existing.clone()
+    out.push(line)
+    try { std.sys.Fs.write(path, std.bytes.of_str(out))? } catch { _ => return "{\"ok\":false}" }
+    "{\"ok\":true}"
+}
+
+pub fn event_bus_drain() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let path = event_bus_channel_file()
+    let existing = read_text_or_empty(path)
+    if existing.len() > 0 {
+        try { std.sys.Fs.write(path, std.bytes.of_str(""))? } catch { _ => {} }
+    }
+    let b = std.json.object()
+    b.push("raw", j_str(existing))
+    b.finish().encode()
+}
+
+pub fn event_bus_clear() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let path = event_bus_channel_file()
+    try { std.sys.Fs.write(path, std.bytes.of_str(""))? } catch { _ => {} }
+    "{\"ok\":true}"
+}

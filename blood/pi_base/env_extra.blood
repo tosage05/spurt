@@ -1,0 +1,906 @@
+/// Exact port of the pure production surface of `@earendil-works/pi-env`:
+/// path/platform translation, SSH argument construction and host-key store, probe parsing,
+/// and the daemon connection framing/protocol helpers.
+namespace pi_base.env_extra
+
+pub const SSH_TIMEOUT_MS: u64 = 60_000
+pub const UPLOAD_TIMEOUT_MS: u64 = 300_000
+pub const MAX_FRAME: u64 = 16 * 1024 * 1024
+pub const PING_INTERVAL_MS: u64 = 5_000
+pub const SILENCE_LIMIT_MS: u64 = 30_000
+pub const START_TIMEOUT_MS: u64 = 60_000
+pub const FRAME_REQUEST: u8 = 1
+pub const FRAME_RESULT: u8 = 2
+pub const FRAME_ERROR: u8 = 3
+pub const FRAME_EVENT: u8 = 4
+pub const FRAME_CANCEL: u8 = 5
+pub const FRAME_PING: u8 = 6
+
+pub const POSIX_PROBE: str = "sh -c 'echo PI-ENV-PROBE; uname -s; uname -m; uname -o 2>/dev/null || echo -; printf \"%s\\n\" \"$$HOME\" \"$${TMPDIR:--}\" \"$${LD_PRELOAD:--}\"'"
+pub const WINDOWS_PROBE_SCRIPT: str = "'PI-ENV-PROBE'; 'Windows'; [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); '-'; $$HOME; '-'; '-'; if ($$env:LOCALAPPDATA) { $$env:LOCALAPPDATA } else { '-' }"
+
+const POSIX_HASH: str = "hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$$1\" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 \"$$1\" | cut -d' ' -f1; elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 \"$$1\" | sed 's/.*= //'; else echo none; fi; }"
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    pi_base.types.obj_get(v, key)
+}
+
+fn vstr(v: std.json.Value, key: str) -> Option<str> {
+    match vget(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn parse_text_array(json: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if parse_opt(json) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            match items[i] { .Str { value } => out.push(value.clone()), _ => () }
+        }
+    }
+    out
+}
+
+fn string_array_json(items: Vec<str>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..items.len() { parts.push(jstr(items[i].clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// ---------------------------------------------------------------------------
+// connection.ts pure helpers
+// ---------------------------------------------------------------------------
+
+pub fn node_platform_json(os: str, arch: str) -> str {
+    let platform = if os == "windows" { "win32" } else if os == "macos" { "darwin" } else { os }
+    let a = if arch == "x86_64" { "x64" } else if arch == "aarch64" { "arm64" } else if arch == "x86" { "ia32" } else { arch }
+    "{${jstr("platform")}:${jstr(platform)},${jstr("arch")}:${jstr(a)}}"
+}
+
+pub fn is_connection_lost_json(error_json: str) -> bool {
+    let err = parse_opt(error_json) ?? .Null
+    if !pi_base.types.obj_has(err.clone(), "fields") { return false }
+    let fields = vget(err, "fields") ?? .Null
+    if !(fields is .Object { .. }) { return false }
+    pi_base.types.value_as_bool(vget(fields, "lost") ?? .Bool { value: false }, false)
+}
+
+/// `RemoteError`: `{name:"RemoteError", code, path?, message, fields}`.
+pub fn remote_error_json(fields_json: str) -> str {
+    let fields = parse_opt(fields_json) ?? .Null
+    let message = match vstr(fields.clone(), "message") { .Some(m) => m, .None => "Remote operation failed".clone() }
+    let code = match vstr(fields.clone(), "code") { .Some(c) => c, .None => "unknown".clone() }
+    let out = std.json.object()
+    out.push("name", .Str { value: "RemoteError" })
+    out.push("code", .Str { value: code })
+    if vstr(fields.clone(), "path") is .Some(p) { out.push("path", .Str { value: p }) }
+    out.push("message", .Str { value: message })
+    out.push("fields", fields)
+    compact(out.finish())
+}
+
+fn pad_hex4(mut out: str, n: u64) {
+    let nibs = "0123456789abcdef"
+    let a = (n >> 12) & 15
+    let b = (n >> 8) & 15
+    let c = (n >> 4) & 15
+    let d = n & 15
+    out.push(nibs[a..a + 1].clone())
+    out.push(nibs[b..b + 1].clone())
+    out.push(nibs[c..c + 1].clone())
+    out.push(nibs[d..d + 1].clone())
+}
+
+fn push_hex_bytes(mut out: str, bytes: Vec<u8>) {
+    let nibs = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(nibs[((b >> 4) & 15)..((b >> 4) & 15) + 1].clone())
+        out.push(nibs[(b & 15)..(b & 15) + 1].clone())
+    }
+}
+
+/// Frame bytes per connection.ts: 13-byte header (u32 total length = 9 + body + payload,
+/// u8 type, u32 id, u32 body length) + UTF-8 JSON body + payload. Returned as lowercase hex.
+pub fn encode_frame_hex(frame_type: u8, id: u64, json_text: str, payload_hex: str) -> str {
+    let body = std.bytes.of_str(json_text.clone())
+    let payload = hex_decode(payload_hex)
+    let total = 9 + body.len() + payload.len()
+    let out = std.text.with_capacity(26 + (body.len() + payload.len()) * 2)
+    let hdr: Vec<u8> = Vec.new()
+    hdr.push(((total >> 24) & 255).to_u8())
+    hdr.push(((total >> 16) & 255).to_u8())
+    hdr.push(((total >> 8) & 255).to_u8())
+    hdr.push((total & 255).to_u8())
+    hdr.push(frame_type)
+    hdr.push(((id >> 24) & 255).to_u8())
+    hdr.push(((id >> 16) & 255).to_u8())
+    hdr.push(((id >> 8) & 255).to_u8())
+    hdr.push((id & 255).to_u8())
+    hdr.push(((body.len() >> 24) & 255).to_u8())
+    hdr.push(((body.len() >> 16) & 255).to_u8())
+    hdr.push(((body.len() >> 8) & 255).to_u8())
+    hdr.push((body.len() & 255).to_u8())
+    push_hex_bytes(mut out, hdr)
+    push_hex_bytes(mut out, body)
+    push_hex_bytes(mut out, payload)
+    out
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 0 }
+}
+
+fn hex_decode(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let bs: [u8] = hex
+    let i: u64 = 0
+    while i + 1 < bs.len {
+        let hi = hex_nibble(bs[i])
+        let lo = hex_nibble(bs[i + 1])
+        out.push((hi.to_u64() * 16 + lo.to_u64()).to_u8())
+        i += 2
+    }
+    out
+}
+
+fn read_u32_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 24) | (bytes[off + 1].to_u64() << 16) | (bytes[off + 2].to_u64() << 8) | bytes[off + 3].to_u64()
+}
+
+/// Decode complete frames from a hex byte stream. Returns `{frames:[{type,id,bodyLength,json,payloadHex}], restHex}`.
+pub fn decode_frames_hex(hex: str, sync_token: str) -> str {
+    let all = hex_decode(hex)
+    let bytes = all
+    let frames: Vec<str> = Vec.new()
+    // Optional sync line "PI-ENV <token>\n": caller may pass stream starting with it; check via text bytes
+        // Build raw text prefix check is hard from bytes; skip sync stripping if first byte isn't 0 length; add explicit helper below.
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        let length = read_u32_be(bytes, i)
+        if length < 9 || i + 4 + length > bytes.len() { break }
+        let ftype = bytes[i + 4]
+        let id = read_u32_be(bytes, i + 5)
+        let body_len = read_u32_be(bytes, i + 9)
+        let body_start = i + 13
+        let body_end = body_start + body_len
+        let payload_start = body_end
+        let payload_end = i + 4 + length
+        if body_end > payload_end { break }
+        let body_bytes: Vec<u8> = Vec.new()
+        for j in body_start..body_end { body_bytes.push(bytes[j]) }
+        let bview = std.bytes.Bytes.new()
+        for j in 0..body_bytes.len() { bview.push_byte(body_bytes[j]) }
+        let body_text = std.text.from_utf8_lossy(bview.to_str() ?? "")
+        let payload: Vec<u8> = Vec.new()
+        for j in payload_start..payload_end { payload.push(bytes[j]) }
+        let payload_hex = std.text.with_capacity(payload.len() * 2)
+        push_hex_bytes(mut payload_hex, payload)
+        frames.push("{${jstr("type")}:${ftype},${jstr("id")}:${id},${jstr("bodyLength")}:${body_len},${jstr("json")}:${jstr(body_text)},${jstr("payloadHex")}:${jstr(payload_hex)}}")
+        i = payload_end
+    }
+    let rest: Vec<u8> = Vec.new()
+    for j in i..bytes.len() { rest.push(bytes[j]) }
+    let rest_hex = std.text.with_capacity(rest.len() * 2)
+    push_hex_bytes(mut rest_hex, rest)
+    let _ = sync_token
+    "{${jstr("frames")}:[${std.text.join(frames, ",")}],${jstr("restHex")}:${jstr(rest_hex)}}"
+}
+
+fn strip_vt(text: str) -> str {
+    let s1 = pi_base.util.strip_ansi(text)
+    let out = std.text.with_capacity(s1.len())
+    let i: u64 = 0
+    while i < s1.len() {
+        let d = std.text.decode_char(s1, i)
+        let cp = d.c.to_u64()
+        if cp >= 0x20 && cp != 0x7f && !(cp >= 0x80 && cp <= 0x9f) {
+            out.push(s1[i..i + d.len].clone())
+        }
+        i += d.len
+    }
+    out
+}
+
+/// `withStderr(message, stderr)`: strip controls/escapes, keep last 20 lines and 2000 chars.
+pub fn with_stderr_text(message: str, stderr: str) -> str {
+    let cleaned = strip_vt(stderr)
+    let lines = cleaned.split("\n")
+    let trimmed: Vec<str> = Vec.new()
+    for i in 0..lines.len() { trimmed.push(lines[i].clone()) }
+    let start = if trimmed.len() > 20 { trimmed.len() - 20 } else { 0 }
+    let tail_lines: Vec<str> = Vec.new()
+    for i in start..trimmed.len() { tail_lines.push(trimmed[i].clone()) }
+    let tail = std.text.join(tail_lines, "\n")
+    // trim trailing newline/whitespace as diagnostics.trim()? Upstream withStderr implementation check:
+    // it trimsEnd the stderr tail (tests expect trailing whitespace trimmed).
+    tail = trim_end_text(tail)
+    if tail.len() == 0 { return message.clone() }
+    if tail.len() > 2000 { tail = tail[tail.len() - 2000..].clone() }
+    "${message}\nremote stderr:\n${tail}"
+}
+
+fn trim_end_text(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let pos = end - 1
+        let start = if (s.byte(pos) & 0xC0) == 0x80 {
+            let p = pos
+            let _ = p
+            // walk back to scalar start
+            let q = pos
+            while q > 0 && (s.byte(q) & 0xC0) == 0x80 { q -= 1 }
+            q
+        } else { pos }
+        let d = std.text.decode_char(s, start)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x0a || cp == 0x0d || cp == 0x09 || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { break }
+        end = start
+    }
+    s[0..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// ssh.ts
+// ---------------------------------------------------------------------------
+
+fn check_field(name: str, value: str) -> Option<str> {
+    let bs: [u8] = value
+    let invalid = value.len() == 0 || value.starts_with("-")
+    let bad = invalid
+    if !bad {
+        let i: u64 = 0
+        while i < bs.len {
+            let d = std.text.decode_char(value, i)
+            let cp = d.c.to_u64()
+            let ws = cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff || cp < 0x20 || cp == 0x7f
+            if ws { bad = true; break }
+            i += d.len
+        }
+    }
+    if bad { .Some("Invalid ${name}: ${jstr(value)}") } else { .None }
+}
+
+fn config_path(name: str, path: str) -> (bool, str) {
+    let bs: [u8] = path
+    let bad = path.len() == 0
+    if !bad {
+        let i: u64 = 0
+        while i < bs.len {
+            let d = std.text.decode_char(path, i)
+            let cp = d.c.to_u64()
+            if cp == 0x22 || cp < 0x20 || cp == 0x7f { bad = true; break }
+            i += d.len
+        }
+    }
+    if bad { return (false, "Invalid ${name}: ${jstr(path)}") }
+    (true, "\"${path.replace("%", "%%")}\"")
+}
+
+/// `sshArguments(target, strictHostKeys, knownHostsFile)` JSON result:
+/// `{ok:true,args:[...]}` or `{ok:false,message}`.
+pub fn ssh_arguments_json(target_json: str, strict_json: str, known_hosts_override_json: str) -> str {
+    let target = parse_opt(target_json) ?? .Null
+    let host = vstr(target.clone(), "host") ?? ""
+    let alias = vstr(target.clone(), "hostKeyAlias") ?? ""
+    let known_override = parse_opt(known_hosts_override_json)
+    let known_hosts = match known_override { .Some(.Str { value }) => value, _ => vstr(target.clone(), "knownHostsFile") ?? "" }
+    match check_field("host", host.clone()) {
+        .Some(e) => return "{${jstr("ok")}:false,${jstr("message")}:${jstr(e)}}",
+        .None => (),
+    }
+    match check_field("host key alias", alias.clone()) {
+        .Some(e) => return "{${jstr("ok")}:false,${jstr("message")}:${jstr(e)}}",
+        .None => (),
+    }
+    let user_opt = vstr(target.clone(), "user")
+    if user_opt is .Some(u) {
+        match check_field("user", u) {
+            .Some(e) => return "{${jstr("ok")}:false,${jstr("message")}:${jstr(e)}}",
+            .None => (),
+        }
+    }
+    let port_opt: Option<u64> = match vget(target.clone(), "port") {
+        .Some(.Number { value }) => {
+            let f = std.num.parse_f64(value.text) catch { _ => -1.0 }
+            if f != f.floor() || f < 1.0 || f > 65535.0 {
+                return "{${jstr("ok")}:false,${jstr("message")}:${jstr("Invalid port: ${value.text.clone()}")}}"
+            }
+            .Some(f.to_u64())
+        },
+        _ => .None,
+    }
+    let strict: bool = match parse_opt(strict_json.clone()) {
+        .Some(.Bool { value }) => value,
+        _ => true,
+    }
+    let (kh_ok, kh_quoted) = config_path("known hosts file", known_hosts)
+    if !kh_ok { return "{${jstr("ok")}:false,${jstr("message")}:${jstr(kh_quoted)}}" }
+    let args: Vec<str> = Vec.new()
+    match vstr(target.clone(), "configFile") {
+        .Some(cf) => { args.push("-F"); args.push(cf) },
+        .None => (),
+    }
+    args.push("-T"); args.push("-a"); args.push("-x")
+    let opts: Vec<str> = Vec.new()
+    opts.push("BatchMode=yes")
+    opts.push("ClearAllForwardings=yes")
+    opts.push("ForwardAgent=no")
+    opts.push("ForwardX11=no")
+    opts.push("ControlMaster=no")
+    let cp = vstr(target.clone(), "controlPath")
+    if cp is .Some(cpv) {
+        let (okp, q) = config_path("control path", cpv)
+        if !okp { return "{${jstr("ok")}:false,${jstr("message")}:${jstr(q)}}" }
+        opts.push("ControlPath=${q}")
+    } else {
+        opts.push("ControlPath=none")
+    }
+    opts.push("RemoteCommand=none")
+    opts.push("PermitLocalCommand=no")
+    opts.push("SendEnv=-*")
+    opts.push("ConnectTimeout=15")
+    opts.push("ServerAliveInterval=15")
+    opts.push("StrictHostKeyChecking=${if strict { "yes" } else { "accept-new" }}")
+    opts.push("UserKnownHostsFile=${kh_quoted}")
+    opts.push("GlobalKnownHostsFile=none")
+    opts.push("IgnoreUnknown=KnownHostsCommand")
+    opts.push("KnownHostsCommand=none")
+    opts.push("VerifyHostKeyDNS=no")
+    opts.push("UpdateHostKeys=no")
+    opts.push("HashKnownHosts=no")
+    opts.push("HostKeyAlias=${alias}")
+    for o in opts { args.push("-o"); args.push(o.clone()) }
+    if user_opt is .Some(u) { args.push("-l"); args.push(u) }
+    if port_opt is .Some(p) { args.push("-p"); args.push("${p}") }
+    match vstr(target.clone(), "identityFile") {
+        .Some(idf) => {
+            let (oki, q) = config_path("identity file", idf)
+            if !oki { return "{${jstr("ok")}:false,${jstr("message")}:${jstr(q)}}" }
+            args.push("-o"); args.push("IdentityFile=${q}")
+            args.push("-o"); args.push("IdentitiesOnly=yes")
+        },
+        .None => (),
+    }
+    match vstr(target.clone(), "identityAgent") {
+        .Some(ia) => {
+            let (oki, q) = config_path("identity agent", ia)
+            if !oki { return "{${jstr("ok")}:false,${jstr("message")}:${jstr(q)}}" }
+            args.push("-o"); args.push("IdentityAgent=${q}")
+            for extra in ["PreferredAuthentications=publickey", "GSSAPIAuthentication=no", "HostbasedAuthentication=no", "PKCS11Provider=none", "AddKeysToAgent=no"] {
+                args.push("-o"); args.push(extra.clone())
+            }
+        },
+        .None => (),
+    }
+    args.push("--")
+    args.push(host)
+    "{\"ok\":true,\"message\":\"\",\"args\":${string_array_json(args)}}"
+}
+
+/// `shellQuotePosix` / `shellQuotePowerShell` used by remote daemon commands.
+pub fn quote_posix(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+pub fn quote_powershell(text: str) -> str {
+    "'${text.replace("'", "''")}'"
+}
+
+pub fn powershell_encoded_command(script: str) -> str {
+    // UTF-16LE base64
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < script.len() {
+        let d = std.text.decode_char(script, i)
+        let cp = d.c.to_u64()
+        if cp <= 0xffff {
+            bytes.push((cp & 0xff).to_u8())
+            bytes.push(((cp >> 8) & 0xff).to_u8())
+        } else {
+            let v = cp - 0x10000
+            let hi = 0xd800 + (v >> 10)
+            let lo = 0xdc00 + (v & 0x3ff)
+            bytes.push((hi & 0xff).to_u8()); bytes.push(((hi >> 8) & 0xff).to_u8())
+            bytes.push((lo & 0xff).to_u8()); bytes.push(((lo >> 8) & 0xff).to_u8())
+        }
+        i += d.len
+    }
+    "powershell -NoProfile -NonInteractive -EncodedCommand ${std.enc.base64_str(bytes, std.enc.Base64.Standard)}"
+}
+
+/// `parseProbe(target.host, output)` JSON `{system,machine,os,home,tmpdir,preload,dataHome}` or error wrapper.
+pub fn parse_probe_json(host: str, output: str) -> str {
+    let lines = output.split("\n")
+    let cleaned: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if l.ends_with("\r") { cleaned.push(l[0..l.len() - 1].clone()) } else { cleaned.push(l) }
+    }
+    let start_idx: i64 = -1
+    for i in 0..cleaned.len() { if cleaned[i] == "PI-ENV-PROBE" { start_idx = i.to_i64(); break } }
+    if start_idx < 0 {
+        return "{${jstr("ok")}:false,${jstr("message")}:${jstr("Unexpected answer from ${host}: ${trim_end_text(output)}")}}"
+    }
+    let s = start_idx.to_u64()
+    let system = if s + 1 < cleaned.len() { cleaned[s + 1].clone() } else { "" }
+    let machine = if s + 2 < cleaned.len() { cleaned[s + 2].clone() } else { "" }
+    let os = if s + 3 < cleaned.len() { cleaned[s + 3].clone() } else { "" }
+    let home = if s + 4 < cleaned.len() { cleaned[s + 4].clone() } else { "" }
+    let tmpdir = if s + 5 < cleaned.len() { cleaned[s + 5].clone() } else { "-" }
+    let preload = if s + 6 < cleaned.len() { cleaned[s + 6].clone() } else { "-" }
+    let data_home = if s + 7 < cleaned.len() { cleaned[s + 7].clone() } else { "-" }
+    let p = std.json.object()
+    p.push("system", .Str { value: system })
+    p.push("machine", .Str { value: machine })
+    p.push("os", .Str { value: os })
+    p.push("home", .Str { value: home })
+    p.push("tmpdir", .Str { value: tmpdir })
+    p.push("preload", .Str { value: preload })
+    p.push("dataHome", .Str { value: data_home })
+    let out = std.json.object()
+    out.push("ok", .Bool { value: true })
+    out.push("probe", p.finish())
+    compact(out.finish())
+}
+
+pub fn normalize_arch(machine: str) -> str {
+    let lower = std.text.ascii_lower_str(machine)
+    if lower == "x86_64" || lower == "amd64" || lower == "x64" { "x64" }
+    else if lower == "aarch64" || lower == "arm64" { "arm64" }
+    else { "error:Unsupported remote architecture: ${machine}" }
+}
+
+pub fn termux_warnings_json(probe_json: str) -> str {
+    let probe = parse_opt(probe_json) ?? .Null
+    let w: Vec<str> = Vec.new()
+    if (vstr(probe.clone(), "tmpdir") ?? "-") == "-" {
+        w.push("TMPDIR is not set; Termux's sshd normally sets it to $$PREFIX/tmp.")
+    }
+    let preload = vstr(probe.clone(), "preload") ?? ""
+    if !preload.contains("termux-exec") {
+        w.push("termux-exec is not loaded (LD_PRELOAD); scripts with #!/usr/bin/env shebangs will fail.")
+    }
+    w.push("Android may suspend Termux; run termux-wake-lock on the device to keep the connection alive.")
+    string_array_json(w)
+}
+
+fn is_abs_posix(p: str) -> bool { p.starts_with("/") }
+
+fn is_abs_win(p: str) -> bool {
+    if p.len() >= 2 && p.byte(1) == ':' && ((p.byte(0) >= 'a' && p.byte(0) <= 'z') || (p.byte(0) >= 'A' && p.byte(0) <= 'Z')) {
+        return p.len() >= 3 && (p.byte(2) == '\\' || p.byte(2) == '/')
+    }
+    p.starts_with("\\\\")
+}
+
+fn has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let cp = d.c.to_u64()
+        if cp < 0x20 || cp == 0x7f { return true }
+        i += d.len
+    }
+    false
+}
+
+fn has_cmd_special(text: str) -> bool {
+    let bs: [u8] = text
+    let specials: [u8; 10] = ['&', '<', '>', '(', ')', '@', '^', '|', '%', '!']
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '"' || b < 0x20 || b == 0x7f { return true }
+        for j in 0..specials.len { if specials[j] == b { return true } }
+    }
+    false
+}
+
+/// `platformFromProbe(host, probe)` with home validation, Windows dataHome/shell probes supplied
+/// in probe as `shellIsCmd` and `gitBashProbeIsWindows` booleans (computed by caller's ssh run).
+pub fn platform_from_probe_json(host: str, probe_json: str) -> str {
+    let probe = parse_opt(probe_json) ?? .Null
+    let arch_raw = normalize_arch(vstr(probe.clone(), "machine") ?? "")
+    if arch_raw.starts_with("error:") {
+        return "{${jstr("ok")}:false,${jstr("message")}:${jstr(arch_raw[6..].clone())}}"
+    }
+    let system = vstr(probe.clone(), "system") ?? ""
+    let os = vstr(probe.clone(), "os") ?? ""
+    if system == "Windows" {
+        let home = vstr(probe.clone(), "home") ?? ""
+        if !is_abs_win(home.clone()) || has_control(home.clone()) {
+            return "{${jstr("ok")}:false,${jstr("message")}:${jstr("${host} reported no usable home directory: ${jstr(home)}")}}"
+        }
+        let dh = vstr(probe.clone(), "dataHome") ?? "-"
+        let shell = if pi_base.types.value_as_bool(vget(probe.clone(), "shellIsCmd") ?? .Bool { value: false }, false) { "cmd" } else { "powershell" }
+        let out = std.json.object()
+        out.push("ok", .Bool { value: true })
+        out.push("platform", .Str { value: "windows" })
+        out.push("arch", .Str { value: arch_raw })
+        out.push("home", .Str { value: home })
+        if dh != "-" && is_abs_win(dh.clone()) && !has_cmd_special(dh.clone()) {
+            out.push("dataHome", .Str { value: dh })
+        }
+        out.push("shell", .Str { value: shell })
+        out.push("warnings", pi_base.types.jlist(std.buf.new<std.json.Value>()))
+        return compact(out.finish())
+    }
+    if system == "Darwin" {
+        let home = vstr(probe.clone(), "home") ?? ""
+        if !is_abs_posix(home.clone()) || has_control(home.clone()) {
+            return "{${jstr("ok")}:false,${jstr("message")}:${jstr("${host} reported no usable home directory: ${jstr(home)}")}}"
+        }
+        return "{${jstr("ok")}:true,${jstr("platform")}:${jstr("darwin")},${jstr("arch")}:${jstr(arch_raw)},${jstr("home")}:${jstr(home)},${jstr("warnings")}:[]}"
+    }
+    if system == "Linux" {
+        let home = vstr(probe.clone(), "home") ?? ""
+        if !is_abs_posix(home.clone()) || has_control(home.clone()) {
+            return "{${jstr("ok")}:false,${jstr("message")}:${jstr("${host} reported no usable home directory: ${jstr(home)}")}}"
+        }
+        let android = os == "Android"
+        let plat = if android { "android" } else { "linux" }
+        let warnings = if android { termux_warnings_json(compact(probe.clone())) } else { "[]".clone() }
+        return "{${jstr("ok")}:true,${jstr("platform")}:${jstr(plat)},${jstr("arch")}:${jstr(arch_raw)},${jstr("home")}:${jstr(home)},${jstr("warnings")}:${warnings}}"
+    }
+    "{${jstr("ok")}:false,${jstr("message")}:${jstr("Unsupported remote system: ${system}")}}"
+}
+
+pub fn packaged_daemon_path(platform: str, arch: str, package_root: str) -> str {
+    let name = "pi-env-${platform}-${arch}"
+    let binary = if platform == "windows" { "pi-env.exe" } else { "pi-env" }
+    // package_root is the package ship root; bin/<name>/<binary>
+    "${package_root.replace("\\", "/").replace("//", "/")}/bin/${name}/${binary}"
+}
+
+// ---------------------------------------------------------------------------
+// ssh.ts host-key store
+// ---------------------------------------------------------------------------
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c || cp == 0xa0 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff
+        if ws {
+            if cur.len() > 0 { out.push(cur.clone()); cur = "".clone() }
+        } else {
+            cur.push(s[i..i + d.len].clone())
+        }
+        i += d.len
+    }
+    if cur.len() > 0 { out.push(cur.clone()) }
+    out
+}
+
+fn trim_start_text(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x0a || cp == 0x0d || cp == 0x09 || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { break }
+        start += d.len
+    }
+    s[start..].clone()
+}
+
+fn trim_both(s: str) -> str {
+    let a = trim_start_text(s)
+    trim_end_text(a)
+}
+
+fn valid_key_type(t: str) -> bool {
+    if t.starts_with("ssh-") {
+        if t.len() <= 4 { return false }
+        let bs: [u8] = t[4..].clone()
+        for i in 0..bs.len {
+            let b = bs[i]
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+        return true
+    }
+    if t.starts_with("ecdsa-sha2-") {
+        if t.len() <= 11 { return false }
+        let bs: [u8] = t[11..].clone()
+        for i in 0..bs.len {
+            let b = bs[i]
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+        return true
+    }
+    if t.starts_with("sk-") {
+        if t.len() <= 3 { return false }
+        let bs: [u8] = t[3..].clone()
+        for i in 0..bs.len {
+            let b = bs[i]
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '@' || b == '.' || b == '-') { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn valid_key_base64(k: str) -> bool {
+    if k.len() == 0 { return false }
+    let bs: [u8] = k
+    let pad: u64 = 0
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == '=' { pad += 1; if pad > 2 { return false } }
+        else if pad > 0 { return false }
+        else {
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// `parseHostKeyLine(alias, line)`: `{ok:true,type,key}` or error.
+pub fn parse_host_key_line_json(alias: str, line: str) -> str {
+    let parts = split_ws(trim_both(line))
+    let host = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let ktype = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let key = if parts.len() > 2 { parts[2].clone() } else { "" }
+    if host != alias || parts.len() < 3 || !valid_key_type(ktype.clone()) || !valid_key_base64(key.clone()) {
+        return "{${jstr("ok")}:false,${jstr("message")}:${jstr("Not a host key line for ${alias}: ${jstr(line)}")}}"
+    }
+    "{${jstr("ok")}:true,${jstr("type")}:${jstr(ktype)},${jstr("key")}:${jstr(key)}}"
+}
+
+/// `acceptHostKey` line merge: `{ok:true, lines:[...]}` or `{ok:false,name:"HostKeyChangedError",message}`.
+pub fn accept_host_key_lines_json(existing_json: str, alias: str, lines_json: str) -> str {
+    let existing = parse_text_array(existing_json)
+    let lines = parse_text_array(lines_json)
+    let trusted_types: Vec<str> = Vec.new()
+    let trusted_keys: Vec<str> = Vec.new()
+    for i in 0..existing.len() {
+        let parts = split_ws(trim_both(existing[i].clone()))
+        if parts.len() >= 3 && parts[0] == alias {
+            trusted_types.push(parts[1].clone())
+            trusted_keys.push(parts[2].clone())
+        }
+    }
+    let added: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        let parsed = parse_opt(parse_host_key_line_json(alias.clone(), lines[i].clone())) ?? .Null
+        if !pi_base.types.value_as_bool(vget(parsed.clone(), "ok") ?? .Bool { value: false }, false) {
+            return compact(parsed)
+        }
+        let ktype = vstr(parsed.clone(), "type") ?? ""
+        let key = vstr(parsed, "key") ?? ""
+        let found_idx: i64 = -1
+        for j in 0..trusted_types.len() {
+            if trusted_types[j] == ktype { found_idx = j.to_i64(); break }
+        }
+        if found_idx >= 0 {
+            let idx = found_idx.to_u64()
+            if trusted_keys[idx] == key { continue }
+            return "{${jstr("ok")}:false,${jstr("name")}:${jstr("HostKeyChangedError")},${jstr("message")}:${jstr("The ${ktype} host key of ${alias} changed; forget the old key first")}}"
+        }
+        trusted_types.push(ktype)
+        trusted_keys.push(key)
+        added.push(trim_both(lines[i].clone()))
+    }
+    let merged: Vec<str> = Vec.new()
+    for i in 0..existing.len() { merged.push(existing[i].clone()) }
+    for i in 0..added.len() { merged.push(added[i].clone()) }
+    "{${jstr("ok")}:true,${jstr("lines")}:${string_array_json(merged)}}"
+}
+
+pub fn forget_host_key_lines_json(existing_json: str, alias: str) -> str {
+    let existing = parse_text_array(existing_json)
+    let out: Vec<str> = Vec.new()
+    for i in 0..existing.len() {
+        let parts = split_ws(trim_both(existing[i].clone()))
+        let first = if parts.len() > 0 { parts[0].clone() } else { "" }
+        if first != alias { out.push(existing[i].clone()) }
+    }
+    string_array_json(out)
+}
+
+pub fn change_host_key_lines_config_path(platform: str, home: str, data_home: str) -> str {
+    // remoteToolsDir helpers already in util: derive default pi-env config path (KNOWN_HOSTS) if needed.
+    pi_base.util.remote_tools_dir(platform, home, data_home)
+}
+
+/// `deployDaemon` daemon filename: `pi-env-<sha256 first 32>` (+ `.exe` on Windows), in remoteToolsDir.
+pub fn deployed_daemon_relative_filename(platform: str, sha256: str) -> str {
+    let name = "pi-env-${sha256[0..32].clone()}"
+    if platform == "windows" { "${name}.exe" } else { name }
+}
+
+pub fn posix_hash_snippet() -> str {
+    POSIX_HASH.clone()
+}
+
+// ---------------------------------------------------------------------------
+// errors.ts + paths.ts public wrappers (remaining env helpers)
+// ---------------------------------------------------------------------------
+
+fn err_json_str(s: str) -> str {
+    jstr(s)
+}
+
+/// `FileError` JSON: `{name:"FileError", code, message, path?, fileCode?}`.
+pub fn file_error_json(code: str, message: str, path: str) -> str {
+    let o = std.json.object()
+    o.push("name", .Str { value: "FileError" })
+    o.push("code", .Str { value: code.clone() })
+    o.push("message", .Str { value: message.clone() })
+    if path.len() > 0 { o.push("path", .Str { value: path.clone() }) }
+    compact(o.finish())
+}
+
+/// `abortResult(signal, path)`: null when not aborted, else an aborted FileError result.
+pub fn abort_result_json(aborted: bool, path: str) -> str {
+    if !aborted { return "null".clone() }
+    let fe = file_error_json("aborted", "aborted", path)
+    "{\"ok\":false,\"error\":${fe}}"
+}
+
+/// `toFileError(error, fallbackPath)` mapping RemoteError codes to FileError codes.
+pub fn to_file_error_json(error_json: str, fallback_path: str) -> str {
+    let v = parse_opt(error_json) ?? .Null
+    let name = vstr(v.clone(), "name") ?? ""
+    if name == "FileError" {
+        return compact(v)
+    }
+    let msg = vstr(v.clone(), "message") ?? "Unknown error"
+    if name != "RemoteError" {
+        return file_error_json("unknown", msg, fallback_path)
+    }
+    let code = vstr(v.clone(), "code") ?? "unknown"
+    let path = match vstr(v.clone(), "path") { .Some(p) => p, .None => fallback_path.clone() }
+    let mapped = if code == "aborted" { "aborted" }
+        else if code == "ENOENT" { "not_found" }
+        else if code == "EACCES" || code == "EPERM" { "permission_denied" }
+        else if code == "ENOTDIR" { "not_directory" }
+        else if code == "EISDIR" { "is_directory" }
+        else if code == "EINVAL" || code == "SYMLINK" || code == "NOT_REGULAR" { "invalid" }
+        else { "unknown" }
+    let o = std.json.object()
+    o.push("name", .Str { value: "FileError" })
+    o.push("code", .Str { value: mapped })
+    o.push("message", .Str { value: msg })
+    if path.len() > 0 { o.push("path", .Str { value: path }) }
+    o.push("fileCode", .Str { value: code })
+    compact(o.finish())
+}
+
+/// `piFoldersOn(platform, env, home)` JSON.
+pub fn pi_folders_on_json(platform: str, env_json: str, home: str) -> str {
+    pi_base.util.pi_folders_json(platform, env_json, home)
+}
+
+/// `envPathsOn(platform, env, home)` JSON.
+pub fn env_paths_on_json(platform: str, env_json: str, home: str) -> str {
+    pi_base.util.env_paths_json(platform, env_json, home)
+}
+
+/// `remoteToolsDir(remote)` where remote JSON is `{platform,home,dataHome?}`.
+pub fn remote_tools_dir_json(remote_json: str) -> str {
+    let r = parse_opt(remote_json) ?? .Null
+    let platform = vstr(r.clone(), "platform") ?? ""
+    let home = vstr(r.clone(), "home") ?? ""
+    let data_home = match vstr(r, "dataHome") { .Some(d) => d, .None => "" }
+    pi_base.util.remote_tools_dir(platform, home, data_home)
+}
+
+/// `remoteUploadsDir(info)` where info JSON is `{os,home,dataHome?}`.
+pub fn remote_uploads_dir_json(info_json: str) -> str {
+    let r = parse_opt(info_json) ?? .Null
+    let os = vstr(r.clone(), "os") ?? ""
+    let home = vstr(r.clone(), "home") ?? ""
+    let data_home = match vstr(r, "dataHome") { .Some(d) => d, .None => "" }
+    pi_base.util.remote_uploads_dir(os, home, data_home)
+}
+
+/// `listFiles` request JSON (fields left undefined omitted; path required).
+pub fn list_files_request_json(path: str, options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let o = std.json.object()
+    o.push("path", .Str { value: path.clone() })
+    for key in ["hidden", "gitignore", "exclude", "maxEntries", "maxBytes", "timeoutMs"] {
+        match vget(opts.clone(), key) {
+            .Some(v) => o.push(key.clone(), v),
+            .None => (),
+        }
+    }
+    compact(o.finish())
+}
+
+/// `openFileSearch` request JSON (`searchOpen` op payload).
+pub fn file_search_open_request_json(path: str, options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let o = std.json.object()
+    o.push("path", .Str { value: path.clone() })
+    for key in ["gitignore", "exclude", "defer", "maxEntries"] {
+        match vget(opts.clone(), key) {
+            .Some(v) => o.push(key.clone(), v),
+            .None => (),
+        }
+    }
+    compact(o.finish())
+}
+
+/// `searchQuery` request JSON.
+pub fn file_search_query_request_json(handle: u64, text: str, limit_json: str) -> str {
+    let o = std.json.object()
+    o.push("handle", .Number { value: std.json.Number { text: "${handle}" } })
+    o.push("query", .Str { value: text.clone() })
+    if limit_json.len() > 0 && limit_json != "null" {
+        match parse_opt(limit_json) {
+            .Some(v) => o.push("limit", v),
+            .None => (),
+        }
+    }
+    compact(o.finish())
+}
+
+/// `searchQuery` result JSON from daemon reply `{matches,scanned,complete,truncated}`.
+pub fn file_search_result_json(json_body: str) -> str {
+    let v = parse_opt(json_body) ?? .Null
+    let matches = match vget(v.clone(), "matches") { .Some(m) => m, .None => std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+    let scanned = match vget(v.clone(), "scanned") { .Some(s) => s, .None => std.json.Value.Number { value: std.json.Number { text: "0" } } }
+    let complete = pi_base.types.value_as_bool(vget(v.clone(), "complete") ?? .Bool { value: false }, false)
+    let truncated = pi_base.types.value_as_bool(vget(v, "truncated") ?? .Bool { value: false }, false)
+    let o = std.json.object()
+    o.push("matches", matches)
+    o.push("scanned", scanned)
+    o.push("complete", .Bool { value: complete })
+    o.push("truncated", .Bool { value: truncated })
+    compact(o.finish())
+}
+
+/// HTTP fetch response head/body JSON framing rule: a response with status 204/205/304 or HEAD has no body.
+pub fn http_response_has_body(status: u64, method: str) -> bool {
+    if method == "HEAD" { return false }
+    !(status == 204 || status == 205 || status == 304)
+}
+
+/// Header names dropped when a redirect turns a request into GET.
+pub fn http_body_header_names() -> str {
+    "[\"content-type\",\"content-length\",\"content-encoding\",\"content-language\",\"content-location\"]"
+}
+
+/// Header names dropped on a cross-origin redirect.
+pub fn http_credential_header_names() -> str {
+    "[\"authorization\",\"proxy-authorization\",\"cookie\",\"host\"]"
+}

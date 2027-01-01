@@ -1,0 +1,1836 @@
+namespace pi_chord.jobs
+
+// 1:1 Blood port of packages/chord/src/jobs/* (definition, job, run, running,
+// records, persisted, stored, run-states) over the JSON seam.
+
+pub const RUN_RECORD_VERSION: u64 = 1
+pub const RUN_RECORD_FINGERPRINT: str = "chord.job-run.1"
+pub const FINISH_ATTEMPTS: u64 = 5
+pub const RESTART_LIMIT: u64 = 5
+pub const DEFAULT_WITHIN_MS: u64 = 1000
+
+// ---------------------------------------------------------------------------
+// definition.ts
+// ---------------------------------------------------------------------------
+
+priv fn err(message: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("error", pi_chord.json.jstr(message)),
+        ("ok", pi_chord.json.bool(false)),
+    ]))
+}
+
+pub fn job_error_threw(error_json: str) -> str {
+    let e = pi_chord.json.parse(error_json)
+    // Anything neither ChordError nor PluginError becomes PluginError internal with its message.
+    let is_chord = pi_chord.json.is_obj(e.clone()) && pi_chord.json.has(e.clone(), "code") && pi_chord.json.has(e.clone(), "message") && !pi_chord.json.has(e.clone(), "kind")
+    let is_plugin = pi_chord.json.is_obj(e.clone()) && pi_chord.json.get_str(e.clone(), "kind") == "plugin" && pi_chord.json.has(e.clone(), "code") && pi_chord.json.has(e.clone(), "message")
+    let kept = e.clone()
+    if !is_chord && !is_plugin {
+        let msg = if pi_chord.json.is_str(e.clone()) { pi_chord.json.as_str(e.clone()) }
+            else if pi_chord.json.is_obj(e.clone()) && pi_chord.json.has(e.clone(), "message") { pi_chord.json.get_str(e.clone(), "message") }
+            else { pi_chord.json.encode(e.clone()) }
+        kept = pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("plugin")),
+            ("code", pi_chord.json.jstr("internal")),
+            ("message", pi_chord.json.jstr(msg)),
+        ])
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("threw")),
+        ("error", kept),
+    ]))
+}
+
+pub fn job_error_aborted(reason: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("aborted")),
+        ("reason", pi_chord.json.jstr(reason)),
+    ]))
+}
+
+pub fn job_error_restart_limit(restarts: u64) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("restart_limit")),
+        ("restarts", pi_chord.json.numu(restarts)),
+    ]))
+}
+
+pub fn job_outcome_done(id: str, args_json: str, state_json: str, result_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("id", pi_chord.json.jstr(id)),
+        ("args", pi_chord.json.parse(args_json)),
+        ("state", pi_chord.json.parse(state_json)),
+        ("kind", pi_chord.json.jstr("done")),
+        ("result", pi_chord.json.parse(result_json)),
+    ]))
+}
+
+pub fn job_outcome_failed(id: str, args_json: str, state_json: str, error_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("id", pi_chord.json.jstr(id)),
+        ("args", pi_chord.json.parse(args_json)),
+        ("state", pi_chord.json.parse(state_json)),
+        ("kind", pi_chord.json.jstr("failed")),
+        ("error", pi_chord.json.parse(error_json)),
+    ]))
+}
+
+pub fn define_job(name: str, options_json: str) -> str {
+    let options = pi_chord.json.parse(options_json)
+    if !pi_chord.contracts.check_name(name, "A job name") {
+        return err("${name}: invalid job name")
+    }
+    if !pi_chord.json.is_obj(options.clone()) { return err("${name}: options must be an object") }
+    let allowed = ["version", "args", "result", "state", "concurrency", "accepts", "persist"]
+    let keys = pi_chord.json.keys(options.clone())
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let ok = false
+        for j in 0..allowed.len() { if k == allowed[j] { ok = true } }
+        if !ok { return err("${name}: unknown option ${k}") }
+    }
+    if !pi_chord.json.has(options.clone(), "version") { return err("${name}.version: expected a positive integer") }
+    let version = pi_chord.json.get_i64(options.clone(), "version", 0)
+    if version < 1 { return err("${name}.version: expected a positive integer") }
+    if !pi_chord.json.has(options.clone(), "args") { return err("${name}.args: expected a schema") }
+    if !pi_chord.json.has(options.clone(), "result") { return err("${name}.result: expected a schema") }
+    let args_schema = pi_chord.json.get(options.clone(), "args")
+    let result_schema = pi_chord.json.get(options.clone(), "result")
+    let args = pi_chord.contracts.schema_normal_json(pi_chord.json.encode(args_schema.clone()))
+    let result = pi_chord.contracts.schema_normal_json(pi_chord.json.encode(result_schema.clone()))
+    if pi_chord.json.get_bool(args_schema.clone(), "bytes", false) || pi_chord.json.get_bool(result_schema.clone(), "bytes", false) {
+        return err("${name}: job arguments and results are JSON; no bytes()")
+    }
+    if pi_chord.json.is_obj(args_schema.clone()) && pi_chord.json.get_str(args_schema.clone(), "bytesKind") == "bytes" {
+        return err("${name}.args: job arguments are JSON (running carries them); no bytes()")
+    }
+    let state = pi_chord.json.get(options.clone(), "state")
+    let has_state = !pi_chord.json.is_null(state.clone())
+    if has_state {
+        if pi_chord.json.is_obj(state.clone()) && pi_chord.json.get_bool(state.clone(), "keyed", false) {
+            return err("${name}.state: expected a singleton document definition")
+        }
+    }
+    let concurrency = pi_chord.json.get(options.clone(), "concurrency")
+    let has_concurrency = !pi_chord.json.is_null(concurrency.clone())
+    if has_concurrency {
+        let c = pi_chord.json.as_i64(concurrency.clone())
+        if c < 1 { return err("${name}.concurrency: expected a positive integer") }
+    }
+    let persist = pi_chord.json.get(options.clone(), "persist")
+    let has_persist = !pi_chord.json.is_null(persist.clone())
+    if has_persist {
+        if !pi_chord.json.is_obj(persist.clone()) { return err("${name}.persist: expected an object") }
+        let pkeys = pi_chord.json.keys(persist.clone())
+        for i in 0..pkeys.len() {
+            if pkeys[i] != "resume" { return err("${name}.persist: unknown key ${pkeys[i]}") }
+        }
+        let resume = pi_chord.json.get_str(persist.clone(), "resume")
+        if resume != "rerun" && resume != "abandon" {
+            return err("${name}.persist.resume: expected \"rerun\" or \"abandon\"")
+        }
+        if has_state && !pi_chord.json.get_bool(state.clone(), "persist", false) {
+            return err("${name}.state: a persisted job's state is a persisted document (persist: true)")
+        }
+        if pi_chord.json.get_bool(result_schema.clone(), "bytes", false) {
+            return err("${name}.result: a persisted job's result is JSON (it is stored); no bytes()")
+        }
+    }
+    let accepts = pi_chord.json.get(options.clone(), "accepts")
+    let has_accepts = !pi_chord.json.is_null(accepts.clone())
+    if has_accepts {
+        if !pi_chord.json.is_obj(accepts.clone()) { return err("${name}.accepts: expected an object") }
+        for k in pi_chord.json.keys(accepts.clone()) {
+            let older = pi_chord.json.parse(k.clone())
+            let n: i64 = if pi_chord.json.is_num(older.clone()) { pi_chord.json.as_i64(older) } else { 0 }
+            if n < 1 || n >= version { return err("${name}.accepts[${k}]: not an older version") }
+            let adapter = pi_chord.json.get(accepts.clone(), k.clone())
+            if !pi_chord.json.is_obj(adapter.clone()) { return err("${name}.accepts[${k}]: expected an object") }
+            let akeys = pi_chord.json.keys(adapter.clone())
+            let has_args = false
+            let has_result = false
+            for j in 0..akeys.len() {
+                if akeys[j] == "args" { has_args = true }
+                else if akeys[j] == "result" { has_result = true }
+                else { return err("${name}.accepts[${k}]: unknown key ${akeys[j]}") }
+            }
+            if !has_args { return err("${name}.accepts[${k}].args: expected a function") }
+            if !has_result { return err("${name}.accepts[${k}].result: expected a function") }
+        }
+    }
+    let state_fp = if has_state && pi_chord.json.has(state.clone(), "fingerprint") { pi_chord.json.get(state.clone(), "fingerprint") } else { pi_chord.json.null() }
+    let fp_input = pi_chord.json.obj([
+        ("args", pi_chord.json.parse(args.clone())),
+        ("result", pi_chord.json.parse(result.clone())),
+        ("state", state_fp),
+    ])
+    let fingerprint = pi_chord.contracts.hash64(pi_chord.json.canonical(fp_input))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("jobDefinition")),
+        ("name", pi_chord.json.jstr(name)),
+        ("version", pi_chord.json.numu(version.to_u64())),
+        ("args", args_schema),
+        ("argsNormal", pi_chord.json.jstr(args)),
+        ("result", result_schema),
+        ("resultNormal", pi_chord.json.jstr(result)),
+        ("state", state),
+        ("hasState", pi_chord.json.bool(has_state)),
+        ("concurrency", concurrency),
+        ("accepts", accepts),
+        ("persist", persist),
+        ("fingerprint", pi_chord.json.jstr(fingerprint)),
+    ]))
+}
+
+pub fn job_definition_ok(definition_json: str) -> bool {
+    let d = pi_chord.json.parse(definition_json)
+    pi_chord.json.get_str(d.clone(), "kind") == "jobDefinition" && !pi_chord.json.has(d, "error")
+}
+
+pub fn check_job_definition(definition_json: str) -> str {
+    let d = pi_chord.json.parse(definition_json)
+    if !job_definition_ok(definition_json) { return err("invalid job definition") }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("definition", d)]))
+}
+
+// ---------------------------------------------------------------------------
+// stored.ts — persisted run records
+// ---------------------------------------------------------------------------
+
+pub fn wire_error(error_json: str) -> str {
+    let e = pi_chord.json.parse(error_json)
+    if !pi_chord.json.is_obj(e.clone()) {
+        let msg = if pi_chord.json.is_str(e.clone()) { pi_chord.json.as_str(e.clone()) } else { pi_chord.json.encode(e.clone()) }
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("plugin")),
+            ("code", pi_chord.json.jstr("internal")),
+            ("message", pi_chord.json.jstr(msg)),
+        ]))
+    }
+    if pi_chord.json.get_str(e.clone(), "kind") == "plugin" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("plugin")),
+            ("code", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "code"))),
+            ("message", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "message"))),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("chord")),
+        ("code", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "code"))),
+        ("message", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "message"))),
+    ]))
+}
+
+pub fn stored_error(error_json: str) -> str {
+    let e = pi_chord.json.parse(error_json)
+    let kind = pi_chord.json.get_str(e.clone(), "kind")
+    if kind == "threw" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("threw")),
+            ("error", pi_chord.json.parse(wire_error(pi_chord.json.encode(pi_chord.json.get(e, "error"))))),
+        ]))
+    }
+    if kind == "aborted" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("aborted")),
+            ("reason", pi_chord.json.jstr(pi_chord.json.get_str(e, "reason"))),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("restart_limit")),
+        ("restarts", pi_chord.json.numu(pi_chord.json.get_u64(e, "restarts", 0))),
+    ]))
+}
+
+pub fn stored_outcome(outcome_json: str) -> str {
+    let o = pi_chord.json.parse(outcome_json)
+    if pi_chord.json.get_str(o.clone(), "kind") == "done" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", pi_chord.json.jstr("done")),
+            ("result", pi_chord.json.get(o, "result")),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("failed")),
+        ("error", pi_chord.json.parse(stored_error(pi_chord.json.encode(pi_chord.json.get(o, "error"))))),
+    ]))
+}
+
+pub fn stored_run(run_json: str, fields_json: str) -> str {
+    let run = pi_chord.json.parse(run_json)
+    let fields = pi_chord.json.parse(fields_json)
+    let version = pi_chord.json.get_u64(run.clone(), "version", 0)
+    let fingerprint = pi_chord.json.get_str(run.clone(), "fingerprint")
+    let args = pi_chord.json.get(run.clone(), "args")
+    let key = pi_chord.json.get(run.clone(), "key")
+    let trace = pi_chord.json.get(run.clone(), "trace")
+    let phase = if pi_chord.json.has(fields.clone(), "phase") { pi_chord.json.get_str(fields.clone(), "phase") } else { pi_chord.json.get_str(run.clone(), "phase") }
+    let restarts = if pi_chord.json.has(fields.clone(), "restarts") { pi_chord.json.get_u64(fields.clone(), "restarts", 0) } else { pi_chord.json.get_u64(run.clone(), "restarts", 0) }
+    let finish_failures = if pi_chord.json.has(fields.clone(), "finishFailures") { pi_chord.json.get_u64(fields.clone(), "finishFailures", 0) } else { pi_chord.json.get_u64(run.clone(), "finishFailures", 0) }
+    let out = pi_chord.json.obj([
+        ("version", pi_chord.json.numu(version)),
+        ("fingerprint", pi_chord.json.jstr(fingerprint)),
+        ("args", args),
+        ("phase", pi_chord.json.jstr(phase)),
+        ("restarts", pi_chord.json.numu(restarts)),
+        ("finishFailures", pi_chord.json.numu(finish_failures)),
+    ])
+    if !pi_chord.json.is_null(key.clone()) { out = pi_chord.json.set(out, "key", key) }
+    if !pi_chord.json.is_null(trace.clone()) { out = pi_chord.json.set(out, "trace", trace) }
+    let abort_marked = pi_chord.json.get_bool(fields.clone(), "abortMarked", false) || pi_chord.json.get_bool(run.clone(), "abortMarked", false)
+    if abort_marked { out = pi_chord.json.set(out, "abort", pi_chord.json.bool(true)) }
+    let blocked = if pi_chord.json.has(fields.clone(), "blocked") { pi_chord.json.get(fields.clone(), "blocked") } else { pi_chord.json.get(run.clone(), "blocked") }
+    if !pi_chord.json.is_null(blocked.clone()) { out = pi_chord.json.set(out, "blocked", blocked) }
+    let outcome = if pi_chord.json.has(fields.clone(), "outcome") { pi_chord.json.get(fields.clone(), "outcome") } else { pi_chord.json.get(run.clone(), "outcome") }
+    if !pi_chord.json.is_null(outcome.clone()) { out = pi_chord.json.set(out, "outcome", pi_chord.json.parse(stored_outcome(pi_chord.json.encode(outcome)))) }
+    pi_chord.json.encode(out)
+}
+
+pub fn outcome_of(stored_json: str, id: str, args_json: str, state_json: str) -> str {
+    let s = pi_chord.json.parse(stored_json)
+    if pi_chord.json.get_str(s.clone(), "kind") == "done" {
+        return job_outcome_done(id, args_json, state_json, pi_chord.json.encode(pi_chord.json.get(s, "result")))
+    }
+    let e = pi_chord.json.get(s.clone(), "error")
+    let kind = pi_chord.json.get_str(e.clone(), "kind")
+    let rebuilt = if kind == "threw" {
+        let we = pi_chord.json.get(e.clone(), "error")
+        if pi_chord.json.get_str(we.clone(), "kind") == "plugin" {
+            pi_chord.json.obj([
+                ("kind", pi_chord.json.jstr("plugin")),
+                ("code", pi_chord.json.jstr(pi_chord.json.get_str(we.clone(), "code"))),
+                ("message", pi_chord.json.jstr(pi_chord.json.get_str(we.clone(), "message"))),
+            ])
+        } else {
+            pi_chord.json.obj([
+                ("code", pi_chord.json.jstr(pi_chord.json.get_str(we.clone(), "code"))),
+                ("message", pi_chord.json.jstr(pi_chord.json.get_str(we.clone(), "message"))),
+            ])
+        }
+    } else if kind == "aborted" {
+        pi_chord.json.obj([("kind", pi_chord.json.jstr("aborted")), ("reason", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "reason")))])
+    } else {
+        pi_chord.json.obj([("kind", pi_chord.json.jstr("restart_limit")), ("restarts", pi_chord.json.numu(pi_chord.json.get_u64(e.clone(), "restarts", 0)))])
+    }
+    let err_kind = if kind == "threw" { pi_chord.json.jstr("threw") } else { pi_chord.json.jstr(kind) }
+    let job_err = pi_chord.json.obj([("kind", err_kind), ("error", rebuilt)])
+    if kind != "threw" {
+        job_err = pi_chord.json.obj([("kind", pi_chord.json.jstr(kind))])
+        if kind == "aborted" { job_err = pi_chord.json.set(job_err, "reason", pi_chord.json.jstr(pi_chord.json.get_str(e.clone(), "reason"))) }
+        else { job_err = pi_chord.json.set(job_err, "restarts", pi_chord.json.numu(pi_chord.json.get_u64(e.clone(), "restarts", 0))) }
+    }
+    job_outcome_failed(id, args_json, state_json, pi_chord.json.encode(job_err))
+}
+
+pub fn record_of(value_json: str) -> str {
+    // Both storedRun output and decoded JSON records share the stored shape.
+    value_json.clone()
+}
+
+pub fn run_record_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("version", pi_chord.json.numu(RUN_RECORD_VERSION)),
+        ("fingerprint", pi_chord.json.jstr(RUN_RECORD_FINGERPRINT)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// persisted.ts
+// ---------------------------------------------------------------------------
+
+pub fn persisted_runs_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("persistedRuns")),
+        ("stored", pi_chord.json.empty_obj()),
+        ("blockedStates", pi_chord.json.empty_obj()),
+    ]))
+}
+
+pub fn persisted_stage(state_json: str, id: str, record_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let record = pi_chord.json.parse(record_json)
+    let stored = pi_chord.json.get(st.clone(), "stored")
+    let prev = pi_chord.json.get(stored.clone(), id)
+    let entry = if pi_chord.json.is_null(prev.clone()) {
+        pi_chord.json.obj([("id", pi_chord.json.numu(1)), ("revision", pi_chord.json.numu(1)), ("version", pi_chord.json.numu(RUN_RECORD_VERSION)), ("deltasSinceBase", pi_chord.json.numu(0))])
+    } else {
+        let e = prev.clone()
+        pi_chord.json.set(e, "revision", pi_chord.json.numu(pi_chord.json.get_u64(e.clone(), "revision", 1) + 1))
+    }
+    stored = pi_chord.json.set(stored, id, entry)
+    let out = pi_chord.json.set(st, "stored", stored)
+    out = pi_chord.json.set(out, "lastStagedId", pi_chord.json.numu(1))
+    out = pi_chord.json.set(out, "lastStagedRecord", record)
+    pi_chord.json.encode(out)
+}
+
+pub fn persisted_stage_retire(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let stored = pi_chord.json.get(st.clone(), "stored")
+    stored = pi_chord.json.remove(stored, id)
+    let blocked = pi_chord.json.get(st.clone(), "blockedStates")
+    blocked = pi_chord.json.remove(blocked, id)
+    let out = pi_chord.json.set(st, "stored", stored)
+    pi_chord.json.encode(pi_chord.json.set(out, "blockedStates", blocked))
+}
+
+pub fn persisted_find_blocked_state(state_json: str, id: str, found_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let blocked = pi_chord.json.get(st.clone(), "blockedStates")
+    blocked = pi_chord.json.set(blocked, id, pi_chord.json.parse(found_json))
+    pi_chord.json.encode(pi_chord.json.set(st, "blockedStates", blocked))
+}
+
+pub fn persisted_forget_blocked_state(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let blocked = pi_chord.json.remove(pi_chord.json.get(st.clone(), "blockedStates"), id)
+    pi_chord.json.encode(pi_chord.json.set(st, "blockedStates", blocked))
+}
+
+/// loaded records from the stored map, sorted by run id, plus a kept stored map.
+pub fn persisted_load(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let stored = pi_chord.json.get(st.clone(), "stored")
+    let keys = pi_chord.json.sorted_keys(stored.clone())
+    let loaded = pi_chord.json.empty_arr()
+    let kept = pi_chord.json.empty_obj()
+    for i in 0..keys.len() {
+        let id = keys[i].clone()
+        let entry = pi_chord.json.get(stored.clone(), id.clone())
+        if pi_chord.json.has(entry.clone(), "record") {
+            let record = pi_chord.json.get(entry.clone(), "record")
+            let found = pi_chord.json.obj([
+                ("id", pi_chord.json.numu(pi_chord.json.get_u64(entry.clone(), "id", 1))),
+                ("revision", pi_chord.json.numu(pi_chord.json.get_u64(entry.clone(), "revision", 1))),
+                ("version", pi_chord.json.numu(pi_chord.json.get_u64(entry.clone(), "version", 1))),
+                ("deltasSinceBase", pi_chord.json.numu(pi_chord.json.get_u64(entry.clone(), "deltasSinceBase", 0))),
+            ])
+            kept = pi_chord.json.set(kept, id.clone(), found.clone())
+            loaded = pi_chord.json.arr_push(loaded, pi_chord.json.obj([
+                ("id", pi_chord.json.jstr(id)),
+                ("record", record),
+                ("stored", found),
+            ]))
+        }
+    }
+    let out = pi_chord.json.set(st, "stored", kept)
+    pi_chord.json.encode(pi_chord.json.obj([("persisted", out), ("loaded", loaded)]))
+}
+
+pub fn persisted_drop(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st, "stored", pi_chord.json.empty_obj())
+    pi_chord.json.encode(pi_chord.json.set(out, "blockedStates", pi_chord.json.empty_obj()))
+}
+
+// ---------------------------------------------------------------------------
+// run-states.ts — run state documents
+// ---------------------------------------------------------------------------
+
+pub fn run_states_new(definition_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("runStates")),
+        ("definition", pi_chord.json.parse(definition_json)),
+        ("states", pi_chord.json.empty_obj()),
+        ("older", pi_chord.json.empty_obj()),
+        ("stored", pi_chord.json.empty_obj()),
+        ("held", pi_chord.json.empty_obj()),
+    ]))
+}
+
+pub fn run_states_redefine(state_json: str, definition_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let def = pi_chord.json.parse(definition_json)
+    let current = pi_chord.json.get(st.clone(), "definition")
+    if pi_chord.json.equal(current.clone(), def.clone()) { return state_json.clone() }
+    let cur_version = pi_chord.json.get_i64(current.clone(), "version", 0)
+    let new_version = pi_chord.json.get_i64(def.clone(), "version", 0)
+    if new_version < cur_version {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("error", pi_chord.json.jstr("run state definition version cannot go backwards")),
+            ("ok", pi_chord.json.bool(false)),
+        ]))
+    }
+    let out = pi_chord.json.set(st.clone(), "definition", def)
+    if new_version != cur_version {
+        let states = pi_chord.json.keys(pi_chord.json.get(st.clone(), "states"))
+        let older = pi_chord.json.get(st.clone(), "older")
+        for i in 0..states.len() {
+            let id = states[i].clone()
+            if !pi_chord.json.has(older.clone(), id.clone()) {
+                older = pi_chord.json.set(older, id, current.clone())
+            }
+        }
+        out = pi_chord.json.set(out, "older", older)
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("state", out)]))
+}
+
+pub fn run_states_value(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if !pi_chord.json.has(states.clone(), id) { return "null" }
+    pi_chord.json.encode(pi_chord.json.get(states, id))
+}
+
+pub fn run_states_create(state_json: str, id: str, value_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.set(pi_chord.json.get(st.clone(), "states"), id, pi_chord.json.parse(value_json))
+    pi_chord.json.encode(pi_chord.json.set(st, "states", states))
+}
+
+pub fn run_states_retire(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = st.clone()
+    out = pi_chord.json.set(out, "states", pi_chord.json.remove(pi_chord.json.get(st.clone(), "states"), id))
+    out = pi_chord.json.set(out, "older", pi_chord.json.remove(pi_chord.json.get(st.clone(), "older"), id))
+    out = pi_chord.json.set(out, "stored", pi_chord.json.remove(pi_chord.json.get(st.clone(), "stored"), id))
+    out = pi_chord.json.set(out, "held", pi_chord.json.remove(pi_chord.json.get(st.clone(), "held"), id))
+    pi_chord.json.encode(out)
+}
+
+pub fn run_states_and_dependencies_drop(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st, "states", pi_chord.json.empty_obj())
+    let out = pi_chord.json.set(out, "older", pi_chord.json.empty_obj())
+    let out = pi_chord.json.set(out, "stored", pi_chord.json.empty_obj())
+    pi_chord.json.encode(pi_chord.json.set(out, "held", pi_chord.json.empty_obj()))
+}
+
+/// Applies ops to the state value id (checks presence) and returns {state, value, ops}.
+pub fn run_states_change(state_json: str, id: str, ops_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if !pi_chord.json.has(states.clone(), id) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(false)),
+            ("error", pi_chord.json.jstr("run state retired")),
+        ]))
+    }
+    let old_json = pi_chord.json.encode(pi_chord.json.get(states.clone(), id))
+    let new_json = try { pi_chord.delta.apply_json(old_json, ops_json)? } catch { _ => "" }
+    if new_json == "" {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(false)), ("error", pi_chord.json.jstr("invalid ops"))]))
+    }
+    let states2 = pi_chord.json.set(states, id, pi_chord.json.parse(new_json.clone()))
+    let out = pi_chord.json.set(st, "states", states2)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)),
+        ("state", out),
+        ("value", pi_chord.json.parse(new_json)),
+        ("ops", pi_chord.json.parse(ops_json)),
+    ]))
+}
+
+pub fn run_states_held_ids(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.empty_arr()
+    for k in pi_chord.json.sorted_keys(pi_chord.json.get(st, "held")) { out = pi_chord.json.arr_push(out, pi_chord.json.jstr(k)) }
+    pi_chord.json.encode(out)
+}
+
+pub fn run_states_deadline(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let held = pi_chord.json.get(st.clone(), "held")
+    if !pi_chord.json.has(held.clone(), id) { return "null" }
+    pi_chord.json.encode(pi_chord.json.get(pi_chord.json.get(held, id), "deadline"))
+}
+
+pub fn run_states_hold(state_json: str, id: str, deadline: u64, base: bool) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let held = pi_chord.json.get(st.clone(), "held")
+    let prev = pi_chord.json.get(held.clone(), id)
+    let d = if pi_chord.json.is_null(prev.clone()) { deadline }
+        else { let old = pi_chord.json.get_u64(prev.clone(), "deadline", deadline); if old < deadline { old } else { deadline } }
+    let h = pi_chord.json.obj([
+        ("deadline", pi_chord.json.numu(d)),
+        ("base", pi_chord.json.bool(base || (!pi_chord.json.is_null(prev.clone()) && pi_chord.json.get_bool(prev.clone(), "base", false)))),
+    ])
+    let out = pi_chord.json.set(st, "held", pi_chord.json.set(held, id, h))
+    pi_chord.json.encode(pi_chord.json.set(out, "lastHeldDeadline", pi_chord.json.numu(d)))
+}
+
+pub fn run_states_settle_held(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st.clone(), "held", pi_chord.json.remove(pi_chord.json.get(st.clone(), "held"), id))
+    pi_chord.json.encode(out)
+}
+
+pub fn run_states_stage_held(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let held = pi_chord.json.get(st.clone(), "held")
+    if !pi_chord.json.has(held.clone(), id) {
+        return pi_chord.json.encode(pi_chord.json.obj([("staged", pi_chord.json.bool(false)), ("state", st)]))
+    }
+    let h = pi_chord.json.get(held.clone(), id)
+    let states = pi_chord.json.get(st.clone(), "states")
+    let value = if pi_chord.json.has(states.clone(), id) { pi_chord.json.get(states, id) } else { pi_chord.json.null() }
+    let base = pi_chord.json.get_bool(h.clone(), "base", false)
+    let stored = pi_chord.json.get(st.clone(), "stored")
+    let prev = pi_chord.json.get(stored.clone(), id)
+    let revision = if pi_chord.json.is_null(prev.clone()) { 1 } else { pi_chord.json.get_u64(prev.clone(), "revision", 1) + 1 }
+    let after = pi_chord.json.obj([
+        ("id", if pi_chord.json.is_null(prev.clone()) { pi_chord.json.numu(1) } else { pi_chord.json.get(prev.clone(), "id") }),
+        ("revision", pi_chord.json.numu(revision)),
+        ("version", pi_chord.json.numu(pi_chord.json.get_u64(pi_chord.json.get(st.clone(), "definition"), "version", 1))),
+        ("deltasSinceBase", pi_chord.json.numu(if base { 0 } else { pi_chord.json.get_u64(if pi_chord.json.is_null(prev.clone()) { pi_chord.json.obj([]) } else { prev.clone() }, "deltasSinceBase", 0) + 1 })),
+    ])
+    let stored2 = pi_chord.json.set(stored, id, after)
+    let out = pi_chord.json.set(st.clone(), "stored", stored2)
+    let out = pi_chord.json.set(out, "held", pi_chord.json.remove(held, id))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("staged", pi_chord.json.bool(true)),
+        ("state", out),
+        ("id", pi_chord.json.get(after.clone(), "id")),
+        ("base", pi_chord.json.bool(base)),
+        ("value", value),
+    ]))
+}
+
+pub fn run_states_migrated(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let older = pi_chord.json.get(st.clone(), "older")
+    if !pi_chord.json.has(older.clone(), id) { return run_states_value(state_json, id) }
+    // Migration: callers may supply a migrate descriptor; without one old value passes through.
+    let old_value = run_states_value(state_json, id)
+    let def = pi_chord.json.get(st.clone(), "definition")
+    if pi_chord.json.has(def.clone(), "migrate") {
+        let m = pi_chord.json.get(def.clone(), "migrate")
+        if pi_chord.json.is_obj(m.clone()) && pi_chord.json.get_str(m.clone(), "kind") == "constant" {
+            return pi_chord.json.encode(pi_chord.json.get(m, "value"))
+        }
+    }
+    old_value
+}
+
+// ---------------------------------------------------------------------------
+// running.ts — `running` source state
+// ---------------------------------------------------------------------------
+
+pub fn running_new(label: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("running")),
+        ("label", pi_chord.json.jstr(label)),
+        ("ended", pi_chord.json.bool(false)),
+        ("list", pi_chord.json.empty_arr()),
+        ("ops", pi_chord.json.empty_arr()),
+        ("listed", pi_chord.json.bool(false)),
+        ("watched", pi_chord.json.bool(false)),
+    ]))
+}
+
+pub fn running_value(state_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("code", pi_chord.json.jstr("released")),
+            ("reason", pi_chord.json.jstr("ended")),
+            ("message", pi_chord.json.jstr("${pi_chord.json.get_str(s, "label")}: ended")),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.get(s, "list"))
+}
+
+pub fn running_add(state_json: str, entry_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) { return state_json.clone() }
+    let list = pi_chord.json.get(s.clone(), "list")
+    let idx = pi_chord.json.arr_len(list.clone())
+    let out = pi_chord.json.set(s.clone(), "list", pi_chord.json.arr_push(list, pi_chord.json.parse(entry_json)))
+    if pi_chord.json.get_bool(s.clone(), "watched", false) {
+        let ops = pi_chord.json.get(s.clone(), "ops")
+        let op = pi_chord.json.arr([
+            pi_chord.json.jstr("p"), pi_chord.json.empty_arr(), pi_chord.json.numu(idx), pi_chord.json.numu(0),
+            pi_chord.json.arr([pi_chord.json.parse(entry_json)]),
+        ])
+        out = pi_chord.json.set(out, "ops", pi_chord.json.arr_push(ops, op))
+        out = pi_chord.json.set(out, "listed", pi_chord.json.bool(true))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn running_replace(state_json: str, before_json: str, after_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) { return state_json.clone() }
+    let list = pi_chord.json.get(s.clone(), "list")
+    let before = pi_chord.json.parse(before_json)
+    let idx = find_json_index(list.clone(), before.clone())
+    if idx < 0 { return state_json.clone() }
+    let out = pi_chord.json.set(s.clone(), "list", pi_chord.json.arr_set(list, idx.to_u64(), pi_chord.json.parse(after_json)))
+    if pi_chord.json.get_bool(s.clone(), "watched", false) {
+        let ops = pi_chord.json.get(s.clone(), "ops")
+        let op = pi_chord.json.arr([
+            pi_chord.json.jstr("s"), pi_chord.json.arr([pi_chord.json.numu(idx.to_u64())]), pi_chord.json.parse(after_json),
+        ])
+        out = pi_chord.json.set(out, "ops", pi_chord.json.arr_push(ops, op))
+        out = pi_chord.json.set(out, "listed", pi_chord.json.bool(true))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn running_state_changed(state_json: str, before_json: str, after_json: str, ops_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) { return state_json.clone() }
+    let list = pi_chord.json.get(s.clone(), "list")
+    let before = pi_chord.json.parse(before_json)
+    let idx = find_json_index(list.clone(), before.clone())
+    if idx < 0 { return state_json.clone() }
+    let out = pi_chord.json.set(s.clone(), "list", pi_chord.json.arr_set(list, idx.to_u64(), pi_chord.json.parse(after_json)))
+    if pi_chord.json.get_bool(s.clone(), "watched", false) {
+        let ops = pi_chord.json.get(s.clone(), "ops")
+        let child = pi_chord.json.parse(ops_json)
+        let prefix = pi_chord.json.arr([pi_chord.json.numu(idx.to_u64()), pi_chord.json.jstr("state")])
+        for i in 0..pi_chord.json.arr_len(child.clone()) {
+            let op = pi_chord.delta.op_at(pi_chord.json.encode(prefix.clone()), pi_chord.json.encode(pi_chord.json.arr_get(child.clone(), i)))
+            ops = pi_chord.json.arr_push(ops, pi_chord.json.parse(op))
+        }
+        out = pi_chord.json.set(out, "ops", ops)
+        out = pi_chord.json.set(out, "listed", pi_chord.json.bool(true))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn running_remove(state_json: str, entry_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) { return state_json.clone() }
+    let list = pi_chord.json.get(s.clone(), "list")
+    let idx = find_json_index(list.clone(), pi_chord.json.parse(entry_json))
+    if idx < 0 { return state_json.clone() }
+    let out_list = pi_chord.json.empty_arr()
+    let n = pi_chord.json.arr_len(list.clone())
+    for i in 0..n {
+        if i != idx.to_u64() { out_list = pi_chord.json.arr_push(out_list, pi_chord.json.arr_get(list.clone(), i)) }
+    }
+    let out = pi_chord.json.set(s.clone(), "list", out_list)
+    if pi_chord.json.get_bool(s.clone(), "watched", false) {
+        let ops = pi_chord.json.get(s.clone(), "ops")
+        let op = pi_chord.json.arr([
+            pi_chord.json.jstr("p"), pi_chord.json.empty_arr(), pi_chord.json.numu(idx.to_u64()), pi_chord.json.numu(1), pi_chord.json.empty_arr(),
+        ])
+        out = pi_chord.json.set(out, "ops", pi_chord.json.arr_push(ops, op))
+        out = pi_chord.json.set(out, "listed", pi_chord.json.bool(true))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn running_deliver(state_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let ops = pi_chord.json.get(s.clone(), "ops")
+    let out = pi_chord.json.set(s.clone(), "ops", pi_chord.json.empty_arr())
+    let out = pi_chord.json.set(out, "listed", pi_chord.json.bool(false))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("value", pi_chord.json.get(s.clone(), "list")),
+        ("ops", ops),
+        ("retired", pi_chord.json.bool(false)),
+    ]))
+}
+
+pub fn running_end(state_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let empty = pi_chord.json.empty_arr()
+    let out = pi_chord.json.set(s, "list", empty)
+    let out = pi_chord.json.set(out, "ops", pi_chord.json.empty_arr())
+    pi_chord.json.encode(pi_chord.json.set(out, "ended", pi_chord.json.bool(true)))
+}
+
+pub fn running_end_kind(state_json: str) -> str {
+    let s = pi_chord.json.parse(state_json)
+    if pi_chord.json.get_bool(s.clone(), "ended", false) { "ended" } else { "" }
+}
+
+priv fn find_json_index(list: std.json.Value, item: std.json.Value) -> i64 {
+    let n = pi_chord.json.arr_len(list.clone())
+    for i in 0..n {
+        if pi_chord.json.equal(pi_chord.json.arr_get(list.clone(), i), item.clone()) { return i.to_i64() }
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// run.ts — JobRun / Outcome helpers
+// ---------------------------------------------------------------------------
+
+pub fn job_run_new(id: str, version: u64, fingerprint: str, key_json: str, args_json: str, phase: str, trace_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("jobRun")),
+        ("id", pi_chord.json.jstr(id)),
+        ("version", pi_chord.json.numu(version)),
+        ("fingerprint", pi_chord.json.jstr(fingerprint)),
+        ("key", pi_chord.json.parse(key_json)),
+        ("args", pi_chord.json.parse(args_json)),
+        ("phase", pi_chord.json.jstr(phase)),
+        ("restarts", pi_chord.json.numu(0)),
+        ("finishFailures", pi_chord.json.numu(0)),
+        ("abortMarked", pi_chord.json.bool(false)),
+        ("resuming", pi_chord.json.bool(false)),
+        ("blocked", pi_chord.json.null()),
+        ("outcome", pi_chord.json.null()),
+        ("trace", pi_chord.json.parse(trace_json)),
+        ("entry", pi_chord.json.null()),
+        ("mapped", pi_chord.json.null()),
+        ("blockedPhase", pi_chord.json.null()),
+        ("invocation", pi_chord.json.null()),
+        ("waitState", pi_chord.json.jstr("waiting")),
+    ]))
+}
+
+pub fn job_run_entry_for(run_json: str, state_json: str, args_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    let phase = pi_chord.json.get_str(r.clone(), "phase")
+    let id = pi_chord.json.get_str(r.clone(), "id")
+    let version = pi_chord.json.get_u64(r.clone(), "version", 0)
+    let key = pi_chord.json.get(r.clone(), "key")
+    if phase == "blocked" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("id", pi_chord.json.jstr(id)),
+            ("version", pi_chord.json.numu(version)),
+            ("phase", pi_chord.json.jstr("blocked")),
+            ("reason", pi_chord.json.get(r, "blocked")),
+        ]))
+    }
+    let out = pi_chord.json.obj([
+        ("id", pi_chord.json.jstr(id)),
+        ("version", pi_chord.json.numu(version)),
+        ("args", pi_chord.json.parse(args_json)),
+        ("phase", pi_chord.json.jstr(if phase == "finishing" { "finishing" } else { "running" })),
+    ])
+    if !pi_chord.json.is_null(key.clone()) { out = pi_chord.json.set(out, "key", key) }
+    let state = pi_chord.json.parse(state_json)
+    if !pi_chord.json.is_null(state.clone()) { out = pi_chord.json.set(out, "state", state) }
+    pi_chord.json.encode(out)
+}
+
+pub fn job_run_begin(run_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    let inv = pi_chord.json.obj([
+        ("state", pi_chord.json.jstr("running")),
+        ("abort", pi_chord.json.obj([("aborted", pi_chord.json.bool(false)), ("reason", pi_chord.json.null())])),
+        ("ended", pi_chord.json.bool(false)),
+        ("sealed", pi_chord.json.bool(false)),
+    ])
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("run", pi_chord.json.set(r, "invocation", inv)),
+        ("invocation", inv),
+    ]))
+}
+
+pub fn job_run_invoked(run_json: str) -> bool {
+    let r = pi_chord.json.parse(run_json)
+    let inv = pi_chord.json.get(r, "invocation")
+    !pi_chord.json.is_null(inv.clone()) && pi_chord.json.get_str(inv, "state") == "running"
+}
+
+pub fn job_run_entry_set(run_json: str, entry_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    pi_chord.json.encode(pi_chord.json.set(r, "entry", pi_chord.json.parse(entry_json)))
+}
+
+pub fn job_run_settle(run_json: str, settled_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    let settled = pi_chord.json.parse(settled_json)
+    let outcome = if pi_chord.json.get_str(settled.clone(), "kind") == "done" {
+        job_outcome_done(pi_chord.json.get_str(r.clone(), "id"), pi_chord.json.encode(pi_chord.json.get(r.clone(), "args")), "null", pi_chord.json.encode(pi_chord.json.get(settled.clone(), "result")))
+    } else {
+        job_outcome_failed(pi_chord.json.get_str(r.clone(), "id"), pi_chord.json.encode(pi_chord.json.get(r.clone(), "args")), "null", pi_chord.json.encode(pi_chord.json.get(settled, "error")))
+    }
+    let out = pi_chord.json.set(r.clone(), "outcome", pi_chord.json.parse(outcome))
+    let out = pi_chord.json.set(out, "phase", pi_chord.json.jstr("finishing"))
+    let out = pi_chord.json.set(out, "waitState", pi_chord.json.jstr("waiting"))
+    if pi_chord.json.get_bool(r.clone(), "failPhase", false) {
+        // removed marker; no effect
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn job_run_resolve_state(outcome_json: str, kind: str, error_json: str) -> str {
+    if kind == "done" {
+        pi_chord.json.encode(pi_chord.json.obj([
+            ("waitState", pi_chord.json.jstr("done")),
+            ("outcome", pi_chord.json.parse(outcome_json)),
+        ]))
+    } else {
+        pi_chord.json.encode(pi_chord.json.obj([
+            ("waitState", pi_chord.json.jstr("failed")),
+            ("error", pi_chord.json.parse(error_json)),
+        ]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// records.ts — JobRecords over JSON state
+// ---------------------------------------------------------------------------
+
+pub fn records_new(definition_json: str, label: str) -> str {
+    let def = pi_chord.json.parse(definition_json)
+    let name = pi_chord.json.get_str(def.clone(), "name")
+    let label_full = "${label} job ${name}"
+    let persist = pi_chord.json.get(def.clone(), "persist")
+    let has_state = pi_chord.json.get_bool(def.clone(), "hasState", false)
+    let states = if has_state { pi_chord.json.parse(run_states_new(pi_chord.json.encode(pi_chord.json.get(def.clone(), "state")))) } else { pi_chord.json.null() }
+    let persisted = if pi_chord.json.is_null(persist.clone()) { pi_chord.json.null() } else { pi_chord.json.parse(persisted_runs_new()) }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("jobRecords")),
+        ("definition", def),
+        ("label", pi_chord.json.jstr(label)),
+        ("name", pi_chord.json.jstr(label_full)),
+        ("runs", pi_chord.json.empty_obj()),
+        ("keys", pi_chord.json.empty_obj()),
+        ("active", pi_chord.json.numu(0)),
+        ("running", pi_chord.json.parse(running_new(label_full.clone()))),
+        ("states", states),
+        ("persisted", persisted),
+        ("waiting", pi_chord.json.empty_arr()),
+        ("stopped", pi_chord.json.empty_arr()),
+        ("loaded", pi_chord.json.bool(false)),
+        ("ended", pi_chord.json.null()),
+        ("declared", pi_chord.json.bool(true)),
+        ("job", pi_chord.json.null()),
+        ("idSeq", pi_chord.json.numu(0)),
+    ]))
+}
+
+pub fn records_check(state_json: str, definition_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let def = pi_chord.json.parse(definition_json)
+    let cur = pi_chord.json.get(st.clone(), "definition")
+    let name = pi_chord.json.get_str(st.clone(), "name")
+    if pi_chord.json.get_i64(cur.clone(), "version", 0) == pi_chord.json.get_i64(def.clone(), "version", 0)
+        && pi_chord.json.get_str(cur.clone(), "fingerprint") != pi_chord.json.get_str(def.clone(), "fingerprint") {
+        return err("${name}: its schema changed without a version bump (version ${pi_chord.json.get_i64(def, "version", 0)})")
+    }
+    let state_def = pi_chord.json.get(def.clone(), "state")
+    let states = pi_chord.json.get(st.clone(), "states")
+    if !pi_chord.json.is_null(state_def.clone()) && !pi_chord.json.is_null(states.clone()) {
+        let cur_state = pi_chord.json.get(states.clone(), "definition")
+        let cv = pi_chord.json.get_i64(cur_state.clone(), "version", 0)
+        let nv = pi_chord.json.get_i64(state_def.clone(), "version", 0)
+        if nv < cv { return err("${name}: state definition version cannot go backwards") }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(true))]))
+}
+
+pub fn records_redefine(state_json: str, definition_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let def = pi_chord.json.parse(definition_json)
+    let cur = pi_chord.json.get(st.clone(), "definition")
+    let out = pi_chord.json.set(st.clone(), "declared", pi_chord.json.bool(true))
+    if pi_chord.json.equal(cur.clone(), def.clone()) { return pi_chord.json.encode(out) }
+    out = pi_chord.json.set(out, "definition", def.clone())
+    let has_state = pi_chord.json.get_bool(def.clone(), "hasState", false)
+    if has_state {
+        let states = pi_chord.json.get(out.clone(), "states")
+        if pi_chord.json.is_null(states.clone()) {
+            out = pi_chord.json.set(out, "states", pi_chord.json.parse(run_states_new(pi_chord.json.encode(pi_chord.json.get(def.clone(), "state")))))
+        } else {
+            let res = pi_chord.json.parse(run_states_redefine(pi_chord.json.encode(states), pi_chord.json.encode(pi_chord.json.get(def, "state"))))
+            if pi_chord.json.get_bool(res.clone(), "ok", false) {
+                out = pi_chord.json.set(out, "states", pi_chord.json.get(res, "state"))
+            }
+        }
+    }
+    let runs = pi_chord.json.get(out.clone(), "runs")
+    let ids = pi_chord.json.sorted_keys(runs.clone())
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let run = pi_chord.json.get(runs.clone(), id.clone())
+        if !pi_chord.json.is_null(pi_chord.json.get(run.clone(), "entry")) {
+            let entry = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(run.clone()), "null", pi_chord.json.encode(pi_chord.json.get(run.clone(), "args"))))
+            let new_run = pi_chord.json.set(run, "entry", entry)
+            runs = pi_chord.json.set(runs, id, new_run)
+            // Also update running list entry in place.
+            let entry2 = pi_chord.json.get(new_run.clone(), "entry")
+            let before = pi_chord.json.get(st.clone(), "runs")
+            let old = pi_chord.json.get(before.clone(), id.clone())
+            let old_entry = pi_chord.json.get(old.clone(), "entry")
+            if !pi_chord.json.is_null(old_entry.clone()) {
+                let r = pi_chord.json.parse(running_replace(pi_chord.json.encode(pi_chord.json.get(out.clone(), "running")), pi_chord.json.encode(old_entry), pi_chord.json.encode(entry2)))
+                out = pi_chord.json.set(out, "running", r)
+            }
+        }
+    }
+    out = pi_chord.json.set(out, "runs", runs)
+    pi_chord.json.encode(out)
+}
+
+pub fn job_records_undeclare(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if !pi_chord.json.get_bool(st.clone(), "declared", true) || !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "ended")) { return state_json.clone() }
+    let out = pi_chord.json.set(st.clone(), "declared", pi_chord.json.bool(false))
+    let out = pi_chord.json.set(out, "job", pi_chord.json.null())
+    let waiting = pi_chord.json.get(st.clone(), "waiting")
+    let out = pi_chord.json.set(out, "waiting", pi_chord.json.empty_arr())
+    for i in 0..pi_chord.json.arr_len(waiting.clone()) {
+        let id = pi_chord.json.arr_get(waiting.clone(), i)
+        out = pi_chord.json.parse(records_record(pi_chord.json.encode(out), pi_chord.json.as_str(id), "block", "version"))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn records_takes(run_json: str, definition_json: str) -> bool {
+    let r = pi_chord.json.parse(run_json)
+    let d = pi_chord.json.parse(definition_json)
+    let rv = pi_chord.json.get_u64(r.clone(), "version", 0)
+    let dv = pi_chord.json.get_u64(d.clone(), "version", 0)
+    if rv == dv { return pi_chord.json.get_str(r.clone(), "fingerprint") == pi_chord.json.get_str(d, "fingerprint") }
+    if rv < dv {
+        let accepts = pi_chord.json.get(d, "accepts")
+        return pi_chord.json.has(accepts, "${rv}")
+    }
+    false
+}
+
+pub fn records_args_of(run_json: str, definition_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    let d = pi_chord.json.parse(definition_json)
+    let rv = pi_chord.json.get_u64(r.clone(), "version", 0)
+    let dv = pi_chord.json.get_u64(d.clone(), "version", 0)
+    if rv == dv { return pi_chord.json.encode(pi_chord.json.get(r.clone(), "args")) }
+    let mapped = pi_chord.json.get(r.clone(), "mapped")
+    if !pi_chord.json.is_null(mapped.clone()) && pi_chord.json.get_u64(mapped.clone(), "version", 0) == dv {
+        return pi_chord.json.encode(pi_chord.json.get(mapped, "args"))
+    }
+    let accepts = pi_chord.json.get(d.clone(), "accepts")
+    let adapter = pi_chord.json.get(accepts.clone(), "${rv}")
+    let mapper = pi_chord.json.get(adapter, "args")
+    let mapped_args = apply_mapper(pi_chord.json.get(r.clone(), "args"), mapper)
+    pi_chord.json.encode(mapped_args)
+}
+
+priv fn apply_mapper(value: std.json.Value, mapper: std.json.Value) -> std.json.Value {
+    if pi_chord.json.is_obj(mapper.clone()) {
+        let kind = pi_chord.json.get_str(mapper.clone(), "kind")
+        if kind == "constant" { return pi_chord.json.get(mapper, "value") }
+        if kind == "field" { return pi_chord.json.get(value, pi_chord.json.get_str(mapper, "name")) }
+    }
+    value.clone()
+}
+
+pub fn records_outcome_of(run_json: str, definition_json: str, state_value_json: str) -> str {
+    let r = pi_chord.json.parse(run_json)
+    let d = pi_chord.json.parse(definition_json)
+    let outcome = pi_chord.json.get(r.clone(), "outcome")
+    if pi_chord.json.is_null(outcome.clone()) { return "null" }
+    let rv = pi_chord.json.get_u64(r.clone(), "version", 0)
+    let dv = pi_chord.json.get_u64(d.clone(), "version", 0)
+    if rv == dv { return pi_chord.json.encode(outcome) }
+    let args_json = records_args_of(run_json, definition_json)
+    let mapped = pi_chord.json.get(r.clone(), "mapped")
+    if !pi_chord.json.is_null(mapped.clone()) && !pi_chord.json.is_null(pi_chord.json.get(mapped.clone(), "outcome")) {
+        return pi_chord.json.encode(pi_chord.json.get(mapped, "outcome"))
+    }
+    if pi_chord.json.get_str(outcome.clone(), "kind") == "done" {
+        let adapter = pi_chord.json.get(pi_chord.json.get(d.clone(), "accepts"), "${rv}")
+        let mapper = pi_chord.json.get(adapter, "result")
+        let result = apply_mapper(pi_chord.json.get(outcome.clone(), "result"), mapper)
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("id", pi_chord.json.jstr(pi_chord.json.get_str(r.clone(), "id"))),
+            ("args", pi_chord.json.parse(args_json)),
+            ("state", pi_chord.json.parse(state_value_json)),
+            ("kind", pi_chord.json.jstr("done")),
+            ("result", result),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("id", pi_chord.json.jstr(pi_chord.json.get_str(r.clone(), "id"))),
+        ("args", pi_chord.json.parse(args_json)),
+        ("state", pi_chord.json.parse(state_value_json)),
+        ("kind", pi_chord.json.jstr("failed")),
+        ("error", pi_chord.json.get(outcome, "error")),
+    ]))
+}
+
+pub fn job_records_outcome(state_json: str, id: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("code", pi_chord.json.jstr("gone")),
+            ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st, "name")}: no unsettled run ${id}")),
+        ]))
+    }
+    let run = pi_chord.json.get(runs.clone(), id)
+    let outcome = pi_chord.json.get(run.clone(), "outcome")
+    if pi_chord.json.is_null(outcome.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("pending", pi_chord.json.bool(true)),
+            ("message", pi_chord.json.jstr("outcome waits for finish")),
+        ]))
+    }
+    let ws = pi_chord.json.get_str(run.clone(), "waitState")
+    if ws == "failed" {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("rejected", pi_chord.json.bool(true)),
+            ("error", pi_chord.json.get(run, "error")),
+        ]))
+    }
+    pi_chord.json.encode(outcome)
+}
+
+pub fn job_records_abort(state_json: str, id: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = st.clone()
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) || !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "ended")) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("result", pi_chord.json.jstr("terminal")), ("state", st),
+        ]))
+    }
+    let run = pi_chord.json.get(runs.clone(), id)
+    let phase = pi_chord.json.get_str(run.clone(), "phase")
+    if phase == "blocked" {
+        // drop: remove run and reject waiters aborted.
+        let new_runs = pi_chord.json.remove(runs.clone(), id)
+        out = pi_chord.json.set(out, "runs", new_runs)
+        let running = pi_chord.json.get(out.clone(), "running")
+        let entry = pi_chord.json.get(run.clone(), "entry")
+        if !pi_chord.json.is_null(entry.clone()) {
+            out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_remove(pi_chord.json.encode(running), pi_chord.json.encode(entry))))
+        }
+        let active = pi_chord.json.get_u64(out.clone(), "active", 0)
+        if phase == "blocked" || phase == "finishing" {
+            if active > 0 { out = pi_chord.json.set(out, "active", pi_chord.json.numu(active - 1)) }
+        }
+        out = maybe_retire_state(out, id)
+        let err = pi_chord.json.obj([
+            ("code", pi_chord.json.jstr("aborted")),
+            ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st.clone(), "name")}: run ${id} aborted")),
+        ])
+        out = pi_chord.json.set(out, "lastRejected", err)
+        return pi_chord.json.encode(pi_chord.json.obj([("result", pi_chord.json.jstr("marked")), ("state", out)]))
+    }
+    let marked = pi_chord.json.set(run.clone(), "abortMarked", pi_chord.json.bool(true))
+    let runs2 = pi_chord.json.set(runs.clone(), id, marked.clone())
+    out = pi_chord.json.set(out, "runs", runs2)
+    if phase != "finishing" {
+        let inv = pi_chord.json.get(marked.clone(), "invocation")
+        if !pi_chord.json.is_null(inv.clone()) {
+            let abort = pi_chord.json.obj([
+                ("aborted", pi_chord.json.bool(true)),
+                ("reason", pi_chord.json.obj([
+                    ("code", pi_chord.json.jstr("aborted")),
+                    ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st.clone(), "name")}: run ${id} aborted")),
+                ])),
+            ])
+            let inv2 = pi_chord.json.set(inv, "abort", abort)
+            let sealed = pi_chord.json.set(marked.clone(), "invocation", inv2)
+            // Run settles failed aborted (unless already outcome).
+            if pi_chord.json.is_null(pi_chord.json.get(sealed.clone(), "outcome")) {
+                let settled = pi_chord.json.parse(job_run_settle(pi_chord.json.encode(sealed.clone()), pi_chord.json.encode(pi_chord.json.obj([
+                    ("kind", pi_chord.json.jstr("failed")),
+                    ("error", pi_chord.json.parse(job_error_aborted("abort"))),
+                ]))))
+                let entry = pi_chord.json.get(marked.clone(), "entry")
+                let out_runs = pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id, settled.clone())
+                out = pi_chord.json.set(out, "runs", out_runs)
+                if !pi_chord.json.is_null(entry.clone()) {
+                    let e2 = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(settled.clone()), run_state_value(st.clone(), id), pi_chord.json.encode(pi_chord.json.get(settled.clone(), "args"))))
+                    let running = pi_chord.json.get(out.clone(), "running")
+                    out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_replace(pi_chord.json.encode(running), pi_chord.json.encode(entry), pi_chord.json.encode(e2))))
+                }
+            }
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("result", pi_chord.json.jstr("marked")), ("state", out)]))
+}
+
+pub fn records_stage(state_json: str, args_json: str, options_json: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let def = pi_chord.json.get(st.clone(), "definition")
+    let options = pi_chord.json.parse(options_json)
+    let args = pi_chord.json.parse(args_json)
+    let checked_s = pi_chord.data.check(pi_chord.json.encode(pi_chord.json.get(def.clone(), "args")), args_json, "args")
+    let checked = pi_chord.json.parse(checked_s.clone())
+    if !pi_chord.json.get_bool(checked.clone(), "ok", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(false)), ("error", checked),
+        ]))
+    }
+    let staged = pi_chord.json.get(st.clone(), "staged")
+    let staged_started = if pi_chord.json.is_null(staged.clone()) { pi_chord.json.empty_arr() } else { pi_chord.json.get(staged.clone(), "started") }
+    let key = pi_chord.json.get(options.clone(), "key")
+    let key_str = if pi_chord.json.is_null(key.clone()) { "" } else { pi_chord.json.get_str(options.clone(), "key") }
+    if !pi_chord.json.is_null(key.clone()) {
+        let keys = pi_chord.json.get(st.clone(), "keys")
+        if pi_chord.json.has(keys.clone(), key_str) {
+            let known_id = pi_chord.json.get_str(keys, key_str)
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("ok", pi_chord.json.bool(true)), ("deduped", pi_chord.json.bool(true)), ("id", pi_chord.json.jstr(known_id)), ("state", st),
+            ]))
+        }
+        for i in 0..pi_chord.json.arr_len(staged_started.clone()) {
+            let rid = pi_chord.json.get_str(pi_chord.json.arr_get(staged_started.clone(), i), "id")
+            let run = pi_chord.json.get(pi_chord.json.get(st.clone(), "runs"), rid.clone())
+            if !pi_chord.json.is_null(run.clone()) && pi_chord.json.get_str(run.clone(), "key") == key_str {
+                return pi_chord.json.encode(pi_chord.json.obj([
+                    ("ok", pi_chord.json.bool(true)), ("deduped", pi_chord.json.bool(true)), ("id", pi_chord.json.jstr(rid)), ("state", st),
+                ]))
+            }
+        }
+    }
+    let concurrency = pi_chord.json.get(def.clone(), "concurrency")
+    let active = pi_chord.json.get_u64(st.clone(), "active", 0)
+    let finishing_adjust: u64 = if !pi_chord.json.is_null(staged.clone()) && !pi_chord.json.is_null(pi_chord.json.get(staged.clone(), "finishing")) { 1 } else { 0 }
+    let use_active: u64 = if active > finishing_adjust { active - finishing_adjust } else { 0 }
+    let limit = pi_chord.json.get_u64(pi_chord.json.obj([("v", concurrency.clone())]), "v", 0)
+    if !pi_chord.json.is_null(concurrency.clone()) && use_active >= limit {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(false)),
+            ("error", pi_chord.json.obj([
+                ("code", pi_chord.json.jstr("unavailable")),
+                ("reason", pi_chord.json.jstr("busy")),
+                ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st.clone(), "name")}: at its concurrency limit (${limit})")),
+            ])),
+        ]))
+    }
+    let seq = pi_chord.json.get_u64(st.clone(), "idSeq", 0) + 1
+    let id = uuid_from_seq(seq)
+    let phase = if pi_chord.json.is_null(pi_chord.json.get(def.clone(), "persist")) { "running" } else { "pending" }
+    let trace = pi_chord.json.get(pi_chord.json.parse(context_json), "carrier")
+    let run = pi_chord.json.parse(job_run_new(id.clone(), pi_chord.json.get_u64(def.clone(), "version", 0), pi_chord.json.get_str(def.clone(), "fingerprint"), pi_chord.json.encode(key.clone()), args_json, phase, pi_chord.json.encode(trace)))
+    let state_value = "null"
+    let has_state = !pi_chord.json.is_null(pi_chord.json.get(def.clone(), "state"))
+    if has_state {
+        let sdef = pi_chord.json.get(def.clone(), "state")
+        state_value = if pi_chord.json.has(sdef.clone(), "initial") { pi_chord.json.encode(pi_chord.json.get(sdef, "initial")) }
+            else if pi_chord.json.has(sdef.clone(), "initialJson") { pi_chord.json.get_str(sdef, "initialJson") }
+            else { "{}" }
+        run = pi_chord.json.set(run, "state", pi_chord.json.parse(state_value))
+    }
+    let entry = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(run.clone()), state_value, args_json))
+    run = pi_chord.json.set(run, "entry", entry)
+    let runs = pi_chord.json.set(pi_chord.json.get(st.clone(), "runs"), id.clone(), run.clone())
+    let out = pi_chord.json.set(st.clone(), "runs", runs)
+    out = pi_chord.json.set(out, "idSeq", pi_chord.json.numu(seq))
+    if !pi_chord.json.is_null(key.clone()) { out = pi_chord.json.set(out, "keys", pi_chord.json.set(pi_chord.json.get(st.clone(), "keys"), key_str, pi_chord.json.jstr(id.clone()))) }
+    out = pi_chord.json.set(out, "active", pi_chord.json.numu(active + 1))
+    if has_state {
+        let states = pi_chord.json.get(out.clone(), "states")
+        out = pi_chord.json.set(out, "states", pi_chord.json.parse(run_states_create(pi_chord.json.encode(states), id.clone(), state_value)))
+    }
+    // staged marker
+    let staging = pi_chord.json.obj([
+        ("started", pi_chord.json.arr([run.clone()])),
+        ("finishing", pi_chord.json.get(staged, "finishing")),
+    ])
+    out = pi_chord.json.set(out, "staged", staging)
+    let running = pi_chord.json.get(out.clone(), "running")
+    out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_add(pi_chord.json.encode(running), pi_chord.json.encode(entry))))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)), ("deduped", pi_chord.json.bool(false)),
+        ("id", pi_chord.json.jstr(id)), ("run", run), ("state", out),
+    ]))
+}
+
+priv fn uuid_from_seq(seq: u64) -> str {
+    // Deterministic prefix with uuidv7-compatible layout; unique per records sequence.
+    return "01900000-0000-7000-8000-${pad_hex(seq)}"
+}
+
+priv fn pad_hex(v: u64) -> str {
+    let text = "0123456789abcdef"
+    let out = ""
+    let n = v
+    for k in 0..12 {
+        let d = n % 16
+        out = "${text[d..(d+1)]}${out}"
+        n = n / 16
+    }
+    out
+}
+
+// JSON Value method helper not available; use local function.
+priv fn run_state_value(st: std.json.Value, id: str) -> str {
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) { return "null" }
+    let res = run_states_value(pi_chord.json.encode(states), id)
+    res
+}
+
+pub fn records_commit_stage(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let staged = pi_chord.json.get(st.clone(), "staged")
+    if pi_chord.json.is_null(staged.clone()) { return state_json.clone() }
+    let out = pi_chord.json.set(st.clone(), "staged", pi_chord.json.null())
+    let started = pi_chord.json.get(staged.clone(), "started")
+    for i in 0..pi_chord.json.arr_len(started.clone()) {
+        let run = pi_chord.json.arr_get(started.clone(), i)
+        let id = pi_chord.json.get_str(run.clone(), "id")
+        let key = pi_chord.json.get(run.clone(), "key")
+        if !pi_chord.json.is_null(key.clone()) {
+            out = pi_chord.json.set(out, "keys", pi_chord.json.set(pi_chord.json.get(out.clone(), "keys"), pi_chord.json.get_str(run.clone(), "key"), pi_chord.json.jstr(id.clone())))
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn records_reserve(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) { return state_json.clone() }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    let update = pi_chord.json.set(run.clone(), "phase", pi_chord.json.jstr("running"))
+    let update = pi_chord.json.set(update, "entry", pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(update.clone()), run_state_value(st.clone(), id.clone()), pi_chord.json.encode(pi_chord.json.get(run.clone(), "args")))))
+    let out = pi_chord.json.set(st.clone(), "runs", pi_chord.json.set(runs, id.clone(), update.clone()))
+    let running = pi_chord.json.get(out.clone(), "running")
+    let old_entry = pi_chord.json.get(run.clone(), "entry")
+    if !pi_chord.json.is_null(old_entry.clone()) {
+        out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_replace(pi_chord.json.encode(running), pi_chord.json.encode(old_entry), pi_chord.json.encode(pi_chord.json.get(update.clone(), "entry")))))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn records_progressed(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) { return state_json.clone() }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    if pi_chord.json.get_u64(run.clone(), "restarts", 0) == 0 { return state_json.clone() }
+    let run2 = pi_chord.json.set(run, "restarts", pi_chord.json.numu(0))
+    let out = pi_chord.json.set(st, "runs", pi_chord.json.set(runs, id, run2))
+    pi_chord.json.encode(out)
+}
+
+pub fn records_settled(state_json: str, id: str, settled_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) { return state_json.clone() }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    let settled = job_run_settle(pi_chord.json.encode(run.clone()), settled_json)
+    let mut_settled = pi_chord.json.parse(settled)
+    let state_value = run_state_value(st.clone(), id.clone())
+    if !pi_chord.json.equal(pi_chord.json.parse(state_value.clone()), pi_chord.json.null()) {
+        let oc = pi_chord.json.get(mut_settled.clone(), "outcome")
+        let oc2 = pi_chord.json.set(oc, "state", pi_chord.json.parse(state_value))
+        mut_settled = pi_chord.json.set(mut_settled, "outcome", oc2)
+    }
+    let entry = pi_chord.json.get(run.clone(), "entry")
+    if !pi_chord.json.is_null(entry.clone()) {
+        let e2 = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(mut_settled.clone()), run_state_value(st.clone(), id.clone()), pi_chord.json.encode(pi_chord.json.get(mut_settled.clone(), "args"))))
+        mut_settled = pi_chord.json.set(mut_settled, "entry", e2)
+        let running = pi_chord.json.get(st.clone(), "running")
+        let out_running = pi_chord.json.parse(running_replace(pi_chord.json.encode(running), pi_chord.json.encode(entry), pi_chord.json.encode(e2)))
+        let out = pi_chord.json.set(st.clone(), "runs", pi_chord.json.set(runs, id.clone(), mut_settled.clone()))
+        out = pi_chord.json.set(out, "running", out_running)
+        return pi_chord.json.encode(out)
+    }
+    let out = pi_chord.json.set(st, "runs", pi_chord.json.set(runs, id, mut_settled))
+    pi_chord.json.encode(out)
+}
+
+pub fn records_staging_finishing(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let staged = pi_chord.json.get(st.clone(), "staged")
+    let base = if pi_chord.json.is_null(staged.clone()) { pi_chord.json.obj([("started", pi_chord.json.empty_arr())]) } else { staged.clone() }
+    let out = pi_chord.json.set(base, "finishing", pi_chord.json.jstr(id))
+    pi_chord.json.encode(pi_chord.json.set(st, "staged", out))
+}
+
+pub fn records_finish_attempt(state_json: str, id: str, success: bool, error_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(false)), ("error", pi_chord.json.jstr("gone")), ("state", st)]))
+    }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    let out = st.clone()
+    if success {
+        // delete run, retire state, active--, running remove
+        out = pi_chord.json.set(out, "runs", pi_chord.json.remove(runs.clone(), id.clone()))
+        let keys = pi_chord.json.get(out.clone(), "keys")
+        let key = pi_chord.json.get(run.clone(), "key")
+        if !pi_chord.json.is_null(key.clone()) { out = pi_chord.json.set(out, "keys", pi_chord.json.remove(keys, pi_chord.json.get_str(run.clone(), "key"))) }
+        let active = pi_chord.json.get_u64(out.clone(), "active", 0)
+        if active > 0 { out = pi_chord.json.set(out, "active", pi_chord.json.numu(active - 1)) }
+        let entry = pi_chord.json.get(run.clone(), "entry")
+        if !pi_chord.json.is_null(entry.clone()) {
+            let running = pi_chord.json.get(out.clone(), "running")
+            let r2 = pi_chord.json.parse(running_remove(pi_chord.json.encode(running), pi_chord.json.encode(entry)))
+            let delivered = pi_chord.json.parse(running_deliver(pi_chord.json.encode(r2)))
+            out = pi_chord.json.set(out, "running", pi_chord.json.get(delivered, "state"))
+        }
+        out = maybe_retire_state(out, id.clone())
+        // Resolve waiter done using outcome
+        let outcome = pi_chord.json.get(run.clone(), "outcome")
+        if !pi_chord.json.is_null(outcome.clone()) {
+            let w = pi_chord.json.parse(job_run_resolve_state(pi_chord.json.encode(outcome), "done", "null"))
+            out = pi_chord.json.set(out, "lastOutcomeWork", w)
+        }
+        out = pi_chord.json.set(out, "staged", pi_chord.json.null())
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(true)), ("outcome", outcome), ("state", out)]))
+    }
+    let failures = pi_chord.json.get_u64(run.clone(), "finishFailures", 0) + 1
+    let run2 = pi_chord.json.set(run.clone(), "finishFailures", pi_chord.json.numu(failures))
+    out = pi_chord.json.set(out, "runs", pi_chord.json.set(runs, id.clone(), run2.clone()))
+    let blocked = failures >= FINISH_ATTEMPTS
+    if blocked {
+        let run3 = pi_chord.json.set(run2, "phase", pi_chord.json.jstr("blocked"))
+        let run3 = pi_chord.json.set(run3, "blocked", pi_chord.json.jstr("finish_failed"))
+        out = pi_chord.json.set(out, "runs", pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id.clone(), run3.clone()))
+        let entry = pi_chord.json.get(run.clone(), "entry")
+        if !pi_chord.json.is_null(entry.clone()) {
+            let e2 = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(run3.clone()), "null", pi_chord.json.encode(pi_chord.json.get(run3.clone(), "args"))))
+            let running = pi_chord.json.get(out.clone(), "running")
+            out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_replace(pi_chord.json.encode(running), pi_chord.json.encode(entry), pi_chord.json.encode(e2))))
+        }
+    }
+    out = pi_chord.json.set(out, "staged", pi_chord.json.null())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(false)), ("blocked", pi_chord.json.bool(blocked)),
+        ("finishFailures", pi_chord.json.numu(failures)), ("error", pi_chord.json.parse(error_json)),
+        ("state", out),
+    ]))
+}
+
+pub fn records_record_update(state_json: str, id: str, fields_json: str) -> str { records_update_fields(state_json, id, fields_json) }
+
+priv fn records_update_fields(state_json: str, id: str, fields_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) { return state_json.clone() }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    let fields = pi_chord.json.parse(fields_json)
+    let keys = pi_chord.json.keys(fields.clone())
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if k == "abortMarked" { run = pi_chord.json.set(run, "abortMarked", pi_chord.json.get(fields.clone(), k.clone())) }
+        else if k == "phase" { run = pi_chord.json.set(run, "phase", pi_chord.json.get(fields.clone(), k.clone())) }
+        else if k == "restarts" { run = pi_chord.json.set(run, "restarts", pi_chord.json.get(fields.clone(), k.clone())) }
+        else if k == "finishFailures" { run = pi_chord.json.set(run, "finishFailures", pi_chord.json.get(fields.clone(), k.clone())) }
+    }
+    pi_chord.json.encode(pi_chord.json.set(st, "runs", pi_chord.json.set(runs, id, run)))
+}
+
+pub fn records_block(state_json: str, id: str, reason: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    if !pi_chord.json.has(runs.clone(), id) { return state_json.clone() }
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    let was_running = pi_chord.json.get_str(run.clone(), "phase") != "finishing" && pi_chord.json.get_str(run.clone(), "phase") != "blocked"
+    let run2 = pi_chord.json.set(run.clone(), "phase", pi_chord.json.jstr("blocked"))
+    let run2 = pi_chord.json.set(run2, "blocked", pi_chord.json.jstr(reason))
+    let entry = pi_chord.json.get(run.clone(), "entry")
+    let out = pi_chord.json.set(st.clone(), "runs", pi_chord.json.set(runs.clone(), id.clone(), run2.clone()))
+    if was_running {
+        let active = pi_chord.json.get_u64(out.clone(), "active", 0)
+        if active > 0 { out = pi_chord.json.set(out, "active", pi_chord.json.numu(active - 1)) }
+    }
+    if !pi_chord.json.is_null(entry.clone()) {
+        let e2 = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(run2.clone()), "null", pi_chord.json.encode(pi_chord.json.get(run2.clone(), "args"))))
+        let r2 = pi_chord.json.parse(running_replace(pi_chord.json.encode(pi_chord.json.get(out.clone(), "running")), pi_chord.json.encode(entry), pi_chord.json.encode(e2)))
+        let delivered = pi_chord.json.parse(running_deliver(pi_chord.json.encode(r2)))
+        out = pi_chord.json.set(out, "running", pi_chord.json.get(delivered, "state"))
+        out = pi_chord.json.set(pi_chord.json.get(out, "runs"), id, pi_chord.json.set(run2, "entry", e2))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn records_record(state_json: str, id: str, kind: str, reason: str) -> str {
+    if kind == "block" { return records_block(state_json, id, reason) }
+    if kind == "delete" || kind == "drop" { return records_finish_attempt(state_json, id, true, "null") }
+    state_json.clone()
+}
+
+pub fn records_retry_blocked(state_json: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if !pi_chord.json.get_bool(st.clone(), "declared", true) || !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "ended")) {
+        return pi_chord.json.encode(pi_chord.json.obj([("retried", pi_chord.json.empty_arr()), ("state", st)]))
+    }
+    let def = pi_chord.json.get(st.clone(), "definition")
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    let ids = pi_chord.json.sorted_keys(runs.clone())
+    let retried = pi_chord.json.empty_arr()
+    let out = st.clone()
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let run = pi_chord.json.get(pi_chord.json.get(out.clone(), "runs"), id.clone())
+        if pi_chord.json.get_str(run.clone(), "phase") != "blocked" { continue }
+        let reason = pi_chord.json.get_str(run.clone(), "blocked")
+        let ok = reason == "finish_failed" || records_takes(pi_chord.json.encode(run.clone()), pi_chord.json.encode(def.clone()))
+        if !ok { continue }
+        let has_outcome = !pi_chord.json.is_null(pi_chord.json.get(run.clone(), "outcome"))
+        let phase = if has_outcome { "finishing" }
+            else if pi_chord.json.is_null(pi_chord.json.get(st.clone(), "persisted")) { "running" } else { "pending" }
+        let new_run = pi_chord.json.set(run.clone(), "phase", pi_chord.json.jstr(phase))
+        let new_run = pi_chord.json.set(new_run, "blocked", pi_chord.json.null())
+        let new_run = pi_chord.json.set(new_run, "finishFailures", pi_chord.json.numu(0))
+        out = pi_chord.json.set(out, "runs", pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id.clone(), new_run.clone()))
+        if pi_chord.json.get_str(run.clone(), "phase") == "blocked" && reason == "version" {
+            let active = pi_chord.json.get_u64(out.clone(), "active", 0)
+            out = pi_chord.json.set(out, "active", pi_chord.json.numu(active + 1))
+        }
+        let entry = pi_chord.json.get(new_run.clone(), "entry")
+        if !pi_chord.json.is_null(entry.clone()) {
+            let e2 = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(new_run.clone()), run_state_value(out.clone(), id.clone()), pi_chord.json.encode(pi_chord.json.get(new_run.clone(), "args"))))
+            let r2 = pi_chord.json.parse(running_replace(pi_chord.json.encode(pi_chord.json.get(out.clone(), "running")), pi_chord.json.encode(entry), pi_chord.json.encode(e2)))
+            out = pi_chord.json.set(out, "running", r2)
+            out = pi_chord.json.set(out, "runs", pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id.clone(), pi_chord.json.set(new_run, "entry", e2)))
+        }
+        retried = pi_chord.json.arr_push(retried, pi_chord.json.jstr(id))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("retried", retried), ("state", out)]))
+}
+
+pub fn records_attach(state_json: str, job_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "ended")) { return state_json.clone() }
+    let out = pi_chord.json.set(st.clone(), "job", pi_chord.json.parse(job_json))
+    out = pi_chord.json.set(out, "waiting", pi_chord.json.empty_arr())
+    pi_chord.json.encode(out)
+}
+
+pub fn records_detach(state_json: str, finishing_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st, "job", pi_chord.json.null())
+    pi_chord.json.encode(out)
+}
+
+pub fn records_requeue(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let waiting = pi_chord.json.get(st.clone(), "waiting")
+    // add once
+    for i in 0..pi_chord.json.arr_len(waiting.clone()) {
+        if pi_chord.json.as_str(pi_chord.json.arr_get(waiting.clone(), i)) == id { return state_json.clone() }
+    }
+    let out = pi_chord.json.set(st, "waiting", pi_chord.json.arr_push(waiting, pi_chord.json.jstr(id)))
+    pi_chord.json.encode(out)
+}
+
+pub fn records_cut(state_json: str, id: str, error_json: str, reason: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if !pi_chord.json.has(pi_chord.json.get(st.clone(), "runs"), id) { return state_json.clone() }
+    let has_persisted = !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "persisted"))
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    let run = pi_chord.json.get(runs.clone(), id.clone())
+    if has_persisted {
+        let run2 = pi_chord.json.set(run.clone(), "phase", pi_chord.json.jstr("stopped"))
+        let run2 = pi_chord.json.set(run2, "resuming", pi_chord.json.bool(true))
+        let out = pi_chord.json.set(st.clone(), "runs", pi_chord.json.set(runs, id.clone(), run2.clone()))
+        let stopped = pi_chord.json.get(out.clone(), "stopped")
+        let has = false
+        for i in 0..pi_chord.json.arr_len(stopped.clone()) { if pi_chord.json.as_str(pi_chord.json.arr_get(stopped.clone(), i)) == id { has = true } }
+        if !has { out = pi_chord.json.set(out, "stopped", pi_chord.json.arr_push(stopped, pi_chord.json.jstr(id.clone()))) }
+        if pi_chord.json.is_null(pi_chord.json.get(out.clone(), "ended")) { out = pi_chord.json.parse(records_requeue(pi_chord.json.encode(out), id)) }
+        return pi_chord.json.encode(out)
+    }
+    let settle = pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", pi_chord.json.jstr("failed")),
+        ("error", pi_chord.json.parse(job_error_aborted(if reason == "reload" { "reload" } else { "restart" }))),
+    ]))
+    records_settled(state_json, id, settle)
+}
+
+pub fn records_write_at_close(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st, "stopped", pi_chord.json.empty_arr())
+    pi_chord.json.encode(out)
+}
+
+pub fn records_next_deadline(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) { return "null" }
+    let ids = pi_chord.json.parse(run_states_held_ids(pi_chord.json.encode(states.clone())))
+    let best = pi_chord.json.null()
+    let best_d: f64 = 0.0
+    for i in 0..pi_chord.json.arr_len(ids.clone()) {
+        let d = run_states_deadline(pi_chord.json.encode(states.clone()), pi_chord.json.as_str(pi_chord.json.arr_get(ids.clone(), i)))
+        let dv = pi_chord.json.parse(d)
+        if !pi_chord.json.is_null(dv.clone()) {
+            let value = pi_chord.json.as_u64(dv)
+            if pi_chord.json.is_null(best.clone()) || value.to_f64() < best_d {
+                best_d = value.to_f64()
+                best = pi_chord.json.numu(value)
+            }
+        }
+    }
+    pi_chord.json.encode(best)
+}
+
+pub fn records_state_of(state_json: str, id: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) { return "null" }
+    run_states_value(pi_chord.json.encode(states), id)
+}
+
+pub fn records_state_change(state_json: str, id: str, ops_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(false)), ("error", pi_chord.json.jstr("${pi_chord.json.get_str(st, "name")}: no state")), ("state", st)]))
+    }
+    let res = pi_chord.json.parse(run_states_change(pi_chord.json.encode(states), id.clone(), ops_json))
+    if !pi_chord.json.get_bool(res.clone(), "ok", false) {
+        let out = pi_chord.json.set(st.clone(), "error", pi_chord.json.get(res, "error"))
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(false)), ("error", pi_chord.json.get(res.clone(), "error")), ("state", out)]))
+    }
+    let out = pi_chord.json.set(st.clone(), "states", pi_chord.json.get(res.clone(), "state"))
+    // Update run's state entry and running entry.
+    let runs = pi_chord.json.get(out.clone(), "runs")
+    if pi_chord.json.has(runs.clone(), id) {
+        let run = pi_chord.json.get(runs.clone(), id.clone())
+        let old_entry = pi_chord.json.get(run.clone(), "entry")
+        let new_run = pi_chord.json.set(run.clone(), "state", pi_chord.json.get(res.clone(), "value"))
+        let new_entry = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(new_run.clone()), pi_chord.json.encode(pi_chord.json.get(res.clone(), "value")), pi_chord.json.encode(pi_chord.json.get(new_run.clone(), "args"))))
+        let new_run = pi_chord.json.set(new_run, "entry", new_entry)
+        out = pi_chord.json.set(out, "runs", pi_chord.json.set(runs, id.clone(), new_run.clone()))
+        if !pi_chord.json.is_null(old_entry.clone()) {
+            let running = pi_chord.json.get(out.clone(), "running")
+            let r2 = pi_chord.json.parse(running_state_changed(pi_chord.json.encode(running), pi_chord.json.encode(old_entry), pi_chord.json.encode(new_entry), ops_json))
+            out = pi_chord.json.set(out, "running", r2)
+        }
+    }
+    out = pi_chord.json.parse(records_progressed(pi_chord.json.encode(out), id.clone()))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)), ("value", pi_chord.json.get(res, "value")), ("state", out),
+    ]))
+}
+
+pub fn records_states(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st, "states")
+    if pi_chord.json.is_null(states.clone()) { return "null" }
+    pi_chord.json.encode(states)
+}
+
+pub fn records_persisted(state_json: str) -> bool {
+    let st = pi_chord.json.parse(state_json)
+    !pi_chord.json.is_null(pi_chord.json.get(st, "persisted"))
+}
+
+pub fn records_end(state_json: str, error_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st.clone(), "ended", pi_chord.json.parse(error_json))
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    let ids = pi_chord.json.sorted_keys(runs.clone())
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let run = pi_chord.json.get(runs.clone(), id.clone())
+        if pi_chord.json.is_null(pi_chord.json.get(run.clone(), "outcome")) {
+            let run2 = pi_chord.json.set(run.clone(), "waitState", pi_chord.json.jstr("failed"))
+            let run2 = pi_chord.json.set(run2, "error", pi_chord.json.parse(error_json))
+            out = pi_chord.json.set(out, "runs", pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id, run2))
+        }
+    }
+    out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_end(pi_chord.json.encode(pi_chord.json.get(out.clone(), "running")))))
+    out = pi_chord.json.set(out, "states", if pi_chord.json.is_null(pi_chord.json.get(out.clone(), "states")) { pi_chord.json.null() } else { pi_chord.json.parse(run_states_and_dependencies_drop(pi_chord.json.encode(pi_chord.json.get(out, "states")))) })
+    pi_chord.json.encode(out)
+}
+
+priv fn maybe_retire_state(st: std.json.Value, id: str) -> std.json.Value {
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) { return st.clone() }
+    let out = pi_chord.json.parse(run_states_retire(pi_chord.json.encode(states), id))
+    pi_chord.json.set(st, "states", out)
+}
+
+pub fn records_value(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    pi_chord.json.encode(pi_chord.json.get(st.clone(), "running"))
+}
+
+pub fn records_snapshot(state_json: str) -> str { state_json.clone() }
+
+// ---------------------------------------------------------------------------
+// job.ts — public Job handle over records (ordered operation API).
+// ---------------------------------------------------------------------------
+
+pub const PHASE_PENDING: str = "pending"
+pub const PHASE_RUNNING: str = "running"
+pub const PHASE_STOPPED: str = "stopped"
+pub const PHASE_FINISHING: str = "finishing"
+pub const PHASE_BLOCKED: str = "blocked"
+
+pub fn job_start(state_json: str, args_json: str, options_json: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "ended")) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(false)), ("state", st.clone()),
+            ("error", pi_chord.json.obj([
+                ("code", pi_chord.json.jstr("released")),
+                ("reason", pi_chord.json.jstr("ended")),
+                ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st.clone(), "name")}: its attempt ended")),
+            ])),
+        ]))
+    }
+    if !pi_chord.json.get_bool(st.clone(), "live", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(false)), ("state", st.clone()),
+            ("error", pi_chord.json.obj([
+                ("code", pi_chord.json.jstr("not_ready")),
+                ("message", pi_chord.json.jstr("${pi_chord.json.get_str(st.clone(), "name")}: its object is not live yet")),
+            ])),
+        ]))
+    }
+    let res = pi_chord.json.parse(records_stage(pi_chord.json.encode(st), args_json, options_json, context_json))
+    if !pi_chord.json.get_bool(res.clone(), "ok", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", pi_chord.json.bool(false)), ("error", pi_chord.json.get(res.clone(), "error")), ("state", st.clone())]))
+    }
+    let out = pi_chord.json.get(res.clone(), "state")
+    let id = pi_chord.json.get_str(res.clone(), "id")
+    let run = pi_chord.json.get(pi_chord.json.get(out.clone(), "runs"), id.clone())
+    if !pi_chord.json.is_null(pi_chord.json.get(run.clone(), "invocation")) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", pi_chord.json.bool(true)), ("deduped", pi_chord.json.bool(true)),
+            ("id", pi_chord.json.jstr(id)), ("run", run), ("state", out),
+        ]))
+    }
+    let begun = pi_chord.json.parse(job_run_begin(pi_chord.json.encode(run.clone())))
+    let out_runs = pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id.clone(), pi_chord.json.get(begun.clone(), "run"))
+    let out2 = pi_chord.json.set(out.clone(), "runs", out_runs)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)), ("deduped", pi_chord.json.get(res.clone(), "deduped")),
+        ("id", pi_chord.json.jstr(id)), ("run", pi_chord.json.get(begun, "run")), ("state", out2),
+    ]))
+}
+
+pub fn job_live(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", pi_chord.json.set(st, "live", pi_chord.json.bool(true))),
+        ("waiting", pi_chord.json.get(pi_chord.json.parse(state_json), "waiting")),
+    ]))
+}
+
+pub fn job_seal(state_json: str, error_json: str, reason: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let out = pi_chord.json.set(st.clone(), "live", pi_chord.json.bool(false))
+    let out = pi_chord.json.set(out, "sealed", pi_chord.json.obj([
+        ("error", pi_chord.json.parse(error_json)),
+        ("reason", pi_chord.json.jstr(reason)),
+    ]))
+    let runs = pi_chord.json.get(st.clone(), "runs")
+    let ids = pi_chord.json.sorted_keys(runs.clone())
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let run = pi_chord.json.get(runs.clone(), id.clone())
+        if pi_chord.json.get_str(run.clone(), "phase") == "running" {
+            let res = pi_chord.json.parse(records_cut(pi_chord.json.encode(out.clone()), id.clone(), error_json, reason))
+            out = res
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn job_outcome(state_json: str, id: str, context_json: str) -> str {
+    job_records_outcome(state_json, id, context_json)
+}
+
+pub fn job_abort(state_json: str, id: str, context_json: str) -> str {
+    job_records_abort(state_json, id, context_json)
+}
+
+pub fn job_load(state_json: str, loaded_records_json: str, context_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    if pi_chord.json.is_null(pi_chord.json.get(st.clone(), "persisted")) || pi_chord.json.get_bool(st.clone(), "loaded", false) {
+        return state_json.clone()
+    }
+    let records = pi_chord.json.parse(loaded_records_json)
+    let out = st.clone()
+    let def = pi_chord.json.get(st.clone(), "definition")
+    let persisted = pi_chord.json.get(st.clone(), "persisted")
+    let restored = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(records.clone()) {
+        let item = pi_chord.json.arr_get(records.clone(), i)
+        let id = pi_chord.json.get_str(item.clone(), "id")
+        let record = pi_chord.json.get(item.clone(), "record")
+        let version = pi_chord.json.get_u64(record.clone(), "version", 0)
+        let fp = pi_chord.json.get_str(record.clone(), "fingerprint")
+        let blocked_reason = if version == pi_chord.json.get_u64(def.clone(), "version", 0) && fp == pi_chord.json.get_str(def.clone(), "fingerprint") { pi_chord.json.null() }
+            else if version < pi_chord.json.get_u64(def.clone(), "version", 0) && pi_chord.json.has(pi_chord.json.get(def.clone(), "accepts"), "${version}") { pi_chord.json.null() }
+            else { pi_chord.json.jstr("version") }
+        let run = pi_chord.json.parse(job_run_new(id.clone(), version, fp, pi_chord.json.encode(pi_chord.json.get(record.clone(), "key")), pi_chord.json.encode(pi_chord.json.get(record.clone(), "args")), pi_chord.json.get_str(record.clone(), "phase"), pi_chord.json.encode(pi_chord.json.get(record.clone(), "trace"))))
+        run = pi_chord.json.set(run, "restarts", pi_chord.json.get(record.clone(), "restarts"))
+        run = pi_chord.json.set(run, "finishFailures", pi_chord.json.get(record.clone(), "finishFailures"))
+        if pi_chord.json.get_bool(record.clone(), "abort", false) { run = pi_chord.json.set(run, "abortMarked", pi_chord.json.bool(true)) }
+        let blocked = pi_chord.json.get(record.clone(), "blocked")
+        let outcome = pi_chord.json.get(record.clone(), "outcome")
+        let phase = pi_chord.json.get_str(record.clone(), "phase")
+        if !pi_chord.json.is_null(blocked.clone()) {
+            run = pi_chord.json.set(run, "blocked", blocked)
+            run = pi_chord.json.set(run, "phase", pi_chord.json.jstr("blocked"))
+        } else if !pi_chord.json.is_null(blocked_reason.clone()) {
+            run = pi_chord.json.set(run, "blocked", blocked_reason)
+            run = pi_chord.json.set(run, "phase", pi_chord.json.jstr("blocked"))
+        } else {
+            if !pi_chord.json.is_null(outcome.clone()) {
+                run = pi_chord.json.set(run, "outcome", pi_chord.json.parse(outcome_of(pi_chord.json.encode(outcome), id.clone(), pi_chord.json.encode(pi_chord.json.get(record.clone(), "args")), records_state_of(pi_chord.json.encode(out), id.clone()))))
+                run = pi_chord.json.set(run, "phase", pi_chord.json.jstr("finishing"))
+            } else if phase == "stopped" || phase == "pending" {
+                let new_phase = if pi_chord.json.is_null(pi_chord.json.get(def.clone(), "persist")) { "running" } else { "pending" }
+                run = pi_chord.json.set(run, "phase", pi_chord.json.jstr(new_phase))
+                run = pi_chord.json.set(run, "resuming", pi_chord.json.bool(true))
+            } else if phase == "running" {
+                let restarts = pi_chord.json.get_u64(record.clone(), "restarts", 0) + 1
+                if restarts >= RESTART_LIMIT {
+                    let err = job_error_restart_limit(restarts)
+                    let out2 = pi_chord.json.parse(job_run_settle(pi_chord.json.encode(run.clone()), pi_chord.json.encode(pi_chord.json.obj([("kind", pi_chord.json.jstr("failed")), ("error", pi_chord.json.parse(err))]))))
+                    run = out2
+                    run = pi_chord.json.set(run, "restarts", pi_chord.json.numu(restarts))
+                    restored = pi_chord.json.arr_push(restored, pi_chord.json.obj([("id", pi_chord.json.jstr(id.clone())), ("restartLimit", pi_chord.json.bool(true)), ("restarts", pi_chord.json.numu(restarts))]))
+                } else {
+                    run = pi_chord.json.set(run, "restarts", pi_chord.json.numu(restarts))
+                    run = pi_chord.json.set(run, "phase", pi_chord.json.jstr("pending"))
+                    run = pi_chord.json.set(run, "resuming", pi_chord.json.bool(true))
+                }
+            }
+        }
+        let key = pi_chord.json.get(record.clone(), "key")
+        if !pi_chord.json.is_null(key.clone()) {
+            out = pi_chord.json.set(out, "keys", pi_chord.json.set(pi_chord.json.get(out.clone(), "keys"), pi_chord.json.get_str(record.clone(), "key"), pi_chord.json.jstr(id.clone())))
+        }
+        let entry = pi_chord.json.parse(job_run_entry_for(pi_chord.json.encode(run.clone()), records_state_of(pi_chord.json.encode(out), id.clone()), pi_chord.json.encode(pi_chord.json.get(run.clone(), "args"))))
+        run = pi_chord.json.set(run, "entry", entry)
+        out = pi_chord.json.set(out, "runs", pi_chord.json.set(pi_chord.json.get(out.clone(), "runs"), id.clone(), run.clone()))
+        out = pi_chord.json.set(out, "running", pi_chord.json.parse(running_add(pi_chord.json.encode(pi_chord.json.get(out.clone(), "running")), pi_chord.json.encode(entry))))
+        out = pi_chord.json.set(out, "active", pi_chord.json.numu(pi_chord.json.get_u64(out.clone(), "active", 0) + 1))
+    }
+    out = pi_chord.json.set(out, "loaded", pi_chord.json.bool(true))
+    let out_persisted = pi_chord.json.set(persisted.clone(), "stored", pi_chord.json.empty_obj())
+    out = pi_chord.json.set(out, "persisted", out_persisted)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("restored", restored),
+    ]))
+}
+
+pub fn job_write_at_close(state_json: str, context_json: str) -> str {
+    records_write_at_close(state_json)
+}
+
+pub fn job_flush_held(state_json: str, now: u64) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let states = pi_chord.json.get(st.clone(), "states")
+    if pi_chord.json.is_null(states.clone()) { return state_json.clone() }
+    let ids = pi_chord.json.parse(run_states_held_ids(pi_chord.json.encode(states.clone())))
+    let out = st.clone()
+    for i in 0..pi_chord.json.arr_len(ids.clone()) {
+        let id = pi_chord.json.as_str(pi_chord.json.arr_get(ids.clone(), i))
+        let deadline = run_states_deadline(pi_chord.json.encode(states.clone()), id.clone())
+        let d = pi_chord.json.parse(deadline)
+        if pi_chord.json.is_null(d.clone()) || pi_chord.json.as_u64(d.clone()) <= now {
+            let staged = pi_chord.json.parse(run_states_stage_held(pi_chord.json.encode(pi_chord.json.get(out.clone(), "states")), id.clone()))
+            if pi_chord.json.get_bool(staged.clone(), "staged", false) {
+                out = pi_chord.json.set(out, "states", pi_chord.json.get(staged, "state"))
+            }
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+// ---------------------------------------------------------------------------
+// definition/running helpers expected by handlers
+// ---------------------------------------------------------------------------
+
+pub fn running_entries(state_json: str) -> str {
+    let st = pi_chord.json.parse(state_json)
+    let running = pi_chord.json.get(st, "running")
+    running_value(pi_chord.json.encode(running))
+}
+
+pub fn job_start_options_key(options_json: str) -> str {
+    let o = pi_chord.json.parse(options_json)
+    if pi_chord.json.has(o.clone(), "key") { pi_chord.json.encode(pi_chord.json.get(o, "key")) } else { "null" }
+}

@@ -1,0 +1,654 @@
+/// Remote pi.dev model catalog overlay: fetch, merge, and persisted cache semantics
+/// ported from packages/coding-agent/src/core/remote-catalog-provider.ts.
+namespace pi_providers.remote_catalog
+
+pub const DEFAULT_CATALOG_BASE_URL: str = "https://pi.dev"
+pub const REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS: u64 = 4_000
+pub const REMOTE_CATALOG_REFRESH_INTERVAL_MS: i64 = 4 * 60 * 60 * 1000
+pub const REMOTE_CATALOG_MODEL_TYPES: str = "chat,image,classifier"
+/// Date.parse("2026-12-25T18:31:49.425Z") from packages/ai/src/providers/data/.manifest.json.
+pub const BUILTIN_MODEL_DATA_GENERATED_AT_MS: i64 = 1_766_687_509_425
+/// `pi/1.12.0` detailed User-Agent with the coding-agent client token (`getPiUserAgent`).
+pub const PI_CATALOG_USER_AGENT: str = "pi/1.12.0 (linux; node/v26.7.0; x64) pi-coding-agent"
+
+/// Built-in providers wrapped by `withRemoteCatalog`: builtinProviders() plus google-ai-ultra,
+/// minus the personalized radius and openrouter providers.
+priv const REMOTE_WRAPPED: [str; 42] = [
+    "amazon-bedrock", "ant-ling", "anthropic", "azure", "baseten", "cerebras",
+    "cloudflare-ai-gateway", "cloudflare-workers-ai", "deepseek", "fireworks",
+    "github-copilot", "google", "google-ai-ultra", "google-vertex", "groq",
+    "huggingface", "kimi-coding", "meta", "minimax", "minimax-cn", "mistral",
+    "moonshotai", "moonshotai-cn", "nvidia", "openai", "openai-codex",
+    "opencode", "opencode-go", "qwen-token-plan", "qwen-token-plan-cn",
+    "qwen-token-plan-individual", "qwen-token-plan-individual-cn",
+    "together", "typesafe", "vercel-ai-gateway", "xai", "xiaomi",
+    "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp",
+    "zai", "zai-coding-cn",
+]
+
+priv fn is_remote_wrapped(provider: str) -> bool {
+    for p in REMOTE_WRAPPED {
+        if p == provider { return true }
+    }
+    false
+}
+
+// ---------- JSON value helpers ----------
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn jat(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try { std.json.Value.at(v, i)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    if jget(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> Option<i64> {
+    if jget(v, key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return .Some(n) }
+        if x.as_u64() is .Some(n) { return .Some(n.to_i64()) }
+    }
+    .None
+}
+
+priv fn empty_array() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn obj_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = keys.clone()
+        let nv = values.clone()
+        let done = false
+        let i: u64 = 0
+        while i < nk.len() {
+            if nk[i] == key {
+                std.buf.set(mut nv, i, value.clone())
+                done = true
+                break
+            }
+            i += 1
+        }
+        if !done {
+            std.buf.push(mut nk, key.clone())
+            std.buf.push(mut nv, value.clone())
+        }
+        return std.json.Value.Object { keys: nk, values: nv }
+    }
+    v.clone()
+}
+
+priv fn obj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != key {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i += 1
+        }
+        return std.json.Value.Object { keys: nk, values: nv }
+    }
+    v.clone()
+}
+
+priv fn array_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for it in items {
+        std.buf.push(mut out, it.clone())
+    }
+    std.json.Value.List { items: out }
+}
+
+// ---------- model type, parse, merge ----------
+
+priv fn is_supported_type_field(v: std.json.Value) -> bool {
+    match jget(v, "type") {
+        .None => true,
+        .Some(t) => match t.as_str() {
+            .Some(s) => s == "chat" || s == "image" || s == "classifier",
+            .None => false,
+        },
+    }
+}
+
+fn model_type_of(v: std.json.Value) -> str {
+    if jstr(v, "type") is .Some(s) {
+        if s.len() > 0 { return s }
+    }
+    "chat"
+}
+
+fn model_key(v: std.json.Value) -> str {
+    let ty = model_type_of(v)
+    let id = jstr(v, "id") ?? ""
+    "$ty\u{0}$id"
+}
+
+/// Parse one provider catalog response body exactly like `parseCatalog` + `readCatalog`.
+/// Returns `.None` for an invalid catalog (the provider refresh then fails without persisting).
+pub fn parse_catalog_models(provider: str, body: str) -> Option<std.json.Value> {
+    let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let mut_entries: std.json.Value = parsed.clone()
+    if parsed.is_array() {
+        mut_entries = parsed.clone()
+    } else if parsed.is_object() {
+        if jget(parsed, "models") is .Some(mv) {
+            if !mv.is_array() { return .None }
+            mut_entries = mv.clone()
+        } else {
+            let values_list: Vec<std.json.Value> = Vec.new()
+            if parsed is .Object { values, .. } {
+                let i: u64 = 0
+                while i < values.len() {
+                    values_list.push(values[i].clone())
+                    i += 1
+                }
+            }
+            mut_entries = array_of(values_list)
+        }
+    } else {
+        return .None
+    }
+    let out: Vec<std.json.Value> = Vec.new()
+    let n = mut_entries.len()
+    let i: u64 = 0
+    while i < n {
+        if jat(mut_entries, i) is .Some(entry) {
+            if entry.is_object() && jget(entry, "id") is .Some(_) && is_supported_type_field(entry) {
+                let model = obj_set(entry.clone(), "provider", std.json.Value.Str { value: provider.clone() })
+                out.push(model)
+            }
+        }
+        i += 1
+    }
+    .Some(array_of(out))
+}
+
+priv fn merge_add(mut out: buf<std.json.Value>, mut index: Map<str, u64>, value: std.json.Value) {
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        if jat(value, i) is .Some(item) {
+            if item.is_object() {
+                let k = model_key(item)
+                if index.contains(k.clone()) {
+                    let pos = index.get(k) ?? 0
+                    std.buf.set(mut out, pos, item.clone())
+                } else {
+                    let pos = out.len()
+                    std.buf.push(mut out, item.clone())
+                    let owned_k = k
+                    index.insert(owned_k, pos)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// `mergeModels(baseline, dynamic)`: keyed by `${getModelType(model)}\0${model.id}`,
+/// baseline order preserved, dynamic replaces in place or appends.
+pub fn merge_models_json(baseline: std.json.Value, dynamic: std.json.Value) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let index: Map<str, u64> = Map.new()
+    merge_add(mut out, mut index, baseline)
+    merge_add(mut out, mut index, dynamic)
+    std.json.Value.List { items: out }
+}
+
+fn filter_known_models(models: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    if models.is_array() {
+        let n = models.len()
+        let i: u64 = 0
+        while i < n {
+            if jat(models, i) is .Some(m) {
+                if m.is_object() && is_supported_type_field(m) {
+                    out.push(m)
+                }
+            }
+            i += 1
+        }
+    }
+    array_of(out)
+}
+
+/// `remoteModels(entry, localGeneratedAt)` before provider filtering.
+fn remote_models(entry: Option<std.json.Value>, local_generated_at_ms: Option<i64>) -> std.json.Value {
+    let stored = match entry {
+        .None => return empty_array(),
+        .Some(v) => v,
+    }
+    let newer = match local_generated_at_ms {
+        .None => true,
+        .Some(local) => match jnum(stored, "lastModified") {
+            .Some(lm) => lm > local,
+            .None => false,
+        },
+    }
+    if !newer { return empty_array() }
+    if jget(stored, "models") is .Some(mv) {
+        if mv.is_array() { return filter_known_models(mv) }
+    }
+    empty_array()
+}
+
+fn filter_provider(models: std.json.Value, provider: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    let n = models.len()
+    let i: u64 = 0
+    while i < n {
+        if jat(models, i) is .Some(m) {
+            if jstr(m, "provider") is .Some(p) && p == provider {
+                out.push(m)
+            }
+        }
+        i += 1
+    }
+    array_of(out)
+}
+
+// ---------- HTTP request ----------
+
+priv struct FetchResult {
+    ok_transport: bool = false
+    status: u64 = 0
+    body: str = ""
+    last_modified: i64 = 0
+    etag: Option<str> = .None
+    error: str = ""
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out = s.clone()
+    while out.len() > 0 && out.ends_with("/") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn encode_uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn catalog_url(provider: str, base_url: str) -> str {
+    let base = trim_trailing_slash(base_url)
+    "${base}/api/models/providers/${encode_uri_component(provider)}?types=chat%2Cimage%2Cclassifier"
+}
+
+priv fn is_retryable_catalog_status(status: u64) -> bool {
+    status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+fn parse_http_date_ms(value: str) -> i64 {
+    match http.parse_date(value) {
+        .Some(ts) => {
+            let ns = ts.ns
+            if ns <= -1_000_000 || ns >= 1_000_000 {
+                let ms = ns / 1_000_000
+                if ms < 0 { 0 } else { ms }
+            } else { 0 }
+        }
+        .None => 0,
+    }
+}
+
+priv fn fetch_catalog(provider: str, base_url: str, validator: Option<str>) -> FetchResult needs { http.Client } {
+    let url = catalog_url(provider, base_url)
+    let timeout = http.ClientTimeout {
+        connect_ms: REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS,
+        headers_ms: REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS,
+        total_ms: REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS,
+        idle_ms: REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS,
+    }
+    let attempt_max: u64 = 2
+    let attempt: u64 = 0
+    let result = FetchResult {}
+    loop {
+        let base_req0 = http.ClientRequest.get(url.clone())
+            .with_timeout(timeout)
+        let base_req = match pi_providers.utils.with_fetch_default_headers(base_req0) {
+            .Ok(r) => r,
+            .Err(_) => {
+                result.ok_transport = false
+                result.error = "invalid header"
+                break
+            },
+        }
+        let r1 = try { base_req.with_header("accept", "application/json")? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            result.ok_transport = false
+            result.error = "invalid header"
+            break
+        } }
+        let r2 = try { r1.with_header("user-agent", PI_CATALOG_USER_AGENT)? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            result.ok_transport = false
+            result.error = "invalid header"
+            break
+        } }
+        let mut_req = r2
+        if validator is .Some(v) {
+            if v.len() > 0 {
+                mut_req = try { mut_req.with_header("if-none-match", v.clone())? } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+                    result.ok_transport = false
+                    result.error = "invalid header"
+                    break
+                } }
+            }
+        }
+        let exec_res: Result<http.ClientResponse, str> = try { .Ok(http.Client.execute(mut_req)?) } catch { err => .Err(err.describe()) }
+        match exec_res {
+            .Ok(resp) => {
+                let status = resp.status.to_u64()
+                let lm_raw = resp.header("last-modified")
+                let etag_raw = resp.header("etag")
+                let raw = resp.bytes().to_vec()
+                if is_retryable_catalog_status(status) && attempt < attempt_max {
+                    attempt += 1
+                    continue
+                }
+                result.ok_transport = true
+                result.status = status
+                result.body = std.text.from_utf8_lossy(raw.view_of())
+                result.last_modified = match lm_raw { .Some(v) => parse_http_date_ms(v), .None => 0 }
+                result.etag = etag_raw
+                result.error = ""
+                break
+            },
+            .Err(msg) => {
+                if attempt < attempt_max {
+                    attempt += 1
+                    continue
+                }
+                result.ok_transport = false
+                result.error = msg
+                break
+            },
+        }
+    }
+    result
+}
+
+// ---------- provider refresh ----------
+
+pub struct ProviderRefresh {
+    pub dynamic: std.json.Value
+    pub persist: Option<std.json.Value>
+    pub error: str
+}
+
+/// Port of `withRemoteCatalog`'s `refreshModels` for one provider at an explicit clock value.
+pub fn refresh_provider_at(
+    provider: str,
+    stored: Option<std.json.Value>,
+    allow_network: bool,
+    force: bool,
+    base_url: str,
+    local_generated_at_ms: Option<i64>,
+    now_ms: i64,
+) -> ProviderRefresh needs { http.Client } {
+    let restored = filter_provider(remote_models(stored, local_generated_at_ms), provider)
+    let result = ProviderRefresh { dynamic: restored.clone(), persist: .None, error: "" }
+    if !allow_network {
+        return result
+    }
+    let mut_skip = false
+    if !force {
+        if stored is .Some(st) {
+            if jnum(st, "checkedAt") is .Some(checked) {
+                if jnum(st, "lastModified") is .Some(_) && now_ms - checked < REMOTE_CATALOG_REFRESH_INTERVAL_MS {
+                    mut_skip = true
+                }
+            }
+        }
+    }
+    if mut_skip {
+        return result
+    }
+    let mut_validator: Option<str> = .None
+    if stored is .Some(st) {
+        if jget(st, "models") is .Some(mv) && mv.len() > 0 {
+            mut_validator = jstr(st, "etag")
+        }
+    }
+    let fetched = fetch_catalog(provider, base_url, mut_validator)
+    if !fetched.ok_transport {
+        result.error = fetched.error.clone()
+        return result
+    }
+    let checked_at = now_ms
+    if fetched.status == 304 && stored is .Some(st) {
+        let next = obj_set(st.clone(), "checkedAt", std.json.Value.from_i64(checked_at))
+        result.persist = .Some(next)
+        return result
+    }
+    if fetched.status == 404 || fetched.status == 501 {
+        let mut_base: std.json.Value = match stored {
+            .Some(st) => st.clone(),
+            .None => {
+                let o = empty_object()
+                obj_set(o, "models", empty_array())
+            },
+        }
+        mut_base = obj_set(mut_base, "checkedAt", std.json.Value.from_i64(checked_at))
+        mut_base = obj_set(mut_base, "lastModified", std.json.Value.from_i64(0))
+        mut_base = obj_remove(mut_base, "etag")
+        result.persist = .Some(mut_base)
+        return result
+    }
+    if !(fetched.status >= 200 && fetched.status < 300) {
+        let mut_base: std.json.Value = match stored {
+            .Some(st) => st.clone(),
+            .None => {
+                let o = empty_object()
+                obj_set(o, "models", empty_array())
+            },
+        }
+        mut_base = obj_set(mut_base, "checkedAt", std.json.Value.from_i64(checked_at))
+        result.persist = .Some(mut_base)
+        result.error = "Model catalog request failed for ${provider}: ${fetched.status}"
+        return result
+    }
+    match parse_catalog_models(provider, fetched.body) {
+        .None => {
+            result.error = "Invalid model catalog for provider \"${provider}\""
+            return result
+        },
+        .Some(models) => {
+            let mut_entry = empty_object()
+            mut_entry = obj_set(mut_entry, "models", models.clone())
+            mut_entry = obj_set(mut_entry, "lastModified", std.json.Value.from_i64(fetched.last_modified))
+            if fetched.etag is .Some(et) {
+                mut_entry = obj_set(mut_entry, "etag", std.json.Value.Str { value: et })
+            }
+            mut_entry = obj_set(mut_entry, "checkedAt", std.json.Value.from_i64(checked_at))
+            let published = remote_models(.Some(mut_entry.clone()), local_generated_at_ms)
+            result.persist = .Some(mut_entry)
+            result.dynamic = published
+        },
+    }
+    result
+}
+
+// ---------- models-store.json and full catalog merge ----------
+
+priv fn dir_of(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { return path[..(i - 1)].clone() }
+        i -= 1
+    }
+    "."
+}
+
+priv fn write_store(path: str, root: std.json.Value) -> bool needs { std.sys.Fs } {
+    let raw = std.json.Value.encode(root)
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+    let dir = dir_of(path)
+    if dir != "." && dir != "/" {
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !made { return false }
+    }
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn configured_set(configured_json: str) -> Map<str, bool> {
+    let set: Map<str, bool> = Map.new()
+    let v = try { std.json.Value.parse(configured_json)? } catch { std.json.Bad { .. } => return set }
+    if !v.is_array() { return set }
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        if jat(v, i) is .Some(x) {
+            if x.as_str() is .Some(s) { set.insert(s.clone(), true) }
+        }
+        i += 1
+    }
+    set
+}
+
+fn empty_store_root() -> std.json.Value {
+    empty_object()
+}
+
+/// Apply persisted remote overlays and (when allowed) refresh configured built-in providers.
+/// Returns the baseline catalog JSON with remote overlays merged per provider.
+pub fn merged_catalog_json_at(
+    catalog_json: str,
+    configured_json: str,
+    store_path: str,
+    base_url: str,
+    allow_network: bool,
+    force: bool,
+    local_generated_at_ms: Option<i64>,
+    now_ms: i64,
+) -> str needs { std.sys.Fs, http.Client } {
+    let catalog = try { std.json.Value.parse(catalog_json)? } catch { std.json.Bad { .. } => return catalog_json.clone() }
+    if !catalog.is_array() { return catalog_json.clone() }
+    let mut_store_text = try { std.sys.Fs.read_text(store_path)? } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+    let mut_store: std.json.Value = empty_store_root()
+    if mut_store_text.trim().len() > 0 {
+        let parsed_store = try { std.json.Value.parse(mut_store_text)? } catch { std.json.Bad { .. } => return catalog_json.clone() }
+        if !parsed_store.is_object() { return catalog_json.clone() }
+        mut_store = parsed_store
+    }
+    // Collect provider ids in first-appearance order and group baseline entries in one pass.
+    let providers: Vec<str> = Vec.new()
+    let groups: Vec<Vec<std.json.Value>> = Vec.new()
+    let provider_index: Map<str, u64> = Map.new()
+    let cn = catalog.len()
+    let ci: u64 = 0
+    while ci < cn {
+        if jat(catalog, ci) is .Some(m) {
+            let p = jstr(m, "provider") ?? ""
+            if provider_index.contains(p.clone()) {
+                let gi = provider_index.get(p.clone()) ?? 0
+                groups[gi].push(m.clone())
+            } else {
+                let gi = providers.len()
+                provider_index.insert(p.clone(), gi)
+                providers.push(p.clone())
+                let gv: Vec<std.json.Value> = Vec.new()
+                gv.push(m.clone())
+                groups.push(gv)
+            }
+        }
+        ci += 1
+    }
+    let configured = configured_set(configured_json.clone())
+    // dynamic overlays by provider.
+    let overlay_vals: Vec<std.json.Value> = Vec.new()
+    let overlay_idx: Map<str, u64> = Map.new()
+    let mut_store_changed = false
+    for provider in providers {
+        if !is_remote_wrapped(provider) { continue }
+        let stored: Option<std.json.Value> = jget(mut_store, provider)
+        let configured_ok = configured.contains(provider.clone())
+        let res = refresh_provider_at(
+            provider.clone(),
+            stored.clone(),
+            allow_network && configured_ok,
+            force,
+            base_url,
+            local_generated_at_ms,
+            now_ms,
+        )
+        let mut_dynamic = res.dynamic.clone()
+        if res.persist is .Some(entry) {
+            mut_store = obj_set(mut_store, provider.clone(), entry.clone())
+            mut_store_changed = true
+            // Persist immediately; update remains in-memory only when the write succeeds.
+            if !write_store(store_path, mut_store) {
+                // Upstream publication fails before applying the update; keep the restored overlay.
+                mut_dynamic = filter_provider(remote_models(stored, local_generated_at_ms), provider)
+                mut_store_changed = false
+            }
+        }
+        let pos = overlay_vals.len()
+        overlay_vals.push(mut_dynamic)
+        overlay_idx.insert(provider.clone(), pos)
+    }
+    let _ = mut_store_changed
+    // Merge per provider in catalog provider order (baseline + dynamic).
+    let out_items = std.buf.new<std.json.Value>()
+    let pi_idx: u64 = 0
+    while pi_idx < providers.len() {
+        let provider = providers[pi_idx].clone()
+        let baseline_items: Vec<std.json.Value> = groups[pi_idx].clone()
+        let baseline = array_of(baseline_items)
+        let mut_dynamic: std.json.Value = empty_array()
+        if is_remote_wrapped(provider.clone()) {
+            if overlay_idx.contains(provider.clone()) {
+                let pos = overlay_idx.get(provider.clone()) ?? 0
+                mut_dynamic = overlay_vals[pos].clone()
+            }
+        }
+        let merged = merge_models_json(baseline, mut_dynamic)
+        let mn = merged.len()
+        let mi: u64 = 0
+        while mi < mn {
+            if jat(merged, mi) is .Some(item) {
+                std.buf.push(mut out_items, item)
+            }
+            mi += 1
+        }
+        pi_idx += 1
+    }
+    std.json.Value.encode(std.json.Value.List { items: out_items })
+}

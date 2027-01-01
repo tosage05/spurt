@@ -1,0 +1,1472 @@
+/// Exact port of the pure MCP protocol surface from `@earendil-works/pi-mcp`:
+/// naming, input-schema validation, output limit, result schema relocation, model content,
+/// JSON-RPC message parsing, HTTP headers (Mcp-* and x-mcp-header), and stateless 2026-07-28 rules.
+namespace pi_mcp.mcp_extra
+
+pub const LATEST_PROTOCOL_VERSION: str = "2025-11-25"
+pub const STATELESS_PROTOCOL_VERSION: str = "2026-07-28"
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+pub const MCP_OUTPUT_MAX_BYTES: u64 = 20 * 1024
+pub const HEADER_MISMATCH_ERROR_CODE: i64 = -32020
+pub const STATELESS_ERROR_CODES: [i64; 3] = [-32020, -32021, -32022]
+pub const JSON_RPC_PARSE_ERROR: i64 = -32700
+pub const JSON_RPC_INVALID_REQUEST: i64 = -32600
+pub const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const JSON_RPC_INVALID_PARAMS: i64 = -32602
+pub const JSON_RPC_INTERNAL_ERROR: i64 = -32603
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    pi_base.types.obj_get(v, key)
+}
+
+fn vstr(v: std.json.Value, key: str) -> Option<str> {
+    match vget(v, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+fn is_str(v: std.json.Value) -> bool {
+    v is .Str { .. }
+}
+
+fn as_str(v: std.json.Value) -> Option<str> {
+    match v { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+fn jnum_str(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n == std.f64.floor(n) && n > -9_000_000_000_000_000.0 && n < 9_000_000_000_000_000.0 {
+        let out = std.text.with_capacity(24)
+        std.text.push_i64(mut out, n.to_i64())
+        return out
+    }
+    let out = std.text.with_capacity(32)
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+/// Compact JSON.stringify without spaces, preserving object key order.
+fn stringify(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(stringify(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${stringify(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn stringify_pretty(v: std.json.Value, depth: u64) -> str {
+    match v {
+        .List { items } => {
+            if items.len() == 0 { return "[]" }
+            let pad = std.text.repeat("  ", depth + 1)
+            let end_pad = std.text.repeat("  ", depth)
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                parts.push("${pad}${stringify_pretty(items[i].clone(), depth + 1)}")
+            }
+            "[\n${std.text.join(parts, ",\n")}\n${end_pad}]"
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 { return "{}" }
+            let pad = std.text.repeat("  ", depth + 1)
+            let end_pad = std.text.repeat("  ", depth)
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() {
+                parts.push("${pad}${jstr(keys[i].clone())}: ${stringify_pretty(values[i].clone(), depth + 1)}")
+            }
+            "{\n${std.text.join(parts, ",\n")}\n${end_pad}}"
+        },
+        .Str { value } => jstr(value),
+        other => stringify(other),
+    }
+}
+
+fn utf8_count(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        n += 1
+        i += d.len
+    }
+    n
+}
+
+fn utf8_char_len(first_byte: u8) -> u64 {
+    if first_byte < 0x80 { 1 }
+    else if (first_byte & 0xE0) == 0xC0 { 2 }
+    else if (first_byte & 0xF0) == 0xE0 { 3 }
+    else { 4 }
+}
+
+// ---------------------------------------------------------------------------
+// naming.ts
+// ---------------------------------------------------------------------------
+
+pub fn create_mcp_tool_name(server: str, tool: str, taken_json: str) -> str {
+    let taken = parse_opt(taken_json)
+    let raw = "mcp__${server}__${tool}"
+    let out = std.text.with_capacity(raw.len())
+    let bs: [u8] = raw
+    for i in 0..bs.len {
+        let b = bs[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if ok { out.push(raw[i..i + 1].clone()) } else { out.push("_") }
+    }
+    let is_taken = false
+    if taken is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if is_str(items[i].clone()) && (items[i].clone().as_str() ?? "") == out { is_taken = true; break }
+        }
+    }
+    if out.len() <= 64 && !is_taken { return out }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str("${server}\u{0}${tool}").view_of())
+    let hash = std.enc.hex_str(digest)[0..8].clone()
+    let prefix_len: u64 = if out.len() > 55 { 55 } else { out.len() }
+    "${out[0..prefix_len].clone()}_${hash}"
+}
+
+pub fn mcp_namespace(server: str) -> str {
+    let out = std.text.with_capacity(server.len() + 5)
+    out.push("mcp__")
+    let bs: [u8] = server
+    for i in 0..bs.len {
+        if bs[i] == '-' { out.push("_") } else { out.push(server[i..i + 1].clone()) }
+    }
+    out
+}
+
+fn trim_text(s: str) -> str {
+    // JS String.prototype.trim: whitespace incl \n\r\t space and Unicode spaces common set.
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let d = std.text.decode_char(s, start)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x0a || cp == 0x0d || cp == 0x09 || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { break }
+        start += d.len
+    }
+    while end > start {
+        // step back one scalar
+        let pos = end - 1
+        while pos > start && (s.byte(pos) & 0xC0) == 0x80 { pos -= 1 }
+        let d = std.text.decode_char(s, pos)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x0a || cp == 0x0d || cp == 0x09 || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { break }
+        end = pos
+        let _ = d
+    }
+    s[start..end].clone()
+}
+
+/// `mcpServerSummary(description, instructions)`: args are JSON strings or null.
+pub fn mcp_server_summary_json(description_json: str, instructions_json: str) -> str {
+    let d = parse_opt(description_json)
+    let ins = parse_opt(instructions_json)
+    let base = ""
+    if d is .Some(.Str { value }) {
+        let t = trim_text(value)
+        if t.len() > 0 { base = t }
+    }
+    if base.len() == 0 {
+        if ins is .Some(.Str { value }) {
+            let t = trim_text(value)
+            if t.len() > 0 { base = t }
+        }
+    }
+    let lines = base.split("\n")
+    let trimmed: Vec<str> = Vec.new()
+    for line in lines { trimmed.push(trim_text(line.clone())) }
+    for line in trimmed.clone() {
+        if line.len() > 0 && !line.ends_with(":") { return line.clone() }
+    }
+    if trimmed.len() > 0 { return trimmed[0].clone() }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// input-schema.ts
+// ---------------------------------------------------------------------------
+
+/// `normalizeMcpInputSchema`: copy schema, default `type` to "object", `properties` to {}.
+pub fn normalize_mcp_input_schema(schema_json: str) -> str {
+    let parsed = parse_opt(schema_json)
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let out = std.json.object()
+            let has_type = false
+            let has_props = false
+            for i in 0..keys.len() {
+                if keys[i] == "type" {
+                    has_type = true
+                    if values[i] is .Null {
+                        out.push("type", .Str { value: "object" })
+                    } else {
+                        out.push(keys[i].clone(), values[i].clone())
+                    }
+                } else {
+                    if keys[i] == "properties" { has_props = true }
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            if !has_type { out.push("type", .Str { value: "object" }) }
+            if !has_props { out.push("properties", std.json.object().finish()) }
+            stringify(out.finish())
+        },
+        _ => {
+            let out = std.json.object()
+            out.push("type", .Str { value: "object" })
+            out.push("properties", std.json.object().finish())
+            stringify(out.finish())
+        },
+    }
+}
+
+fn valid_property_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    let bs: [u8] = name
+    for i in 0..bs.len {
+        let b = bs[i]
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+fn declarable_value(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !declarable_value(items[i].clone()) { return false }
+            }
+            true
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let value = values[i].clone()
+                if key == "properties" && is_obj(value.clone()) {
+                    match value {
+                        .Object { keys: pkeys, values: pvals } => {
+                            for j in 0..pkeys.len() {
+                                if !valid_property_name(pkeys[j].clone()) || !declarable_value(pvals[j].clone()) {
+                                    return false
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if key == "const" || key == "enum" || key == "default" || key == "examples" {
+                    // data keywords: not traversed
+                } else if !declarable_value(value) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+pub fn is_mcp_input_schema_declarable(schema_json: str) -> bool {
+    match parse_opt(schema_json) {
+        .Some(v) => declarable_value(v),
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// output-limit.ts
+// ---------------------------------------------------------------------------
+
+/// `truncateMiddle(text, maxBytes)` as JSON: null when it fits, else
+/// `{content,totalBytes,totalLines}`.
+pub fn truncate_middle_json(text_json: str, max_bytes: u64) -> str {
+    let parsed = parse_opt(text_json)
+    let text = match parsed { .Some(.Str { value }) => value, _ => return "null" }
+    let buf = std.bytes.of_str(text.clone())
+    if buf.len() <= max_bytes { return "null" }
+    let head_half = max_bytes / 2
+    let head_end = head_half
+    while head_end > 0 && (buf[head_end] & 0xC0) == 0x80 { head_end -= 1 }
+    let tail_start = buf.len() - (max_bytes - head_half)
+    while tail_start < buf.len() && (buf[tail_start] & 0xC0) == 0x80 { tail_start += 1 }
+    let head = text[0..head_end].clone()
+    let tail = text[tail_start..].clone()
+    let middle = text[head_end..tail_start].clone()
+    let removed_chars = utf8_count(middle)
+    let lines_count: u64 = 1
+    let bs: [u8] = text
+    for i in 0..bs.len { if bs[i] == '\n' { lines_count += 1 } }
+    let total_lines = if text.ends_with("\n") { lines_count - 1 } else { lines_count }
+    let content = "${head}…${removed_chars} chars truncated…${tail}"
+    let obj = pi_base.types.obj_of([
+        ("content", pi_base.types.jstr("${head}…${removed_chars} chars truncated…${tail}")),
+        ("totalBytes", pi_base.types.ju64(buf.len())),
+        ("totalLines", pi_base.types.ju64(total_lines)),
+    ])
+    stringify(obj)
+}
+
+fn bytes_utf8(bytes: [u8]) -> str {
+    // base64 decoded resource text; invalid sequences become lossy replacement like Buffer.toString('utf8')
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.to_str() ?? "")
+}
+
+fn base64_decode_str(text: str) -> Vec<u8> {
+    let bs: [u8] = text
+    try { std.enc.base64_decode_vec(bs, std.enc.Base64.Standard)? } catch { _ => Vec.new<u8>() }
+}
+
+fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    if bytes < 1024 * 1024 {
+        let tenths = (bytes * 10 + 512) / 1024
+        return "${tenths / 10}.${tenths % 10}KB"
+    }
+    let tenths = (bytes * 10 + 524288) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10}MB"
+}
+/// Limit model-facing `LlmContent[]`. `save_json` is `null`, `{"path":"..."}` or `{"error":"..."}`
+/// (the serialized result of calling the output saver for the full text).
+pub fn limit_mcp_content(content_json: str, save_json: str) -> str {
+    let content = parse_opt(content_json)
+    let texts: Vec<str> = Vec.new()
+    let blocks: Vec<std.json.Value> = Vec.new()
+    if content is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let block = items[i].clone()
+            blocks.push(block.clone())
+            if vstr(block.clone(), "type") is .Some("text") {
+                if vstr(block, "text") is .Some(t) { texts.push(t) }
+            }
+        }
+    }
+    let combined = std.text.join(texts, "\n")
+    let trunc_json = parse_opt(truncate_middle_json(stringify(.Str { value: combined.clone() }), MCP_OUTPUT_MAX_BYTES))
+    if !(trunc_json is .Some(.Object { .. })) {
+        let out = std.json.object()
+        out.push("content", content ?? pi_base.types.jlist(std.buf.new<std.json.Value>()))
+        return stringify(out.finish())
+    }
+    let trunc = trunc_json ?? .Null
+    let total_bytes = match vget(trunc.clone(), "totalBytes") { .Some(.Number { value }) => std.num.parse_u64(value.text) catch { _ => 0 }, _ => 0 }
+    let total_lines = match vget(trunc.clone(), "totalLines") { .Some(.Number { value }) => std.num.parse_u64(value.text) catch { _ => 0 }, _ => 0 }
+    let trunc_content = vstr(trunc, "content") ?? ""
+    let where = ""
+    let full_path: Option<str> = .None
+    let save = parse_opt(save_json)
+    if save is .Some(.Object { .. }) {
+        let sv = save ?? .Null
+        if vstr(sv.clone(), "path") is .Some(p) {
+            full_path = .Some(p.clone())
+            where = "\n\n[Full output: ${p} (read it with offset/limit)]"
+        } else if vstr(sv, "error") is .Some(e) {
+            where = "\n\n[Could not save the full output: ${e}]"
+        }
+    }
+    let tokens = (total_bytes + 3) / 4
+    let text = "Warning: truncated output (original token count: ${tokens})\nTotal output lines: ${total_lines}\n\n${trunc_content}${where}"
+    let out_content = std.buf.new<std.json.Value>()
+    std.buf.push(mut out_content, pi_base.types.obj_of([
+        ("type", pi_base.types.jstr("text")),
+        ("text", pi_base.types.jstr(text)),
+    ]))
+    for i in 0..blocks.len() {
+        if vstr(blocks[i].clone(), "type") is .Some("image") {
+            std.buf.push(mut out_content, blocks[i].clone())
+        }
+    }
+    let out = std.json.object()
+    out.push("content", pi_base.types.jlist(out_content))
+    if full_path is .Some(p) { out.push("fullOutputPath", .Str { value: p }) }
+    stringify(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// result-schema.ts
+// ---------------------------------------------------------------------------
+
+priv const SCHEMA_DATA_KEYWORDS: [str; 4] = ["const", "enum", "default", "examples"]
+priv const SCHEMA_MAP_KEYWORDS: [str; 6] = ["properties", "patternProperties", "dependentSchemas", "dependencies", "$$defs", "definitions"]
+
+fn in_list(list: [str], item: str) -> bool {
+    for i in 0..list.len() { if list[i] == item { return true } }
+    false
+}
+
+fn relocate_schema(v_in: std.json.Value, pointer: str) -> std.json.Value {
+    let v = v_in.clone()
+    match move v {
+        .List { items } => {
+            let b = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut b, relocate_schema(items[i].clone(), pointer.clone())) }
+            pi_base.types.jlist(b)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let val = values[i].clone()
+                if key == "$$ref" && is_str(val.clone()) {
+                    let r = val.as_str() ?? ""
+                    if r == "#" || r.starts_with("#/") {
+                        out.push(key, .Str { value: "${pointer}${r[1..].clone()}" })
+                    } else { out.push(key, val) }
+                } else if in_list(SCHEMA_DATA_KEYWORDS, key.clone()) {
+                    out.push(key, val)
+                } else if in_list(SCHEMA_MAP_KEYWORDS, key.clone()) && is_obj(val.clone()) {
+                    let map_out = std.json.object()
+                    match val {
+                        .Object { keys: mk, values: mv } => {
+                            for j in 0..mk.len() {
+                                map_out.push(mk[j].clone(), relocate_schema(mv[j].clone(), pointer.clone()))
+                            }
+                        },
+                        _ => (),
+                    }
+                    out.push(key, map_out.finish())
+                } else {
+                    out.push(key, relocate_schema(val, pointer.clone()))
+                }
+            }
+            out.finish()
+        },
+        other => other,
+    }
+}
+
+fn content_block_schema() -> std.json.Value {
+    let props = std.json.object()
+    let enum_items = std.buf.new<std.json.Value>()
+    for s in ["text", "image", "audio", "resource_link", "resource"] { std.buf.push(mut enum_items, .Str { value: s.clone() }) }
+    props.push("type", pi_base.types.obj_of([("enum", pi_base.types.jlist(enum_items))]))
+    props.push("text", pi_base.types.obj_of([("type", pi_base.types.jstr("string"))]))
+    props.push("data", pi_base.types.obj_of([("type", pi_base.types.jstr("string"))]))
+    props.push("mimeType", pi_base.types.obj_of([("type", pi_base.types.jstr("string"))]))
+    let req = std.buf.new<std.json.Value>()
+    std.buf.push(mut req, .Str { value: "type" })
+    pi_base.types.obj_of([
+        ("title", pi_base.types.jstr("McpContent")),
+        ("type", pi_base.types.jstr("object")),
+        ("properties", props.finish()),
+        ("required", pi_base.types.jlist(req)),
+        ("additionalProperties", pi_base.types.jbool(true)),
+    ])
+}
+
+/// `createMcpResultSchema(structuredContentSchema | undefined)`; input schema JSON or null.
+pub fn create_mcp_result_schema(structured_schema_json: str) -> str {
+    let sc = parse_opt(structured_schema_json)
+    let props = std.json.object()
+    props.push("content", pi_base.types.obj_of([
+        ("type", pi_base.types.jstr("array")),
+        ("items", content_block_schema()),
+    ]))
+    if sc is .Some(v) && !(v is .Null) {
+        props.push("structuredContent", relocate_schema(v, "#/properties/structuredContent"))
+    } else {
+        props.push("structuredContent", std.json.object().finish())
+    }
+    props.push("isError", pi_base.types.obj_of([("type", pi_base.types.jstr("boolean"))]))
+    let req = std.buf.new<std.json.Value>()
+    std.buf.push(mut req, .Str { value: "content" })
+    let out = std.json.object()
+    out.push("type", .Str { value: "object" })
+    out.push("properties", props.finish())
+    out.push("required", pi_base.types.jlist(req))
+    out.push("additionalProperties", .Bool { value: true })
+    stringify(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// protocol/content.ts and model-content.ts
+// ---------------------------------------------------------------------------
+
+/// `toLlmContent({content, structuredContent})`.
+pub fn to_llm_content(result_json: str) -> str {
+    let result = parse_opt(result_json) ?? .Null
+    let out_b = std.buf.new<std.json.Value>()
+    let has_content_key = pi_base.types.obj_has(result.clone(), "content")
+    let content_blocks: Vec<std.json.Value> = Vec.new()
+    if has_content_key {
+        match vget(result.clone(), "content") {
+            .Some(.List { items }) => { for i in 0..items.len() { content_blocks.push(items[i].clone()) } },
+            _ => (),
+        }
+    }
+    for i in 0..content_blocks.len() {
+        let block = content_blocks[i].clone()
+        let bt = vstr(block.clone(), "type") ?? ""
+        if bt == "text" {
+            std.buf.push(mut out_b, pi_base.types.obj_of([
+                ("type", pi_base.types.jstr("text")),
+                ("text", pi_base.types.jstr(vstr(block, "text") ?? "")),
+            ]))
+        } else if bt == "image" {
+            std.buf.push(mut out_b, pi_base.types.obj_of([
+                ("type", pi_base.types.jstr("image")),
+                ("data", pi_base.types.jstr(vstr(block.clone(), "data") ?? "")),
+                ("mimeType", pi_base.types.jstr(vstr(block, "mimeType") ?? "")),
+            ]))
+        } else if bt == "audio" {
+            std.buf.push(mut out_b, pi_base.types.obj_of([
+                ("type", pi_base.types.jstr("text")),
+                ("text", pi_base.types.jstr("[audio ${vstr(block, "mimeType") ?? ""} omitted]")),
+            ]))
+        } else if bt == "resource_link" {
+            std.buf.push(mut out_b, pi_base.types.obj_of([
+                ("type", pi_base.types.jstr("text")),
+                ("text", pi_base.types.jstr("${vstr(block.clone(), "name") ?? ""}: ${vstr(block, "uri") ?? ""}")),
+            ]))
+        } else if bt == "resource" {
+            let res = vget(block.clone(), "resource") ?? .Null
+            if vstr(res.clone(), "text") is .Some(t) {
+                std.buf.push(mut out_b, pi_base.types.obj_of([
+                    ("type", pi_base.types.jstr("text")),
+                    ("text", pi_base.types.jstr(t)),
+                ]))
+            } else {
+                let mime = vstr(res.clone(), "mimeType") ?? ""
+                if mime.starts_with("image/") {
+                    std.buf.push(mut out_b, pi_base.types.obj_of([
+                        ("type", pi_base.types.jstr("image")),
+                        ("data", pi_base.types.jstr(vstr(res.clone(), "blob") ?? "")),
+                        ("mimeType", pi_base.types.jstr(mime)),
+                    ]))
+                } else {
+                    let cleared = if mime.len() == 0 { "unknown type" } else { mime }
+                    std.buf.push(mut out_b, pi_base.types.obj_of([
+                        ("type", pi_base.types.jstr("text")),
+                        ("text", pi_base.types.jstr("[binary resource ${vstr(res.clone(), "uri") ?? ""} (${cleared}) omitted]")),
+                    ]))
+                }
+            }
+        } else {
+            std.buf.push(mut out_b, pi_base.types.obj_of([
+                ("type", pi_base.types.jstr("text")),
+                ("text", pi_base.types.jstr("[unsupported MCP content ${bt}]")),
+            ]))
+        }
+    }
+    let must_structured = has_content_key && content_blocks.len() == 0 && pi_base.types.obj_has(result.clone(), "structuredContent")
+    let struct_present = pi_base.types.obj_has(result.clone(), "structuredContent")
+    if out_b.len() == 0 && struct_present {
+        let sc = pi_base.types.obj_get(result, "structuredContent") ?? .Null
+        std.buf.push(mut out_b, pi_base.types.obj_of([
+            ("type", pi_base.types.jstr("text")),
+            ("text", pi_base.types.jstr(stringify_pretty(sc, 0))),
+        ]))
+    }
+    stringify(pi_base.types.jlist(out_b))
+}
+
+fn extension_of(uri: str) -> str {
+    // Mimic URL.canParse(uri) ? new URL(uri).pathname : uri; take final path component.
+    let path = uri.clone()
+    if uri.contains("://") {
+        let scheme_end = uri.find("://") catch { std.NotFound {} => 0 }
+        if scheme_end > 0 && scheme_end < uri.len() {
+            let rest = uri[scheme_end + 3..].clone()
+            let slash = rest.find("/") catch { std.NotFound {} => u64.MAX }
+            let _ = slash
+            if slash == u64.MAX { path = "/".clone() } else {
+                let after_auth = rest[slash..].clone()
+                // strip query/fragment
+                let cut = after_auth.len()
+                for sep in ["?", "#"] {
+                    let idx = after_auth.find(sep) catch { std.NotFound {} => u64.MAX }
+                    if idx != u64.MAX && idx < cut { cut = idx }
+                }
+                path = after_auth[0..cut].clone()
+            }
+        }
+    }
+    let dot = path.rfind(".") catch { std.NotFound {} => u64.MAX }
+    if dot != u64.MAX && dot + 1 < path.len() {
+        let ext = path[dot..].clone()
+        if ext.len() >= 2 && ext.len() <= 9 {
+            let bs: [u8] = ext[1..].clone()
+            let ok = bs.len() >= 1 && bs.len() <= 8
+            for i in 0..bs.len() {
+                let b = bs[i]
+                if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { ok = false; break }
+            }
+            if ok { return ext }
+        }
+    }
+    ".bin"
+}
+
+fn is_text_mime(mime: str) -> bool {
+    if mime.len() == 0 { return false }
+    let main = mime.clone()
+    let semi = main.find(";") catch { std.NotFound {} => u64.MAX }
+    if semi != u64.MAX { main = main[0..semi].clone() }
+    let t = trim_text(main)
+    let lower = std.text.ascii_lower_str(t)
+    lower.starts_with("text/") || lower == "application/json" || lower.ends_with("+json") || lower.ends_with("+xml")
+}
+
+fn block_to_content(server: str, block: std.json.Value, options: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let bt = vstr(block.clone(), "type") ?? ""
+    if bt == "resource_link" {
+        let details: Vec<str> = Vec.new()
+        if vstr(block.clone(), "mimeType") is .Some(m) { if m.len() > 0 { details.push(m) } }
+        match vget(block.clone(), "size") {
+            .Some(.Number { value }) => {
+                let n = std.num.parse_u64(value.text) catch { _ => u64.MAX }
+                if n != u64.MAX { details.push(format_size(n)) }
+            },
+            _ => (),
+        }
+        let line = "[Resource ${vstr(block.clone(), "uri") ?? ""} \"${vstr(block.clone(), "title") ?? vstr(block.clone(), "name") ?? ""}\""
+        if details.len() > 0 { line.push(" (${std.text.join(details, ", ")})") }
+        if vstr(block.clone(), "description") is .Some(d) { if d.len() > 0 { line.push(": ${d}") } }
+        if vstr(options.clone(), "readResourceTool") is .Some(tool) {
+            if tool.len() > 0 { line.push(". Read it with ${tool} (server \"${server}\")") }
+        }
+        line.push("]")
+        out.push(pi_base.types.obj_of([
+            ("type", pi_base.types.jstr("text")),
+            ("text", pi_base.types.jstr(line)),
+        ]))
+        return out
+    }
+    if bt == "resource" {
+        let res = vget(block.clone(), "resource") ?? .Null
+        let has_blob = pi_base.types.obj_has(res.clone(), "blob")
+        let mime = vstr(res.clone(), "mimeType") ?? ""
+        if has_blob && !mime.starts_with("image/") {
+            let uri = vstr(res.clone(), "uri") ?? ""
+            let data = base64_decode_str(vstr(res.clone(), "blob") ?? "")
+            if is_text_mime(mime.clone()) {
+                out.push(pi_base.types.obj_of([
+                    ("type", pi_base.types.jstr("text")),
+                    ("text", pi_base.types.jstr(bytes_utf8(data))),
+                ]))
+                return out
+            }
+            let save = vget(options.clone(), "saveOutput") ?? .Null
+            if save is .Null {
+                // toLlmContent({content:[block]})
+                let fallback = to_llm_content(stringify(pi_base.types.obj_of([
+                    ("content", pi_base.types.jlist({
+                        let b = std.buf.new<std.json.Value>()
+                        std.buf.push(mut b, block.clone())
+                        b
+                    })),
+                ])))
+                if parse_opt(fallback) is .Some(.List { items }) {
+                    for i in 0..items.len() { out.push(items[i].clone()) }
+                }
+                return out
+            }
+            let kind = "${if mime.len() == 0 { "unknown type" } else { mime }}, ${format_size(data.len())}"
+            let ext = extension_of(uri.clone())
+            if vstr(save.clone(), "path") is .Some(p) {
+                out.push(pi_base.types.obj_of([
+                    ("type", pi_base.types.jstr("text")),
+                    ("text", pi_base.types.jstr("[Binary resource ${uri} (${kind}) saved to ${p}]")),
+                ]))
+            } else {
+                let reason = vstr(save, "error") ?? ""
+                out.push(pi_base.types.obj_of([
+                    ("type", pi_base.types.jstr("text")),
+                    ("text", pi_base.types.jstr("[Binary resource ${uri} (${kind}) could not be saved: ${reason}]")),
+                ]))
+            }
+            let _ = ext
+            return out
+        }
+    }
+    let single = to_llm_content(stringify(pi_base.types.obj_of([
+        ("content", pi_base.types.jlist({
+            let b = std.buf.new<std.json.Value>()
+            let blk = block.clone(); std.buf.push(mut b, move blk)
+            b
+        })),
+    ])))
+    if parse_opt(single) is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// `toMcpModelContent(server, result, options)` JSON. Options: `{readResourceTool?, saveOutput?: {path}|{error}}`.
+pub fn to_mcp_model_content(server: str, result_json: str, options_json: str) -> str {
+    let result = parse_opt(result_json) ?? .Null
+    let options = parse_opt(options_json) ?? pi_base.types.empty_object()
+    let blocks: Vec<std.json.Value> = Vec.new()
+    let has_content = pi_base.types.obj_has(result.clone(), "content")
+    if has_content {
+        match vget(result.clone(), "content") {
+            .Some(.List { items }) => { for i in 0..items.len() { blocks.push(items[i].clone()) } },
+            _ => (),
+        }
+    }
+    let out = std.buf.new<std.json.Value>()
+    if !has_content || blocks.len() == 0 {
+        let llm = to_llm_content(result_json)
+        if parse_opt(llm) is .Some(.List { items }) {
+            for i in 0..items.len() { std.buf.push(mut out, items[i].clone()) }
+        }
+        return stringify(pi_base.types.jlist(out))
+    }
+    for i in 0..blocks.len() {
+        let mc = block_to_content(server.clone(), blocks[i].clone(), options.clone())
+        for j in 0..mc.len() { std.buf.push(mut out, mc[j].clone()) }
+    }
+    stringify(pi_base.types.jlist(out))
+}
+
+// ---------------------------------------------------------------------------
+// protocol/jsonrpc.ts
+// ---------------------------------------------------------------------------
+
+fn is_jsonrpc_id(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true,
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) catch { _ => 0.0 }
+            !f.is_nan() && !f.is_infinite()
+        },
+        _ => false,
+    }
+}
+
+pub fn normalize_own_request_id_json(id_json: str) -> str {
+    let v = parse_opt(id_json) ?? .Null
+    match v {
+        .Str { value } => {
+            if value.len() > 0 {
+                let all_digits = true
+                let bs: [u8] = value
+                for i in 0..bs.len { if bs[i] < '0' || bs[i] > '9' { all_digits = false; break } }
+                if all_digits && (value == "0" || !value.starts_with("0")) {
+                    return value
+                }
+            }
+            stringify(.Str { value })
+        },
+        other => stringify(other),
+    }
+}
+
+pub fn is_json_rpc_request(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    if !is_obj(v.clone()) { return false }
+    vstr(v.clone(), "jsonrpc") is .Some("2.0") &&
+        pi_base.types.obj_has(v.clone(), "id") && is_jsonrpc_id(vget(v.clone(), "id") ?? .Null) &&
+        vstr(v, "method") is .Some(_)
+}
+
+pub fn is_json_rpc_notification(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    if !is_obj(v.clone()) { return false }
+    vstr(v.clone(), "jsonrpc") is .Some("2.0") && !pi_base.types.obj_has(v.clone(), "id") && vstr(v, "method") is .Some(_)
+}
+
+pub fn is_json_rpc_response(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    if !is_obj(v.clone()) || !(vstr(v.clone(), "jsonrpc") is .Some("2.0")) { return false }
+    if !pi_base.types.obj_has(v.clone(), "id") || !is_jsonrpc_id(vget(v.clone(), "id") ?? .Null) { return false }
+    if pi_base.types.obj_has(v.clone(), "result") { return !pi_base.types.obj_has(v, "error") }
+    if !pi_base.types.obj_has(v.clone(), "error") { return false }
+    let err = vget(v, "error") ?? .Null
+    if !is_obj(err.clone()) { return false }
+    let code_ok = match vget(err.clone(), "code") { .Some(.Number { value }) => { let f = std.num.parse_f64(value.text) catch { _ => 0.0 }; f == f.floor() && !f.is_nan() && !f.is_infinite() }, _ => false }
+    code_ok && vstr(err, "message") is .Some(_)
+}
+
+/// `parseJsonRpcMessage(value)`: `{ok:true,message}` or `{ok:false,code:-32600,message:"Invalid JSON-RPC message"}`.
+pub fn parse_json_rpc_message_json(message_json: str) -> str {
+    let v = parse_opt(message_json) ?? .Null
+    if is_json_rpc_request(message_json.clone()) || is_json_rpc_notification(message_json.clone()) || is_json_rpc_response(message_json) {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(true)),
+            ("message", v),
+        ]))
+    }
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(false)),
+        ("code", pi_base.types.ji64(JSON_RPC_INVALID_REQUEST)),
+        ("message", pi_base.types.jstr("Invalid JSON-RPC message")),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// protocol/http-headers.ts
+// ---------------------------------------------------------------------------
+
+priv const HEADER_TOKEN_CHARS: str = "!#$%&'*+-.^_`|~"
+
+fn is_header_token(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let b = bs[i]
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        let sym = false
+        let hs: [u8] = HEADER_TOKEN_CHARS
+        for j in 0..hs.len { if hs[j] == b { sym = true; break } }
+        if !(alpha || sym) { return false }
+    }
+    true
+}
+
+/// `encodeHeaderValue(value)`.
+pub fn encode_header_value(value: str) -> str {
+    let trimmed = trim_text(value.clone())
+    let plain = trimmed == value && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    if plain {
+        let bs: [u8] = value
+        for i in 0..bs.len {
+            let b = bs[i]
+            if b < 0x20 || b > 0x7e { plain = false; break }
+        }
+    }
+    if plain { return value.clone() }
+    "=?base64?${std.enc.base64_str(std.bytes.of_str(value), std.enc.Base64.Standard)}?="
+}
+
+/// `standardRequestHeaders(method, params)`.
+pub fn standard_request_headers_json(method: str, params_json: str) -> str {
+    let params = parse_opt(params_json) ?? .Null
+    let out = std.json.object()
+    out.push("Mcp-Method", .Str { value: method.clone() })
+    let name: Option<str> = .None
+    if method == "resources/read" {
+        if is_obj(params.clone()) { name = vstr(params.clone(), "uri") }
+    } else if method == "tools/call" || method == "prompts/get" {
+        if is_obj(params.clone()) { name = vstr(params, "name") }
+    }
+    if name is .Some(n) { out.push("Mcp-Name", .Str { value: encode_header_value(n) }) }
+    stringify(out.finish())
+}
+
+struct HeaderBinding {
+    path: Vec<str>,
+    header: str,
+}
+
+struct HeaderBindingResult {
+    ok: bool,
+    reason: str,
+    bindings: Vec<HeaderBinding>,
+    seen_lower: Vec<str>,
+}
+
+fn path_str(path: Vec<str>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in path { parts.push(jstr(p)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn bindings_json(bindings: Vec<HeaderBinding>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for b in bindings {
+        parts.push("{\"path\":${path_str(b.path)},\"header\":${jstr(b.header)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn has_lower(list: Vec<str>, s: str) -> bool {
+    for i in 0..list.len() { if list[i] == s { return true } }
+    false
+}
+
+fn is_header_type(t: std.json.Value) -> bool {
+    match t {
+        .Str { value } => value == "string" || value == "integer" || value == "boolean",
+        _ => false,
+    }
+}
+
+fn read_header_annotation(schema: std.json.Value, seen: Vec<str>) -> (bool, str, str) {
+    let hv = vget(schema.clone(), "x-mcp-header") ?? .Null
+    let h = match hv { .Str { value } => value, _ => return (false, "x-mcp-header must be a non-empty string", "") }
+    if h.len() == 0 { return (false, "x-mcp-header must be a non-empty string", "") }
+    if !is_header_token(h.clone()) { return (false, "x-mcp-header \"${h}\" is not a valid header name", "") }
+    if has_lower(seen, std.text.ascii_lower_str(h.clone())) { return (false, "x-mcp-header \"${h}\" is not unique", "") }
+    let types: Vec<std.json.Value> = Vec.new()
+    match vget(schema.clone(), "type") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if !(items[i] is .Str { value } && value == "null") { types.push(items[i].clone()) }
+            }
+        },
+        .Some(t) => types.push(t),
+        .None => (),
+    }
+    let ok_type = types.len() == 1 && is_header_type(types[0].clone())
+    if !ok_type { return (false, "x-mcp-header \"${h}\" must be on a string, integer, or boolean property", "") }
+    (true, "", h)
+}
+
+fn visit_header_schema(schema: std.json.Value, has_path: bool, path: Vec<str>, depth: u64, seen: Vec<str>, bindings: Vec<HeaderBinding>) -> HeaderBindingResult {
+    if depth > 64 { return HeaderBindingResult { ok: true, reason: "", bindings: bindings.clone(), seen_lower: seen.clone() } }
+    if schema is .List { items } {
+        let seen2 = seen.clone()
+        let bs2 = bindings.clone()
+        for i in 0..items.len() {
+            let r = visit_header_schema(items[i].clone(), false, Vec.new(), depth + 1, seen2.clone(), bs2)
+            if !r.ok { return r }
+            seen2 = r.seen_lower.clone()
+            bs2 = r.bindings.clone()
+        }
+        return HeaderBindingResult { ok: true, reason: "", bindings: bs2.clone(), seen_lower: seen2.clone() }
+    }
+    if !is_obj(schema.clone()) { return HeaderBindingResult { ok: true, reason: "", bindings: bindings.clone(), seen_lower: seen.clone() } }
+    let seen2 = seen.clone()
+    let bs2 = bindings.clone()
+    if pi_base.types.obj_has(schema.clone(), "x-mcp-header") {
+        if !has_path { return HeaderBindingResult { ok: false, reason: "x-mcp-header outside of nested properties", bindings: bs2, seen_lower: seen2 } }
+        let (ok, reason, header) = read_header_annotation(schema.clone(), seen2.clone())
+        if !ok { return HeaderBindingResult { ok: false, reason: reason.clone(), bindings: bs2.clone(), seen_lower: seen2.clone() } }
+        seen2.push(std.text.ascii_lower_str(header.clone()))
+        bs2.push(HeaderBinding { path: path.clone(), header: header })
+    }
+    match schema {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let value = values[i].clone()
+                if key == "properties" && has_path && is_obj(value.clone()) {
+                    match value {
+                        .Object { keys: pk, values: pv } => {
+                            for j in 0..pk.len() {
+                                let p = path.clone()
+                                p.push(pk[j].clone())
+                                let r = visit_header_schema(pv[j].clone(), true, p, depth + 1, seen2.clone(), bs2)
+                                if !r.ok { return r }
+                                seen2 = r.seen_lower.clone()
+                                bs2 = r.bindings.clone()
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if key != "x-mcp-header" && !in_list(SCHEMA_DATA_KEYWORDS, key.clone()) {
+                    let r = visit_header_schema(value, false, Vec.new(), depth + 1, seen2.clone(), bs2)
+                    if !r.ok { return r }
+                    seen2 = r.seen_lower.clone()
+                    bs2 = r.bindings.clone()
+                }
+            }
+        },
+        _ => (),
+    }
+    HeaderBindingResult { ok: true, reason: "", bindings: bs2.clone(), seen_lower: seen2.clone() }
+}
+
+/// `toolHeaderBindings(inputSchema)`.
+pub fn tool_header_bindings_json(input_schema_json: str) -> str {
+    let schema = parse_opt(input_schema_json) ?? .Null
+    let seen: Vec<str> = Vec.new()
+    let bindings: Vec<HeaderBinding> = Vec.new()
+    if is_obj(schema.clone()) {
+        // properties first, in object key order
+        if vget(schema.clone(), "properties") is .Some(propv) {
+            if is_obj(propv.clone()) {
+                match propv {
+                    .Object { keys: pk, values: pv } => {
+                        for j in 0..pk.len() {
+                            let p = Vec.new()
+                            p.push(pk[j].clone())
+                            let r = visit_header_schema(pv[j].clone(), true, p, 1, seen.clone(), bindings)
+                            if !r.ok {
+                                return stringify(pi_base.types.obj_of([
+                                    ("kind", pi_base.types.jstr("invalid")),
+                                    ("reason", pi_base.types.jstr(r.reason)),
+                                ]))
+                            }
+                            seen = r.seen_lower.clone()
+                            bindings = r.bindings.clone()
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        match schema.clone() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let key = keys[i].clone()
+                    let value = values[i].clone()
+                    if key == "x-mcp-header" {
+                        return stringify(pi_base.types.obj_of([
+                            ("kind", pi_base.types.jstr("invalid")),
+                            ("reason", pi_base.types.jstr("x-mcp-header on the schema root")),
+                        ]))
+                    } else if key != "properties" && !in_list(SCHEMA_DATA_KEYWORDS, key.clone()) {
+                        let r = visit_header_schema(value, false, Vec.new(), 1, seen.clone(), bindings)
+                        if !r.ok {
+                            return stringify(pi_base.types.obj_of([
+                                ("kind", pi_base.types.jstr("invalid")),
+                                ("reason", pi_base.types.jstr(r.reason)),
+                            ]))
+                        }
+                        seen = r.seen_lower.clone()
+                        bindings = r.bindings.clone()
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    "{\"kind\":\"valid\",\"bindings\":${bindings_json(bindings)}}"
+}
+
+fn param_header_value(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(encode_header_value(value)),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) catch { _ => return .None }
+            if f == f.floor() && f >= -9_000_000_000_000_000.0 && f < 9_000_000_000_000_000.0 {
+                .Some(value.text.clone())
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// `toolParamHeaders(bindings, args)`: bindings is the JSON array from `toolHeaderBindings`.
+pub fn tool_param_headers_json(bindings_json: str, args_json: str) -> str {
+    let bindings = parse_opt(bindings_json) ?? .Null
+    let args = parse_opt(args_json) ?? .Null
+    let out = std.json.object()
+    if bindings is .List { items } {
+        for i in 0..items.len() {
+            let b = items[i].clone()
+            let header = vstr(b.clone(), "header") ?? ""
+            let value: std.json.Value = args.clone()
+            if vget(b, "path") is .Some(.List { items: pth }) {
+                for j in 0..pth.len() {
+                    if is_obj(value.clone()) {
+                        value = vget(value, as_str(pth[j].clone()) ?? "") ?? std.json.Value.Null
+                    } else { value = .Null }
+                }
+            }
+            if param_header_value(value) is .Some(encoded) {
+                out.push("Mcp-Param-${header}", .Str { value: encoded })
+            }
+        }
+    }
+    stringify(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// protocol/stateless.ts
+// ---------------------------------------------------------------------------
+
+/// `withStatelessMeta(params, meta)`.
+pub fn with_stateless_meta_json(params_json: str, meta_json: str) -> str {
+    let params = parse_opt(params_json) ?? .Null
+    let meta = parse_opt(meta_json) ?? .Null
+    let out = std.json.object()
+    let had_meta = false
+    let meta_inserted = false
+    if is_obj(params.clone()) {
+        match params.clone() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if keys[i] == "_meta" {
+                        had_meta = true
+                        out.push("_meta", build_stateless_meta(params.clone(), meta.clone()))
+                        meta_inserted = true
+                    } else {
+                        out.push(keys[i].clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if !had_meta {
+        out.push("_meta", build_stateless_meta(params.clone(), meta.clone()))
+        meta_inserted = true
+    }
+    let _ = meta_inserted
+    stringify(out.finish())
+}
+
+fn build_stateless_meta(params: std.json.Value, meta: std.json.Value) -> std.json.Value {
+    let nm = std.json.object()
+    if is_obj(params.clone()) {
+        match vget(params, "_meta") {
+            .Some(old) => if is_obj(old.clone()) {
+                match old {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() { nm.push(keys[i].clone(), values[i].clone()) }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    nm.push("io.modelcontextprotocol/protocolVersion", vget(meta.clone(), "protocolVersion") ?? .Str { value: STATELESS_PROTOCOL_VERSION })
+    nm.push("io.modelcontextprotocol/clientInfo", vget(meta.clone(), "clientInfo") ?? .Null)
+    nm.push("io.modelcontextprotocol/clientCapabilities", vget(meta.clone(), "clientCapabilities") ?? .Null)
+    if pi_base.types.obj_has(meta.clone(), "logLevel") && !(vget(meta.clone(), "logLevel") is .Some(.Null)) {
+        nm.push("io.modelcontextprotocol/logLevel", vget(meta, "logLevel") ?? .Null)
+    }
+    nm.finish()
+}
+
+fn stateless_invalid(method: str) -> str {
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(false)),
+        ("code", pi_base.types.ji64(JSON_RPC_INVALID_REQUEST)),
+        ("message", pi_base.types.jstr("Invalid MCP ${method} result")),
+    ]))
+}
+
+fn is_input_requests(v: std.json.Value) -> bool {
+    if !is_obj(v.clone()) { return false }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let req = values[i].clone()
+                if !is_obj(req.clone()) { return false }
+                if !(vstr(req.clone(), "method") is .Some(_)) { return false }
+                if pi_base.types.obj_has(req.clone(), "params") && !(vget(req.clone(), "params") is .Some(.Null)) && !is_obj(match vget(req.clone(), "params") { .Some(v) => v, .None => std.json.Value.Null }) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// `readStatelessResult(method, value)`: `{ok:true,value:{kind,...}}` or invalid-request error.
+pub fn read_stateless_result_json(method: str, value_json: str) -> str {
+    let value = parse_opt(value_json) ?? .Null
+    if !is_obj(value.clone()) { return stateless_invalid(method) }
+    let rt = vget(value.clone(), "resultType")
+    if rt is .Some(.Null) || rt is .None {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(true)),
+            ("value", pi_base.types.obj_of([
+                ("kind", pi_base.types.jstr("complete")),
+                ("result", value),
+            ])),
+        ]))
+    }
+    let rt_str = match rt.clone() { .Some(.Str { value }) => value, _ => return stateless_invalid(method) }
+    if rt_str == "complete" {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(true)),
+            ("value", pi_base.types.obj_of([
+                ("kind", pi_base.types.jstr("complete")),
+                ("result", value),
+            ])),
+        ]))
+    }
+    if rt_str != "input_required" {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(true)),
+            ("value", pi_base.types.obj_of([
+                ("kind", pi_base.types.jstr("extension")),
+                ("resultType", pi_base.types.jstr(rt_str)),
+                ("result", value),
+            ])),
+        ]))
+    }
+    let ir = vget(value.clone(), "inputRequests")
+    let rs = vget(value.clone(), "requestState")
+    let ir_present = !(ir is .Some(.Null) || ir is .None)
+    let rs_present = !(rs is .Some(.Null) || rs is .None)
+    if ir_present && !is_input_requests(match ir.clone() { .Some(v) => v, .None => std.json.Value.Null }) { return stateless_invalid(method) }
+    if rs_present && !is_str(match rs.clone() { .Some(v) => v, .None => std.json.Value.Null }) { return stateless_invalid(method) }
+    if !ir_present && !rs_present {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(false)),
+            ("code", pi_base.types.ji64(JSON_RPC_INVALID_REQUEST)),
+            ("message", pi_base.types.jstr("MCP ${method} result requires input but names neither input requests nor request state")),
+        ]))
+    }
+    let val = pi_base.types.obj_of([
+        ("kind", pi_base.types.jstr("input_required")),
+        ("inputRequests", if !ir_present { pi_base.types.empty_object() } else { match ir.clone() { .Some(v) => v, .None => std.json.Value.Null } }),
+        ("requestState", match rs.clone() { .Some(v) => v, .None => std.json.Value.Null }),
+    ])
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(true)),
+        ("value", val),
+    ]))
+}
+
+/// `validateDiscoverResult(value)`.
+pub fn validate_discover_result_json(value_json: str) -> str {
+    let value = parse_opt(value_json) ?? .Null
+    if !is_obj(value.clone()) { return stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(false)),
+        ("message", pi_base.types.jstr("Invalid MCP server/discover result")),
+    ])) }
+    let sv = vget(value.clone(), "supportedVersions")
+    let sv_ok = false
+    match sv.clone() {
+        .Some(.List { items }) => {
+            sv_ok = true
+            for i in 0..items.len() { if !is_str(items[i].clone()) { sv_ok = false; break } }
+        },
+        _ => (),
+    }
+    let caps = vget(value.clone(), "capabilities")
+    let instr = vget(value.clone(), "instructions")
+    let instr_ok = instr is .Some(.Null) || instr is .None || is_str(match instr.clone() { .Some(v) => v, .None => std.json.Value.Null })
+    if !sv_ok || !is_obj(caps.clone().unwrap_or(.Null)) || !instr_ok {
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(false)),
+            ("message", pi_base.types.jstr("Invalid MCP server/discover result")),
+        ]))
+    }
+    let out = pi_base.types.obj_of([("result", value.clone())])
+    if vget(value.clone(), "_meta") is .Some(meta) {
+        if is_obj(meta.clone()) {
+            match vget(meta.clone(), "io.modelcontextprotocol/serverInfo") {
+                .Some(info) => if is_obj(info.clone()) &&
+                    vstr(info.clone(), "name") is .Some(_) &&
+                    vstr(info.clone(), "version") is .Some(_) {
+                    let si = pi_base.types.obj_of([
+                        ("name", pi_base.types.jstr(vstr(info.clone(), "name") ?? "")),
+                        ("version", pi_base.types.jstr(vstr(info.clone(), "version") ?? "")),
+                    ])
+                    let s2 = si
+                    if vstr(info.clone(), "title") is .Some(t) {
+                        s2 = pi_base.types.obj_set(s2, "title", pi_base.types.jstr(t))
+                    }
+                    out = pi_base.types.obj_set(out, "serverInfo", s2)
+                },
+                _ => (),
+            }
+        }
+    }
+    // return {ok:true, ...out}
+    let wrapped = pi_base.types.obj_of([("ok", pi_base.types.jbool(true))])
+    match out {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { wrapped = pi_base.types.obj_set(wrapped, keys[i].clone(), values[i].clone()) }
+        },
+        _ => (),
+    }
+    stringify(wrapped)
+}
+
+/// `subscriptionIdOf(params)` -> JSON of the string id, or null.
+pub fn subscription_id_of_json(params_json: str) -> str {
+    let params = parse_opt(params_json) ?? .Null
+    if is_obj(params.clone()) {
+        if vget(params, "_meta") is .Some(meta) {
+            if is_obj(meta.clone()) {
+                if vget(meta, "io.modelcontextprotocol/subscriptionId") is .Some(id) {
+                    if is_str(id.clone()) { return stringify(id) }
+                }
+            }
+        }
+    }
+    "null"
+}
+
+/// `readSubscriptionFilter(params)`.
+pub fn read_subscription_filter_json(params_json: str) -> str {
+    let params = parse_opt(params_json) ?? .Null
+    let out = std.json.object()
+    if is_obj(params.clone()) {
+        if vget(params, "notifications") is .Some(notifs) {
+            if is_obj(notifs.clone()) {
+                for key in ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] {
+                    if vget(notifs.clone(), key) is .Some(v) {
+                        if v is .Bool { .. } { out.push(key, v) }
+                    }
+                }
+                if vget(notifs.clone(), "resourceSubscriptions") is .Some(uris) {
+                    let ok = false
+                    match uris.clone() {
+                        .List { items } => {
+                            ok = true
+                            for i in 0..items.len() { if !is_str(items[i].clone()) { ok = false; break } }
+                        },
+                        _ => (),
+                    }
+                    if ok { out.push("resourceSubscriptions", uris) }
+                }
+            }
+        }
+    }
+    stringify(out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Client result validation (client.ts)
+// ---------------------------------------------------------------------------
+
+fn invalid_request(message: str) -> str {
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(false)),
+        ("code", pi_base.types.ji64(JSON_RPC_INVALID_REQUEST)),
+        ("message", pi_base.types.jstr(message)),
+    ]))
+}
+
+/// `validateCallToolResult`: content missing becomes []; non-array content is invalid.
+pub fn validate_call_tool_result_json(value_json: str) -> str {
+    let v = parse_opt(value_json) ?? .Null
+    if !is_obj(v.clone()) { return invalid_request("Invalid MCP tools/call result") }
+    if pi_base.types.obj_has(v.clone(), "content") {
+        let c = vget(v.clone(), "content") ?? .Null
+        if !(c is .List { .. }) { return invalid_request("Invalid MCP tools/call result") }
+        return stringify(pi_base.types.obj_of([
+            ("ok", pi_base.types.jbool(true)),
+            ("value", v),
+        ]))
+    }
+    let out = std.json.object()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+        },
+        _ => (),
+    }
+    out.push("content", pi_base.types.jlist(std.buf.new<std.json.Value>()))
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(true)),
+        ("value", out.finish()),
+    ]))
+}
+
+/// `validateReadResourceResult`.
+pub fn validate_read_resource_result_json(value_json: str) -> str {
+    let v = parse_opt(value_json) ?? .Null
+    if !is_obj(v.clone()) { return invalid_request("Invalid MCP resources/read result") }
+    let contents = vget(v.clone(), "contents")
+    if contents is .None || !(contents is .Some(.List { .. })) { return invalid_request("Invalid MCP resources/read result") }
+    if contents is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let c = items[i].clone()
+            if !is_obj(c.clone()) { return invalid_request("Invalid contents in MCP resources/read result") }
+            if !(vstr(c.clone(), "uri") is .Some(_)) { return invalid_request("Invalid contents in MCP resources/read result") }
+            let has_text = vstr(c.clone(), "text") is .Some(_)
+            let has_blob = vstr(c.clone(), "blob") is .Some(_)
+            if !has_text && !has_blob { return invalid_request("Invalid contents in MCP resources/read result") }
+        }
+    }
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(true)),
+        ("value", v),
+    ]))
+}
+
+fn validate_list_page(method: str, key: str, value: std.json.Value, kind: str) -> str {
+    if !is_obj(value.clone()) { return invalid_request("Invalid MCP ${method} result") }
+    let items_opt = vget(value.clone(), key)
+    if items_opt is .None || !(items_opt is .Some(.List { .. })) { return invalid_request("Invalid MCP ${method} result") }
+    if items_opt is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            if !is_obj(item.clone()) { return invalid_request("Invalid entry in MCP ${method} result") }
+            let ok = if kind == "tool" {
+                vstr(item.clone(), "name") is .Some(_) && is_obj(vget(item.clone(), "inputSchema") ?? .Null)
+            } else if kind == "resource" {
+                vstr(item.clone(), "uri") is .Some(_) && (vget(item.clone(), "name") is .None || vstr(item.clone(), "name") is .Some(_))
+            } else if kind == "template" {
+                vstr(item.clone(), "uriTemplate") is .Some(_) && (vget(item.clone(), "name") is .None || vstr(item.clone(), "name") is .Some(_))
+            } else { true }
+            if !ok { return invalid_request("Invalid entry in MCP ${method} result") }
+        }
+    }
+    let next = vget(value.clone(), "nextCursor")
+    let next_val: std.json.Value = match next {
+        .Some(.Null) => std.json.Value.Null,
+        .Some(.Str { value: s }) => if s.len() == 0 { std.json.Value.Null } else { .Str { value: s } },
+        .Some(_) => return invalid_request("Invalid MCP ${method} cursor"),
+        .None => std.json.Value.Null,
+    }
+    let out = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "nextCursor" && !(next_val is .Null) { out.push("nextCursor", next_val.clone()) }
+            else if keys[i] != "nextCursor" { out.push(keys[i].clone(), values[i].clone()) } else { out.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    stringify(pi_base.types.obj_of([
+        ("ok", pi_base.types.jbool(true)),
+        ("value", out.finish()),
+    ]))
+}
+
+pub fn validate_list_tools_result_json(value_json: str) -> str {
+    validate_list_page("tools/list", "tools", parse_opt(value_json) ?? .Null, "tool")
+}
+
+pub fn validate_list_resources_result_json(value_json: str) -> str {
+    let v = parse_opt(value_json) ?? .Null
+    let r = validate_list_page("resources/list", "resources", v, "resource")
+    r
+}
+
+pub fn validate_list_resource_templates_result_json(value_json: str) -> str {
+    validate_list_page("resources/templates/list", "resourceTemplates", parse_opt(value_json) ?? .Null, "template")
+}
+
+pub fn validate_list_prompts_result_json(value_json: str) -> str {
+    validate_list_page("prompts/list", "prompts", parse_opt(value_json) ?? .Null, "prompt")
+}
+
+/// Convert a `resources/list` result's resources (missing name filled from uri), matching toResource.
+pub fn normalize_resources_json(value_json: str) -> str {
+    let v = parse_opt(value_json) ?? .Null
+    let out = std.buf.new<std.json.Value>()
+    if vget(v.clone(), "resources") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let o = item.clone()
+            if !pi_base.types.obj_has(item.clone(), "name") {
+                if vstr(item.clone(), "uri") is .Some(u) { o = pi_base.types.obj_set(item, "name", pi_base.types.jstr(u)) }
+            }
+            std.buf.push(mut out, o)
+        }
+    }
+    stringify(pi_base.types.jlist(out))
+}

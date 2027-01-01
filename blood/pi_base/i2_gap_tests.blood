@@ -1,0 +1,137 @@
+/// I2 base gap tests derived from upstream pi v1.12.0 schema/builders, env watch.ts reconnect
+/// state machine and raw socket transport.
+namespace pi_base.i2_gap_tests
+
+priv fn pj(s: str) -> std.json.Value { pi_base.types.parse_or_null(s) }
+priv fn js(v: std.json.Value, key: str) -> std.json.Value { pi_base.types.obj_get(v, key) ?? .Null }
+priv fn jstr(v: std.json.Value, key: str) -> str { pi_base.types.value_as_str(js(v, key)) }
+priv fn jbool(v: std.json.Value, key: str) -> bool { pi_base.types.value_as_bool(js(v, key), false) }
+priv fn jint(v: std.json.Value, key: str) -> i64 { pi_base.types.value_as_i64(js(v, key), 0) }
+
+test "I2 schema multipleOf uses exact arbitrary-precision decimal arithmetic" {
+    // Values where binary f64 division is inexact must still pass
+    assert pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.1}"#, "0.3", "{}")
+    assert pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.01}"#, "0.07", "{}")
+    assert !pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.1}"#, "0.31", "{}")
+    // Beyond f64 precision: 1.00000000000000000003 / 1e-20 = 100000000000000000003 (integer)
+    let tiny = r#"{"type":"number","multipleOf":0.00000000000000000001}"#
+    assert pi_base.schema.check_json(tiny, "1.00000000000000000003", "{}")
+    assert pi_base.schema.check_json(tiny, "0.00000000000000000003", "{}")
+    assert !pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.00000000000000000002}"#, "0.00000000000000000003", "{}")
+    // Negative values use absolute remainder; zero is a multiple of any nonzero divisor.
+    assert pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.25}"#, "-0.75", "{}")
+    assert !pi_base.schema.check_json(r#"{"type":"number","multipleOf":0.25}"#, "-0.8", "{}")
+    assert pi_base.schema.check_json(r#"{"type":"number","multipleOf":3}"#, "0", "{}")
+    // Exponent notation must also be exact.
+    assert pi_base.schema.check_json(r#"{"type":"number","multipleOf":1e-20}"#, "1.00000000000000000003", "{}")
+    assert !pi_base.schema.check_json(r#"{"type":"number","multipleOf":1e-20}"#, "1.000000000000000000031", "{}")
+}
+
+test "I2 schema builders recursive unsafe ref and extend emit upstream schema shapes" {
+    // unsafe returns the given schema unchanged (empty object by default).
+    let uns = pj(pi_base.schema.builder_unsafe_json(r#"{"a":1}"#))
+    assert jint(uns.clone(), "a") == 1
+    assert pi_base.schema.builder_unsafe_json("{}") == "{}"
+    // recursive sets $id to id and keeps body references unchanged.
+    let rec = pj(pi_base.schema.builder_recursive_json("\"Node\"", r#"{"type":"object","properties":{"next":{"$ref":"Node"}}}"#))
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(rec.clone(), "$$id") ?? .Null) == "Node"
+    let next = js(js(rec.clone(), "properties"), "next")
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(next, "$$ref") ?? .Null) == "Node"
+    // recursive schema validates recursively through $id.
+    let tree = pi_base.schema.builder_recursive_json("\"T\"", r#"{"type":"object","properties":{"name":{"type":"string"},"children":{"type":"array","items":{"$ref":"T"}}},"required":["name","children"]}"#)
+    assert pi_base.schema.check_json(tree.clone(), r#"{"name":"a","children":[{"name":"b","children":[]}]}"#, "{}")
+    assert !pi_base.schema.check_json(tree, r#"{"name":"a","children":[{"name":1,"children":[]}]}"#, "{}")
+    let ref = pj(pi_base.schema.builder_ref_json("\"Node\"", "{}"))
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(ref, "$$ref") ?? .Null) == "Node"
+    let ext = pj(pi_base.schema.builder_extend_json(r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#, r#"{"properties":{"b":{"type":"integer"}},"required":["b"]}"#))
+    let props = js(ext.clone(), "properties")
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(js(props.clone(), "a"), "type") ?? .Null) == "string"
+    // extension properties replace/merge key-wise; required is taken from extension.
+    assert pi_base.types.value_as_str(pi_base.types.obj_get(js(props, "b"), "type") ?? .Null) == "integer"
+    assert pi_base.types.arr_len(js(ext, "required")) == 2u64
+}
+
+test "I2 remote watcher request normalization ready stale change error reconnect backoff and stop" {
+    let targets = r#"[{"path":"/work","recursive":true,"exclude":{"hidden":true,"names":["node_modules"]}}]"#
+    let opts = r#"{"mode":"polling","pollIntervalMs":500,"maxDirectories":100}"#
+    let req = pj(pi_base.env_runtime.remote_watcher_request_json(targets, opts))
+    assert pi_base.types.arr_len(js(req.clone(), "targets")) == 1u64
+    let t0 = pi_base.types.arr_get(js(req.clone(), "targets"), 0) ?? .Null
+    assert jstr(t0.clone(), "path") == "/work"
+    assert jbool(t0.clone(), "recursive")
+    assert jbool(js(t0.clone(), "exclude"), "hidden")
+    assert pi_base.types.arr_len(js(js(t0, "exclude"), "names")) == 1u64
+    assert jstr(req.clone(), "mode") == "polling"
+    assert jint(req.clone(), "pollIntervalMs") == 500
+    assert jint(req, "maxDirectories") == 100
+
+    let s0 = pi_base.env_runtime.remote_watcher_new_json(targets, r#"{"mode":"polling"}"#)
+    assert jstr(pj(s0.clone()), "mode") == "polling"
+    // ready switches mode only when not forced; forced stays polling.
+    let r1 = pj(pi_base.env_runtime.remote_watcher_handle_ready_json(s0.clone(), "native", 10u64))
+    assert jstr(js(r1.clone(), "state"), "mode") == "polling"
+    assert jstr(r1.clone(), "action") == "ready"
+    let s1 = pi_base.types.encode(js(r1, "state"))
+    // change paths and polling mode update.
+    let ev = pi_base.env_runtime.remote_watcher_handle_event_json(s1.clone(), r#"{"kind":"change","mode":"polling","paths":["/work/a"]}"#, 20u64)
+    let evj = pj(ev)
+    let changes = js(evj.clone(), "changes")
+    assert pi_base.types.arr_len(changes.clone()) == 1u64
+    assert jstr(pi_base.types.arr_get(changes, 0) ?? .Null, "kind") == "paths"
+    // Lost connection after connected schedules exponential reconnect with overflow on re-ready.
+    let end = pj(pi_base.env_runtime.remote_watcher_handle_request_end_json(s1.clone(), r#"{"lost":true,"message":"gone"}"#, 100u64))
+    assert jstr(end.clone(), "action") == "scheduled"
+    assert jint(end.clone(), "delayMs") == 1000
+    assert jint(end.clone(), "at") == 1100
+    let s2 = pi_base.types.encode(js(end, "state"))
+    let pre = pj(pi_base.env_runtime.remote_watcher_timer_fire_json(s2.clone(), 1099u64))
+    assert jstr(pre.clone(), "action") == "wait"
+    assert jint(pre, "waitMs") == 1
+    let fired = pj(pi_base.env_runtime.remote_watcher_timer_fire_json(s2, 1100u64))
+    assert jstr(fired.clone(), "action") == "reconnect"
+    let fired_req = js(fired, "request")
+    assert pi_base.types.arr_len(js(fired_req.clone(), "targets")) == 1u64
+    assert jstr(pi_base.types.arr_get(js(fired_req, "targets"), 0) ?? .Null, "path") == "/work"
+    let s3 = pi_base.types.encode(js(fired, "state"))
+    // Second failed reconnect doubles delay to 2000.
+    let end2 = pj(pi_base.env_runtime.remote_watcher_handle_request_end_json(s3.clone(), r#"{"lost":true}"#, 2000u64))
+    assert jint(end2, "delayMs") == 2000
+    // ready after reconnect emits one overflow.
+    let ready2 = pj(pi_base.env_runtime.remote_watcher_handle_ready_json(s3, "native", 3100u64))
+    let rchanges = js(ready2.clone(), "changes")
+    assert pi_base.types.arr_len(rchanges.clone()) == 1u64
+    assert jstr(pi_base.types.arr_get(rchanges, 0) ?? .Null, "kind") == "overflow"
+    // permission_denied error becomes failed FileError and stops.
+    let err = pj(pi_base.env_runtime.remote_watcher_handle_event_json(s1.clone(), r#"{"kind":"error","code":"permission_denied","message":"no access"}"#, 50u64))
+    assert jstr(err.clone(), "action") == "failed"
+    let echange = pi_base.types.arr_get(js(err.clone(), "changes"), 0) ?? .Null
+    assert jstr(echange.clone(), "kind") == "failed"
+    let ferr = js(echange, "error")
+    assert jstr(ferr.clone(), "code") == "permission_denied"
+    assert jstr(ferr, "message") == "no access"
+    assert jbool(js(err, "state"), "stopped")
+    // Initial open lost fails open rather than reconnecting.
+    let fresh = pi_base.env_runtime.remote_watcher_new_json(targets, "{}")
+    let open_fail = pj(pi_base.env_runtime.remote_watcher_handle_request_end_json(fresh, r#"{"lost":true}"#, 5u64))
+    assert jstr(open_fail.clone(), "action") == "open_failed"
+    assert jbool(js(open_fail, "state"), "connected") == false
+    // stop cancels timer.
+    let stopped = pj(pi_base.env_runtime.remote_watcher_stop_json(s2))
+    assert jbool(js(stopped.clone(), "state"), "stopped")
+    assert jbool(js(stopped.clone(), "state"), "timerArmed") == false
+    let after_stop = pj(pi_base.env_runtime.remote_watcher_timer_fire_json(pi_base.types.encode(js(stopped, "state")), 9999u64))
+    assert jstr(after_stop, "action") == "stopped"
+}
+
+test "I2 raw socket transport rejects unsupported host" {
+    provide { std.sys.Net.Live } {
+        let bad_host = pi_base.env_runtime.raw_socket_transport_open_tcp("example.invalid", 1u16, "tok")
+        match bad_host {
+            .Ok(t) => {
+                pi_base.env_runtime.RawSocketTransport.close(t)
+                assert false
+            },
+            .Err(e) => assert e.contains("unsupported raw transport host"),
+        }
+    }
+}

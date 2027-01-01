@@ -1,0 +1,1891 @@
+namespace pi_chord.node_http
+
+// Port of packages/chord/src/node/http/* at 145f6b3a.
+
+priv fn jstr(v: str) -> std.json.Value { pi_chord.json.jstr(v) }
+priv fn jnum(v: i64) -> std.json.Value { pi_chord.json.num(v) }
+priv fn jbool(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+priv fn jparse(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+
+pub const DEFAULT_LIMIT: u64 = 1048576u64
+pub const DEFAULT_MAX_PAYLOAD: u64 = 1048576u64
+pub const DEFAULT_LINK_PAYLOAD: u64 = 1048576u64
+pub const CLOSE_TIMEOUT: u64 = 30000u64
+pub const MAX_UNSENT_BYTES: u64 = 4194304u64
+pub const SILENCE_MS: u64 = 15000u64
+pub const PIECE: u64 = 262144u64
+pub const DRAIN_LIMIT: u64 = 65536u64
+pub const SAFE_METHODS: [str; 3] = ["GET", "HEAD", "OPTIONS"]
+pub const UNCARIED_JSON: str = "[\"CONNECT\",\"TRACE\",\"TRACK\"]"
+
+// ---------------------------------------------------------------------------
+// headers.ts
+// ---------------------------------------------------------------------------
+
+pub fn is_token(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 33 && b <= 126) && {
+            let allowed = false
+            let specials = "!#$%&'*+-.^_`|~"
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { allowed = true }
+            for j in 0..specials.len() { if b == specials.byte(j) { allowed = true; break } }
+            allowed
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_field_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 9 || (b >= 32 && b <= 126) || (b >= 128 && b <= 255) { continue }
+        return false
+    }
+    true
+}
+
+pub fn answer_headers_new() -> str { "{}" }
+
+pub fn answer_headers_set_json(headers_json: str, name: str, values_json: str) -> str {
+    if !is_token(name) { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("header: invalid name ${name}"))])) }
+    let vals = pi_chord.json.parse(values_json)
+    let arr = if vals is .List { vals } else { pi_chord.json.arr([vals]) }
+    for i in 0..pi_chord.json.arr_len(arr.clone()) {
+        let each = pi_chord.json.as_str(pi_chord.json.arr_get(arr.clone(), i))
+        if !is_field_value(each) {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("header ${name}: invalid value ${each}"))]))
+        }
+    }
+    let h = pi_chord.json.parse(headers_json)
+    // Entries keyed by lowercase name: {name, values:[...]}
+    let entry = pi_chord.json.obj([("name", jstr(name)), ("values", arr)])
+    let out = pi_chord.json.set(h, name.lower(), entry)
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("headers", out)]))
+}
+
+// Avoid locale-dependent lower; ASCII lowercase matches header semantics.
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn answer_headers_get_json(headers_json: str, name: str) -> str {
+    let h = pi_chord.json.parse(headers_json)
+    let e = pi_chord.json.get(h.clone(), lower(name))
+    if !pi_chord.json.has(h, lower(name)) { return "null".clone() }
+    let vals = pi_chord.json.get(e, "values")
+    let parts: Vec<str> = Vec.new()
+    for i in 0..pi_chord.json.arr_len(vals.clone()) { parts.push(pi_chord.json.as_str(pi_chord.json.arr_get(vals.clone(), i))) }
+    pi_chord.json.encode(jstr(std.text.join(parts, ", ")))
+}
+
+pub fn answer_headers_has(headers_json: str, name: str) -> bool {
+    pi_chord.json.has(pi_chord.json.parse(headers_json), lower(name))
+}
+
+pub fn answer_headers_delete_json(headers_json: str, name: str) -> str {
+    pi_chord.json.encode(pi_chord.json.remove(pi_chord.json.parse(headers_json), lower(name)))
+}
+
+pub fn answer_headers_lines_json(headers_json: str) -> str {
+    let h = pi_chord.json.parse(headers_json)
+    let out = pi_chord.json.empty_arr()
+    let ks = pi_chord.json.keys(h.clone())
+    for i in 0..ks.len() {
+        let e = pi_chord.json.get(h.clone(), ks[i].clone())
+        let nm = pi_chord.json.get_str(e.clone(), "name")
+        let vals = pi_chord.json.get(e, "values")
+        for j in 0..pi_chord.json.arr_len(vals.clone()) {
+            out = pi_chord.json.arr_push(out, pi_chord.json.arr([jstr(nm.clone()), pi_chord.json.arr_get(vals.clone(), j)]))
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn nonces_next() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16u64) catch { _ => Vec.filled(16u64, 0u8) }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+}
+
+pub fn nonce_from_bytes_hex(hex: str) -> str {
+    let bytes = std.enc.hex_decode_vec(hex) catch { _ => Vec.new<u8>() }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+}
+
+/// Default headers of a response; returns `{headers, csp}` where headers is
+/// the AnswerHeaders map and csp the final CSP string.
+pub fn default_headers_of(admitted_json: str, router_json: str, nonce: str) -> str {
+    let admitted = jparse(admitted_json)
+    let admitted_null = pi_chord.json.is_null(admitted.clone())
+    let router = jparse(router_json)
+    let router_null = pi_chord.json.is_null(router.clone())
+    let h = answer_headers_new()
+    let r = jparse(answer_headers_set_json(h, "Cache-Control", "[\"no-store\"]"))
+    let h = pi_chord.json.get(r, "headers")
+    let r = jparse(answer_headers_set_json(pi_chord.json.encode(h), "X-Content-Type-Options", "[\"nosniff\"]"))
+    let h = pi_chord.json.get(r, "headers")
+    let r = jparse(answer_headers_set_json(pi_chord.json.encode(h), "Referrer-Policy", "[\"no-referrer\"]"))
+    let h = pi_chord.json.get(r, "headers")
+    let framers = if router_null { pi_chord.json.empty_arr() } else { pi_chord.json.get(router.clone(), "framers") }
+    let adm_framer = if admitted_null { pi_chord.json.null() } else { pi_chord.json.get(admitted.clone(), "framer") }
+    let has_framer = pi_chord.json.arr_len(framers.clone()) > 0 || !pi_chord.json.is_null(adm_framer.clone())
+    let h = if !has_framer {
+        let r = jparse(answer_headers_set_json(pi_chord.json.encode(h), "X-Frame-Options", "[\"DENY\"]"))
+        pi_chord.json.get(r, "headers")
+    } else { h }
+    let csp = csp_text(admitted, router, nonce)
+    let r = jparse(answer_headers_set_json(pi_chord.json.encode(h), "Content-Security-Policy", pi_chord.json.encode(pi_chord.json.arr([jstr(csp)]))))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("headers", pi_chord.json.get(r, "headers")),
+        ("csp", jstr(csp)),
+    ]))
+}
+
+priv fn join_space(vals: Vec<str>) -> str { std.text.join(vals, " ") }
+
+priv fn is_none_sources(vals: Vec<str>) -> bool {
+    vals.len() == 1 && vals[0] == "'none'"
+}
+
+priv fn csp_text(admitted: std.json.Value, router: std.json.Value, nonce: str) -> str {
+    let admitted_null = pi_chord.json.is_null(admitted.clone())
+    let router_null = pi_chord.json.is_null(router.clone())
+    let origin = if admitted_null { "".clone() } else { pi_chord.json.get_str(admitted.clone(), "origin") }
+    let framers: Vec<str> = Vec.new()
+    if !router_null {
+        let rf = pi_chord.json.get(router.clone(), "framers")
+        for i in 0..pi_chord.json.arr_len(rf.clone()) { framers.push(pi_chord.json.as_str(pi_chord.json.arr_get(rf.clone(), i))) }
+    }
+    if !admitted_null {
+        let af = pi_chord.json.get(admitted.clone(), "framer")
+        if !pi_chord.json.is_null(af.clone()) { framers.push(pi_chord.json.as_str(af)) }
+    }
+    // Ordered directives: default-src, script-src, connect-src, base-uri, form-action, frame-ancestors.
+    let script: Vec<str> = Vec.new()
+    let paths = if router_null { pi_chord.json.empty_arr() } else { pi_chord.json.get(router.clone(), "scripts") }
+    if admitted_null || pi_chord.json.arr_len(paths.clone()) == 0 {
+        script.push("'self'")
+    } else {
+        for i in 0..pi_chord.json.arr_len(paths.clone()) {
+            script.push("${origin}${pi_chord.json.as_str(pi_chord.json.arr_get(paths.clone(), i))}")
+        }
+    }
+    script.push("'nonce-${nonce}'")
+    let connect: Vec<str> = Vec.new()
+    connect.push("'self'")
+    if !admitted_null { connect.push(ws_origin(origin.clone())) }
+    let direct = "default-src 'none'; script-src ${join_space(script)}; connect-src ${join_space(connect)}; base-uri 'none'; form-action 'self'; frame-ancestors ${if framers.len() == 0 { "'none'".clone() } else { join_space(framers) }}"
+    // Contributions: replace directives whose current value is 'none', append otherwise.
+    let extra = if router_null { pi_chord.json.empty_obj() } else { pi_chord.json.get(router.clone(), "csp") }
+    // Build ordered directive list as JSON pairs to preserve insertion order.
+    let names: Vec<str> = Vec.new()
+    let values: Vec<Vec<str>> = Vec.new()
+    let none0: Vec<str> = Vec.new(); none0.push("'none'".clone())
+    names.push("default-src"); values.push(none0)
+    let base_script: Vec<str> = Vec.new()
+    let paths2 = if router_null { pi_chord.json.empty_arr() } else { pi_chord.json.get(router.clone(), "scripts") }
+    if admitted_null || pi_chord.json.arr_len(paths2.clone()) == 0 { base_script.push("'self'".clone()) }
+    else {
+        for i in 0..pi_chord.json.arr_len(paths2.clone()) { base_script.push("${origin}${pi_chord.json.as_str(pi_chord.json.arr_get(paths2.clone(), i))}") }
+    }
+    base_script.push("'nonce-${nonce}'".clone())
+    names.push("script-src"); values.push(base_script)
+    let cs: Vec<str> = Vec.new(); cs.push("'self'".clone()); if !admitted_null { cs.push(ws_origin(origin.clone())) }
+    names.push("connect-src"); values.push(cs)
+    let none: Vec<str> = Vec.new(); none.push("'none'".clone())
+    names.push("base-uri"); values.push(none.clone())
+    let selfv: Vec<str> = Vec.new(); selfv.push("'self'".clone())
+    names.push("form-action"); values.push(selfv)
+    let fv: Vec<str> = Vec.new()
+    if framers.len() == 0 { fv.push("'none'".clone()) } else { for x in framers { fv.push(x.clone()) } }
+    names.push("frame-ancestors"); values.push(fv)
+    let eks = pi_chord.json.keys(extra.clone())
+    for i in 0..eks.len() {
+        let d = eks[i].clone()
+        let srcs = pi_chord.json.get(extra.clone(), d.clone())
+        let mut_srcs: Vec<str> = Vec.new()
+        for j in 0..pi_chord.json.arr_len(srcs.clone()) { mut_srcs.push(pi_chord.json.as_str(pi_chord.json.arr_get(srcs.clone(), j))) }
+        let found = false
+        for k in 0..names.len() {
+            if names[k] == d {
+                if is_none_sources(values[k]) { values[k] = mut_srcs.clone() }
+                else { for x in mut_srcs { values[k].push(x.clone()) } }
+                found = true
+                break
+            }
+        }
+        if !found { names.push(d); values.push(mut_srcs.clone()) }
+    }
+    // Remove unused variables path by not using `direct`.
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out = "${out}; " }
+        out = "${out}${names[i]} ${join_space(values[i])}"
+    }
+    out
+}
+
+priv fn ws_origin(origin: str) -> str {
+    if origin.starts_with("https://") { "wss://${origin[8..].clone()}" }
+    else if origin.starts_with("http://") { "ws://${origin[7..].clone()}" }
+    else { origin }
+}
+
+// ---------------------------------------------------------------------------
+// cookies.ts
+// ---------------------------------------------------------------------------
+
+pub fn decode_component(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == 37 && i + 2 < value.len() {
+            let hi = std.enc.hex_nibble(value.byte(i + 1))
+            let lo = std.enc.hex_nibble(value.byte(i + 2))
+            let h = match hi { .Some(v) => v, .None => 255u8 }
+            let l = match lo { .Some(v) => v, .None => 255u8 }
+            if h != 255u8 && l != 255u8 {
+                out.push_byte((h << 4u8) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i += 1
+    }
+    let text = try { out.to_str()? } catch { _ => value.clone() }
+    text
+}
+
+pub fn cookie_signature(name: str, payload: str, secret: str) -> str {
+    let data = std.bytes.of_str("${name}=${payload}")
+    let tag: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str(secret.clone()).view_of(), data.view_of())
+    std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+}
+
+/// `cookie(name, value, options)`; options has secret, provenance.kind,
+/// sameSite, maxAge and optional nowMs (for deterministic expiry).
+pub fn cookie(name: str, value: str, options_json: str) -> str {
+    let opts = jparse(options_json)
+    let secret = pi_chord.json.get_str(opts.clone(), "secret")
+    let encoded = percent_encode_uri(value)
+    let has_max = pi_chord.json.has(opts.clone(), "maxAge")
+    let max_age = pi_chord.json.get_i64(opts.clone(), "maxAge", 0)
+    let now_ms = pi_chord.json.get_i64(opts.clone(), "nowMs", 0)
+    let expires = if has_max { "${floor_seconds(now_ms / 1000 + max_age)}" } else { "".clone() }
+    let payload = "${encoded}.${expires}"
+    let sig = cookie_signature(name.clone(), payload.clone(), secret)
+    let same = pi_chord.json.get_str(opts.clone(), "sameSite")
+    let same = if same == "" { "Strict".clone() } else { same }
+    let prov = pi_chord.json.get(opts.clone(), "provenance")
+    let kind = pi_chord.json.get_str(prov, "kind")
+    let out = "${name}=${payload}.${sig}; HttpOnly; Path=/; SameSite=${same}"
+    let out = if kind != "local" { "${out}; Secure" } else { out }
+    if has_max { "${out}; Max-Age=${max_age}" } else { out }
+}
+
+priv fn floor_seconds(v: i64) -> i64 { v }
+
+priv fn percent_encode_uri(value: str) -> str {
+    let out = ""
+    let unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+    let hexdig = "0123456789ABCDEF"
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let mut_l = false
+        for j in 0..unreserved.len() { if b == unreserved.byte(j) { mut_l = true; break } }
+        if mut_l { out = "${out}${value[i..i+1].clone()}" }
+        else {
+            let v = b.to_u64()
+            let hi = (v >> 4u64) & 15u64
+            let lo = v & 15u64
+            let hx = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+            let mut_h = hx[hi].clone()
+            let mut_o = hx[lo].clone()
+            out = "${out}%${mut_h}${mut_o}"
+        }
+    }
+    out
+}
+
+pub fn read_signed_cookie(cookie_header: str, name: str, secret: str, now_ms: i64) -> str {
+    for i in 0..cookie_header.split(";").len() {
+        let pair = cookie_header.split(";")[i].clone()
+        let eq = pair.find("=") catch { _ => continue }
+        let n = pair[0..eq].trim().clone()
+        if n != name { continue }
+        let signed = pair[eq+1..].trim().clone()
+        let dot = try { signed.rfind(".")? } catch { std.NotFound { .. } => u64.MAX }
+        if dot == u64.MAX { return "null".clone() }
+        let payload = signed[0..dot].clone()
+        let expires_at = try { payload.rfind(".")? } catch { std.NotFound { .. } => u64.MAX }
+        if expires_at == u64.MAX { return "null".clone() }
+        let given = signed[dot+1..].clone()
+        let expected = cookie_signature(name.clone(), payload.clone(), secret.clone())
+        if given != expected { return "null".clone() }
+        let stamp = payload[expires_at+1..].clone()
+        let expires_ms: i64 = if stamp == "" { -1 } else { (std.num.parse_i64(stamp.clone()) catch { _ => -1 }) * 1000 }
+        if expires_ms >= 0 && expires_ms <= now_ms { return "null".clone() }
+        let value = decode_component(payload[0..expires_at].clone())
+        if expires_ms < 0 {
+            return pi_chord.json.encode(pi_chord.json.obj([("value", jstr(value)), ("expires", pi_chord.json.null())]))
+        }
+        return pi_chord.json.encode(pi_chord.json.obj([("value", jstr(value)), ("expires", jnum(expires_ms))]))
+    }
+    "null".clone()
+}
+
+pub fn read_cookie(cookie_header: str, name: str, secret: str, now_ms: i64) -> str {
+    let r = jparse(read_signed_cookie(cookie_header, name, secret, now_ms))
+    if pi_chord.json.is_null(r.clone()) { return "null".clone() }
+    pi_chord.json.encode(pi_chord.json.get(r, "value"))
+}
+
+// ---------------------------------------------------------------------------
+// authenticate.ts
+// ---------------------------------------------------------------------------
+
+pub fn compose_authenticators_json(table_json: str) -> str {
+    let table = jparse(table_json)
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(table.clone()) {
+        let e = pi_chord.json.arr_get(table.clone(), i)
+        out = pi_chord.json.arr_push(out, pi_chord.json.obj([
+            ("plugin", jstr(pi_chord.json.get_str(e.clone(), "plugin"))),
+            ("authenticate", pi_chord.json.get(e, "value")),
+        ]))
+    }
+    pi_chord.json.encode(out)
+}
+
+/// Authenticator results in order: each is {"principal": X or null,
+/// "throw": bool}. Returns first non-null principal, skipping throwers, and
+/// stops once context is aborted.
+pub fn authenticate_results_json(entries_json: str, results_json: str, context_ended_at: i64) -> str {
+    let entries = jparse(entries_json)
+    let results = jparse(results_json)
+    let failed = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(entries.clone()) {
+        if context_ended_at >= 0 && i.to_i64() >= context_ended_at { break }
+        let e = pi_chord.json.arr_get(entries.clone(), i)
+        let r = pi_chord.json.arr_get(results.clone(), i)
+        if pi_chord.json.get_bool(r.clone(), "throw", false) {
+            failed = pi_chord.json.arr_push(failed, pi_chord.json.obj([("plugin", jstr(pi_chord.json.get_str(e, "plugin"))), ("error", jstr("threw"))]))
+            continue
+        }
+        let principal = pi_chord.json.get(r, "principal")
+        if !pi_chord.json.is_null(principal.clone()) {
+            return pi_chord.json.encode(pi_chord.json.obj([("principal", principal), ("failed", failed)]))
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("principal", pi_chord.json.null()), ("failed", failed)]))
+}
+
+// ---------------------------------------------------------------------------
+// incoming.ts / request.ts
+// ---------------------------------------------------------------------------
+
+pub fn is_forwarding(name: str) -> bool {
+    let n = lower(name)
+    n == "forwarded" || n.starts_with("x-forwarded-")
+}
+
+pub fn web_incoming_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("web")),
+        ("readsHeadersBy", jstr("request")),
+    ]))
+}
+
+pub fn split_url(url: str) -> str {
+    let auth = (url.find("//") catch { _ => 0u64 }) + 2u64
+    let mut_start = url.find_from("/", auth) catch { _ => u64.MAX }
+    let mut_end = url.find_from("#", auth) catch { _ => url.len() }
+    let mark = url.find_from("?", auth) catch { _ => u64.MAX }
+    if mut_start == u64.MAX || (mark != u64.MAX && mut_start > mark) { mut_start = u64.MAX }
+    let path_end = if mark != u64.MAX && mark < mut_end { mark } else { mut_end }
+    let path = if mut_start == u64.MAX { "/".clone() } else { url[mut_start..path_end].clone() }
+    let search = if mark != u64.MAX && mark < mut_end { url[mark+1..mut_end].clone() } else { "".clone() }
+    pi_chord.json.encode(pi_chord.json.obj([("path", jstr(path)), ("search", jstr(search))]))
+}
+
+pub fn http_failure_json(status: i64, message: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("name", jstr("HttpFailure")),
+        ("status", jnum(status)),
+        ("message", jstr(message)),
+    ]))
+}
+
+pub fn parse_query(search: str) -> str {
+    let out = pi_chord.json.empty_obj()
+    if search == "" { return pi_chord.json.encode(out) }
+    for i in 0..search.split("&").len() {
+        let part = search.split("&")[i].clone()
+        if part == "" { continue }
+        let eq_opt = try { part.find("=")? } catch { std.NotFound { .. } => u64.MAX }
+        if eq_opt == u64.MAX {
+            let k = decode_form(part)
+            out = pi_chord.json.set(out, k, jstr(""))
+            continue
+        }
+        let eq = eq_opt
+        let k = decode_form(part[0..eq].clone())
+        let v = decode_form(part[eq+1..].clone())
+        out = pi_chord.json.set(out, k, jstr(v))
+    }
+    pi_chord.json.encode(out)
+}
+
+priv fn decode_form(s: str) -> str {
+    let with_space = s.replace("+", " ")
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(with_space).view_of()) catch { _ => std.bytes.of_str(s) }
+    try { std.text.from_utf8(bytes)? } catch { _ => s.clone() }
+}
+
+pub fn web_request_new(incoming_json: str, admitted_json: str, nonce: str, remote_address: str) -> str {
+    let inc = jparse(incoming_json)
+    let adm = jparse(admitted_json)
+    let url = pi_chord.json.get_str(inc.clone(), "url")
+    let p = jparse(split_url(url))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("method", jstr(pi_chord.json.get_str(inc.clone(), "method"))),
+        ("path", jstr(pi_chord.json.get_str(p.clone(), "path"))),
+        ("search", jstr(pi_chord.json.get_str(p, "search"))),
+        ("params", pi_chord.json.empty_obj()),
+        ("headers", pi_chord.json.get(inc, "headers")),
+        ("origin", jstr(pi_chord.json.get_str(adm.clone(), "origin"))),
+        ("provenance", pi_chord.json.get(adm.clone(), "provenance")),
+        ("framer", pi_chord.json.get(adm, "framer")),
+        ("nonce", jstr(nonce)),
+        ("remoteAddress", jstr(remote_address)),
+        ("bodyRead", jbool(false)),
+    ]))
+}
+
+pub fn web_request_query(request_json: str) -> str {
+    let req = jparse(request_json)
+    parse_query(pi_chord.json.get_str(req, "search"))
+}
+
+/// Reads a body from its bytes with the declared Content-Length check:
+/// returns {"kind":"bytes","hex":...} or {"kind":"failed","status":400/413,"message":...}.
+pub fn web_request_body_json(body_hex: str, declared_length: i64, limit: u64, already_taken: bool) -> str {
+    if already_taken {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("error")),
+            ("message", jstr("request body: read twice")),
+        ]))
+    }
+    if declared_length >= 0 && declared_length.to_u64() > limit {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("failed")),
+            ("status", jnum(413)),
+            ("message", jstr("the body is larger than ${limit} bytes")),
+        ]))
+    }
+    let bytes = std.enc.hex_decode_vec(body_hex) catch { _ => {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("failed")),
+            ("status", jnum(400)),
+            ("message", jstr("the body could not be read whole")),
+        ]))
+    } }
+    if bytes.len() > limit {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("failed")),
+            ("status", jnum(413)),
+            ("message", jstr("the body is larger than ${limit} bytes")),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("bytes")), ("hex", jstr(std.enc.hex_str(bytes.view_of())))]))
+}
+
+pub fn web_request_json_json(body_hex: str, limit: u64) -> str {
+    let r = jparse(web_request_body_json(body_hex, -1, limit, false))
+    if pi_chord.json.get_str(r.clone(), "kind") != "bytes" { return pi_chord.json.encode(r) }
+    let bytes = std.enc.hex_decode_vec(pi_chord.json.get_str(r, "hex")) catch { _ => Vec.new<u8>() }
+    let text = try { std.text.from_utf8(bytes)? } catch { _ => {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("failed")), ("status", jnum(400)), ("message", jstr("the body is no JSON"))]))
+    } }
+    let parsed = pi_chord.json.parse_bool_ok(text)
+    if !parsed.1 {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("failed")), ("status", jnum(400)), ("message", jstr("the body is no JSON"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("json")), ("value", parsed.0)]))
+}
+
+// ---------------------------------------------------------------------------
+// response.ts
+// ---------------------------------------------------------------------------
+
+priv fn hset_ok(headers_json: str, name: str, value: str) -> str {
+    let r = jparse(answer_headers_set_json(headers_json, name, pi_chord.json.encode(pi_chord.json.arr([jstr(value)]))))
+    if !pi_chord.json.get_bool(r.clone(), "ok", false) { return "".clone() }
+    pi_chord.json.encode(pi_chord.json.get(r, "headers"))
+}
+
+priv fn hset_multi(headers_json: str, name: str, values_json: str) -> str {
+    let r = jparse(answer_headers_set_json(headers_json, name, values_json))
+    if !pi_chord.json.get_bool(r.clone(), "ok", false) { return "".clone() }
+    pi_chord.json.encode(pi_chord.json.get(r, "headers"))
+}
+
+pub fn error_answer(status: i64, headers_json: str, message: str, head: bool) -> str {
+    let text = if message != "" { message.clone() } else { status_code(status) }
+    whole_answer(status, headers_json, "text/plain; charset=utf-8", text, head)
+}
+
+pub fn status_code(status: i64) -> str {
+    if status == 200 { "OK".clone() }
+    else if status == 201 { "Created".clone() }
+    else if status == 204 { "No Content".clone() }
+    else if status == 206 { "Partial Content".clone() }
+    else if status == 301 { "Moved Permanently".clone() }
+    else if status == 302 { "Found".clone() }
+    else if status == 303 { "See Other".clone() }
+    else if status == 304 { "Not Modified".clone() }
+    else if status == 307 { "Temporary Redirect".clone() }
+    else if status == 400 { "Bad Request".clone() }
+    else if status == 401 { "Unauthorized".clone() }
+    else if status == 403 { "Forbidden".clone() }
+    else if status == 404 { "Not Found".clone() }
+    else if status == 405 { "Method Not Allowed".clone() }
+    else if status == 413 { "Payload Too Large".clone() }
+    else if status == 416 { "Range Not Satisfiable".clone() }
+    else if status == 500 { "Internal Server Error".clone() }
+    else if status == 501 { "Not Implemented".clone() }
+    else if status == 503 { "Service Unavailable".clone() }
+    else { "".clone() }
+}
+
+pub fn whole_answer(status: i64, headers_json: str, media_type: str, text: str, head: bool) -> str {
+    if status < 200 || status > 599 {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("response: status ${status}"))]))
+    }
+    let headers = headers_json.clone()
+    if status == 204 || status == 205 || status == 304 {
+        headers = answer_headers_delete_json(headers, "Content-Type")
+        headers = answer_headers_delete_json(headers, "Content-Length")
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("ok", jbool(true)),
+            ("answer", pi_chord.json.obj([
+                ("status", jnum(status)),
+                ("headers", jparse(headers)),
+                ("body", pi_chord.json.null()),
+                ("bodyKind", jstr("none")),
+            ])),
+        ]))
+    }
+    if media_type != "" && !answer_headers_has(headers.clone(), "content-type") {
+        headers = hset_ok(headers, "Content-Type", media_type)
+        if headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    }
+    headers = hset_ok(headers, "Content-Length", "${text.len()}")
+    if headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    let body_none = head || text == ""
+    let body = if body_none { pi_chord.json.null() } else { jstr(text) }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("answer", pi_chord.json.obj([
+            ("status", jnum(status)),
+            ("headers", jparse(headers)),
+            ("body", body),
+            ("bodyKind", jstr(if body_none { "none" } else { "text" })),
+        ])),
+    ]))
+}
+
+pub fn range_of(header: str, size: i64) -> str {
+    let h = header.trim()
+    if !h.starts_with("bytes=") { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("none"))])) }
+    let spec = h[6..].clone()
+    let dash = spec.find("-") catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("none"))])) }
+    let from = spec[0..dash].clone()
+    let to = spec[dash+1..].clone()
+    let mut_is_digits = true
+    for i in 0..from.len() { if from.byte(i) < 48 || from.byte(i) > 57 { mut_is_digits = false } }
+    for i in 0..to.len() { if to.byte(i) < 48 || to.byte(i) > 57 { mut_is_digits = false } }
+    if !mut_is_digits { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("none"))])) }
+    if from == "" && to == "" { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("none"))])) }
+    if from == "" {
+        let suffix = std.num.parse_i64(to.clone()) catch { _ => 0i64 }
+        if suffix == 0 || size == 0 { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("unsatisfiable"))])) }
+        let length = if suffix < size { suffix } else { size }
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("kind", jstr("range")),
+            ("start", jnum(size - length)),
+            ("length", jnum(length)),
+        ]))
+    }
+    let start = std.num.parse_i64(from.clone()) catch { _ => 0i64 }
+    if start >= size { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("unsatisfiable"))])) }
+    let last = if to == "" { size - 1 } else {
+        let t = std.num.parse_i64(to.clone()) catch { _ => 0i64 }
+        if t < size - 1 { t } else { size - 1 }
+    }
+    if last < start { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("none"))])) }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("range")),
+        ("start", jnum(start)),
+        ("length", jnum(last - start + 1)),
+    ]))
+}
+
+pub fn content_disposition(download: str, inline: bool) -> str {
+    let kind = if inline { "inline".clone() } else { "attachment".clone() }
+    if download == "" { return kind }
+    // Drop control and bidi control characters (U+0000-001F, 007F, 061C, 200E, 200F, 202A-202E, 2066-2069).
+    let name = ""
+    let i: u64 = 0
+    while i < download.len() {
+        let b = download.byte(i)
+        if b < 32 || b == 127 { i += 1; continue }
+        if b >= 0xE2 && i + 2 < download.len() {
+            let b1 = download.byte(i+1)
+            let b2 = download.byte(i+2)
+            let drop = (b == 0xE2 && b1 == 0x80 && (b2 == 0x8E || b2 == 0x8F || (b2 >= 0xAA && b2 <= 0xAE))) || (b == 0xE2 && b1 == 0x81 && b2 == 0x9C) || (b == 0xE2 && b1 == 0x81 && (b2 >= 0xA6 && b2 <= 0xA9))
+            if drop { i += 3; continue }
+        }
+        if b >= 0xC0 {
+            // preserve one UTF-8 scalar's bytes
+            let width: u64 = if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+            let end = if i + width <= download.len() { i + width } else { download.len() }
+            name = "${name}${download[i..end].clone()}"
+            i = end
+            continue
+        }
+        name = "${name}${download[i..i+1].clone()}"
+        i += 1
+    }
+    let ascii = ""
+    let j: u64 = 0
+    while j < name.len() {
+        let b = name.byte(j)
+        if b < 0x80 && (b >= 0x20 && b <= 0x7e) && b != 34 && b != 92 {
+            ascii = "${ascii}${name[j..j+1].clone()}"
+            j += 1
+        } else if b >= 0x80 {
+            let width: u64 = if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }
+            let end = if j + width <= name.len() { j + width } else { name.len() }
+            ascii = "${ascii}_"
+            j = end
+        } else {
+            ascii = "${ascii}_"
+            j += 1
+        }
+    }
+    let encoded = percent_encode_uri(name)
+    // encodeURIComponent leaves !'()* unescaped; here those are percent-encoded too.
+    let enc2 = ""
+    let k: u64 = 0
+    while k < encoded.len() {
+        let c = encoded[k..k+1].clone()
+        if c == "'" { enc2 = "${enc2}%27" }
+        else if c == "(" { enc2 = "${enc2}%28" }
+        else if c == ")" { enc2 = "${enc2}%29" }
+        else if c == "*" { enc2 = "${enc2}%2A" }
+        else { enc2 = "${enc2}${c}" }
+        k += 1
+    }
+    "${kind}; filename=\"${ascii}\"; filename*=UTF-8''${enc2}"
+}
+
+/// `answerOf` JSON seam. Response:
+/// {"kind":"json","value":..,"status"?:,"headers"?:}
+/// {"kind":"html","body":..,"status"?:,"headers"?:}
+/// {"kind":"redirect","to":..,"status"?:,"headers"?:}
+/// {"kind":"error","status":..,"message"?..,"headers"?:}
+/// {"kind":"bytes","mime":..,"size"?..,"download"?..,"inline"?..,"ranges"?..,"headers"?:}
+pub fn answer_of_json(response_json: str, method: str, request_headers_json: str, defaults_json: str) -> str {
+    let resp = jparse(response_json)
+    let rh = pi_chord.json.get(resp.clone(), "headers")
+    let mut_headers = defaults_json.clone()
+    if rh is .Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            let nm = keys[i].clone()
+            let v = values[i].clone()
+            let vals = if v is .List { pi_chord.json.encode(v) } else { pi_chord.json.encode(pi_chord.json.arr([v.clone()])) }
+            let next = hset_multi(mut_headers.clone(), nm.clone(), vals.clone())
+            if next == "" {
+                return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("header ${nm}: invalid value"))]))
+            }
+            mut_headers = next
+        }
+    }
+    let headers = mut_headers
+    let head = method == "HEAD"
+    let kind = pi_chord.json.get_str(resp.clone(), "kind")
+    if kind == "json" {
+        let status = pi_chord.json.get_i64(resp.clone(), "status", 200)
+        let text = pi_chord.json.encode(pi_chord.json.get(resp.clone(), "value"))
+        return whole_answer(status, headers, "application/json; charset=utf-8", text, head)
+    }
+    if kind == "html" {
+        let status = pi_chord.json.get_i64(resp.clone(), "status", 200)
+        let text = pi_chord.json.get_str(resp.clone(), "body")
+        return whole_answer(status, headers, "text/html; charset=utf-8", text, head)
+    }
+    if kind == "redirect" {
+        let status = pi_chord.json.get_i64(resp.clone(), "status", 302)
+        let h = hset_ok(headers, "Location", pi_chord.json.get_str(resp.clone(), "to"))
+        if h == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+        return whole_answer(status, h, "", "", head)
+    }
+    if kind == "error" {
+        let status = pi_chord.json.get_i64(resp.clone(), "status", 500)
+        let msg = pi_chord.json.get_str(resp.clone(), "message")
+        return error_answer(status, headers, msg, head)
+    }
+    // bytes
+    let mut_headers = headers
+    if !answer_headers_has(mut_headers.clone(), "content-type") {
+        mut_headers = hset_ok(mut_headers, "Content-Type", pi_chord.json.get_str(resp.clone(), "mime"))
+        if mut_headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    }
+    let disp = content_disposition(pi_chord.json.get_str(resp.clone(), "download"), pi_chord.json.get_bool(resp.clone(), "inline", false))
+    mut_headers = hset_ok(mut_headers, "Content-Disposition", disp)
+    if mut_headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    if pi_chord.json.get_bool(resp.clone(), "inline", false) {
+        let cur = jparse(answer_headers_get_json(mut_headers.clone(), "content-security-policy"))
+        let base = if pi_chord.json.is_null(cur.clone()) { "".clone() } else { pi_chord.json.as_str(cur) }
+        mut_headers = hset_ok(mut_headers, "Content-Security-Policy", "${base}; sandbox")
+        if mut_headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    }
+    let has_size = pi_chord.json.has(resp.clone(), "size") && !pi_chord.json.is_null(pi_chord.json.get(resp.clone(), "size"))
+    let size = pi_chord.json.get_i64(resp.clone(), "size", 0)
+    let mut_start = 0i64
+    let mut_length = size
+    let mut_status = 200i64
+    if has_size && pi_chord.json.get_bool(resp.clone(), "ranges", false) {
+        mut_headers = hset_ok(mut_headers, "Accept-Ranges", "bytes")
+        let range_hdr = header_from_json(request_headers_json, "range")
+        if range_hdr == "" {
+            // no range header
+        } else {
+            let range = jparse(range_of(range_hdr, size))
+            let rk = pi_chord.json.get_str(range.clone(), "kind")
+            if rk == "unsatisfiable" {
+                mut_headers = hset_ok(mut_headers, "Content-Range", "bytes */${size}")
+                return whole_answer(416, mut_headers, "", "", true)
+            }
+            if rk == "range" {
+                mut_start = pi_chord.json.get_i64(range.clone(), "start", 0)
+                mut_length = pi_chord.json.get_i64(range.clone(), "length", 0)
+                mut_status = 206
+                mut_headers = hset_ok(mut_headers, "Content-Range", "bytes ${mut_start}-${mut_start + mut_length - 1}/${size}")
+            }
+        }
+    }
+    if has_size {
+        mut_headers = hset_ok(mut_headers, "Content-Length", "${mut_length}")
+        if mut_headers == "" { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("invalid header"))])) }
+    }
+    let body_none = head || (has_size && mut_length == 0)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("answer", pi_chord.json.obj([
+            ("status", jnum(mut_status)),
+            ("headers", jparse(mut_headers)),
+            ("body", pi_chord.json.null()),
+            ("bodyKind", jstr(if body_none { "none" } else { "pulled" })),
+            ("start", jnum(mut_start)),
+            ("length", jnum(mut_length)),
+            ("size", if has_size { jnum(size) } else { pi_chord.json.null() }),
+        ])),
+    ]))
+}
+
+priv fn header_from_json(headers_json: str, name: str) -> str {
+    let h = jparse(headers_json)
+    let v = pi_chord.json.get(h.clone(), lower(name))
+    if pi_chord.json.is_null(v.clone()) { return "" }
+    if v is .Str { return pi_chord.json.as_str(v) }
+    "".clone()
+}
+
+pub fn web_response_descriptor(answer_json: str) -> str {
+    let a = jparse(answer_json)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("status", pi_chord.json.get(a.clone(), "status")),
+        ("headers", pi_chord.json.get(a.clone(), "headers")),
+        ("bodyKind", pi_chord.json.get(a, "bodyKind")),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// file.ts
+// ---------------------------------------------------------------------------
+
+pub fn file_mime_of(path: str) -> str {
+    let p = lower(path)
+    if p.ends_with(".txt") || p.ends_with(".log") { "text/plain; charset=utf-8" }
+    else if p.ends_with(".md") { "text/markdown; charset=utf-8" }
+    else if p.ends_with(".csv") { "text/csv; charset=utf-8" }
+    else if p.ends_with(".json") { "application/json" }
+    else if p.ends_with(".png") { "image/png" }
+    else if p.ends_with(".jpg") || p.ends_with(".jpeg") { "image/jpeg" }
+    else if p.ends_with(".gif") { "image/gif" }
+    else if p.ends_with(".webp") { "image/webp" }
+    else if p.ends_with(".avif") { "image/avif" }
+    else if p.ends_with(".mp3") { "audio/mpeg" }
+    else if p.ends_with(".m4a") { "audio/mp4" }
+    else if p.ends_with(".ogg") || p.ends_with(".opus") { "audio/ogg" }
+    else if p.ends_with(".wav") { "audio/wav" }
+    else if p.ends_with(".flac") { "audio/flac" }
+    else if p.ends_with(".mp4") { "video/mp4" }
+    else if p.ends_with(".webm") { "video/webm" }
+    else if p.ends_with(".mov") { "video/quicktime" }
+    else { "application/octet-stream" }
+}
+
+pub fn file_response_json(path: str, options_json: str) -> str needs { std.sys.Fs } {
+    let opts = jparse(options_json)
+    let mut_path = path.clone()
+    let root = pi_chord.json.get_str(opts.clone(), "root")
+    if root != "" {
+        let real = try { std.sys.Fs.resolve(path.clone())? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("status", jnum(404)), ("message", jstr("no such file"))])) }
+        let base = try { std.sys.Fs.resolve(root.clone())? } catch { _ => root.clone() }
+        let base_prefix = if base.ends_with("/") { base.clone() } else { "${base}/" }
+        if real != base && !real.starts_with(base_prefix) {
+            return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("status", jnum(403)), ("message", jstr("the file lies outside its root"))]))
+        }
+        mut_path = real
+    }
+    let st = try { std.sys.Fs.stat(mut_path.clone())? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("status", jnum(404)), ("message", jstr("no such file"))])) }
+    let mime = pi_chord.json.get_str(opts.clone(), "mime")
+    let mime = if mime == "" { file_mime_of(mut_path.clone()) } else { mime }
+    let o = pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("kind", jstr("bytes")),
+        ("mime", jstr(mime)),
+        ("size", jnum(st.len.to_i64())),
+    ])
+    let o = if pi_chord.json.has(opts.clone(), "download") { pi_chord.json.set(o, "download", pi_chord.json.get(opts.clone(), "download")) } else { o }
+    let o = if pi_chord.json.get_bool(opts.clone(), "inline", false) { pi_chord.json.set(o, "inline", pi_chord.json.bool(true)) } else { o }
+    let o = if pi_chord.json.has(opts.clone(), "ranges") { pi_chord.json.set(o, "ranges", pi_chord.json.get(opts.clone(), "ranges")) } else { o }
+    pi_chord.json.encode(o)
+}
+
+/// Reads a range of a file; returns hex bytes.
+pub fn file_read_range_hex(path: str, offset: i64, length: i64) -> str needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)? } catch { _ => return "".clone() }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(length.to_u64())
+    let n = try { std.sys.Fs.read_at(fd, offset.to_u64(), length.to_u64(), mut buf)? } catch { _ => 0u64 }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let _ = n
+    std.enc.hex_str(bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// admission.ts
+// ---------------------------------------------------------------------------
+
+pub fn is_origin(text: str) -> bool {
+    // Exactly `http(s)://host[:port]`: no path, query, fragment or credentials.
+    if text.starts_with("http://") { let rest = text[7..].clone(); return rest.len() > 0 && !rest.contains("/") && !rest.contains("?") && !rest.contains("#") && !rest.contains("@") }
+    if text.starts_with("https://") { let rest = text[8..].clone(); return rest.len() > 0 && !rest.contains("/") && !rest.contains("?") && !rest.contains("#") && !rest.contains("@") }
+    false
+}
+
+pub fn is_loopback_address(address: str) -> bool {
+    address == "::1" || address.starts_with("127.") || address.starts_with("::ffff:127.")
+}
+
+pub fn is_loopback_name(host: str, port: i64) -> bool {
+    if port < 0 { return false }
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if host == "${name}:${port}" { return true }
+        if port == 80 && host == name { return true }
+    }
+    false
+}
+
+/// Request: {method, headers:{...}}. Returns admission JSON (kind admitted/refused).
+/// relays_json is [{name, verifies:[{origin, framer?}, ...], throws?}] selected by
+/// the request's relay choice; for simplicity relay_results_json gives
+/// [{name, verified?: {origin,framer?}, error?: str}] in order.
+pub fn admit_json(request_json: str, connection_json: str, hosts_json: str, relay_results_json: str) -> str {
+    let req = jparse(request_json)
+    let conn = jparse(connection_json)
+    let hosts = jparse(hosts_json)
+    let headers = pi_chord.json.get(req.clone(), "headers")
+    let hostv = pi_chord.json.get(headers.clone(), "host")
+    if pi_chord.json.is_null(hostv.clone()) { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused"))])) }
+    let host = lower(if hostv is .Str { pi_chord.json.as_str(hostv) } else { "" })
+    if host == "" || host.contains(",") { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused"))])) }
+    let local_address = pi_chord.json.get_str(conn.clone(), "localAddress")
+    let local_port = pi_chord.json.get_i64(conn.clone(), "localPort", -1)
+    if is_loopback_name(host.clone(), local_port) {
+        if local_address == "" || !is_loopback_address(local_address) {
+            return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused"))]))
+        }
+        let forwarded = is_forwarded(headers.clone())
+        if !forwarded {
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("kind", jstr("admitted")),
+                ("provenance", pi_chord.json.obj([("kind", jstr("local"))])),
+                ("origin", jstr("http://${host}")),
+                ("framer", pi_chord.json.null()),
+                ("allowed", pi_chord.json.null()),
+                ("relay", pi_chord.json.null()),
+            ]))
+        }
+        // relayed: first verified result; a throw refuses with failed
+        let results = jparse(relay_results_json)
+        for i in 0..pi_chord.json.arr_len(results.clone()) {
+            let r = pi_chord.json.arr_get(results.clone(), i)
+            let name = pi_chord.json.get_str(r.clone(), "name")
+            if pi_chord.json.has(r.clone(), "error") {
+                return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused")), ("failed", pi_chord.json.obj([("relay", jstr(name)), ("error", pi_chord.json.get(r, "error"))]))]))
+            }
+            let verified = pi_chord.json.get(r.clone(), "verified")
+            if pi_chord.json.is_null(verified.clone()) || !pi_chord.json.has(r, "verified") { continue }
+            let origin = pi_chord.json.get_str(verified.clone(), "origin")
+            let framer = pi_chord.json.get(verified.clone(), "framer")
+            if !is_origin(origin.clone()) {
+                return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused")), ("failed", pi_chord.json.obj([("relay", jstr(name)), ("error", jstr("relay ${name}: origin is no origin"))]))]))
+            }
+            if !pi_chord.json.is_null(framer.clone()) && !is_origin(pi_chord.json.as_str(framer.clone())) {
+                return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused")), ("failed", pi_chord.json.obj([("relay", jstr(name)), ("error", jstr("relay ${name}: framer is no origin"))]))]))
+            }
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("kind", jstr("admitted")),
+                ("provenance", pi_chord.json.obj([("kind", jstr("relayed")), ("relay", jstr(name)), ("origin", jstr(origin))])),
+                ("origin", jstr(origin)),
+                ("framer", framer),
+                ("allowed", pi_chord.json.null()),
+                ("relay", jstr(name)),
+            ]))
+        }
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused"))]))
+    }
+    if !pi_chord.json.has(hosts.clone(), host.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("admitted")),
+        ("provenance", pi_chord.json.obj([("kind", jstr("remote")), ("host", jstr(host.clone()))])),
+        ("origin", jstr("https://${host}")),
+        ("framer", pi_chord.json.null()),
+        ("allowed", jstr(host)),
+        ("relay", pi_chord.json.null()),
+    ]))
+}
+
+priv fn is_forwarded(headers: std.json.Value) -> bool {
+    for i in 0..pi_chord.json.obj_len(headers.clone()) {
+        let k = pi_chord.json.keys(headers.clone())[i].clone()
+        if is_forwarding(k) { return true }
+    }
+    false
+}
+
+pub fn refused(admission_json: str) -> bool {
+    pi_chord.json.get_str(jparse(admission_json), "kind") == "refused"
+}
+
+pub fn is_foreign(headers_json: str) -> bool {
+    let headers = jparse(headers_json)
+    let site = header_opt(headers.clone(), "sec-fetch-site")
+    if site != "" && site != "same-origin" && site != "none" { return true }
+    let dest = header_opt(headers.clone(), "sec-fetch-dest")
+    site != "same-origin" && (dest == "iframe" || dest == "frame" || dest == "embed" || dest == "object" || dest == "fencedframe")
+}
+
+pub fn is_navigation(method: str, headers_json: str) -> bool {
+    let headers = jparse(headers_json)
+    let dest = header_opt(headers.clone(), "sec-fetch-dest")
+    method == "GET" && header_opt(headers.clone(), "sec-fetch-mode") == "navigate" && (dest == "document" || dest == "empty")
+}
+
+pub fn origin_accepted(method: str, headers_json: str, origin: str) -> bool {
+    let headers = jparse(headers_json)
+    let sent = header_opt(headers.clone(), "origin")
+    if sent != "" { return sent == origin }
+    for m in SAFE_METHODS { if m == method { return true } }
+    header_opt(headers, "sec-fetch-site") == ""
+}
+
+priv fn header_opt(headers: std.json.Value, name: str) -> str {
+    let v = pi_chord.json.get(headers.clone(), name.clone())
+    if pi_chord.json.is_null(v.clone()) { return "".clone() }
+    if v is .Str { return pi_chord.json.as_str(v) }
+    if v is .List { pi_chord.json.as_str(pi_chord.json.arr_get(v, 0)) } else { "".clone() }
+}
+
+// ---------------------------------------------------------------------------
+// router.ts
+// ---------------------------------------------------------------------------
+
+pub fn parse_pattern(pattern: str) -> str {
+    if !pattern.starts_with("/") { return "null".clone() }
+    let rest = pattern[1..].clone()
+    let parts = rest.split("/")
+    let segs = pi_chord.json.empty_arr()
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part == "*" {
+            if i + 1 != parts.len() { return "null".clone() }
+            segs = pi_chord.json.arr_push(segs, pi_chord.json.obj([("kind", jstr("rest"))]))
+        } else if part.starts_with(":") {
+            if part.len() == 1 { return "null".clone() }
+            segs = pi_chord.json.arr_push(segs, pi_chord.json.obj([("kind", jstr("param")), ("name", jstr(part[1..].clone()))]))
+        } else {
+            segs = pi_chord.json.arr_push(segs, pi_chord.json.obj([("kind", jstr("exact")), ("text", jstr(part))]))
+        }
+    }
+    pi_chord.json.encode(segs)
+}
+
+pub fn parse_route(key: str) -> str {
+    let sp = key.find(" ") catch { _ => return "null".clone() }
+    if sp == 0 { return "null".clone() }
+    let method = key[0..sp].clone()
+    if method.len() == 0 { return "null".clone() }
+    for i in 0..method.len() {
+        let b = method.byte(i)
+        if b < 65 || b > 90 { return "null".clone() }
+    }
+    let segs = parse_pattern(key[sp+1..].clone())
+    if segs == "null" { return "null".clone() }
+    pi_chord.json.encode(pi_chord.json.obj([("method", jstr(method)), ("segments", jparse(segs))]))
+}
+
+pub fn compose_router(table_json: str) -> str {
+    let table = jparse(table_json)
+    let routes = pi_chord.json.empty_obj()
+    let sockets = empty_node()
+    let entries = pi_chord.json.empty_arr()
+    let hosts = pi_chord.json.empty_obj()
+    let framers = pi_chord.json.empty_obj()
+    let relays = pi_chord.json.empty_arr()
+    let csp = pi_chord.json.empty_obj()
+    let scripts = pi_chord.json.empty_arr()
+    let socket_handlers = pi_chord.json.empty_obj()
+    let report = pi_chord.json.empty_arr()
+    let route_entries = pi_chord.json.empty_arr()
+    let socket_entries = pi_chord.json.empty_arr()
+    // Process in table order.
+    for ti in 0..pi_chord.json.arr_len(table.clone()) {
+        let item = pi_chord.json.arr_get(table.clone(), ti)
+        let plugin = pi_chord.json.get_str(item.clone(), "plugin")
+        let value = pi_chord.json.get(item, "value")
+        let vhosts = pi_chord.json.get(value.clone(), "hosts")
+        for i in 0..pi_chord.json.arr_len(vhosts.clone()) {
+            hosts = pi_chord.json.set(hosts, lower(pi_chord.json.as_str(pi_chord.json.arr_get(vhosts.clone(), i))), jbool(true))
+        }
+        let vframers = pi_chord.json.get(value.clone(), "framers")
+        for i in 0..pi_chord.json.arr_len(vframers.clone()) {
+            framers = pi_chord.json.set(framers, pi_chord.json.as_str(pi_chord.json.arr_get(vframers.clone(), i)), jbool(true))
+        }
+        let vrelays = pi_chord.json.get(value.clone(), "relays")
+        for i in 0..pi_chord.json.arr_len(vrelays.clone()) { relays = pi_chord.json.arr_push(relays, pi_chord.json.arr_get(vrelays.clone(), i)) }
+        let vscripts = pi_chord.json.get(value.clone(), "scripts")
+        for i in 0..pi_chord.json.arr_len(vscripts.clone()) { scripts = pi_chord.json.arr_push(scripts, pi_chord.json.arr_get(vscripts.clone(), i)) }
+        let vcsp = pi_chord.json.get(value.clone(), "csp")
+        for i in 0..pi_chord.json.obj_len(vcsp.clone()) {
+            let d = pi_chord.json.keys(vcsp.clone())[i].clone()
+            let srcs = pi_chord.json.get(vcsp.clone(), d.clone())
+            let cur = pi_chord.json.get(csp.clone(), d.clone())
+            let arr = if pi_chord.json.is_arr(cur.clone()) { cur } else { pi_chord.json.empty_arr() }
+            for j in 0..pi_chord.json.arr_len(srcs.clone()) { arr = pi_chord.json.arr_push(arr, pi_chord.json.arr_get(srcs.clone(), j)) }
+            csp = pi_chord.json.set(csp, d, arr)
+        }
+        let vroutes = pi_chord.json.get(value.clone(), "routes")
+        for i in 0..pi_chord.json.obj_len(vroutes.clone()) {
+            let key = pi_chord.json.keys(vroutes.clone())[i].clone()
+            let route = pi_chord.json.get(vroutes.clone(), key.clone())
+            let parsed = jparse(parse_route(key.clone()))
+            if pi_chord.json.is_null(parsed.clone()) {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("route \"${key}\" is no \"METHOD /pattern\"")), ("plugins", pi_chord.json.arr([jstr(plugin.clone())]))]))
+                continue
+            }
+            let method = pi_chord.json.get_str(parsed.clone(), "method")
+            if method == "CONNECT" || method == "TRACE" || method == "TRACK" {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("route \"${key}\": ${method} is served for no resource (501)")), ("plugins", pi_chord.json.arr([jstr(plugin.clone())]))]))
+                continue
+            }
+            let options = if route is .List && pi_chord.json.arr_len(route.clone()) == 2 && false { route.clone() } else {
+                // functions arrive as {"$$fn": ...}; options are objects with handler + flags
+                if pi_chord.json.has(route.clone(), "handler") || pi_chord.json.has(route.clone(), "public") || pi_chord.json.has(route.clone(), "crossSite") || pi_chord.json.has(route.clone(), "page") { route.clone() } else { pi_chord.json.obj([("handler", route.clone())]) }
+            }
+            let entry = pi_chord.json.obj([
+                ("pattern", jstr(key.clone())),
+                ("plugin", jstr(plugin.clone())),
+                ("handler", pi_chord.json.get(options.clone(), "handler")),
+                ("public", jbool(pi_chord.json.get_bool(options.clone(), "public", false) || pi_chord.json.get_bool(options.clone(), "crossSite", false))),
+                ("page", jbool(pi_chord.json.get_bool(options.clone(), "page", false))),
+                ("crossSite", jbool(pi_chord.json.get_bool(options.clone(), "crossSite", false))),
+                ("segments", pi_chord.json.get(parsed.clone(), "segments")),
+                ("wraps", pi_chord.json.empty_arr()),
+            ])
+            let tree = pi_chord.json.get(routes.clone(), method.clone())
+            if !pi_chord.json.is_obj(tree.clone()) { tree = empty_node(); routes = pi_chord.json.set(routes, method.clone(), tree.clone()) }
+            let ins = node_insert(tree, pi_chord.json.get(parsed, "segments"), entry.clone())
+            routes = pi_chord.json.set(routes, method.clone(), pi_chord.json.get(ins.clone(), "tree"))
+            let taken = pi_chord.json.get(ins.clone(), "taken")
+            if pi_chord.json.is_null(taken.clone()) {
+                entries = pi_chord.json.arr_push(entries, entry.clone())
+                route_entries = pi_chord.json.arr_push(route_entries, entry)
+            } else {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("route \"${key}\" is contributed twice")), ("plugins", pi_chord.json.arr([jstr(pi_chord.json.get_str(taken.clone(), "plugin")), jstr(plugin.clone())]))]))
+            }
+        }
+        let max_payload = pi_chord.json.get_u64(value.clone(), "maxPayload", DEFAULT_MAX_PAYLOAD)
+        let vsockets = pi_chord.json.get(value.clone(), "sockets")
+        for i in 0..pi_chord.json.obj_len(vsockets.clone()) {
+            let pattern = pi_chord.json.keys(vsockets.clone())[i].clone()
+            let socket = pi_chord.json.get(vsockets.clone(), pattern.clone())
+            let segs = jparse(parse_pattern(pattern.clone()))
+            if pi_chord.json.is_null(segs.clone()) {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("socket \"${pattern}\" is no pattern")), ("plugins", pi_chord.json.arr([jstr(plugin.clone())]))]))
+                continue
+            }
+            let opts = if pi_chord.json.has(socket.clone(), "handler") { socket.clone() } else { pi_chord.json.obj([("handler", socket.clone())]) }
+            let entry = pi_chord.json.obj([
+                ("pattern", jstr(pattern.clone())),
+                ("plugin", jstr(plugin.clone())),
+                ("handler", pi_chord.json.get(opts.clone(), "handler")),
+                ("public", jbool(pi_chord.json.get_bool(opts.clone(), "public", false))),
+                ("segments", segs),
+                ("maxPayload", pi_chord.json.numu(max_payload)),
+            ])
+            let ins = node_insert(sockets.clone(), pi_chord.json.get(entry.clone(), "segments"), entry.clone())
+            sockets = pi_chord.json.get(ins.clone(), "tree")
+            let taken = pi_chord.json.get(ins.clone(), "taken")
+            if pi_chord.json.is_null(taken.clone()) {
+                socket_entries = pi_chord.json.arr_push(socket_entries, entry)
+                let hname = pid_of(pi_chord.json.get(entry, "handler"))
+                socket_handlers = pi_chord.json.set(socket_handlers, hname, jbool(true))
+            } else {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("socket \"${pattern}\" is contributed twice")), ("plugins", pi_chord.json.arr([jstr(pi_chord.json.get_str(taken.clone(), "plugin")), jstr(plugin.clone())]))]))
+            }
+        }
+    }
+    // Resolve wraps: phases observe, headers, transform; table order within phase.
+    let all_wraps = pi_chord.json.empty_arr()
+    for ti in 0..pi_chord.json.arr_len(table.clone()) {
+        let item = pi_chord.json.arr_get(table.clone(), ti)
+        let plugin = pi_chord.json.get_str(item.clone(), "plugin")
+        let value = pi_chord.json.get(item, "value")
+        let wraps = pi_chord.json.get(value, "wraps")
+        for i in 0..pi_chord.json.arr_len(wraps.clone()) {
+            all_wraps = pi_chord.json.arr_push(all_wraps, pi_chord.json.obj([("wrap", pi_chord.json.arr_get(wraps.clone(), i)), ("plugin", jstr(plugin.clone()))]))
+        }
+    }
+    let sorted_wraps = sort_wraps(all_wraps)
+    for i in 0..pi_chord.json.arr_len(sorted_wraps.clone()) {
+        let rw = pi_chord.json.arr_get(sorted_wraps.clone(), i)
+        let wrap = pi_chord.json.get(rw.clone(), "wrap")
+        let plugin = pi_chord.json.get_str(rw.clone(), "plugin")
+        if pi_chord.json.has(wrap.clone(), "route") {
+            let named = pi_chord.json.get_str(wrap.clone(), "route")
+            let found = false
+            for j in 0..pi_chord.json.arr_len(route_entries.clone()) {
+                if pi_chord.json.get_str(pi_chord.json.arr_get(route_entries.clone(), j), "pattern") == named { found = true; break }
+            }
+            if !found {
+                report = pi_chord.json.arr_push(report, pi_chord.json.obj([("message", jstr("wrap \"${pi_chord.json.get_str(wrap.clone(), "name")}\" names route \"${named}\", which nobody contributes")), ("plugins", pi_chord.json.arr([jstr(plugin.clone())]))]))
+            }
+        }
+    }
+    for i in 0..pi_chord.json.arr_len(route_entries.clone()) {
+        let route = pi_chord.json.arr_get(route_entries.clone(), i)
+        let matched = pi_chord.json.empty_arr()
+        for j in 0..pi_chord.json.arr_len(sorted_wraps.clone()) {
+            let rw = pi_chord.json.arr_get(sorted_wraps.clone(), j)
+            let wrap = pi_chord.json.get(rw.clone(), "wrap")
+            let wp = pi_chord.json.get_str(rw.clone(), "plugin")
+            let scope = pi_chord.json.get_str(wrap.clone(), "scope")
+            let route_opt = pi_chord.json.get_str(wrap.clone(), "route")
+            if (scope == "all" || wp == pi_chord.json.get_str(route.clone(), "plugin")) && (route_opt == "" || route_opt == pi_chord.json.get_str(route.clone(), "pattern")) {
+                matched = pi_chord.json.arr_push(matched, rw)
+            }
+        }
+        let updated = pi_chord.json.set(route.clone(), "wraps", matched)
+        route_entries = pi_chord.json.arr_set(route_entries.clone(), i, updated)
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("routes", routes),
+        ("sockets", sockets),
+        ("hosts", hosts),
+        ("framers", framers),
+        ("relays", relays),
+        ("csp", csp),
+        ("scripts", scripts),
+        ("socketHandlers", socket_handlers),
+        ("report", report),
+        ("entries", route_entries),
+        ("socketEntries", socket_entries),
+    ]))
+}
+
+priv fn pid_of(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        let s = pi_chord.json.get_str(v.clone(), "$$fn")
+        if s != "" { return "fn:${s}" }
+    }
+    pi_chord.json.canonical(v)
+}
+
+priv fn empty_node() -> std.json.Value {
+    pi_chord.json.obj([
+        ("exact", pi_chord.json.empty_obj()),
+        ("param", pi_chord.json.null()),
+        ("rest", pi_chord.json.null()),
+        ("entry", pi_chord.json.null()),
+    ])
+}
+
+priv fn sort_wraps(all_json: std.json.Value) -> std.json.Value {
+    let arr = pi_chord.json.parse(pi_chord.json.encode(all_json))
+    let n = pi_chord.json.arr_len(arr.clone())
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a = pi_chord.json.arr_get(arr.clone(), j - 1)
+            let b = pi_chord.json.arr_get(arr.clone(), j)
+            let pa = wrap_phase(pi_chord.json.get_str(pi_chord.json.get(a.clone(), "wrap"), "phase"))
+            let pb = wrap_phase(pi_chord.json.get_str(pi_chord.json.get(b.clone(), "wrap"), "phase"))
+            if pa > pb {
+                arr = pi_chord.json.arr_set(arr.clone(), j - 1, b)
+                arr = pi_chord.json.arr_set(arr.clone(), j, a)
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    arr
+}
+
+priv fn wrap_phase(phase: str) -> i64 {
+    if phase == "observe" { 0i64 } else if phase == "headers" { 1i64 } else { 2i64 }
+}
+
+priv fn node_insert(tree: std.json.Value, segments: std.json.Value, entry: std.json.Value) -> std.json.Value {
+    let mut_node = tree.clone()
+    let n = pi_chord.json.arr_len(segments.clone())
+    for i in 0..n {
+        let seg = pi_chord.json.arr_get(segments.clone(), i)
+        let kind = pi_chord.json.get_str(seg.clone(), "kind")
+        if kind == "rest" {
+            let exists = pi_chord.json.get(mut_node.clone(), "rest")
+            if !pi_chord.json.is_null(exists.clone()) {
+                return pi_chord.json.obj([("tree", tree.clone()), ("taken", exists)])
+            }
+            mut_node = pi_chord.json.set(mut_node, "rest", entry)
+            return pi_chord.json.obj([("tree", mut_node), ("taken", pi_chord.json.null())])
+        }
+        if kind == "exact" {
+            let text = pi_chord.json.get_str(seg, "text")
+            let exact = pi_chord.json.get(mut_node.clone(), "exact")
+            let child = pi_chord.json.get(exact.clone(), text.clone())
+            let next = if pi_chord.json.is_obj(child.clone()) { child } else { empty_node() }
+            let r = node_insert(next.clone(), rest_segments(segments.clone(), i + 1), entry.clone())
+            let exact = pi_chord.json.set(exact, text, pi_chord.json.get(r.clone(), "tree"))
+            mut_node = pi_chord.json.set(mut_node, "exact", exact)
+            if !pi_chord.json.is_null(pi_chord.json.get(r.clone(), "taken")) {
+                return pi_chord.json.obj([("tree", mut_node), ("taken", pi_chord.json.get(r, "taken"))])
+            }
+            return pi_chord.json.obj([("tree", mut_node), ("taken", pi_chord.json.null())])
+        }
+        // param
+        let param = pi_chord.json.get(mut_node.clone(), "param")
+        let next = if pi_chord.json.is_obj(param.clone()) { param } else { empty_node() }
+        let r = node_insert(next.clone(), rest_segments(segments.clone(), i + 1), entry.clone())
+        mut_node = pi_chord.json.set(mut_node, "param", pi_chord.json.get(r.clone(), "tree"))
+        return pi_chord.json.obj([("tree", mut_node), ("taken", pi_chord.json.get(r, "taken"))])
+    }
+    let existing = pi_chord.json.get(mut_node.clone(), "entry")
+    if !pi_chord.json.is_null(existing.clone()) {
+        return pi_chord.json.obj([("tree", tree.clone()), ("taken", existing)])
+    }
+    mut_node = pi_chord.json.set(mut_node, "entry", entry)
+    pi_chord.json.obj([("tree", mut_node), ("taken", pi_chord.json.null())])
+}
+
+priv fn rest_segments(segments: std.json.Value, from: u64) -> std.json.Value {
+    let out = pi_chord.json.empty_arr()
+    for i in from..pi_chord.json.arr_len(segments.clone()) {
+        out = pi_chord.json.arr_push(out, pi_chord.json.arr_get(segments.clone(), i))
+    }
+    out
+}
+
+/// Route lookup over a composed router: `METHOD path` -> match or null/"bad_path".
+pub fn router_route(router_json: str, method: str, path: str) -> str {
+    let router = jparse(router_json)
+    let routes = pi_chord.json.get(router.clone(), "routes")
+    if method == "HEAD" {
+        let head = pi_chord.json.get(routes.clone(), "HEAD".clone())
+        if pi_chord.json.is_obj(head.clone()) {
+            let found = lookup_tree(head, path.clone())
+            if found != "null" { return enrich_route(router.clone(), found) }
+        }
+        let get = pi_chord.json.get(routes.clone(), "GET".clone())
+        if !pi_chord.json.is_obj(get.clone()) { return "null".clone() }
+        return enrich_route(router.clone(), lookup_tree(get, path))
+    }
+    let tree = pi_chord.json.get(routes.clone(), method)
+    if !pi_chord.json.is_obj(tree.clone()) { return "null".clone() }
+    enrich_route(router, lookup_tree(tree, path))
+}
+
+priv fn enrich_route(router: std.json.Value, found_json: str) -> str {
+    if found_json == "null" || found_json == "\"bad_path\"" { return found_json.clone() }
+    let found = jparse(found_json)
+    let pattern = pi_chord.json.get_str(found.clone(), "pattern")
+    let plugin = pi_chord.json.get_str(found.clone(), "plugin")
+    let entries = pi_chord.json.get(router, "entries")
+    for i in 0..pi_chord.json.arr_len(entries.clone()) {
+        let e = pi_chord.json.arr_get(entries.clone(), i)
+        if pi_chord.json.get_str(e.clone(), "pattern") == pattern && pi_chord.json.get_str(e.clone(), "plugin") == plugin {
+            return pi_chord.json.encode(pi_chord.json.set(found, "wraps", pi_chord.json.get(e, "wraps")))
+        }
+    }
+    found_json.clone()
+}
+
+pub fn router_socket(router_json: str, path: str) -> str {
+    let r = jparse(router_json)
+    lookup_tree(pi_chord.json.get(r, "sockets"), path)
+}
+
+priv fn decode_segment(part: str) -> str {
+    if !part.contains("%") { return part.clone() }
+    decode_component(part)
+}
+
+priv fn safe_segment(seg: str) -> bool {
+    if seg == "." || seg == ".." { return false }
+    if seg.contains("/") || seg.contains("\\") { return false }
+    for i in 0..seg.len() { if seg.byte(i) == 0 { return false } }
+    true
+}
+
+priv fn lookup_tree(tree: std.json.Value, path: str) -> str {
+    if !path.starts_with("/") { return "\"bad_path\"".clone() }
+    let raw = path[1..].clone().split("/")
+    let decoded = Vec.new<str>()
+    for i in 0..raw.len() {
+        let part = raw[i].clone()
+        if part.contains("%") {
+            // Validate percent decoding: malformed percent escapes are bad_path.
+            let j: u64 = 0
+            let ok = true
+            while j < part.len() {
+                if part.byte(j) == 37 {
+                    if j + 2 >= part.len() { ok = false; break }
+                    let h = std.enc.hex_nibble(part.byte(j+1))
+                    let l = std.enc.hex_nibble(part.byte(j+2))
+                    if h is .None || l is .None { ok = false; break }
+                    j += 3
+                } else { j += 1 }
+            }
+            if !ok { return "\"bad_path\"".clone() }
+            decoded.push(decode_component(part))
+        } else { decoded.push(part) }
+    }
+    let found_opt = walk_tree(tree, decoded.view_of(), 0u64)
+    if pi_chord.json.is_null(found_opt.clone()) { return "null".clone() }
+    let found = found_opt
+    let entry = pi_chord.json.get(found.clone(), "entry")
+    let segs = pi_chord.json.get(entry.clone(), "segments")
+    let params = pi_chord.json.empty_obj()
+    let mut_capture = 0u64
+    for i in 0..pi_chord.json.arr_len(segs.clone()) {
+        let seg = pi_chord.json.arr_get(segs.clone(), i)
+        if pi_chord.json.get_str(seg.clone(), "kind") == "param" {
+            let val = pi_chord.json.as_str(pi_chord.json.arr_get(pi_chord.json.get(found.clone(), "captures"), mut_capture))
+            mut_capture += 1
+            if !safe_segment(val.clone()) { return "\"bad_path\"".clone() }
+            params = pi_chord.json.set(params, pi_chord.json.get_str(seg, "name"), jstr(val))
+        }
+    }
+    let rest_idx = pi_chord.json.get_i64(found.clone(), "rest", -1)
+    if rest_idx >= 0 {
+        let parts: Vec<str> = Vec.new()
+        for i in rest_idx.to_u64()..decoded.len() {
+            let val = decoded[i].clone()
+            if !safe_segment(val.clone()) { return "\"bad_path\"".clone() }
+            parts.push(val)
+        }
+        params = pi_chord.json.set(params, "*", jstr(std.text.join(parts, "/")))
+    }
+    let out = pi_chord.json.set(entry, "params", params)
+    pi_chord.json.encode(pi_chord.json.remove(out, "segments"))
+}
+
+/// Depth-first precedence: exact, param (non-empty), then rest.
+priv fn walk_tree(node: std.json.Value, parts: [str], index: u64) -> std.json.Value {
+    if index == parts.len() {
+        let entry = pi_chord.json.get(node.clone(), "entry")
+        if !pi_chord.json.is_null(entry.clone()) {
+            return pi_chord.json.obj([("entry", entry), ("captures", pi_chord.json.empty_arr()), ("rest", pi_chord.json.num(-1))])
+        }
+        let rest = pi_chord.json.get(node.clone(), "rest")
+        if !pi_chord.json.is_null(rest.clone()) {
+            return pi_chord.json.obj([("entry", rest), ("captures", pi_chord.json.empty_arr()), ("rest", pi_chord.json.num(index.to_i64()))])
+        }
+        return pi_chord.json.null()
+    }
+    let part = parts[index].clone()
+    let exact = pi_chord.json.get(pi_chord.json.get(node.clone(), "exact"), part.clone())
+    if pi_chord.json.is_obj(exact.clone()) {
+        let via = walk_tree(exact, parts, index + 1)
+        if !pi_chord.json.is_null(via.clone()) { return via }
+    }
+    let param = pi_chord.json.get(node.clone(), "param")
+    if pi_chord.json.is_obj(param.clone()) && part != "" {
+        let via = walk_tree(param, parts, index + 1)
+        if !pi_chord.json.is_null(via.clone()) {
+            let caps = pi_chord.json.get(via.clone(), "captures")
+            let before = pi_chord.json.arr([jstr(part)])
+            for i in 0..pi_chord.json.arr_len(caps.clone()) { before = pi_chord.json.arr_push(before, pi_chord.json.arr_get(caps.clone(), i)) }
+            return pi_chord.json.set(via, "captures", before)
+        }
+    }
+    let rest = pi_chord.json.get(node.clone(), "rest")
+    if !pi_chord.json.is_null(rest.clone()) {
+        return pi_chord.json.obj([("entry", rest), ("captures", pi_chord.json.empty_arr()), ("rest", pi_chord.json.num(index.to_i64()))])
+    }
+    pi_chord.json.null()
+}
+
+// ---------------------------------------------------------------------------
+// upgrades.ts
+// ---------------------------------------------------------------------------
+
+pub fn limited_socket_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("readyState", jnum(1)),
+        ("bufferedAmount", jnum(0)),
+        ("unsent", pi_chord.json.empty_arr()),
+        ("terminated", jbool(false)),
+    ]))
+}
+
+/// A `limitedSocket.send`: before each send, buffered beyond the largest
+/// frame being sent must stay under MAX_UNSENT_BYTES (4 MiB), else terminate.
+pub fn limited_socket_send_json(socket_json: str, byte_length: i64) -> str {
+    let s = jparse(socket_json)
+    if pi_chord.json.get_i64(s.clone(), "readyState", 1) != 1 { return pi_chord.json.encode(s) }
+    let unsent = pi_chord.json.get(s.clone(), "unsent")
+    let mut_sending = 0i64
+    for i in 0..pi_chord.json.arr_len(unsent.clone()) {
+        let b = pi_chord.json.get_i64(pi_chord.json.arr_get(unsent.clone(), i), "bytes", 0)
+        if b > mut_sending { mut_sending = b }
+    }
+    let buffered = pi_chord.json.get_i64(s.clone(), "bufferedAmount", 0)
+    if buffered - mut_sending > MAX_UNSENT_BYTES.to_i64() {
+        let out = pi_chord.json.set(s, "readyState", jnum(3))
+        return pi_chord.json.encode(pi_chord.json.set(out, "terminated", jbool(true)))
+    }
+    // Server frame header at most 10 bytes.
+    let frame = pi_chord.json.obj([("bytes", jnum(byte_length + 10))])
+    let next_unsent = pi_chord.json.arr_push(unsent, frame)
+    pi_chord.json.encode(pi_chord.json.set(s, "unsent", next_unsent))
+}
+
+pub fn limited_socket_complete_send_json(socket_json: str, error: bool) -> str {
+    let s = jparse(socket_json)
+    let unsent = pi_chord.json.get(s.clone(), "unsent")
+    let next = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(unsent.clone()) {
+        if i > 0 { next = pi_chord.json.arr_push(next, pi_chord.json.arr_get(unsent.clone(), i)) }
+    }
+    let out = pi_chord.json.set(s, "unsent", next)
+    if error { pi_chord.json.encode(pi_chord.json.set(out, "terminated", jbool(true))) } else { pi_chord.json.encode(out) }
+}
+
+pub fn upgrades_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("open", pi_chord.json.empty_arr())]))
+}
+
+pub fn upgrades_keep(upgrades_json: str, upgraded_json: str) -> str {
+    let u = jparse(upgrades_json)
+    let open = pi_chord.json.get(u.clone(), "open")
+    pi_chord.json.encode(pi_chord.json.set(u, "open", pi_chord.json.arr_push(open, jparse(upgraded_json))))
+}
+
+pub fn upgrades_revoke(upgrades_json: str, router_json: str) -> str {
+    let u = jparse(upgrades_json)
+    let router = jparse(router_json)
+    let open = pi_chord.json.get(u.clone(), "open")
+    let kept = pi_chord.json.empty_arr()
+    let ended = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(open.clone()) {
+        let up = pi_chord.json.arr_get(open.clone(), i)
+        let allowed = pi_chord.json.get_str(up.clone(), "allowed")
+        let relay = pi_chord.json.get_str(up.clone(), "relay")
+        let handler = pi_chord.json.get_str(up.clone(), "handler")
+        let hosts = pi_chord.json.get(router.clone(), "hosts")
+        let relays = pi_chord.json.get(router.clone(), "relays")
+        let handlers = pi_chord.json.get(router.clone(), "socketHandlers")
+        let gone_allowed = allowed != "" && !pi_chord.json.has(hosts, allowed.clone())
+        let gone_relay = relay != "" && !arr_has_str(relays, relay.clone())
+        let gone_handler = handler != "" && !pi_chord.json.has(handlers, handler.clone())
+        if gone_allowed || gone_relay || gone_handler { ended = pi_chord.json.arr_push(ended, up) }
+        else { kept = pi_chord.json.arr_push(kept, up) }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("upgrades", pi_chord.json.set(u, "open", kept)), ("ended", ended)]))
+}
+
+pub fn upgrades_close(upgrades_json: str) -> str {
+    let u = jparse(upgrades_json)
+    let open = pi_chord.json.get(u.clone(), "open")
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("upgrades", pi_chord.json.set(u, "open", pi_chord.json.empty_arr())),
+        ("closed", open),
+    ]))
+}
+
+pub fn heartbeat_step(silence_ms: i64, pinged: bool) -> str {
+    if silence_ms < SILENCE_MS.to_i64() {
+        return pi_chord.json.encode(pi_chord.json.obj([("action", jstr("wait")), ("pinged", jbool(pinged))]))
+    }
+    if pinged {
+        return pi_chord.json.encode(pi_chord.json.obj([("action", jstr("terminate")), ("pinged", jbool(true))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("action", jstr("ping")), ("pinged", jbool(true))]))
+}
+
+priv fn arr_has_str(v: std.json.Value, s: str) -> bool {
+    if v is .List { items } {
+        for i in 0..std.buf.len(items) {
+            let it = items[i].clone()
+            if pi_chord.json.is_str(it.clone()) && pi_chord.json.as_str(it) == s { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// node.ts
+// ---------------------------------------------------------------------------
+
+pub fn wire_refusal(status: i64) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("refused")), ("status", jnum(status))]))
+}
+
+/// NodeIncoming.of's wire checks (origin-form only, method carried, Host
+/// with no userinfo, target parseable): request descriptor or refusal.
+pub fn node_incoming_of(method: str, target: str, host_header: str) -> str {
+    if !target.starts_with("/") { return wire_refusal(403) }
+    if method == "CONNECT" || method == "TRACE" || method == "TRACK" { return wire_refusal(501) }
+    let host = if host_header == "" { "invalid".clone() } else { host_header.clone() }
+    // Reject spaces, controls, or malformed host; userinfo refused 403.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b <= 32 || b >= 127 { return wire_refusal(400) }
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b < 32 || b == 127 { return wire_refusal(400) }
+    }
+    if host.contains("@") { return wire_refusal(403) }
+    let url = "http://${host}${target}"
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("request")),
+        ("method", jstr(method)),
+        ("url", jstr(url)),
+        ("host", jstr(host)),
+    ]))
+}
+
+pub fn node_request_json(method: str, target: str, host_header: str, headers_json: str, raw_headers_json: str, signal_aborted: bool) -> str {
+    let cls = jparse(node_incoming_of(method, target, host_header))
+    if pi_chord.json.get_str(cls.clone(), "kind") == "refused" { return node_incoming_of(method, target, host_header) }
+    let url = pi_chord.json.get_str(cls.clone(), "url")
+    let method2 = pi_chord.json.get_str(cls.clone(), "method")
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("request")),
+        ("url", jstr(url)),
+        ("method", jstr(method2)),
+        ("headers", jparse(headers_json)),
+        ("rawHeaders", jparse(raw_headers_json)),
+        ("signalAborted", jbool(signal_aborted)),
+    ]))
+}
+
+pub fn connection_of(local_address: str, local_port: i64, remote_address: str) -> str {
+    let o = pi_chord.json.empty_obj()
+    let o = if local_address != "" { pi_chord.json.set(o, "localAddress", jstr(local_address)) } else { o }
+    let o = if local_port >= 0 { pi_chord.json.set(o, "localPort", jnum(local_port)) } else { o }
+    let o = if remote_address != "" { pi_chord.json.set(o, "remoteAddress", jstr(remote_address)) } else { o }
+    pi_chord.json.encode(o)
+}
+
+pub fn node_listener_listen(state_json: str, host: str, port: i64, closed: bool) -> str {
+    if closed { return pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(false)), ("error", jstr("closed"))])) }
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "listening", jbool(true))
+    let out = pi_chord.json.set(out, "host", jstr(host))
+    let out = pi_chord.json.set(out, "port", jnum(port))
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jbool(true)), ("listener", out)]))
+}
+
+pub fn node_listener_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("listening", jbool(false)),
+        ("closed", jbool(false)),
+        ("idleClosed", jbool(false)),
+    ]))
+}
+
+pub fn node_listener_stop(state_json: str) -> str {
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "listening", jbool(false))
+    let out = pi_chord.json.set(out, "idleClosed", jbool(true))
+    pi_chord.json.encode(out)
+}
+
+pub fn node_listener_closed(state_json: str) -> str {
+    let s = jparse(state_json)
+    let out = pi_chord.json.set(s, "listening", jbool(false))
+    let out = pi_chord.json.set(out, "idleClosed", jbool(true))
+    pi_chord.json.encode(pi_chord.json.set(out, "closed", jbool(true)))
+}
+
+pub fn node_has_body(content_length: str, transfer_encoding: str) -> bool {
+    if content_length != "" {
+        let n = std.num.parse_i64(content_length.clone()) catch { _ => 0i64 }
+        return n > 0
+    }
+    transfer_encoding != ""
+}
+
+pub fn node_declared_length(content_length: str) -> f64 {
+    if content_length == "" { return 0.0 }
+    std.num.parse_f64(content_length.clone()) catch { _ => 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// http.ts: component state and fetch flow
+// ---------------------------------------------------------------------------
+
+pub fn http_listener_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("local")), ("name", jstr("chord.http.listener")), ("version", jnum(1))]))
+}
+
+pub fn http_component_new(options_json: str) -> str {
+    let opts = jparse(options_json)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("options", opts),
+        ("closing", jbool(false)),
+        ("closed", jbool(false)),
+        ("nonceSeq", jnum(0)),
+        ("running", pi_chord.json.num(0)),
+        ("listening", pi_chord.json.null()),
+        ("upgrades", jparse(upgrades_new())),
+    ]))
+}
+
+pub fn http_refusal(state_json: str, status: i64, admitted_json: str, router_json: str, head: bool) -> str {
+    let st = jparse(state_json)
+    let nonce = "n${pi_chord.json.get_i64(st.clone(), "nonceSeq", 0)}"
+    let dh = jparse(default_headers_of(admitted_json, router_json, nonce))
+    let ans = jparse(error_answer(status, pi_chord.json.encode(pi_chord.json.get(dh, "headers")), "", head))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jbool(true)),
+        ("answer", pi_chord.json.get(ans, "answer")),
+    ]))
+}
+
+/// Serves one request through the full security baseline:
+/// - 503 when closing
+/// - admission (403 on refusal)
+/// - route lookup (404 no route, 400 bad path)
+/// - foreign/origin checks (403)
+/// - principal: route_result_json is {"principal": X or null,
+///   "authenticated": bool, "response": {...} or "error": {"status":..},
+///   "wrapError": bool}
+/// - deny by default unless public
+/// - foreign bytes -> 403
+/// - answerOf over default headers.
+pub fn http_serve_json(state_json: str, incoming_json: str, connection_json: str, router_json: str, route_result_json: str) -> str {
+    let st = jparse(state_json)
+    let inc = jparse(incoming_json)
+    let method = pi_chord.json.get_str(inc.clone(), "method")
+    let url = pi_chord.json.get_str(inc.clone(), "url")
+    let headers = pi_chord.json.get(inc, "headers")
+    let head = method == "HEAD"
+    let nonce_seq = pi_chord.json.get_i64(st.clone(), "nonceSeq", 0) + 1
+    let out_state = pi_chord.json.set(st, "nonceSeq", jnum(nonce_seq))
+    if pi_chord.json.get_bool(st.clone(), "closing", false) || pi_chord.json.get_bool(st.clone(), "closed", false) {
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), 503, "null", "null", head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    let request_obj = pi_chord.json.obj([
+        ("method", jstr(method.clone())),
+        ("headers", headers.clone()),
+    ])
+    let router_val = jparse(router_json.clone())
+    let adm = jparse(admit_json(pi_chord.json.encode(request_obj.clone()), connection_json.clone(), pi_chord.json.encode(pi_chord.json.get(router_val.clone(), "hosts")), "[]"))
+    if pi_chord.json.get_str(adm.clone(), "kind") == "refused" {
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), 403, "null", router_json.clone(), head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    let su = jparse(split_url(url.clone()))
+    let path = pi_chord.json.get_str(su.clone(), "path")
+    let route_match = jparse(router_route(router_json.clone(), method.clone(), path.clone()))
+    let bad_path = pi_chord.json.is_str(route_match.clone()) && pi_chord.json.as_str(route_match.clone()) == "bad_path"
+    if bad_path || pi_chord.json.is_null(route_match.clone()) {
+        let status = if pi_chord.json.is_null(route_match.clone()) { 404i64 } else { 400i64 }
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), status, pi_chord.json.encode(adm.clone()), router_json.clone(), head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    let cross = pi_chord.json.get_bool(route_match.clone(), "crossSite", false)
+    let foreign = is_foreign(pi_chord.json.encode(headers.clone()))
+    let origin = pi_chord.json.get_str(adm.clone(), "origin")
+    if !cross && !origin_accepted(method.clone(), pi_chord.json.encode(headers.clone()), origin.clone()) {
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), 403, pi_chord.json.encode(adm.clone()), router_json.clone(), head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    let rr = jparse(route_result_json)
+    let principal = pi_chord.json.get(rr.clone(), "principal")
+    let public_route = pi_chord.json.get_bool(route_match.clone(), "public", false)
+    if pi_chord.json.is_null(principal.clone()) && !public_route {
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), 401, pi_chord.json.encode(adm.clone()), router_json.clone(), head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    let response = pi_chord.json.get(rr.clone(), "response")
+    if pi_chord.json.has(rr.clone(), "error") {
+        let err = pi_chord.json.get(rr.clone(), "error")
+        let status = pi_chord.json.get_i64(err.clone(), "status", 500)
+        response = pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(status))])
+    }
+    if pi_chord.json.is_null(response.clone()) {
+        response = pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(500))])
+    }
+    if pi_chord.json.get_str(response.clone(), "kind") == "bytes" && foreign {
+        response = pi_chord.json.obj([("kind", jstr("error")), ("status", jnum(403))])
+    }
+    let nonce = "n${nonce_seq}"
+    let dh = jparse(default_headers_of(pi_chord.json.encode(adm.clone()), router_json.clone(), nonce))
+    let defaults = pi_chord.json.get(dh, "headers")
+    let ans = jparse(answer_of_json(pi_chord.json.encode(response.clone()), method.clone(), pi_chord.json.encode(headers.clone()), pi_chord.json.encode(defaults)))
+    if !pi_chord.json.get_bool(ans.clone(), "ok", false) {
+        let r = jparse(http_refusal(pi_chord.json.encode(out_state.clone()), 500, pi_chord.json.encode(adm.clone()), router_json.clone(), head))
+        return pi_chord.json.encode(pi_chord.json.obj([("state", out_state), ("answer", pi_chord.json.get(r, "answer"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out_state),
+        ("answer", pi_chord.json.get(ans, "answer")),
+        ("nonce", jstr(nonce)),
+    ]))
+}
+
+pub fn http_listening_start(state_json: str, port: i64) -> str {
+    let s = jparse(state_json)
+    let address = pi_chord.json.obj([("host", jstr("127.0.0.1")), ("port", jnum(port))])
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", pi_chord.json.set(s, "listening", address)),
+        ("address", pi_chord.json.get(pi_chord.json.set(s, "listening", pi_chord.json.obj([("host", jstr("127.0.0.1")), ("port", jnum(port))])), "listening")),
+    ]))
+}
+
+pub fn http_close(state_json: str) -> str {
+    let s = jparse(state_json)
+    let up = upgrades_close(pi_chord.json.encode(pi_chord.json.get(s.clone(), "upgrades")))
+    let up2 = jparse(up)
+    let out = pi_chord.json.set(s, "closing", jbool(true))
+    let out = pi_chord.json.set(out, "closed", jbool(true))
+    let out = pi_chord.json.set(out, "running", jnum(0))
+    let out = pi_chord.json.set(out, "upgrades", pi_chord.json.get(up2.clone(), "upgrades"))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("closedSockets", pi_chord.json.get(up2, "closed")),
+    ]))
+}
+
+pub fn http_upgrade_link(state_json: str, admission_json: str, limits_json: str, context_json: str) -> str {
+    let s = jparse(state_json)
+    let adm = jparse(admission_json)
+    let up = pi_chord.json.obj([
+        ("socket", pi_chord.json.obj([("readyState", jnum(1))])),
+        ("allowed", pi_chord.json.get(adm.clone(), "allowed")),
+        ("relay", pi_chord.json.get(adm.clone(), "relay")),
+        ("handler", jstr("")),
+        ("seal", jstr("link.close")),
+    ])
+    let kept = jparse(upgrades_keep(pi_chord.json.encode(pi_chord.json.get(s.clone(), "upgrades")), pi_chord.json.encode(up)))
+    let out = pi_chord.json.set(s, "upgrades", pi_chord.json.get(kept, "upgrades"))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("accepted", jbool(true)),
+        ("origin", pi_chord.json.get(adm, "origin")),
+        ("limits", jparse(limits_json)),
+    ]))
+}
+
+pub fn http_upgrade_socket(state_json: str, admission_json: str, route_match_json: str, failed_json: str) -> str {
+    let s = jparse(state_json)
+    let adm = jparse(admission_json)
+    let m = jparse(route_match_json)
+    let up = pi_chord.json.obj([
+        ("socket", pi_chord.json.obj([("readyState", jnum(1))])),
+        ("allowed", pi_chord.json.get(adm.clone(), "allowed")),
+        ("relay", pi_chord.json.get(adm.clone(), "relay")),
+        ("handler", jstr(pid_of(pi_chord.json.get(m.clone(), "handler")))),
+        ("seal", jstr("scope.abort")),
+    ])
+    let kept = jparse(upgrades_keep(pi_chord.json.encode(pi_chord.json.get(s.clone(), "upgrades")), pi_chord.json.encode(up)))
+    let out = pi_chord.json.set(s, "upgrades", pi_chord.json.get(kept, "upgrades"))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", out),
+        ("heartbeat", jparse(heartbeat_step(0, false))),
+        ("failed", jparse(failed_json)),
+    ]))
+}
+
+// link socket's largest frame options descriptor
+pub fn link_options_descriptor(limits_json: str, max_payload: i64) -> str {
+    let lim = if max_payload < 0 { DEFAULT_LINK_PAYLOAD.to_i64() } else { max_payload }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("limits", jparse(limits_json)),
+        ("maxPayload", jnum(lim)),
+    ]))
+}
+
+// Upstream export-name aliases (JSON seams).
+pub fn admit(request_json: str, connection_json: str, hosts_json: str, relay_results_json: str) -> str {
+    admit_json(request_json, connection_json, hosts_json, relay_results_json)
+}
+pub fn authenticators() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("name", jstr("chord.http.authenticators")), ("version", jnum(1))]))
+}
+pub fn compose_authenticators(table_json: str) -> str { compose_authenticators_json(table_json) }
+pub fn authenticate(entries_json: str, results_json: str, context_ended_at: i64) -> str {
+    authenticate_results_json(entries_json, results_json, context_ended_at)
+}
+pub fn file_response(path: str, options_json: str) -> str needs { std.sys.Fs } { file_response_json(path, options_json) }
+pub fn answer_headers() -> str { answer_headers_new() }
+pub fn default_headers() -> str { "{}".clone() }
+pub fn nonces() -> str { "{\"kind\":\"nonces\"}".clone() }
+pub fn http_listener() -> str { http_listener_descriptor() }
+pub fn create_http(options_json: str) -> str { http_component_new(options_json) }
+pub fn web_incoming() -> str { web_incoming_descriptor() }
+pub fn http() -> str { pi_chord.json.encode(pi_chord.json.obj([("name", jstr("chord.http")), ("version", jnum(1))])) }
+pub fn http_failure(status: i64, message: str) -> str { http_failure_json(status, message) }
+pub fn node_request(method: str, target: str, host_header: str, headers_json: str, raw_headers_json: str, signal_aborted: bool) -> str {
+    node_request_json(method, target, host_header, headers_json, raw_headers_json, signal_aborted)
+}
+pub fn node_incoming() -> str { "{}".clone() }
+pub fn node_listener() -> str { node_listener_new() }
+pub fn web_request(incoming_json: str, admitted_json: str, nonce: str, remote_address: str) -> str {
+    web_request_new(incoming_json, admitted_json, nonce, remote_address)
+}
+pub fn response_failure(message: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("name", jstr("ResponseFailure")), ("message", jstr(message))]))
+}
+pub fn answer_of(response_json: str, method: str, request_headers_json: str, defaults_json: str) -> str {
+    answer_of_json(response_json, method, request_headers_json, defaults_json)
+}
+pub fn web_response(answer_json: str) -> str { web_response_descriptor(answer_json) }
+pub fn uncarried() -> str { "[\"CONNECT\",\"TRACE\",\"TRACK\"]".clone() }
+pub fn upgrades() -> str { upgrades_new() }
+pub fn limited_socket() -> str { limited_socket_new() }

@@ -1,0 +1,177 @@
+namespace pi_agent
+
+// ============================================================================
+// Branch summarization utilities (core/compaction/branch-summarization.ts)
+// ============================================================================
+
+pub fn summarization_system_prompt() -> str {
+    "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+}
+
+pub fn branch_summary_preamble() -> str {
+    "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n"
+}
+
+pub fn branch_summary_prompt() -> str {
+    "Create a structured summary of this conversation branch for context when returning later.\n\nUse this EXACT format:\n\n## Goal\n[What was the user trying to accomplish in this branch?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Work that was started but not finished]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [What should happen next to continue this work]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+}
+
+pub fn summarize_failure_json(response_json: str, label: str) -> str {
+    let response = parse_json_or_null(response_json)
+    let sr = j_get_str(response.clone(), "stopReason", "")
+    if sr == "error" {
+        let em = j_get_str(response.clone(), "errorMessage", "")
+        let msg = if em.len() > 0 { em } else { "Unknown error".clone() }
+        return std.json.encode("$label failed: $msg")
+    }
+    if sr == "length" {
+        return std.json.encode("$label failed: generation hit the token cap and the summary is incomplete")
+    }
+    "null"
+}
+
+fn branch_message_for_entry(entry: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    let etype = j_get_str(entry.clone(), "type", "")
+    if etype == "message" {
+        let m = j_get(entry.clone(), "message")
+        if j_get_str(m.clone(), "role", "") == "toolResult" { return std.json.Value.Null }
+        return m
+    }
+    if etype == "custom_message" {
+        let b = std.json.object()
+        b.push("role", j_str("custom"))
+        b.push("customType", j_get(entry.clone(), "customType"))
+        b.push("content", j_get(entry.clone(), "content"))
+        b.push("display", j_bool(j_get_bool(entry.clone(), "display", false)))
+        if entry.clone().get_view("details") is .Some(d) { b.push("details", d.to_owned()) }
+        b.push("timestamp", j_u64(now_ms_comp()))
+        return b.finish()
+    }
+    if etype == "branch_summary" {
+        let b = std.json.object()
+        b.push("role", j_str("branchSummary"))
+        b.push("summary", j_get(entry.clone(), "summary"))
+        b.push("fromId", j_get(entry.clone(), "fromId"))
+        b.push("timestamp", j_u64(now_ms_comp()))
+        return b.finish()
+    }
+    if etype == "compaction" {
+        let b = std.json.object()
+        b.push("role", j_str("compactionSummary"))
+        b.push("summary", j_get(entry.clone(), "summary"))
+        b.push("tokensBefore", j_get(entry.clone(), "tokensBefore"))
+        b.push("timestamp", j_u64(now_ms_comp()))
+        return b.finish()
+    }
+    std.json.Value.Null
+}
+
+pub fn prepare_branch_entries_json(entries_json: str, token_budget: u64) -> str needs { std.sys.Clock } {
+    let entries_v = parse_json_or_null(entries_json)
+    let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries_v is std.json.Value.List { items } {
+        for i in 0..items.len() { entries.push(items[i].clone()) }
+    }
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let total_tokens: u64 = 0
+    // collect all messages with tokens, then walk newest->oldest selecting within budget
+    let all_msgs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let msg_tokens: Vec<u64> = Vec.new<u64>()
+    let is_summary: Vec<bool> = Vec.new<bool>()
+    for i in 0..entries.len() {
+        let m = branch_message_for_entry(entries[i].clone())
+        if m is std.json.Value.Null { continue }
+        all_msgs.push(m.clone())
+        msg_tokens.push(estimate_message_tokens(m))
+        let et = j_get_str(entries[i].clone(), "type", "")
+        is_summary.push(et == "compaction" || et == "branch_summary")
+    }
+    let selected: Vec<u64> = Vec.new<u64>()
+    let acc: u64 = 0
+    let i: u64 = all_msgs.len()
+    while i > 0 {
+        i -= 1
+        let t = msg_tokens[i]
+        if token_budget > 0 && acc + t > token_budget {
+            if is_summary[i] && acc * 10 < token_budget * 9 {
+                selected.push(i)
+                acc += t
+            }
+            break
+        }
+        selected.push(i)
+        acc += t
+    }
+    // selected is newest-first; output chronological oldest-first
+    let k: u64 = selected.len()
+    while k > 0 {
+        k -= 1
+        messages.push(all_msgs[selected[k]].clone())
+    }
+    // file ops from nested branch_summary details and messages
+    let (read_files, modified_files) = extract_file_ops_including_summaries(entries.clone(), messages.clone())
+    let rf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for j in 0..read_files.len() { rf.push(j_str(read_files[j].clone())) }
+    for j in 0..modified_files.len() { mf.push(j_str(modified_files[j].clone())) }
+    let out = std.json.object()
+    out.push("messages", j_arr(messages))
+    out.push("readFiles", j_arr(rf))
+    out.push("modifiedFiles", j_arr(mf))
+    out.push("totalTokens", j_u64(acc))
+    out.finish().encode()
+}
+
+fn extract_file_ops_including_summaries(entries: Vec<std.json.Value>, messages: Vec<std.json.Value>) -> (Vec<str>, Vec<str>) {
+    let read_set: Map<str, bool> = Map.new()
+    let written_set: Map<str, bool> = Map.new()
+    let edited_set: Map<str, bool> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if j_get_str(e.clone(), "type", "") == "branch_summary" && !j_get_bool(e.clone(), "fromHook", false) {
+            if e.clone().get_view("details") is .Some(det) {
+                let d = det.to_owned()
+                let rfs = j_str_list_local(j_get(d.clone(), "readFiles"))
+                for k in 0..rfs.len() { read_set.insert(rfs[k].clone(), true) }
+                let mfs = j_str_list_local(j_get(d, "modifiedFiles"))
+                for k in 0..mfs.len() { edited_set.insert(mfs[k].clone(), true) }
+            }
+        }
+    }
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        if j_get_str(m.clone(), "role", "") != "assistant" { continue }
+        let content = j_get(m, "content")
+        if content is std.json.Value.List { items } {
+            for k in 0..items.len() {
+                let b = items[k].clone()
+                if j_get_str(b.clone(), "type", "") != "toolCall" { continue }
+                let name = j_get_str(b.clone(), "name", "")
+                let path = j_get_str(j_get(b, "arguments"), "path", "")
+                if path == "" { continue }
+                if name == "read" { read_set.insert(path.clone(), true) }
+                else if name == "write" { written_set.insert(path.clone(), true) }
+                else if name == "edit" { edited_set.insert(path.clone(), true) }
+            }
+        }
+    }
+    let modified: Vec<str> = Vec.new<str>()
+    let wk = written_set.keys_view()
+    for i in 0..wk.len() { modified.push(wk[i].clone()) }
+    let ek = edited_set.keys_view()
+    for i in 0..ek.len() { if !modified.contains(ek[i].clone()) { modified.push(ek[i].clone()) } }
+    modified.sort_by { a, b => a.cmp(b) }
+    let read_only: Vec<str> = Vec.new<str>()
+    let rk = read_set.keys_view()
+    for i in 0..rk.len() { if !modified.contains(rk[i].clone()) { read_only.push(rk[i].clone()) } }
+    read_only.sort_by { a, b => a.cmp(b) }
+    (read_only, modified)
+}
+
+fn j_str_list_local(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if v is std.json.Value.List { items } {
+        for i in 0..items.len() { if items[i].as_str() is .Some(s) { out.push(s) } }
+    }
+    out
+}

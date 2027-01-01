@@ -1,0 +1,884 @@
+namespace pi_chord.telemetry_ingest
+
+// Port of packages/chord/src/telemetry-ingest/* (batch.ts, facet.ts, recorder.ts, sender.ts,
+// index.ts) at commit 145f6b3a, as JSON-string seams.
+
+pub const PAGE_BATCH_SPANS: u64 = 100
+pub const WORKER_BATCH_ROWS: u64 = 1000
+pub const PAGE_SPANS_PER_MINUTE: u64 = 1200
+pub const PAGES: u64 = 1000
+pub const MINUTE_MS: i64 = 60000
+pub const INTERVAL_MS: i64 = 10000
+pub const SPAN_KEY: str = "pi-sqlite-span"
+pub const TRACE_KEY: str = "pi-sqlite-trace"
+
+priv fn js(s: str) -> std.json.Value { pi_chord.json.jstr(s) }
+priv fn sp(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+priv fn jb(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+
+// ---------------------------------------------------------------------------
+// Schemas (batch.ts)
+// ---------------------------------------------------------------------------
+
+priv fn id_schema(max: u64) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("string")),
+        ("minLength", pi_chord.json.numu(1)),
+        ("maxLength", pi_chord.json.numu(max)),
+        ("pattern", js("^[\\x21-\\x7e]+$")),
+    ]))
+}
+
+priv fn text_schema(max: u64, min: u64) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("string")),
+        ("minLength", pi_chord.json.numu(min)),
+        ("maxLength", pi_chord.json.numu(max)),
+        ("pattern", js("^[^\\u0000-\\u001f\\u007f-\\u009f]*$")),
+    ]))
+}
+
+priv fn attributes_schema(count: u64, value_json: str) -> str {
+    let pp = pi_chord.json.empty_obj()
+    let pat = "^[^\\u0000-\\u001f\\u007f-\\u009f]{1,64}$"
+    let pp = pi_chord.json.set(pp, pat, sp(value_json))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("object")),
+        ("maxProperties", pi_chord.json.numu(count)),
+        ("patternProperties", pp),
+        ("additionalProperties", jb(false)),
+    ]))
+}
+
+priv fn span_schema(lim_id: u64, lim_name: u64, lim_attrs: u64, value_json: str, lim_events: u64, lim_links: u64) -> str {
+    let record = attributes_schema(lim_attrs, value_json)
+    let id = id_schema(lim_id)
+    let nm = text_schema(lim_name, 1)
+    let rec = sp(record.clone())
+    let props = pi_chord.json.empty_obj()
+    props = pi_chord.json.set(props, "id", sp(id.clone()))
+    props = pi_chord.json.set(props, "traceId", sp(id.clone()))
+    props = pi_chord.json.set(props, "parentId", sp(pi_chord.contracts.opt_schema(id.clone())))
+    props = pi_chord.json.set(props, "name", sp(nm.clone()))
+    props = pi_chord.json.set(props, "startedMs", sp(pi_chord.contracts.num_schema("{\"min\":0}")))
+    props = pi_chord.json.set(props, "endedMs", sp(pi_chord.contracts.num_schema("{\"min\":0}")))
+    props = pi_chord.json.set(props, "attributes", rec.clone())
+    let ev_inner = pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("object")),
+        ("required", pi_chord.json.arr([js("timeMs"), js("attributes"), js("name")])),
+        ("properties", pi_chord.json.obj([
+            ("name", sp(nm.clone())),
+            ("timeMs", sp(pi_chord.contracts.num_schema("{\"min\":0}"))),
+            ("attributes", rec.clone()),
+        ])),
+        ("additionalProperties", jb(false)),
+    ]))
+    let ev_arr = pi_chord.contracts.arr_schema(ev_inner, pi_chord.json.encode(pi_chord.json.obj([("max", pi_chord.json.numu(lim_events))])))
+    props = pi_chord.json.set(props, "events", sp(ev_arr))
+    let link_props = pi_chord.json.obj([
+        ("traceId", sp(id.clone())),
+        ("spanId", sp(id.clone())),
+        ("attributes", sp(pi_chord.contracts.opt_schema(record.clone()))),
+    ])
+    let link_obj = pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("object")),
+        ("required", pi_chord.json.arr([js("spanId"), js("traceId")])),
+        ("properties", link_props),
+        ("additionalProperties", jb(false)),
+    ]))
+    let link_arr = pi_chord.contracts.arr_schema(link_obj, pi_chord.json.encode(pi_chord.json.obj([("max", pi_chord.json.numu(lim_links))])))
+    props = pi_chord.json.set(props, "links", sp(link_arr))
+    let err_obj = pi_chord.json.encode(pi_chord.json.obj([
+        ("type", js("object")),
+        ("required", pi_chord.json.arr([js("name"), js("message")])),
+        ("properties", pi_chord.json.obj([
+            ("name", sp(text_schema(64, 0))),
+            ("message", sp(text_schema(500, 0))),
+        ])),
+        ("additionalProperties", jb(false)),
+    ]))
+    let status_schema = pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(pi_chord.json.encode(pi_chord.json.obj([
+            ("type", js("object")),
+            ("required", pi_chord.json.arr([js("status")])),
+            ("properties", pi_chord.json.obj([("status", sp(pi_chord.contracts.lit_schema("\"ok\"")))])),
+            ("additionalProperties", jb(false)),
+        ]))),
+        sp(pi_chord.json.encode(pi_chord.json.obj([
+            ("type", js("object")),
+            ("required", pi_chord.json.arr([js("status")])),
+            ("properties", pi_chord.json.obj([
+                ("status", sp(pi_chord.contracts.lit_schema("\"error\""))),
+                ("error", sp(pi_chord.contracts.opt_schema(err_obj))),
+            ])),
+            ("additionalProperties", jb(false)),
+        ]))),
+    ])))
+    props = pi_chord.json.set(props, "status", sp(status_schema))
+    pi_chord.contracts.obj_schema(pi_chord.json.encode(props))
+}
+
+fn page_span_schema() -> str {
+    let value = pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(text_schema(256, 0)), sp("{\"type\":\"number\"}"), sp("{\"type\":\"boolean\"}"),
+    ])))
+    span_schema(128, 128, 32, value, 16, 8)
+}
+
+fn worker_span_schema() -> str {
+    let strv = pi_chord.contracts.str_schema("{\"max\":65536}")
+    let arrv = pi_chord.contracts.arr_schema(pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(pi_chord.contracts.str_schema("{}")), sp("{\"type\":\"number\"}"),
+    ]))), "{}")
+    let value = pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(strv), sp("{\"type\":\"number\"}"), sp("{\"type\":\"boolean\"}"), sp(arrv),
+    ])))
+    span_schema(256, 1024, 256, value, 1024, 256)
+}
+
+fn metric_schema() -> str {
+    let kind = pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(pi_chord.contracts.lit_schema("\"counter\"")),
+        sp(pi_chord.contracts.lit_schema("\"upDownCounter\"")),
+        sp(pi_chord.contracts.lit_schema("\"histogram\"")),
+    ])))
+    let value = pi_chord.contracts.union_schema(pi_chord.json.encode(pi_chord.json.arr([
+        sp(pi_chord.contracts.str_schema("{\"max\":4096}")), sp("{\"type\":\"number\"}"), sp("{\"type\":\"boolean\"}"),
+    ])))
+    let props = pi_chord.json.empty_obj()
+    props = pi_chord.json.set(props, "intervalMs", sp(pi_chord.contracts.int_schema("{\"min\":0}")))
+    props = pi_chord.json.set(props, "name", sp(text_schema(256, 1)))
+    props = pi_chord.json.set(props, "kind", sp(kind))
+    props = pi_chord.json.set(props, "unit", sp(pi_chord.contracts.opt_schema(text_schema(64, 0))))
+    props = pi_chord.json.set(props, "attributes", sp(attributes_schema(64, value)))
+    props = pi_chord.json.set(props, "count", sp(pi_chord.contracts.int_schema("{\"min\":0}")))
+    props = pi_chord.json.set(props, "sum", sp("{\"type\":\"number\"}"))
+    props = pi_chord.json.set(props, "min", sp("{\"type\":\"number\"}"))
+    props = pi_chord.json.set(props, "max", sp("{\"type\":\"number\"}"))
+    pi_chord.contracts.obj_schema(pi_chord.json.encode(props))
+}
+
+pub fn page_batch() -> str {
+    let props = pi_chord.json.empty_obj()
+    props = pi_chord.json.set(props, "spans", sp(pi_chord.contracts.arr_schema(page_span_schema(),
+        pi_chord.json.encode(pi_chord.json.obj([("max", pi_chord.json.numu(PAGE_BATCH_SPANS))])))))
+    pi_chord.contracts.obj_schema(pi_chord.json.encode(props))
+}
+
+pub fn worker_batch() -> str {
+    let props = pi_chord.json.empty_obj()
+    props = pi_chord.json.set(props, "spans", sp(pi_chord.contracts.arr_schema(worker_span_schema(),
+        pi_chord.json.encode(pi_chord.json.obj([("max", pi_chord.json.numu(WORKER_BATCH_ROWS))])))))
+    props = pi_chord.json.set(props, "metrics", sp(pi_chord.contracts.arr_schema(metric_schema(),
+        pi_chord.json.encode(pi_chord.json.obj([("max", pi_chord.json.numu(WORKER_BATCH_ROWS))])))))
+    pi_chord.contracts.obj_schema(pi_chord.json.encode(props))
+}
+
+pub fn page_batch_schema() -> str { page_batch() }
+pub fn worker_batch_schema() -> str { worker_batch() }
+
+fn receipt_schema() -> str {
+    let props = pi_chord.json.empty_obj()
+    props = pi_chord.json.set(props, "written", sp(pi_chord.contracts.int_schema("{}")))
+    props = pi_chord.json.set(props, "dropped", sp(pi_chord.contracts.int_schema("{}")))
+    pi_chord.contracts.obj_schema(pi_chord.json.encode(props))
+}
+
+pub fn page_telemetry() -> str {
+    let methods = pi_chord.json.obj([
+        ("ingest", pi_chord.json.obj([
+            ("args", sp(page_batch())), ("result", sp(receipt_schema())),
+        ])),
+    ])
+    let decl = pi_chord.json.obj([
+        ("version", pi_chord.json.num(1)),
+        ("params", pi_chord.json.empty_obj()),
+        ("state", pi_chord.json.empty_obj()),
+        ("events", pi_chord.json.empty_obj()),
+        ("methods", methods),
+        ("ticks", pi_chord.json.empty_obj()),
+    ])
+    pi_chord.contracts.remote("chord.telemetry.page", pi_chord.json.encode(decl))
+}
+
+pub fn worker_telemetry() -> str {
+    let methods = pi_chord.json.obj([
+        ("ingest", pi_chord.json.obj([
+            ("args", sp(worker_batch())), ("result", sp(receipt_schema())),
+        ])),
+    ])
+    let ticks = pi_chord.json.obj([
+        ("worker", pi_chord.json.obj([("gives", pi_chord.json.arr([js("ingest")]))])),
+    ])
+    let decl = pi_chord.json.obj([
+        ("version", pi_chord.json.num(1)),
+        ("params", pi_chord.json.empty_obj()),
+        ("state", pi_chord.json.empty_obj()),
+        ("events", pi_chord.json.empty_obj()),
+        ("methods", methods),
+        ("ticks", ticks),
+    ])
+    pi_chord.contracts.remote("chord.telemetry.worker", pi_chord.json.encode(decl))
+}
+
+pub fn page_telemetry_schema() -> str { page_telemetry() }
+pub fn worker_telemetry_schema() -> str { worker_telemetry() }
+
+// ---------------------------------------------------------------------------
+// Recorder (recorder.ts)
+// ---------------------------------------------------------------------------
+
+pub fn interval_of(time: i64) -> i64 {
+    let q = if time >= 0 { time / INTERVAL_MS } else { -((-time + INTERVAL_MS - 1) / INTERVAL_MS) }
+    q * INTERVAL_MS
+}
+
+pub fn sorted_attributes(attributes_json: str) -> str {
+    let attrs = pi_chord.json.parse(attributes_json)
+    if !(attrs is .Object { .. }) { return "{}" }
+    let ks = pi_chord.json.sorted_keys(attrs.clone())
+    let out = pi_chord.json.empty_obj()
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        out = pi_chord.json.set(out, k.clone(), pi_chord.json.get(attrs.clone(), k))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn series_key(metric_json: str) -> str {
+    let m = pi_chord.json.parse(metric_json)
+    let name = pi_chord.json.get(m.clone(), "name")
+    let kind = pi_chord.json.get(m.clone(), "kind")
+    let unit = if pi_chord.json.has(m.clone(), "unit") && !pi_chord.json.is_null(pi_chord.json.get(m.clone(), "unit")) {
+        pi_chord.json.get(m.clone(), "unit")
+    } else { pi_chord.json.null() }
+    let attrs = sorted_attributes(pi_chord.json.encode(pi_chord.json.get(m, "attributes")))
+    pi_chord.json.encode(pi_chord.json.arr([name, kind, unit, js(attrs)]))
+}
+
+pub fn recorder_new(scope: str, capacity: u64) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("scope", js(scope)),
+        ("prefix", pi_chord.json.null()),
+        ("capacity", pi_chord.json.numu(capacity)),
+        ("sequence", pi_chord.json.numu(0)),
+        ("spans", pi_chord.json.empty_arr()),
+        ("inFlight", pi_chord.json.numu(0)),
+        ("measurements", pi_chord.json.empty_obj()),
+        ("inFlightMeasurements", pi_chord.json.numu(0)),
+        ("stopped", jb(false)),
+        ("droppedSpans", pi_chord.json.numu(0)),
+        ("droppedMeasurements", pi_chord.json.numu(0)),
+    ]))
+}
+
+pub fn recorder_stopped(r_json: str) -> bool {
+    pi_chord.json.get_bool(pi_chord.json.parse(r_json), "stopped", false)
+}
+
+pub fn recorder_queued_spans(r_json: str) -> u64 {
+    pi_chord.json.arr_len(pi_chord.json.get(pi_chord.json.parse(r_json), "spans"))
+}
+
+pub fn recorder_dropped_spans(r_json: str) -> u64 {
+    pi_chord.json.get_u64(pi_chord.json.parse(r_json), "droppedSpans", 0)
+}
+
+pub fn recorder_dropped_measurements(r_json: str) -> u64 {
+    pi_chord.json.get_u64(pi_chord.json.parse(r_json), "droppedMeasurements", 0)
+}
+
+/// Starts a span handle; returns { recorder, span }. `parent_json` is null or {id,traceId}.
+pub fn recorder_start(recorder_json: str, options_json: str, parent_json: str, now_ms: i64, clock_ms: f64) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    let o = pi_chord.json.parse(options_json)
+    let parent = pi_chord.json.parse(parent_json)
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) {
+        let noop = pi_chord.json.obj([
+            ("kind", js("noop")),
+            ("name", pi_chord.json.get(o.clone(), "name")),
+            ("attributes", pi_chord.json.get(o.clone(), "attributes")),
+        ])
+        return pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("span", noop)]))
+    }
+    let prefix = pi_chord.json.get(r.clone(), "prefix")
+    let prefix = if pi_chord.json.is_null(prefix.clone()) { pi_chord.json.get_str(r.clone(), "scope") } else { pi_chord.json.as_str(prefix) }
+    let seq = pi_chord.json.get_u64(r.clone(), "sequence", 0) + 1
+    let r = pi_chord.json.set(r, "prefix", js(prefix.clone()))
+    let r = pi_chord.json.set(r, "sequence", pi_chord.json.numu(seq))
+    let id = "${prefix}:${seq}"
+    let trace_id = if pi_chord.json.is_obj(parent.clone()) && pi_chord.json.has(parent.clone(), "traceId") {
+        pi_chord.json.get_str(parent.clone(), "traceId")
+    } else { id.clone() }
+    let parent_id = if pi_chord.json.is_obj(parent.clone()) && pi_chord.json.has(parent.clone(), "id") {
+        pi_chord.json.get(parent.clone(), "id")
+    } else { pi_chord.json.null() }
+    let attrs = pi_chord.json.get(o.clone(), "attributes")
+    let attrs = if attrs is .Object { .. } { attrs } else { pi_chord.json.empty_obj() }
+    let links = pi_chord.json.empty_arr()
+    let opt_links = pi_chord.json.get(o.clone(), "links")
+    let links = if opt_links is .List { .. } {
+        let out = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(opt_links.clone()) {
+            let l = pi_chord.json.arr_get(opt_links.clone(), i)
+            let ctx = pi_chord.json.get(l.clone(), "context")
+            if ctx is .Object { .. } && pi_chord.json.has(ctx.clone(), "id") && pi_chord.json.has(ctx.clone(), "traceId") {
+                let la = pi_chord.json.get(l.clone(), "attributes")
+                let la = if la is .Object { .. } { la } else { pi_chord.json.empty_obj() }
+                out = pi_chord.json.arr_push(out, pi_chord.json.obj([
+                    ("traceId", pi_chord.json.get(ctx.clone(), "traceId")),
+                    ("spanId", pi_chord.json.get(ctx, "id")),
+                    ("attributes", la),
+                ]))
+            }
+        }
+        out
+    } else { links }
+    let span = pi_chord.json.obj([
+        ("kind", js("span")),
+        ("id", js(id)),
+        ("traceId", js(trace_id)),
+        ("parentId", parent_id),
+        ("name", pi_chord.json.get(o.clone(), "name")),
+        ("startedMs", pi_chord.json.num(now_ms)),
+        ("clockMs", pi_chord.json.numf(clock_ms)),
+        ("attributes", attrs),
+        ("events", pi_chord.json.empty_arr()),
+        ("links", links),
+        ("status", pi_chord.json.obj([("status", js("ok"))])),
+        ("explicit", jb(false)),
+        ("settled", jb(false)),
+    ])
+    pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("span", span)]))
+}
+
+pub fn recorder_extract(carrier_json: str) -> str {
+    let c = if carrier_json == "" || carrier_json == "null" { pi_chord.json.null() } else { pi_chord.json.parse(carrier_json) }
+    if !(c is .Object { .. }) { return "null" }
+    let id = pi_chord.json.get(c.clone(), SPAN_KEY)
+    let tr = pi_chord.json.get(c, TRACE_KEY)
+    if !pi_chord.json.is_str(id.clone()) || !pi_chord.json.is_str(tr) { return "null" }
+    pi_chord.json.encode(pi_chord.json.obj([("id", id), ("traceId", tr)]))
+}
+
+pub fn recorder_inject(span_json: str) -> str {
+    let s = pi_chord.json.parse(span_json)
+    if !(s is .Object { .. }) || pi_chord.json.get_str(s.clone(), "kind") == "noop" { return "null" }
+    pi_chord.json.encode(pi_chord.json.obj([
+        (SPAN_KEY, pi_chord.json.get(s.clone(), "id")),
+        (TRACE_KEY, pi_chord.json.get(s, "traceId")),
+    ]))
+}
+
+pub fn span_add_link(span_json: str, link_json: str) -> str {
+    let s = pi_chord.json.parse(span_json)
+    if pi_chord.json.get_str(s.clone(), "kind") != "span" || pi_chord.json.get_bool(s.clone(), "settled", false) { return span_json.clone() }
+    let l = pi_chord.json.parse(link_json)
+    let ctx = pi_chord.json.get(l.clone(), "context")
+    if !(ctx is .Object { .. }) || !pi_chord.json.has(ctx.clone(), "id") || !pi_chord.json.has(ctx.clone(), "traceId") { return span_json.clone() }
+    let la = pi_chord.json.get(l.clone(), "attributes")
+    let la = if la is .Object { .. } { la } else { pi_chord.json.empty_obj() }
+    let links = pi_chord.json.get(s.clone(), "links")
+    let links = pi_chord.json.arr_push(links, pi_chord.json.obj([
+        ("traceId", pi_chord.json.get(ctx.clone(), "traceId")),
+        ("spanId", pi_chord.json.get(ctx, "id")),
+        ("attributes", la),
+    ]))
+    pi_chord.json.encode(pi_chord.json.set(s, "links", links))
+}
+
+pub fn span_add_event(span_json: str, name: str, attributes_json: str, clock_now_ms: f64) -> str {
+    let s = pi_chord.json.parse(span_json)
+    if pi_chord.json.get_str(s.clone(), "kind") != "span" || pi_chord.json.get_bool(s.clone(), "settled", false) { return span_json.clone() }
+    let attrs = pi_chord.json.parse(attributes_json)
+    let attrs = if attrs is .Object { .. } { attrs } else { pi_chord.json.empty_obj() }
+    let start = pi_chord.json.get_f64(s.clone(), "clockMs", 0.0)
+    let time_ms = (clock_now_ms - start) * 1000.0
+    let rounded = if time_ms >= 0.0 { (time_ms * 1000.0 + 0.5).to_i64().to_f64() / 1000.0 } else { (time_ms * 1000.0 - 0.5).to_i64().to_f64() / 1000.0 }
+    let events = pi_chord.json.get(s.clone(), "events")
+    let events = pi_chord.json.arr_push(events, pi_chord.json.obj([
+        ("name", js(name)), ("timeMs", pi_chord.json.numf(rounded)), ("attributes", attrs),
+    ]))
+    pi_chord.json.encode(pi_chord.json.set(s, "events", events))
+}
+
+pub fn span_set_attributes(span_json: str, attributes_json: str) -> str {
+    let s = pi_chord.json.parse(span_json)
+    if pi_chord.json.get_str(s.clone(), "kind") != "span" || pi_chord.json.get_bool(s.clone(), "settled", false) { return span_json.clone() }
+    let attrs = pi_chord.json.parse(attributes_json)
+    if !(attrs is .Object { .. }) { return span_json.clone() }
+    let cur = pi_chord.json.get(s.clone(), "attributes")
+    let ks = pi_chord.json.keys(attrs.clone())
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        cur = pi_chord.json.set(cur, k.clone(), pi_chord.json.get(attrs.clone(), k))
+    }
+    pi_chord.json.encode(pi_chord.json.set(s, "attributes", cur))
+}
+
+pub fn span_set_status(span_json: str, status_json: str) -> str {
+    let s = pi_chord.json.parse(span_json)
+    if pi_chord.json.get_str(s.clone(), "kind") != "span" || pi_chord.json.get_bool(s.clone(), "settled", false) { return span_json.clone() }
+    let st = pi_chord.json.parse(status_json)
+    let kind = pi_chord.json.get_str(st.clone(), "status")
+    let next = if kind == "error" && pi_chord.json.has(st.clone(), "error") && pi_chord.json.is_obj(pi_chord.json.get(st.clone(), "error")) {
+        let e = pi_chord.json.get(st.clone(), "error")
+        let e2 = pi_chord.json.obj([
+            ("name", pi_chord.json.get(e.clone(), "name")),
+            ("message", pi_chord.json.get(e, "message")),
+        ])
+        pi_chord.json.obj([("status", js("error")), ("error", e2)])
+    } else {
+        pi_chord.json.obj([("status", js(kind))])
+    }
+    let s = pi_chord.json.set(s, "status", next)
+    pi_chord.json.encode(pi_chord.json.set(s, "explicit", jb(true)))
+}
+
+/// Finishes a span and pushes it into the recorder queue; returns { recorder, span, stored }.
+pub fn recorder_span_finish(recorder_json: str, span_json: str, now_ms: i64, clock_ms: f64, failed_json: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    let s = pi_chord.json.parse(span_json)
+    if pi_chord.json.get_str(s.clone(), "kind") != "span" {
+        return pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("span", s), ("stored", jb(false))]))
+    }
+    let failed = pi_chord.json.parse(failed_json)
+    let status = pi_chord.json.get(s.clone(), "status")
+    let explicit = pi_chord.json.get_bool(s.clone(), "explicit", false)
+    let status = if !(failed is .Null) && !explicit {
+        if failed is .Object { .. } && pi_chord.json.has(failed.clone(), "message") {
+            pi_chord.json.obj([
+                ("status", js("error")),
+                ("error", pi_chord.json.obj([
+                    ("name", js(pi_chord.json.get_str(failed.clone(), "name"))),
+                    ("message", js(pi_chord.json.get_str(failed, "message"))),
+                ])),
+            ])
+        } else { pi_chord.json.obj([("status", js("error"))]) }
+    } else { status }
+    let start_clock = pi_chord.json.get_f64(s.clone(), "clockMs", 0.0)
+    let elapsed = clock_ms - start_clock
+    let ended_us = (now_ms.to_f64() * 1000.0) + elapsed * 1000.0
+    let ended_ms = ended_us / 1000.0
+    let rounded = (ended_ms * 1000.0).round() / 1000.0
+    let started = pi_chord.json.get_i64(s.clone(), "startedMs", 0)
+    let trace_id = pi_chord.json.get(s.clone(), "traceId")
+    let id = pi_chord.json.get(s.clone(), "id")
+    let parent_id = pi_chord.json.get(s.clone(), "parentId")
+    let rec = pi_chord.json.empty_obj()
+    rec = pi_chord.json.set(rec, "id", id)
+    rec = pi_chord.json.set(rec, "traceId", trace_id)
+    if !pi_chord.json.is_null(parent_id.clone()) { rec = pi_chord.json.set(rec, "parentId", parent_id) }
+    rec = pi_chord.json.set(rec, "name", pi_chord.json.get(s.clone(), "name"))
+    rec = pi_chord.json.set(rec, "startedMs", pi_chord.json.num(started))
+    rec = pi_chord.json.set(rec, "endedMs", pi_chord.json.numf(rounded))
+    rec = pi_chord.json.set(rec, "attributes", pi_chord.json.get(s.clone(), "attributes"))
+    rec = pi_chord.json.set(rec, "events", pi_chord.json.get(s.clone(), "events"))
+    rec = pi_chord.json.set(rec, "links", pi_chord.json.get(s.clone(), "links"))
+    rec = pi_chord.json.set(rec, "status", status)
+    let s2 = pi_chord.json.set(s.clone(), "settled", jb(true))
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("span", s2), ("stored", jb(false))]))
+    }
+    let spans = pi_chord.json.get(r.clone(), "spans")
+    let cap = pi_chord.json.get_u64(r.clone(), "capacity", 0)
+    let inflight = pi_chord.json.get_u64(r.clone(), "inFlight", 0)
+    if pi_chord.json.arr_len(spans.clone()) + inflight >= cap {
+        let r2 = pi_chord.json.set(r, "droppedSpans", pi_chord.json.numu(pi_chord.json.get_u64(r.clone(), "droppedSpans", 0) + 1))
+        return pi_chord.json.encode(pi_chord.json.obj([("recorder", r2), ("span", s2), ("stored", jb(false))]))
+    }
+    let spans = pi_chord.json.arr_push(spans, rec)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("recorder", pi_chord.json.set(r, "spans", spans)), ("span", s2), ("stored", jb(true)),
+    ]))
+}
+
+/// Records one completed span directly (a convenience seam).
+pub fn recorder_record_span(recorder_json: str, span_json: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) { return recorder_json.clone() }
+    let spans = pi_chord.json.get(r.clone(), "spans")
+    let cap = pi_chord.json.get_u64(r.clone(), "capacity", 0)
+    let inflight = pi_chord.json.get_u64(r.clone(), "inFlight", 0)
+    if pi_chord.json.arr_len(spans.clone()) + inflight >= cap {
+        return pi_chord.json.encode(pi_chord.json.set(r, "droppedSpans", pi_chord.json.numu(pi_chord.json.get_u64(r.clone(), "droppedSpans", 0) + 1)))
+    }
+    pi_chord.json.encode(pi_chord.json.set(r, "spans", pi_chord.json.arr_push(spans, pi_chord.json.parse(span_json))))
+}
+
+pub fn recorder_metric(recorder_json: str, kind: str, name: str, unit_json: str, value: f64, attributes_json: str, now_ms: i64) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) { return recorder_json.clone() }
+    let unit = if unit_json == "" || unit_json == "null" { pi_chord.json.null() } else { pi_chord.json.parse(unit_json) }
+    let attrs = sorted_attributes(attributes_json)
+    let metric = pi_chord.json.obj([
+        ("intervalMs", pi_chord.json.num(interval_of(now_ms))),
+        ("name", js(name)),
+        ("kind", js(kind)),
+        ("attributes", pi_chord.json.parse(attrs)),
+        ("count", pi_chord.json.num(1)),
+        ("sum", pi_chord.json.numf(value)),
+        ("min", pi_chord.json.numf(value)),
+        ("max", pi_chord.json.numf(value)),
+    ])
+    let metric = if pi_chord.json.is_null(unit.clone()) { metric } else { pi_chord.json.set(metric, "unit", unit) }
+    recorder_merge_metric(recorder_json, pi_chord.json.encode(metric))
+}
+
+fn recorder_merge_metric(recorder_json: str, metric_json: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) { return recorder_json.clone() }
+    let metric = pi_chord.json.parse(metric_json)
+    let key = series_key(metric_json)
+    let interval = pi_chord.json.get_i64(metric.clone(), "intervalMs", 0)
+    let pending_key = "${interval}:${key}"
+    let ms = pi_chord.json.get(r.clone(), "measurements")
+    let existing = if pi_chord.json.has(ms.clone(), pending_key.clone()) { pi_chord.json.get(ms.clone(), pending_key.clone()) } else { pi_chord.json.null() }
+    let cap = pi_chord.json.get_u64(r.clone(), "capacity", 0)
+    let inflight = pi_chord.json.get_u64(r.clone(), "inFlightMeasurements", 0)
+    if pi_chord.json.is_null(existing.clone()) && pi_chord.json.obj_len(ms.clone()) + inflight >= cap {
+        return pi_chord.json.encode(pi_chord.json.set(r, "droppedMeasurements", pi_chord.json.numu(pi_chord.json.get_u64(r.clone(), "droppedMeasurements", 0) + 1)))
+    }
+    let prev_count = if pi_chord.json.is_null(existing.clone()) { 0 } else { pi_chord.json.get_i64(existing.clone(), "count", 0) }
+    let prev_sum = if pi_chord.json.is_null(existing.clone()) { 0.0 } else { pi_chord.json.get_f64(existing.clone(), "sum", 0.0) }
+    let prev_min = if pi_chord.json.is_null(existing.clone()) { pi_chord.json.get_f64(metric.clone(), "min", 0.0) } else { pi_chord.json.get_f64(existing.clone(), "min", 0.0) }
+    let prev_max = if pi_chord.json.is_null(existing.clone()) { pi_chord.json.get_f64(metric.clone(), "max", 0.0) } else { pi_chord.json.get_f64(existing.clone(), "max", 0.0) }
+    let m_min = pi_chord.json.get_f64(metric.clone(), "min", 0.0)
+    let m_max = pi_chord.json.get_f64(metric.clone(), "max", 0.0)
+    let new_min = if prev_min < m_min { prev_min } else { m_min }
+    let new_max = if prev_max > m_max { prev_max } else { m_max }
+    let merged = pi_chord.json.obj([
+        ("intervalMs", pi_chord.json.num(interval)),
+        ("name", pi_chord.json.get(metric.clone(), "name")),
+        ("kind", pi_chord.json.get(metric.clone(), "kind")),
+    ])
+    let merged = if pi_chord.json.has(metric.clone(), "unit") { pi_chord.json.set(merged, "unit", pi_chord.json.get(metric.clone(), "unit")) } else { merged }
+    let merged = pi_chord.json.set(merged, "attributes", pi_chord.json.get(metric.clone(), "attributes"))
+    let merged = pi_chord.json.set(merged, "key", js(key))
+    let merged = pi_chord.json.set(merged, "count", pi_chord.json.num(prev_count + pi_chord.json.get_i64(metric.clone(), "count", 0)))
+    let merged = pi_chord.json.set(merged, "sum", pi_chord.json.numf(prev_sum + pi_chord.json.get_f64(metric.clone(), "sum", 0.0)))
+    let merged = pi_chord.json.set(merged, "min", pi_chord.json.numf(new_min))
+    let merged = pi_chord.json.set(merged, "max", pi_chord.json.numf(new_max))
+    let ms = pi_chord.json.set(ms, pending_key, merged)
+    pi_chord.json.encode(pi_chord.json.set(r, "measurements", ms))
+}
+
+pub fn recorder_take_impl(recorder_json: str, partial: bool, limit_json: str, now_ms: i64) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    let spans = pi_chord.json.get(r.clone(), "spans")
+    let n = pi_chord.json.arr_len(spans.clone())
+    let limit = if limit_json == "" || limit_json == "null" { n } else { pi_chord.json.as_u64(pi_chord.json.parse(limit_json.clone())) }
+    let take = if n <= limit { n } else { limit }
+    let taken = pi_chord.json.empty_arr()
+    let rest = pi_chord.json.empty_arr()
+    for i in 0..n {
+        let spv = pi_chord.json.arr_get(spans.clone(), i)
+        if i < take { taken = pi_chord.json.arr_push(taken, spv) } else { rest = pi_chord.json.arr_push(rest, spv) }
+    }
+    let current = interval_of(now_ms)
+    let metrics = pi_chord.json.empty_arr()
+    let ms = pi_chord.json.get(r.clone(), "measurements")
+    let kept = pi_chord.json.empty_obj()
+    let ks = pi_chord.json.keys(ms.clone())
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        let m = pi_chord.json.get(ms.clone(), k.clone())
+        let interval = pi_chord.json.get_i64(m.clone(), "intervalMs", 0)
+        if !partial && interval >= current {
+            kept = pi_chord.json.set(kept, k, m)
+        } else {
+            let clean = pi_chord.json.remove(m, "key")
+            metrics = pi_chord.json.arr_push(metrics, clean)
+        }
+    }
+    let r = pi_chord.json.set(r, "spans", rest)
+    let r = pi_chord.json.set(r, "inFlight", pi_chord.json.numu(take))
+    let r = pi_chord.json.set(r, "measurements", kept)
+    let r = pi_chord.json.set(r, "inFlightMeasurements", pi_chord.json.numu(pi_chord.json.arr_len(metrics.clone())))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("recorder", r),
+        ("batch", pi_chord.json.obj([("spans", taken), ("metrics", metrics)])),
+    ]))
+}
+
+pub fn recorder_take(recorder_json: str, partial: bool, now_ms: i64) -> str {
+    recorder_take_impl(recorder_json, partial, "null", now_ms)
+}
+
+pub fn recorder_take_limit(recorder_json: str, partial: bool, limit: u64, now_ms: i64) -> str {
+    recorder_take_impl(recorder_json, partial, pi_chord.json.encode(pi_chord.json.numu(limit)), now_ms)
+}
+
+pub fn recorder_release(recorder_json: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    let r = pi_chord.json.set(r, "inFlight", pi_chord.json.numu(0))
+    pi_chord.json.encode(pi_chord.json.set(r, "inFlightMeasurements", pi_chord.json.numu(0)))
+}
+
+pub fn recorder_pending(recorder_json: str, partial: bool, now_ms: i64) -> bool {
+    let r = pi_chord.json.parse(recorder_json)
+    if pi_chord.json.arr_len(pi_chord.json.get(r.clone(), "spans")) > 0 { return true }
+    let current = interval_of(now_ms)
+    let ms = pi_chord.json.get(r, "measurements")
+    let ks = pi_chord.json.keys(ms.clone())
+    for i in 0..ks.len() {
+        let m = pi_chord.json.get(ms.clone(), ks[i].clone())
+        if partial || pi_chord.json.get_i64(m, "intervalMs", 0) < current { return true }
+    }
+    false
+}
+
+/// Queues spans and merges metric rows; returns { recorder, queued }.
+pub fn recorder_ingest(recorder_json: str, batch_json: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    if pi_chord.json.get_bool(r.clone(), "stopped", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("queued", pi_chord.json.numu(0))]))
+    }
+    let b = pi_chord.json.parse(batch_json)
+    let queued: u64 = 0
+    let spans = pi_chord.json.get(r.clone(), "spans")
+    let cap = pi_chord.json.get_u64(r.clone(), "capacity", 0)
+    let inflight = pi_chord.json.get_u64(r.clone(), "inFlight", 0)
+    let dropped = pi_chord.json.get_u64(r.clone(), "droppedSpans", 0)
+    let in_spans = pi_chord.json.get(b.clone(), "spans")
+    let ns = pi_chord.json.arr_len(in_spans.clone())
+    for i in 0..ns {
+        if pi_chord.json.arr_len(spans.clone()) + inflight >= cap {
+            dropped += 1
+        } else {
+            spans = pi_chord.json.arr_push(spans, pi_chord.json.arr_get(in_spans.clone(), i))
+            queued += 1
+        }
+    }
+    let r = pi_chord.json.set(r, "spans", spans)
+    let r = pi_chord.json.set(r, "droppedSpans", pi_chord.json.numu(dropped))
+    let metrics = pi_chord.json.get(b, "metrics")
+    for i in 0..pi_chord.json.arr_len(metrics.clone()) {
+        r = pi_chord.json.parse(recorder_merge_metric(pi_chord.json.encode(r.clone()), pi_chord.json.encode(pi_chord.json.arr_get(metrics.clone(), i))))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("recorder", r), ("queued", pi_chord.json.numu(queued))]))
+}
+
+pub fn recorder_ingest_direct(recorder_json: str, batch_json: str) -> str {
+    recorder_ingest(recorder_json, batch_json)
+}
+
+pub fn recorder_stop(recorder_json: str, discard: str) -> str {
+    let r = pi_chord.json.parse(recorder_json)
+    let r = pi_chord.json.set(r, "stopped", jb(true))
+    if discard == "discard" {
+        let r = pi_chord.json.set(r, "spans", pi_chord.json.empty_arr())
+        pi_chord.json.encode(pi_chord.json.set(r, "measurements", pi_chord.json.empty_obj()))
+    } else { pi_chord.json.encode(r) }
+}
+
+// ---------------------------------------------------------------------------
+// Ingest facet (facet.ts)
+// ---------------------------------------------------------------------------
+
+pub fn page_own_attributes(attributes_json: str) -> str {
+    let attrs = pi_chord.json.parse(attributes_json)
+    let out = pi_chord.json.empty_obj()
+    if attrs is .Object { .. } {
+        let ks = pi_chord.json.keys(attrs.clone())
+        for i in 0..ks.len() {
+            let k = ks[i].clone()
+            if !k.starts_with("chord.") { out = pi_chord.json.set(out, k.clone(), pi_chord.json.get(attrs.clone(), k)) }
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn page_budget_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("pages", pi_chord.json.empty_arr())]))
+}
+
+pub fn page_budgets_of(budgets_json: str, incarnation: str, now_ms: i64) -> str {
+    let b = pi_chord.json.parse(budgets_json)
+    let pages = pi_chord.json.get(b.clone(), "pages")
+    let out = pi_chord.json.empty_arr()
+    let found = pi_chord.json.null()
+    for i in 0..pi_chord.json.arr_len(pages.clone()) {
+        let row = pi_chord.json.arr_get(pages.clone(), i)
+        if pi_chord.json.get_str(row.clone(), "incarnation") == incarnation {
+            let start = pi_chord.json.get_i64(row.clone(), "start", 0)
+            let spans = pi_chord.json.get_i64(row.clone(), "spans", 0)
+            if now_ms - start >= MINUTE_MS {
+                // restart budget
+            } else {
+                found = row.clone()
+                out = pi_chord.json.arr_push(out, row)
+                continue
+            }
+        } else {
+            out = pi_chord.json.arr_push(out, row)
+        }
+    }
+    if pi_chord.json.is_null(found.clone()) {
+        let fresh = pi_chord.json.obj([
+            ("incarnation", js(incarnation)),
+            ("start", pi_chord.json.num(now_ms)),
+            ("spans", pi_chord.json.num(0)),
+        ])
+        if pi_chord.json.arr_len(out.clone()) >= PAGES {
+            // drop first
+            let cap = pi_chord.json.empty_arr()
+            for i in 1..pi_chord.json.arr_len(out.clone()) { cap = pi_chord.json.arr_push(cap, pi_chord.json.arr_get(out.clone(), i)) }
+            out = cap
+        }
+        out = pi_chord.json.arr_push(out, fresh.clone())
+        found = fresh
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("budgets", pi_chord.json.obj([("pages", out)])),
+        ("budget", found),
+    ]))
+}
+
+/// Filters a page's batch: returns { budget, spans }.
+pub fn page_spans(batch_json: str, prefix: str, who_json: str, budget_json: str) -> str {
+    let batch = pi_chord.json.parse(batch_json)
+    let who = pi_chord.json.parse(who_json)
+    let budget = pi_chord.json.parse(budget_json)
+    let used = pi_chord.json.get_i64(budget.clone(), "spans", 0)
+    let accepted = pi_chord.json.empty_arr()
+    let spans = pi_chord.json.get(batch.clone(), "spans")
+    for i in 0..pi_chord.json.arr_len(spans.clone()) {
+        if used >= PAGE_SPANS_PER_MINUTE.to_i64() { break }
+        let s = pi_chord.json.arr_get(spans.clone(), i)
+        let id = pi_chord.json.get_str(s.clone(), "id")
+        let trace = pi_chord.json.get_str(s.clone(), "traceId")
+        let parent_ok = true
+        if pi_chord.json.has(s.clone(), "parentId") && !pi_chord.json.is_null(pi_chord.json.get(s.clone(), "parentId")) {
+            if !pi_chord.json.get_str(s.clone(), "parentId").starts_with(prefix) { parent_ok = false }
+        }
+        if !id.starts_with(prefix) || !trace.starts_with(prefix) || !parent_ok { continue }
+        let ended = pi_chord.json.get_f64(s.clone(), "endedMs", 0.0)
+        let started = pi_chord.json.get_f64(s.clone(), "startedMs", 0.0)
+        if ended < started { continue }
+        used += 1
+        let attrs = pi_chord.json.get(s.clone(), "attributes")
+        let attrs = if attrs is .Object { .. } { attrs } else { pi_chord.json.empty_obj() }
+        let own = pi_chord.json.parse(page_own_attributes(pi_chord.json.encode(attrs.clone())))
+        let merged = pi_chord.json.empty_obj()
+        merged = pi_chord.json.set(merged, "chord.host", js("browser"))
+        let ok = pi_chord.json.keys(own.clone())
+        for j in 0..ok.len() { merged = pi_chord.json.set(merged, ok[j].clone(), pi_chord.json.get(own.clone(), ok[j].clone())) }
+        let wk = pi_chord.json.keys(who.clone())
+        for j in 0..wk.len() { merged = pi_chord.json.set(merged, wk[j].clone(), pi_chord.json.get(who.clone(), wk[j].clone())) }
+        let stamped = pi_chord.json.set(s, "attributes", merged)
+        accepted = pi_chord.json.arr_push(accepted, stamped)
+    }
+    let b = pi_chord.json.set(budget, "spans", pi_chord.json.num(used))
+    pi_chord.json.encode(pi_chord.json.obj([("budget", b), ("spans", accepted)]))
+}
+
+/// One deterministic page ingest: options {admit, principalAttributes} are evaluated by the caller;
+/// `principal_attributes_json` is the hook's result, `admit` whether admitted. Returns receipt.
+pub fn telemetry_ingest_page(batch_json: str, prefix: str, principal_attributes_json: str, budget_json: str) -> str {
+    let filtered = pi_chord.json.parse(page_spans(batch_json, prefix, principal_attributes_json, budget_json))
+    let accepted = pi_chord.json.get(filtered.clone(), "spans")
+    let total = pi_chord.json.arr_len(pi_chord.json.get(pi_chord.json.parse(batch_json), "spans"))
+    let written = pi_chord.json.arr_len(accepted.clone())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("budget", pi_chord.json.get(filtered, "budget")),
+        ("batch", pi_chord.json.obj([("spans", accepted), ("metrics", pi_chord.json.empty_arr())])),
+        ("written", pi_chord.json.num(written.to_i64())),
+        ("dropped", pi_chord.json.num(total.to_i64() - written.to_i64())),
+    ]))
+}
+
+/// Stamps a worker's batch with its host (`worker` attribute). Returns { batch, written, dropped }.
+pub fn telemetry_ingest_worker(batch_json: str, worker_host: str) -> str {
+    let batch = pi_chord.json.parse(batch_json)
+    let spans = pi_chord.json.get(batch.clone(), "spans")
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(spans.clone()) {
+        let s = pi_chord.json.arr_get(spans.clone(), i)
+        let attrs = pi_chord.json.get(s.clone(), "attributes")
+        let attrs = if attrs is .Object { .. } { attrs } else { pi_chord.json.empty_obj() }
+        let attrs = pi_chord.json.set(attrs, "chord.host", js(worker_host))
+        out = pi_chord.json.arr_push(out, pi_chord.json.set(s, "attributes", attrs))
+    }
+    let metrics = pi_chord.json.get(batch.clone(), "metrics")
+    let written = pi_chord.json.arr_len(out.clone())
+    let total = pi_chord.json.arr_len(spans.clone())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("batch", pi_chord.json.obj([("spans", out), ("metrics", metrics)])),
+        ("written", pi_chord.json.num(written.to_i64())),
+        ("dropped", pi_chord.json.num(total.to_i64() - written.to_i64())),
+    ]))
+}
+
+pub fn telemetry_ingest_facet_descriptor() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", js("telemetry-ingest-facet")),
+        ("objects", pi_chord.json.arr([js("chord.telemetry.page"), js("chord.telemetry.worker")])),
+        ("untraced", jb(true)),
+        ("pageRate", pi_chord.json.numu(PAGE_SPANS_PER_MINUTE)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// Sender (sender.ts)
+// ---------------------------------------------------------------------------
+
+pub fn sender_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("sending", jb(false)), ("stopped", jb(false)),
+    ]))
+}
+
+/// One send step over a simulated held remote object: `bound` whether the hold is live and ingest available.
+/// Returns { sender, batch, called, requeued }.
+pub fn sender_send(sender_json: str, recorder_json: str, kind: str, partial: bool, bound: bool, now_ms: i64) -> str {
+    let sender = pi_chord.json.parse(sender_json)
+    if pi_chord.json.get_bool(sender.clone(), "stopped", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("sender", sender), ("recorder", pi_chord.json.parse(recorder_json)),
+            ("batch", pi_chord.json.null()), ("called", jb(false)), ("requeued", jb(false)),
+        ]))
+    }
+    let limit = if kind == "page" { PAGE_BATCH_SPANS.to_i64() } else { WORKER_BATCH_ROWS.to_i64() }
+    let rec = pi_chord.json.parse(recorder_json)
+    let waiting = if kind == "page" {
+        pi_chord.json.arr_len(pi_chord.json.get(rec.clone(), "spans")) > 0
+    } else { recorder_pending(recorder_json, partial, now_ms) }
+    if !waiting {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("sender", sender), ("recorder", rec), ("batch", pi_chord.json.null()),
+            ("called", jb(false)), ("requeued", jb(false)),
+        ]))
+    }
+    let taken = pi_chord.json.parse(recorder_take_limit(recorder_json, partial, limit.to_u64(), now_ms))
+    let rec2 = pi_chord.json.get(taken.clone(), "recorder")
+    let batch = pi_chord.json.get(taken.clone(), "batch")
+    if kind == "page" {
+        batch = pi_chord.json.obj([("spans", pi_chord.json.get(batch.clone(), "spans"))])
+    } else {
+        let metrics = pi_chord.json.get(batch.clone(), "metrics")
+        let m = pi_chord.json.empty_arr()
+        let nm = pi_chord.json.arr_len(metrics.clone())
+        let cap = if nm > WORKER_BATCH_ROWS { WORKER_BATCH_ROWS } else { nm }
+        for i in 0..cap { m = pi_chord.json.arr_push(m, pi_chord.json.arr_get(metrics.clone(), i)) }
+        batch = pi_chord.json.set(batch, "metrics", m)
+    }
+    if !bound {
+        let requeued = pi_chord.json.parse(recorder_ingest(pi_chord.json.encode(rec2), pi_chord.json.encode(batch)))
+        let rec3 = pi_chord.json.get(requeued, "recorder")
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("sender", sender), ("recorder", rec3), ("batch", batch),
+            ("called", jb(false)), ("requeued", jb(true)),
+        ]))
+    }
+    let rec3 = pi_chord.json.parse(recorder_release(pi_chord.json.encode(rec2)))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("sender", sender), ("recorder", rec3), ("batch", batch),
+        ("called", jb(true)), ("requeued", jb(false)),
+    ]))
+}
+
+pub fn sender_stop(sender_json: str) -> str {
+    let s = pi_chord.json.parse(sender_json)
+    pi_chord.json.encode(pi_chord.json.set(s, "stopped", jb(true)))
+}

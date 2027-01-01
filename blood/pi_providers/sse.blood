@@ -1,0 +1,363 @@
+/// Server-Sent Events wire decoder (pi utils/sse.ts semantics).
+namespace pi_providers.sse
+
+priv struct Event {
+    event: Option<str>
+    data: str
+}
+
+priv struct ParserState {
+    event: Option<str>
+    data: Vec<str>
+}
+
+priv fn state_flush(mut st: ParserState, mut out: Vec<Event>) -> () {
+    // Upstream flush(): `if (!this.event && this.data.length === 0) return`.
+    let event_falsy = match st.event {
+        .Some(name) => name.len() == 0,
+        .None => true,
+    }
+    if event_falsy && st.data.len() == 0 {
+        st.event = .None
+        st.data.clear()
+        return
+    }
+    let joined = std.text.join(st.data, "\n")
+    out.push(Event { event: st.event.clone(), data: joined })
+    st.event = .None
+    st.data.clear()
+}
+
+priv fn parse_line(mut st: ParserState, mut out: Vec<Event>, line: str) -> () {
+    if line.len() == 0 {
+        state_flush(mut st, mut out)
+        return
+    }
+    if line.starts_with(":") {
+        return
+    }
+    let colon = line.find(":") ?? std.u64.MAX
+    let field: str = if colon == std.u64.MAX { line.clone() } else { line[0..colon].clone() }
+    let value: str = if colon == std.u64.MAX { "" } else { line[colon + 1..].clone() }
+    if value.starts_with(" ") { value = value[1..].clone() }
+    if field == "event" {
+        st.event = .Some(move value)
+    } else if field == "data" {
+        st.data.push(move value)
+    }
+}
+
+priv fn parse_events(raw: str) -> Vec<Event> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let out: Vec<Event> = Vec.new()
+    let st = ParserState { event: .None, data: Vec.new<str>() }
+    let n = bytes.len()
+    let line_start: u64 = 0
+    let i: u64 = 0
+    // TextDecoder strips a leading UTF-8 BOM before parsing the first field.
+    if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        line_start = 3
+        i = 3
+    }
+    let pending_cr = false
+    while i < n {
+        let b = bytes[i]
+        if pending_cr {
+            pending_cr = false
+            if b == '\n' {
+                i += 1
+                continue
+            }
+        }
+        if b == '\r' || b == '\n' {
+            let line = std.text.from_utf8_lossy(bytes.view_of()[line_start..i])
+            parse_line(mut st, mut out, line)
+            if b == '\r' {
+                if i + 1 < n && bytes[i + 1] == '\n' {
+                    i += 2
+                } else if i + 1 == n {
+                    i += 1
+                    pending_cr = true
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+    if line_start < n {
+        let line = std.text.from_utf8_lossy(bytes.view_of()[line_start..n])
+        parse_line(mut st, mut out, line)
+    }
+    state_flush(mut st, mut out)
+    out
+}
+
+/// Parse SSE wire text into a JSON array of {"event": str|null, "data": str}.
+pub fn sse_events(raw: str) -> str {
+    let events = parse_events(raw)
+    let out = std.text.with_capacity(256)
+    out.push("[")
+    let first = true
+    for ev in move events {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"event\":")
+        match ev.event {
+            .Some(name) => out.push(std.json.encode(name)),
+            .None => out.push("null"),
+        }
+        out.push(",\"data\":")
+        out.push(std.json.encode(ev.data))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+/// Data payloads from every dispatched SSE event, in order.
+pub fn sse_data_only(raw: str) -> Vec<str> {
+    let events = parse_events(raw)
+    let out: Vec<str> = Vec.new()
+    for ev in move events { out.push(ev.data) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Incremental SseDecoder (upstream utils/sse.ts SseDecoder), exact chunking behavior
+// ---------------------------------------------------------------------------
+
+pub struct SseEvent {
+    event: Option<str> = Option.None
+    data: str = ""
+    raw: Vec<str> = []
+}
+
+pub struct SseDecoder {
+    pending_line: str = ""
+    skip_leading_lf: bool = false
+    event: Option<str> = Option.None
+    data: Vec<str> = []
+    raw: Vec<str> = []
+    started: bool = false
+}
+
+pub fn SseDecoder.new() -> SseDecoder {
+    SseDecoder { pending_line: "", skip_leading_lf: false, event: Option.None, data: Vec.new<str>(), raw: Vec.new<str>(), started: false }
+}
+
+pub fn SseDecoder.flush(mut d: SseDecoder) -> Option<SseEvent> {
+    let event_falsy = match d.event {
+        .Some(name) => name.len() == 0,
+        .None => true,
+    }
+    if event_falsy && d.data.len() == 0 {
+        d.event = Option.None
+        d.raw.clear()
+        return Option.None
+    }
+    let joined = std.text.join(d.data, "\n")
+    let raw_copy = d.raw.clone()
+    let ev = SseEvent { event: d.event.clone(), data: joined, raw: raw_copy }
+    d.event = Option.None
+    d.data.clear()
+    d.raw.clear()
+    Option.Some(move ev)
+}
+
+pub fn SseDecoder.decode_line(mut d: SseDecoder, line: str) -> Option<SseEvent> {
+    if line.len() == 0 { return d.flush() }
+    d.raw.push(line.clone())
+    if line.starts_with(":") { return Option.None }
+    let colon = try { line.find(":")? } catch { std.NotFound { .. } => std.u64.MAX }
+    let field: str = if colon == std.u64.MAX { line.clone() } else { line[0..colon].clone() }
+    let mut_value: str = if colon == std.u64.MAX { "" } else { line[colon + 1..].clone() }
+    if mut_value.starts_with(" ") { mut_value = mut_value[1..].clone() }
+    if field == "event" {
+        d.event = Option.Some(move mut_value)
+    } else if field == "data" {
+        d.data.push(move mut_value)
+    }
+    Option.None
+}
+
+pub fn SseDecoder.decode_text(mut d: SseDecoder, text: str) -> Vec<SseEvent> {
+    let events: Vec<SseEvent> = Vec.new()
+    let mut_start: u64 = if d.skip_leading_lf && text.starts_with("\n") { 1u64 } else { 0u64 }
+    if text.len() > 0u64 { d.skip_leading_lf = false }
+    let n = text.len()
+    let i = mut_start
+    while i < n {
+        let b = text.byte(i)
+        if b != '\r' && b != '\n' {
+            i += 1u64
+            continue
+        }
+        let line = "${d.pending_line.clone()}${text[mut_start..i].clone()}"
+        let ev = d.decode_line(line)
+        if ev is Option.Some(e) { events.push(move e) }
+        d.pending_line = ""
+        if b == '\r' {
+            if i + 1u64 == n {
+                d.skip_leading_lf = true
+            } else if text.byte(i + 1u64) == '\n' {
+                i += 1u64
+            }
+        }
+        i += 1u64
+        mut_start = i
+    }
+    d.pending_line = "${d.pending_line.clone()}${text[mut_start..n].clone()}"
+    events
+}
+
+pub fn SseDecoder.push(mut d: SseDecoder, text: str) -> Vec<SseEvent> {
+    let mut_input = text.clone()
+    if !d.started && mut_input.len() > 0 {
+        d.started = true
+        // TextDecoder strips a leading UTF-8 BOM when the first bytes arrive.
+        if mut_input.starts_with("\u{FEFF}") {
+            mut_input = mut_input[3..].clone()
+        }
+    }
+    d.decode_text(mut_input)
+}
+
+pub fn SseDecoder.end(mut d: SseDecoder) -> Vec<SseEvent> {
+    let events: Vec<SseEvent> = Vec.new()
+    let tail = if !d.started && d.pending_line.len() == 0 { "".clone() } else { "".clone() }
+    // decodeText("") emits nothing, then complete pending line and flush.
+    let mut_events = d.decode_text(tail)
+    for e in mut_events { events.push(e.clone()) }
+    if d.pending_line.len() > 0 {
+        let line = d.pending_line.clone()
+        d.pending_line = ""
+        if d.decode_line(line) is Option.Some(ev) { events.push(move ev) }
+    }
+    d.pending_line = ""
+    d.skip_leading_lf = false
+    if d.flush() is Option.Some(last) { events.push(move last) }
+    events
+}
+
+fn sse_event_json(ev: SseEvent) -> str {
+    let out = std.text.with_capacity(128)
+    out.push("{\"event\":")
+    match ev.event {
+        .Some(name) => out.push(std.json.encode(name)),
+        .None => out.push("null"),
+    }
+    out.push(",\"data\":")
+    out.push(std.json.encode(ev.data))
+    out.push(",\"raw\":[")
+    let first = true
+    for r in ev.raw {
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(r))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn sse_event_to_json(ev: SseEvent) -> str { sse_event_json(ev) }
+
+/// Stateful JSON API: state_json carries the decoder; returns {state, events}.
+pub fn sse_decoder_new_json() -> str {
+    "{\"pendingLine\":\"\",\"skipLeadingLf\":false,\"event\":null,\"data\":[],\"raw\":[],\"started\":false}".clone()
+}
+
+fn sse_decoder_from_json(state_json: str) -> SseDecoder {
+    let v = try { std.json.Value.parse(state_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let mut_d = SseDecoder.new()
+    if v.is_object() {
+        if v.get_view("pendingLine") is .Some(x) && x.as_str() is .Some(s) { mut_d.pending_line = s.clone() }
+        if v.get_view("skipLeadingLf") is .Some(x) && x.as_bool() is .Some(b) { mut_d.skip_leading_lf = b }
+        if v.get_view("started") is .Some(x) && x.as_bool() is .Some(b) { mut_d.started = b }
+        if v.get_view("event") is .Some(x) && x.as_str() is .Some(s) { mut_d.event = Option.Some(s.clone()) }
+        if v.get_view("data") is .Some(dv) && dv.is_array() {
+            let i = 0u64
+            while i < dv.len() {
+                if dv.at_view(i) is .Some(x) && x.as_str() is .Some(s) { mut_d.data.push(s.clone()) }
+                i += 1u64
+            }
+        }
+        if v.get_view("raw") is .Some(rv) && rv.is_array() {
+            let i = 0u64
+            while i < rv.len() {
+                if rv.at_view(i) is .Some(x) && x.as_str() is .Some(s) { mut_d.raw.push(s.clone()) }
+                i += 1u64
+            }
+        }
+    }
+    mut_d
+}
+
+fn sse_decoder_state_json(d: SseDecoder) -> str {
+    let out = std.text.with_capacity(256)
+    out.push("{\"pendingLine\":")
+    out.push(std.json.encode(d.pending_line))
+    out.push(",\"skipLeadingLf\":")
+    out.push(if d.skip_leading_lf { "true" } else { "false" })
+    out.push(",\"event\":")
+    match d.event {
+        .Some(name) => out.push(std.json.encode(name)),
+        .None => out.push("null"),
+    }
+    out.push(",\"data\":[")
+    let first = true
+    for s in d.data {
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(s))
+    }
+    out.push("],\"raw\":[")
+    let first2 = true
+    for s in d.raw {
+        if !first2 { out.push(",") }
+        first2 = false
+        out.push(std.json.encode(s))
+    }
+    out.push("],\"started\":")
+    out.push(if d.started { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+pub fn sse_decoder_push_json(state_json: str, chunk: str) -> str {
+    let mut_d = sse_decoder_from_json(state_json)
+    let events = mut_d.push(chunk)
+    let out = std.text.with_capacity(256)
+    out.push("{\"state\":")
+    out.push(sse_decoder_state_json(mut_d))
+    out.push(",\"events\":[")
+    let first = true
+    for ev in move events {
+        if !first { out.push(",") }
+        first = false
+        out.push(sse_event_json(ev))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn sse_decoder_end_json(state_json: str) -> str {
+    let mut_d = sse_decoder_from_json(state_json)
+    let events = mut_d.end()
+    let out = std.text.with_capacity(256)
+    out.push("{\"state\":")
+    out.push(sse_decoder_state_json(mut_d))
+    out.push(",\"events\":[")
+    let first = true
+    for ev in move events {
+        if !first { out.push(",") }
+        first = false
+        out.push(sse_event_json(ev))
+    }
+    out.push("]}")
+    out
+}

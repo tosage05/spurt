@@ -1,0 +1,1118 @@
+/// Document fork/retention/compaction, blob lifecycle, IndexedDB key/cursor/store semantics and
+/// Cloudflare Durable Object alarm/runner loop helpers for packages/durable.
+namespace pi_sessions.durable_lifecycle
+
+priv fn pj(s: str) -> std.json.Value { pi_base.types.parse_or_null(s) }
+priv fn jget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? .Null }
+priv fn jstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(jget(v, k)) }
+priv fn jstr_v(v: std.json.Value) -> str { pi_base.types.value_as_str(v) }
+priv fn jint(v: std.json.Value, k: str) -> i64 { pi_base.types.value_as_i64(jget(v, k), 0) }
+priv fn jint_v(v: std.json.Value) -> i64 { pi_base.types.value_as_i64(v, 0) }
+priv fn jbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(jget(v, k), false) }
+priv fn jhas(v: std.json.Value, k: str) -> bool { pi_base.types.obj_has(v, k) }
+priv fn jnum(n: i64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: "${n}" } } }
+priv fn jtxt(s: str) -> std.json.Value { pi_base.types.jstr(s.clone()) }
+priv fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    pi_base.types.jlist(b)
+}
+priv fn vlist(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+priv fn obj_set(v: std.json.Value, k: str, val: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_set(v.clone(), k.clone(), val.clone())
+}
+priv fn obj_of(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..pairs.len() { o.push(pairs[i].0.clone(), pairs[i].1.clone()) }
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Document address, fork copies, materialization and retention/compaction
+// ---------------------------------------------------------------------------
+
+pub fn document_address_id_json(record_json: str) -> str {
+    let rec = pj(record_json)
+    let kind = jstr(rec.clone(), "kind")
+    let scope = jget(rec.clone(), "scope")
+    let sk = jstr(scope.clone(), "kind")
+    let owner = if sk == "session" { "null".clone() }
+        else if sk == "conversation" { "${jint(scope.clone(), "conversationId")}" }
+        else { "${jint(scope, "taskId")}" }
+    let key = jget(rec.clone(), "key")
+    let key_part = if key is .Null { "null".clone() }
+        else if key is .Str { value } { "\"${value}\"".clone() }
+        else { key.encode() }
+    "[\"${kind}\",\"${sk}\",${owner},${key_part}]".clone()
+}
+
+pub fn document_address_id_value_json(record_json: str) -> str {
+    jtxt(document_address_id_json(record_json)).encode()
+}
+
+fn is_alive_at(record: std.json.Value, at: std.json.Value) -> bool {
+    let retired = jget(record.clone(), "retiredAt")
+    if at is .Str { value: s } && s == "current" { return retired is .Null }
+    let point = jint_v(at)
+    if jint(record.clone(), "createdAt") > point { return false }
+    retired is .Null || point < jint(retired, "")
+}
+
+fn scope_of(record: std.json.Value) -> std.json.Value { jget(record, "scope") }
+
+fn collect_fork_copies(documents: Vec<std.json.Value>, scope_conv: i64, at: std.json.Value, policy: str, child_conv: i64, next_id: i64, copied: Vec<str>, copies: Vec<std.json.Value>) -> (Vec<str>, Vec<std.json.Value>, i64) {
+    let mut_copied = copied.clone()
+    let mut_copies = copies.clone()
+    let mut_next = next_id
+    for i in 0..documents.len() {
+        let src = documents[i].clone()
+        let scope = scope_of(src.clone())
+        if jstr(scope.clone(), "kind") != "conversation" { continue }
+        if jint(scope.clone(), "conversationId") != scope_conv { continue }
+        if jstr(src.clone(), "fork") != policy { continue }
+        if !is_alive_at(src.clone(), at.clone()) { continue }
+        let id = mut_next
+        mut_next += 1
+        let mut_rec = std.json.object()
+        mut_rec.push("id", jnum(id))
+        mut_rec.push("kind", jtxt(jstr(src.clone(), "kind")))
+        if jhas(src.clone(), "key") && !(jget(src.clone(), "key") is .Null) {
+            mut_rec.push("key", jget(src.clone(), "key"))
+        }
+        let child_scope = std.json.object()
+        child_scope.push("kind", jtxt("conversation"))
+        child_scope.push("conversationId", jnum(child_conv))
+        mut_rec.push("scope", child_scope.finish())
+        if jstr(src.clone(), "history") == "latest" {
+            mut_rec.push("history", jtxt("latest"))
+        } else {
+            mut_rec.push("history", jtxt("rewindable"))
+        }
+        mut_rec.push("fork", jtxt(policy.clone()))
+        let rec = mut_rec.finish()
+        let addr = document_address_id_json(rec.encode())
+        let mut_dup = false
+        for j in 0..mut_copied.len() { if mut_copied[j] == addr { mut_dup = true } }
+        if mut_dup {
+            return (mut_copied, Vec.new<std.json.Value>(), -1)
+        }
+        mut_copied.push(addr)
+        let src_ref = std.json.object()
+        src_ref.push("id", jget(src.clone(), "id"))
+        src_ref.push("at", jget(src.clone(), "entryId"))
+        let c = std.json.object()
+        c.push("record", rec)
+        c.push("sourceId", jget(src.clone(), "id"))
+        let _ = member_dummy()
+        mut_copies.push(c.finish())
+        // stash member name for duplicate errors by wrapping in a status object later
+    }
+    (mut_copied, mut_copies, mut_next)
+}
+
+fn member_dummy() -> str { "".clone() }
+
+pub fn prepare_fork_copies_json(entries_json: str, documents_json: str, parent_conversation_id: i64, at_entry_id: i64, child_conversation_id: i64, next_document_id: i64) -> str {
+    let entries = vlist(pj(entries_json))
+    let docs = vlist(pj(documents_json))
+    let mut_entry: std.json.Value = .Null
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let wrapped = if jhas(e.clone(), "entry") { jget(e.clone(), "entry") } else { e.clone() }
+        if jint(wrapped.clone(), "id") == at_entry_id { mut_entry = e; break }
+    }
+    if mut_entry is .Null {
+        return "{\"ok\":false,\"error\":\"Entry ${at_entry_id} is not visible from conversation ${parent_conversation_id}\"}"
+    }
+    let wrapped = if jhas(mut_entry.clone(), "entry") { jget(mut_entry.clone(), "entry") } else { mut_entry.clone() }
+    let owning_conv = jint(wrapped.clone(), "conversationId")
+    let commit_seq = jint(mut_entry.clone(), "commitSeq")
+    // Attach entryId/commitSeq context to docs for output source.at is fork entry id.
+    let mut_docs = docs.clone()
+    for i in 0..mut_docs.len() {
+        mut_docs[i] = obj_set(mut_docs[i].clone(), "entryId", jnum(at_entry_id))
+    }
+    let copied0: Vec<str> = Vec.new<str>()
+    let copies0: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let (copied1, copies1, next1) = collect_fork_copies(mut_docs.clone(), owning_conv, jnum(commit_seq), "asOf", child_conversation_id, next_document_id, copied0, copies0)
+    // duplicates are detected in second pass too
+    let (copied2, copies2, next2) = collect_fork_copies(mut_docs.clone(), parent_conversation_id, jtxt("current"), "current", child_conversation_id, next1, copied1.clone(), copies1.clone())
+    if next2 < 0 {
+        // find duplicate message
+        let dup_member = "".clone()
+        let seen: Vec<str> = copied1.clone()
+        for i in 0..mut_docs.len() {
+            let src = mut_docs[i].clone()
+            let scope = scope_of(src.clone())
+            if jstr(scope.clone(), "kind") != "conversation" || jint(scope.clone(), "conversationId") != parent_conversation_id { continue }
+            if jstr(src.clone(), "fork") != "current" || !is_alive_at(src.clone(), jtxt("current")) { continue }
+            let kind = jstr(src.clone(), "kind")
+            let key = jstr(src.clone(), "key")
+            let addr_kind = "${kind}";
+            let _ = addr_kind
+            // Recreate address string simply for duplicate kind/key.
+            let fake = std.json.object()
+            fake.push("kind", jtxt(kind.clone()))
+            if jhas(src.clone(), "key") && !(jget(src.clone(), "key") is .Null) { fake.push("key", jget(src.clone(), "key")) }
+            let fs = std.json.object(); fs.push("kind", jtxt("conversation")); fs.push("conversationId", jnum(child_conversation_id))
+            fake.push("scope", fs.finish())
+            let addr = document_address_id_json(fake.finish().encode())
+            let found = false
+            for j in 0..seen.len() { if seen[j] == addr { found = true } }
+            if found { dup_member = if !key.is_empty() { "${kind}/${key}" } else { kind }; break }
+            seen.push(addr)
+        }
+        return "{\"ok\":false,\"error\":\"Fork selects multiple source documents for ${dup_member}\"}"
+    }
+    let out_copies: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..copies2.len() {
+        let c = copies2[i].clone()
+        let r = jget(c.clone(), "record")
+        let src = std.json.object()
+        src.push("id", jget(c.clone(), "sourceId"))
+        src.push("at", jnum(at_entry_id))
+        let o = std.json.object()
+        o.push("record", r)
+        o.push("source", src.finish())
+        out_copies.push(o.finish())
+    }
+    let res = std.json.object()
+    res.push("ok", std.json.Value.Bool { value: true })
+    res.push("copies", jlist(out_copies))
+    res.push("nextId", jnum(next2))
+    let _ = copied2
+    res.finish().encode()
+}
+
+pub fn apply_delta_ops_json(base_json: str, ops_json: str) -> str {
+    let base = pj(base_json)
+    let ops = vlist(pj(ops_json))
+    let mut_out = base.clone()
+    for i in 0..ops.len() {
+        let op = vlist(ops[i].clone())
+        if op.len() == 0 { continue }
+        let verb = jstr_v(op[0].clone())
+        if verb == "r" { mut_out = if op.len() > 1 { op[1].clone() } else { std.json.Value.Null } }
+        else if verb == "s" && op.len() > 2 {
+            let path = vlist(op[1].clone())
+            if path.len() == 1 && path[0] is .Str { value: key } { mut_out = obj_set(mut_out, key, op[2].clone()) }
+        } else if verb == "d" && op.len() > 1 {
+            let path = vlist(op[1].clone())
+            if path.len() == 1 && path[0] is .Str { value: key } {
+                let o = std.json.object()
+                if mut_out is .Object { keys, values } {
+                    for j in 0..keys.len() { if keys[j] != key { o.push(keys[j].clone(), values[j].clone()) } }
+                }
+                mut_out = o.finish()
+            }
+        } else if verb == "a" && op.len() > 2 {
+            let path = vlist(op[1].clone())
+            if path.len() == 1 && path[0] is .Str { value: key } {
+                let child = jget(mut_out.clone(), key.clone())
+                let arr = vlist(child)
+                let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                for j in 0..arr.len() { out.push(arr[j].clone()) }
+                out.push(op[2].clone())
+                mut_out = obj_set(mut_out, key, jlist(out))
+            }
+        }
+    }
+    mut_out.encode()
+}
+
+fn record_is_current_only(record: std.json.Value) -> bool {
+    let scope = jget(record.clone(), "scope")
+    if jstr(scope, "kind") != "conversation" { return true }
+    jstr(record, "history") == "latest"
+}
+
+pub fn materialize_document_json(record_json: str, revisions_json: str, at_json: str) -> str {
+    let record = pj(record_json)
+    let at = pj(at_json)
+    let id = jint(record.clone(), "id")
+    if !(at is .Str { value: s } && s == "current") && record_is_current_only(record.clone()) {
+        return "{\"ok\":false,\"error\":\"Document ${id} does not retain historical content\"}"
+    }
+    if !is_alive_at(record.clone(), at.clone()) {
+        return "{\"ok\":true,\"document\":null}"
+    }
+    let upper = if at is .Str { value: s } && s == "current" { 9007199254740991i64 } else { jint_v(at) }
+    let revs = vlist(pj(revisions_json))
+    let mut_base_seq: i64 = -1
+    let mut_base_version: i64 = 0
+    let mut_base_value = "{}".clone()
+    for i in 0..revs.len() {
+        let r = revs[i].clone()
+        let seq = jint(r.clone(), "seq")
+        if jstr(r.clone(), "kind") == "base" && seq <= upper && seq > mut_base_seq {
+            mut_base_seq = seq
+            mut_base_version = jint(r.clone(), "version")
+            mut_base_value = jget(r.clone(), "value").encode()
+            if !jhas(r.clone(), "value") {
+                let c = jget(r.clone(), "content")
+                if c is .Object { .. } { mut_base_value = jget(c.clone(), "value").encode() }
+            }
+        }
+    }
+    if mut_base_seq < 0 {
+        return "{\"ok\":false,\"error\":\"Document ${id} is missing a required base\"}"
+    }
+    let mut_val = pj(mut_base_value)
+    let mut_deltas = 0u64
+    for i in 0..revs.len() {
+        let r = revs[i].clone()
+        let seq = jint(r.clone(), "seq")
+        if seq > mut_base_seq && seq <= upper {
+            if jstr(r.clone(), "kind") != "delta" || jint(r.clone(), "version") != mut_base_version {
+                return "{\"ok\":false,\"error\":\"Document ${id} crosses a stored version boundary without a base\"}"
+            }
+            let ops = if jhas(r.clone(), "ops") { jget(r.clone(), "ops") } else { jget(r.clone(), "content") }
+            mut_val = pj(apply_delta_ops_json(mut_val.encode(), ops.encode()))
+            mut_deltas += 1
+        }
+    }
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    let doc = std.json.object()
+    doc.push("record", record)
+    doc.push("version", jnum(mut_base_version))
+    doc.push("value", mut_val)
+    doc.push("deltasSinceBase", jnum(mut_deltas.to_i64()))
+    o.push("document", doc.finish())
+    o.finish().encode()
+}
+
+/// Retention plan for persisted document revisions: current-only documents drop revisions before
+/// their latest base and drop all revisions at retirement; rewindable history is preserved.
+pub fn retention_plan_json(record_json: str, revisions_json: str, retired_json: str) -> str {
+    let record = pj(record_json)
+    let revs = vlist(pj(revisions_json))
+    let retired = pj(retired_json) is .Bool { value: true }
+    let current_only = record_is_current_only(record)
+    let keep: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if !current_only {
+        for i in 0..revs.len() { keep.push(revs[i].clone()) }
+    } else if !retired {
+        // Keep the latest base and every delta after it.
+        let mut_base_idx: i64 = -1
+        let mut_base_seq: i64 = -1
+        for i in 0..revs.len() {
+            let r = revs[i].clone()
+            if jstr(r.clone(), "kind") == "base" {
+                let seq = jint(r, "seq")
+                if seq >= mut_base_seq { mut_base_seq = seq; mut_base_idx = i.to_i64() }
+            }
+        }
+        if mut_base_idx >= 0 {
+            for i in mut_base_idx.to_u64()..revs.len() { keep.push(revs[i].clone()) }
+        }
+    }
+    let o = std.json.object()
+    o.push("keep", jlist(keep))
+    o.push("cleared", std.json.Value.Bool { value: current_only && (retired || keep.len() == 0) })
+    o.finish().encode()
+}
+
+/// Compact a document's history into one base revision at the given sequence (checkpointWhen).
+pub fn compact_document_json(record_json: str, revisions_json: str, seq: i64) -> str {
+    let mat = pj(materialize_document_json(record_json, revisions_json, "${seq}"))
+    if !jbool(mat.clone(), "ok") { return mat.encode() }
+    let doc = jget(mat, "document")
+    if doc is .Null { return "{\"ok\":false,\"error\":\"Document has no value at ${seq}\"}" }
+    let rec = jget(doc.clone(), "record")
+    let version = jint(doc.clone(), "version")
+    let value = jget(doc, "value")
+    let r = std.json.object()
+    r.push("seq", jnum(seq))
+    r.push("kind", jtxt("base"))
+    r.push("version", jnum(version))
+    r.push("value", value)
+    let out = std.json.object()
+    out.push("ok", std.json.Value.Bool { value: true })
+    out.push("record", rec)
+    out.push("revisions", jlist([r.finish()]))
+    out.push("deltasSinceBase", jnum(0))
+    out.finish().encode()
+}
+
+/// Content-addressed blob lifecycle with reference counting and GC planning.
+pub fn blob_content_id(data: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(data).view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn blob_retain_json(state_json: str, data: str, owner: str) -> str {
+    let state = pj(state_json)
+    let id = blob_content_id(data.clone())
+    let blobs = if jget(state.clone(), "blobs") is .Object { .. } { jget(state.clone(), "blobs") } else { std.json.object().finish() }
+    let prev = jget(blobs.clone(), id.clone())
+    let refs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if prev is .Object { .. } {
+        let old_refs = vlist(jget(prev.clone(), "refs"))
+        for i in 0..old_refs.len() { refs.push(old_refs[i].clone()) }
+    }
+    let mut_has = false
+    for i in 0..refs.len() { if jstr_v(refs[i].clone()) == owner { mut_has = true } }
+    if !mut_has { refs.push(jtxt(owner)) }
+    let ent = std.json.object()
+    ent.push("size", jnum(data.len().to_i64()))
+    ent.push("refs", jlist(refs))
+    let next_blobs = obj_set(blobs, id.clone(), ent.finish())
+    let next = obj_set(state, "blobs", next_blobs)
+    next.encode()
+}
+
+pub fn blob_release_json(state_json: str, data: str, owner: str) -> str {
+    let state = pj(state_json)
+    let id = blob_content_id(data)
+    let blobs = jget(state.clone(), "blobs")
+    if !jhas(blobs.clone(), id.clone()) { return state.encode() }
+    let prev = jget(blobs.clone(), id.clone())
+    let old_refs = vlist(jget(prev.clone(), "refs"))
+    let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..old_refs.len() { if jstr_v(old_refs[i].clone()) != owner { kept.push(old_refs[i].clone()) } }
+    let mut_blobs = blobs
+    if kept.len() == 0 {
+        let o = std.json.object()
+        if mut_blobs is .Object { keys, values } {
+            for i in 0..keys.len() { if keys[i] != id { o.push(keys[i].clone(), values[i].clone()) } }
+        }
+        mut_blobs = o.finish()
+    } else {
+        let ent = std.json.object()
+        ent.push("size", jget(prev.clone(), "size"))
+        ent.push("refs", jlist(kept.clone()))
+        mut_blobs = obj_set(mut_blobs, id.clone(), ent.finish())
+        let _ = kept
+    }
+    let next = obj_set(state, "blobs", mut_blobs)
+    next.encode()
+}
+
+pub fn blob_gc_json(dir: str, state_json: str) -> str needs { std.sys.Fs } {
+    let state = pj(state_json)
+    let blobs = jget(state, "blobs")
+    let removed: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let entries = std.sys.Fs.list(dir.clone()) ?? []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind != .File { continue }
+        if !jhas(blobs.clone(), e.name.clone()) {
+            let p = std.path.join(dir.clone(), e.name.clone())
+            let ok = try { std.sys.Fs.remove(p)?; true } catch { _ => false }
+            if ok { removed.push(jtxt(e.name.clone())) }
+        }
+    }
+    let o = std.json.object()
+    o.push("removed", jlist(removed))
+    o.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// IndexedDB-compatible key comparison, ranges, cursors and atomic transactions
+// ---------------------------------------------------------------------------
+
+fn idb_kind(v: std.json.Value) -> i64 {
+    match v {
+        .Number { .. } => 1,
+        .Str { .. } => 2,
+        .List { .. } => 3,
+        .Bool { .. } => 4,
+        _ => 0,
+    }
+}
+
+fn idb_cmp(a: std.json.Value, b: std.json.Value) -> i32 {
+    let ka = idb_kind(a.clone())
+    let kb = idb_kind(b.clone())
+    if ka != kb { return if ka < kb { -1 } else { 1 } }
+    if ka == 1 {
+        let ta = match a.clone() { .Number { value } => value.text.clone(), _ => "0".clone() }
+        let tb = match b.clone() { .Number { value } => value.text.clone(), _ => "0".clone() }
+        let fa = std.num.parse_f64(ta) catch { _ => 0.0 }
+        let fb = std.num.parse_f64(tb) catch { _ => 0.0 }
+        return if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+    }
+    if ka == 2 {
+        let sa = match a.clone() { .Str { value } => value, _ => "".clone() }
+        let sb = match b.clone() { .Str { value } => value, _ => "".clone() }
+        return if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+    }
+    if ka == 3 {
+        let la = vlist(a)
+        let lb = vlist(b)
+        let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+        for i in 0..n {
+            let c = idb_cmp(la[i].clone(), lb[i].clone())
+            if c != 0 { return c }
+        }
+        return if la.len() < lb.len() { -1 } else if la.len() > lb.len() { 1 } else { 0 }
+    }
+    let ca = match a { .Bool { value } => value, _ => false }
+    let cb = match b { .Bool { value } => value, _ => false }
+    if ca == cb { 0 } else if !ca { -1 } else { 1 }
+}
+
+pub fn idb_key_compare_json(a_json: str, b_json: str) -> str {
+    let c = idb_cmp(pj(a_json), pj(b_json))
+    if c < 0 { "-1".clone() } else if c > 0 { "1".clone() } else { "0".clone() }
+}
+
+fn range_accept(key: std.json.Value, range: std.json.Value) -> bool {
+    if range is .Null { return true }
+    if range is .Object { .. } {
+        let lower = jget(range.clone(), "lower")
+        let upper = jget(range.clone(), "upper")
+        if !(lower is .Null) {
+            let c = idb_cmp(key.clone(), jget(lower.clone(), "value"))
+            let open = jbool(lower, "open")
+            if open { if c <= 0 { return false } } else { if c < 0 { return false } }
+        }
+        if !(upper is .Null) {
+            let c = idb_cmp(key.clone(), jget(upper.clone(), "value"))
+            let open = jbool(upper, "open")
+            if open { if c >= 0 { return false } } else { if c > 0 { return false } }
+        }
+        return true
+    }
+    true
+}
+
+pub fn idb_scan_json(records_json: str, range_json: str, direction: str, limit: i64) -> str {
+    let records = vlist(pj(records_json))
+    let range = pj(range_json)
+    let matched: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..records.len() {
+        let rec = records[i].clone()
+        let key = if jhas(rec.clone(), "key") { jget(rec.clone(), "key") } else { jget(rec.clone(), "id") }
+        if range_accept(key, range.clone()) { matched.push(rec) }
+    }
+    let n = matched.len()
+    let a = 1u64
+    while a < n {
+        let key = matched[a].clone()
+        let k1 = if jhas(key.clone(), "key") { jget(key.clone(), "key") } else { jget(key.clone(), "id") }
+        let j = a
+        let go = true
+        while j > 0 && go {
+            let prev = matched[j - 1].clone()
+            let k0 = if jhas(prev.clone(), "key") { jget(prev.clone(), "key") } else { jget(prev.clone(), "id") }
+            if idb_cmp(k0, k1.clone()) > 0 { matched[j] = prev; j -= 1 } else { go = false }
+        }
+        matched[j] = key
+        a += 1
+    }
+    let reverse = direction == "prev" || direction == "prevunique"
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let unique = direction == "nextunique" || direction == "prevunique"
+    let mut_last: std.json.Value = .Null
+    let count = 0u64
+    let i = 0u64
+    while i < matched.len() && (limit < 0 || count < limit.to_u64()) {
+        let idx = if reverse { matched.len() - 1 - i } else { i }
+        let rec = matched[idx].clone()
+        let key = if jhas(rec.clone(), "key") { jget(rec.clone(), "key") } else { jget(rec.clone(), "id") }
+        let skip = unique && !(mut_last is .Null) && idb_cmp(mut_last.clone(), key.clone()) == 0
+        if !skip {
+            out.push(rec)
+            mut_last = key
+            count += 1
+        }
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("items", jlist(out))
+    o.push("hasMore", std.json.Value.Bool { value: i < matched.len() })
+    o.finish().encode()
+}
+
+fn vec_str_json(items: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() { out.push(jtxt(items[i].clone())) }
+    out
+}
+
+fn idb_path_values(value: std.json.Value, path: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match path {
+        .Str { value: key } => {
+            let parts = key.clone().split(".")
+            let cur = value.clone()
+            for pi in 0..parts.len() {
+                let seg = parts[pi].clone()
+                if pi + 1 == parts.len() {
+                    let k = jget(cur.clone(), seg)
+                    if !(k is .Null) { out.push(k) }
+                } else {
+                    let nxt = jget(cur.clone(), seg)
+                    if nxt is .Null { break }
+                    cur = nxt
+                }
+            }
+        },
+        .List { items } => {
+            let keys: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let mut_ok = true
+            for i in 0..items.len() {
+                let pv = idb_path_values(value.clone(), items[i].clone())
+                if pv.len() == 0 { mut_ok = false; break }
+                for x in pv { keys.push(x.clone()) }
+            }
+            if mut_ok && keys.len() > 0 { out.push(jlist(keys)) }
+        },
+        _ => {
+            let k = jget(value, "key")
+            if !(k is .Null) { out.push(k) }
+        },
+    }
+    out
+}
+
+fn idb_index_keys(idx: std.json.Value, value: std.json.Value) -> Vec<std.json.Value> {
+    let raw = idb_path_values(value, jget(idx.clone(), "keyPath"))
+    let mut_out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let multi = jbool(idx, "multiEntry")
+    for i in 0..raw.len() {
+        let k = raw[i].clone()
+        if multi && k is .List { items } {
+            for j in 0..items.len() {
+                let item = items[j].clone()
+                let mut_dup = false
+                for m in 0..mut_out.len() {
+                    if idb_cmp(mut_out[m].clone(), item.clone()) == 0 { mut_dup = true }
+                }
+                if !mut_dup && !(item is .Null) { mut_out.push(item) }
+            }
+        } else {
+            let mut_dup = false
+            for m in 0..mut_out.len() { if idb_cmp(mut_out[m].clone(), k.clone()) == 0 { mut_dup = true } }
+            if !mut_dup { mut_out.push(k) }
+        }
+    }
+    mut_out
+}
+
+fn idb_store_key(store: std.json.Value, rec: std.json.Value) -> std.json.Value {
+    let kp = jstr(store.clone(), "keyPath")
+    if kp.len() > 0 { jget(rec, kp) } else { jget(rec, "key") }
+}
+
+/// Scan a store index (compound keys and multiEntry supported) with range/direction/limit.
+pub fn idb_index_scan_json(state_json: str, store_name: str, index_name: str, range_json: str, direction: str, limit: i64) -> str {
+    let state = pj(state_json)
+    let store = jget(jget(state, "stores"), store_name.clone())
+    if store is .Null { return "{\"ok\":false,\"error\":\"NotFoundError: object store ${store_name} does not exist\"}" }
+    let indexes = vlist(jget(store.clone(), "indexes"))
+    let mut_idx: std.json.Value = .Null
+    for i in 0..indexes.len() {
+        if jstr(indexes[i].clone(), "name") == index_name { mut_idx = indexes[i].clone() }
+    }
+    if mut_idx is .Null { return "{\"ok\":false,\"error\":\"NotFoundError: index ${index_name} does not exist\"}" }
+    let range = pj(range_json)
+    let recs = vlist(jget(store.clone(), "records"))
+    let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for ri in 0..recs.len() {
+        let rec = recs[ri].clone()
+        let pk = idb_store_key(store.clone(), rec.clone())
+        let ikeys = idb_index_keys(mut_idx.clone(), rec.clone())
+        for ki in 0..ikeys.len() {
+            let e = std.json.object()
+            e.push("key", ikeys[ki].clone())
+            e.push("primaryKey", pk.clone())
+            e.push("value", rec.clone())
+            entries.push(e.finish())
+        }
+    }
+    // sort by (key, primaryKey)
+    let n = entries.len()
+    let a = 1u64
+    while a < n {
+        let key = entries[a].clone()
+        let j = a
+        let go = true
+        while j > 0 && go {
+            let prev = entries[j - 1].clone()
+            let ck = idb_cmp(jget(prev.clone(), "key"), jget(key.clone(), "key"))
+            let cp = if ck == 0 { idb_cmp(jget(prev.clone(), "primaryKey"), jget(key.clone(), "primaryKey")) } else { ck }
+            if cp > 0 { entries[j] = prev; j -= 1 } else { go = false }
+        }
+        entries[j] = key
+        a += 1
+    }
+    let reverse = direction == "prev" || direction == "prevunique"
+    let unique = direction == "nextunique" || direction == "prevunique"
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_last: std.json.Value = .Null
+    let mut_has_last = false
+    let mut_more = false
+    let seen: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_count = 0i64
+    for i in 0..entries.len() {
+        let idx = if reverse { entries.len() - 1 - i } else { i }
+        let ent = entries[idx].clone()
+        let k = jget(ent.clone(), "key")
+        if !range_accept(k.clone(), range.clone()) { continue }
+        if unique && mut_has_last && idb_cmp(mut_last.clone(), k.clone()) == 0 { continue }
+        if limit >= 0 && mut_count >= limit { mut_more = true; break }
+        out.push(ent)
+        mut_last = k
+        mut_has_last = true
+        mut_count += 1
+    }
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("items", jlist(out))
+    o.push("hasMore", std.json.Value.Bool { value: mut_more })
+    o.finish().encode()
+}
+
+pub fn idb_transaction_json(state_json: str, ops_json: str) -> str {
+    // state: {stores: {name: {keyPath: str, autoIncrement: bool, records: [...]}}, nextKey}
+    let state = pj(state_json)
+    let ops = vlist(pj(ops_json))
+    let mut_next = jint(state.clone(), "nextKey")
+    if mut_next < 1 { mut_next = 1 }
+    let mut_state = state.clone()
+    let mut_results: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..ops.len() {
+        let op = ops[i].clone()
+        let kind = jstr(op.clone(), "op")
+        let store_name = jstr(op.clone(), "store")
+        let stores = jget(mut_state.clone(), "stores")
+        let mut_store = jget(stores.clone(), store_name.clone())
+        if mut_store is .Null { return "{\"ok\":false,\"error\":\"NotFoundError: object store ${store_name} does not exist\"}" }
+        let mut_recs = vlist(jget(mut_store.clone(), "records"))
+        let key_path = jstr(mut_store.clone(), "keyPath")
+        if kind == "clear" {
+            mut_recs = Vec.new<std.json.Value>()
+        } else if kind == "delete" {
+            let target = jget(op.clone(), "key")
+            let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_recs.len() {
+                let k = if key_path.len() > 0 { jget(mut_recs[j].clone(), key_path.clone()) } else { jget(mut_recs[j].clone(), "key") }
+                if idb_cmp(k, target.clone()) != 0 { kept.push(mut_recs[j].clone()) }
+            }
+            mut_recs = kept
+        } else if kind == "put" || kind == "add" {
+            let mut_val = jget(op.clone(), "value")
+            let explicit_key = jget(op.clone(), "key")
+            let mut_key = if !(explicit_key is .Null) { explicit_key }
+                else if key_path.len() > 0 { jget(mut_val.clone(), key_path.clone()) }
+                else { jget(mut_val.clone(), "key") }
+            if mut_key is .Null || (mut_key is .Number { value } && jint_v(mut_key.clone()) == 0) {
+                if jbool(mut_store.clone(), "autoIncrement") {
+                    mut_key = jnum(mut_next)
+                    mut_next += 1
+                    if key_path.len() > 0 { mut_val = obj_set(mut_val, key_path.clone(), mut_key.clone()) }
+                } else { return "{\"ok\":false,\"error\":\"DataError: key is required\"}" }
+            }
+            // Unique index constraints if present (compound and multiEntry aware).
+            let indexes = vlist(jget(mut_store.clone(), "indexes"))
+            for ii in 0..indexes.len() {
+                let idx = indexes[ii].clone()
+                if jbool(idx.clone(), "unique") {
+                    let ikeys = idb_index_keys(idx.clone(), mut_val.clone())
+                    for ik in 0..ikeys.len() {
+                        let ikey = ikeys[ik].clone()
+                        for j in 0..mut_recs.len() {
+                            let old = mut_recs[j].clone()
+                            let old_key = if key_path.len() > 0 { jget(old.clone(), key_path.clone()) } else { jget(old.clone(), "key") }
+                            if kind == "put" && idb_cmp(old_key, mut_key.clone()) == 0 { continue }
+                            let old_iks = idb_index_keys(idx.clone(), old)
+                            for oi in 0..old_iks.len() {
+                                if idb_cmp(old_iks[oi].clone(), ikey.clone()) == 0 {
+                                    return "{\"ok\":false,\"error\":\"ConstraintError: index ${jstr(idx, "name")} already has key\"}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut_found = false
+            let mut_new: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_recs.len() {
+                let old = mut_recs[j].clone()
+                let old_key = if key_path.len() > 0 { jget(old.clone(), key_path.clone()) } else { jget(old.clone(), "key") }
+                if idb_cmp(old_key, mut_key.clone()) == 0 {
+                    if kind == "add" { return "{\"ok\":false,\"error\":\"ConstraintError: key already exists\"}" }
+                    let stored = if key_path.len() > 0 { mut_val.clone() } else { obj_set(mut_val.clone(), "key", mut_key.clone()) }
+                    mut_new.push(stored)
+                    mut_found = true
+                } else { mut_new.push(old) }
+            }
+            if !mut_found {
+                let stored = if key_path.len() > 0 { mut_val } else { obj_set(mut_val, "key", mut_key) }
+                mut_new.push(stored)
+            }
+            mut_recs = mut_new
+        } else if kind == "get" {
+            let target = jget(op.clone(), "key")
+            let mut_found: std.json.Value = .Null
+            for j in 0..mut_recs.len() {
+                let rk = idb_store_key(mut_store.clone(), mut_recs[j].clone())
+                if idb_cmp(rk, target.clone()) == 0 { mut_found = mut_recs[j].clone() }
+            }
+            mut_results.push(mut_found)
+        } else if kind == "getAll" {
+            let mut_all: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for j in 0..mut_recs.len() { mut_all.push(mut_recs[j].clone()) }
+            mut_results.push(jlist(mut_all))
+        } else if kind == "count" {
+            mut_results.push(jnum(mut_recs.len().to_i64()))
+        } else {
+            return "{\"ok\":false,\"error\":\"DataError: unknown operation ${kind}\"}"
+        }
+        let mut_store2 = obj_set(mut_store, "records", jlist(mut_recs))
+        let mut_stores = obj_set(stores, store_name, mut_store2)
+        mut_state = obj_set(mut_state, "stores", mut_stores)
+    }
+    mut_state = obj_set(mut_state, "nextKey", jnum(mut_next))
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("state", mut_state)
+    o.push("results", jlist(mut_results))
+    o.push("events", jlist(vec_str_json(["transaction.complete"])))
+    o.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare Durable Object alarm / task runner loop semantics
+// ---------------------------------------------------------------------------
+
+pub fn cloudflare_alarm_at_json(wake_json: str, offset: i64, now: i64, heartbeat_ms: i64) -> str {
+    let wake = pj(wake_json)
+    let active = jbool(wake.clone(), "active")
+    let has_at = jhas(wake.clone(), "at") && !(jget(wake.clone(), "at") is .Null)
+    let heartbeat = if active { now + heartbeat_ms } else { -1 }
+    let sleep_at = if has_at { jint(wake, "at") - offset } else { -1 }
+    let at = if heartbeat < 0 { sleep_at }
+        else if sleep_at < 0 { heartbeat }
+        else if heartbeat < sleep_at { heartbeat } else { sleep_at }
+    if at < 0 { "null".clone() } else { "${at}" }
+}
+
+pub fn cloudflare_arm_json(wake_json: str, offset: i64, now: i64, heartbeat_ms: i64) -> str {
+    let alarm = cloudflare_alarm_at_json(wake_json, offset, now, heartbeat_ms)
+    if alarm == "null" { "{\"action\":\"deleteAlarm\",\"at\":null}".clone() }
+    else { "{\"action\":\"setAlarm\",\"at\":${alarm}}" }
+}
+
+pub fn cloudflare_native_timer_declined_json(in_workers: bool, background: bool) -> str {
+    let declined = in_workers && background
+    if declined { "null".clone() } else { "{\"armed\":true}" }
+}
+
+/// Constructor/open fallback heartbeat alarm: if no alarm exists or the existing alarm is later than
+/// `now + heartbeat_ms`, arm the fallback; otherwise keep the existing alarm.
+pub fn cloudflare_open_arm_json(current_alarm_json: str, now: i64, heartbeat_ms: i64) -> str {
+    let cur = pj(current_alarm_json)
+    let fallback = now + heartbeat_ms
+    let mut_has = false
+    let mut_cur: i64 = 0
+    match cur {
+        .Number { value } => { mut_cur = parse_i64_lenient_safe(value.text.clone()); mut_has = true },
+        _ => (),
+    }
+    if !mut_has || mut_cur > fallback {
+        "{\"action\":\"setAlarm\",\"at\":${fallback},\"fallback\":true}"
+    } else {
+        "{\"action\":\"keepAlarm\",\"at\":${mut_cur},\"fallback\":false}"
+    }
+}
+
+fn parse_i64_lenient_safe(t_in: str) -> i64 {
+    let t = trim_ws_s(t_in.clone())
+    let neg = t.len() > 0 && t.byte(0) == '-'
+    let start = if neg { 1u64 } else { 0u64 }
+    let acc: i64 = 0
+    let i = start
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { acc = acc * 10 + (c - '0').to_i64() } else { break }
+        i += 1
+    }
+    if neg { -acc } else { acc }
+}
+
+fn wake_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if jbool(a.clone(), "active") != jbool(b.clone(), "active") { return false }
+    let aa = jget(a, "at")
+    let ba = jget(b, "at")
+    if aa is .Null && ba is .Null { return true }
+    if aa is .Null || ba is .Null { return false }
+    jint_v(aa) == jint_v(ba)
+}
+
+/// Host onWake delivery: notify on the first wake and whenever `{active, at}` changed; an
+/// identical wake is suppressed. `lastWake` is the value to retain after this call (a throw from
+/// the host callback must leave the previous lastWake unchanged, so callers can pass their own).
+pub fn cloudflare_wake_notify_json(last_wake_json: str, next_wake_json: str) -> str {
+    let last = pj(last_wake_json)
+    let next = pj(next_wake_json)
+    let has_last = !(last is .Null)
+    let changed = !has_last || !wake_same(last.clone(), next.clone())
+    let kept = if changed { next.clone() } else { last.clone() }
+    let o = std.json.object()
+    o.push("notify", std.json.Value.Bool { value: changed })
+    o.push("wake", next)
+    o.push("lastWake", kept)
+    o.finish().encode()
+}
+
+/// One Durable Object alarm turn: re-arm with active wake before running work, then drive tasks
+/// through the scheduler (so a due sleep resumes from its alarm after eviction).
+pub fn cloudflare_alarm_turn_json(state_json: str, definitions_json: str, offset: i64, now: i64, heartbeat_ms: i64, handler: str -> str from { handler }) -> str {
+    let wake = pi_sessions.durable_scheduler.scheduler_wake_json(state_json.clone(), now)
+    let active_wake = obj_set(pj(wake.clone()), "active", std.json.Value.Bool { value: true })
+    let alarm = cloudflare_arm_json(active_wake.encode(), offset, now, heartbeat_ms)
+    let driven = pi_sessions.durable_scheduler.scheduler_drive_json(state_json, definitions_json, now, handler)
+    let after_wake = pi_sessions.durable_scheduler.scheduler_wake_json(driven.clone(), now)
+    let next_alarm = cloudflare_arm_json(after_wake.clone(), offset, now, heartbeat_ms)
+    let o = std.json.object()
+    o.push("state", pj(driven))
+    o.push("wake", pj(after_wake))
+    o.push("armedBefore", pj(alarm))
+    o.push("armedAfter", pj(next_alarm))
+    o.finish().encode()
+}
+
+// ---------------------------------------------------------------------------
+// Session document cache retention, watches and observers
+// ---------------------------------------------------------------------------
+
+fn trim_ws_s(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\n' || s.byte(a) == '\r') { a += 1 }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\n' || s.byte(b - 1) == '\r') { b -= 1 }
+    s[a..b].clone()
+}
+
+fn compact_path_key(path: std.json.Value) -> str { path.encode() }
+
+/// Fold pending commit deltas: sets on the same field replace earlier ones; when folded
+/// operations exceed Chord's 10,000-op budget the final value replaces the root.
+pub fn session_watch_fold_ops_json(commits_json: str) -> str {
+    let commits = vlist(pj(commits_json))
+    if commits.len() == 0 { return "{\"value\":null,\"ops\":[]}".clone() }
+    let final_value = jget(commits[commits.len() - 1].clone(), "value")
+    let paths: Vec<str> = Vec.new<str>()
+    let ops: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_root = false
+    for ci in 0..commits.len() {
+        let cops = vlist(jget(commits[ci].clone(), "ops"))
+        for oi in 0..cops.len() {
+            let cop = cops[oi].clone()
+            let opv = vlist(cop.clone())
+            if opv.len() == 0 { continue }
+            let verb = jstr_v(opv[0].clone())
+            if verb == "r" { mut_root = true; continue }
+            if opv.len() >= 3 {
+                let pk = compact_path_key(opv[1].clone())
+                let mut_found = false
+                for pi in 0..paths.len() {
+                    if paths[pi] == pk { ops[pi] = cop.clone(); mut_found = true }
+                }
+                if !mut_found { paths.push(pk); ops.push(cop.clone()) }
+            } else { ops.push(cop.clone()) }
+        }
+    }
+    if mut_root || ops.len() > 10000u64 {
+        let rops: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let r = std.json.Value.List { items: std.buf.new<std.json.Value>() }
+        let b = std.buf.new<std.json.Value>()
+        std.buf.push(mut b, jtxt("r"))
+        std.buf.push(mut b, final_value.clone())
+        rops.push(std.json.Value.List { items: b })
+        let o = std.json.object()
+        o.push("value", final_value)
+        o.push("ops", jlist(rops))
+        return o.finish().encode()
+    }
+    let o = std.json.object()
+    o.push("value", final_value)
+    o.push("ops", jlist(ops))
+    o.finish().encode()
+}
+
+/// Simulate a document watch lifecycle: acquisition, queued commits before start, serialized
+/// callbacks, folding of commits made while a callback is in flight, stop and close.
+pub fn session_document_watch_events_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let mut_value: std.json.Value = .Null
+    let mut_acquired = false
+    let mut_started = false
+    let mut_active = false
+    let mut_stopped = false
+    let mut_closed = false
+    let mut_pending: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_deliveries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_end: std.json.Value = .Null
+    let mut_pin = 0i64
+    for ei in 0..events.len() {
+        let ev = events[ei].clone()
+        let ty = jstr(ev.clone(), "type")
+        if ty == "acquire" {
+            let v = jget(ev.clone(), "value")
+            if v is .Null { continue }
+            mut_value = v
+            mut_acquired = true
+            mut_pin += 1
+        } else if ty == "commit" {
+            if !mut_acquired || mut_stopped || mut_closed { continue }
+            let c = std.json.object()
+            c.push("value", jget(ev.clone(), "value"))
+            c.push("ops", jget(ev.clone(), "ops"))
+            mut_pending.push(c.finish())
+        } else if ty == "start" {
+            if !mut_acquired || mut_stopped || mut_closed { continue }
+            mut_started = true
+        } else if ty == "callback_start" {
+            if !mut_started || mut_active || mut_stopped || mut_closed || mut_pending.len() == 0 { continue }
+            let folded = pj(session_watch_fold_ops_json(std.json.Value.List { items: std.buf.new<std.json.Value>() }.encode()))
+            let folded2 = pj(session_watch_fold_ops_json(jlist(mut_pending.clone()).encode()))
+            let _ = folded
+            mut_pending.clear()
+            mut_active = true
+            mut_value = jget(folded2.clone(), "value")
+            let d = std.json.object()
+            d.push("value", mut_value.clone())
+            d.push("ops", jget(folded2.clone(), "ops"))
+            mut_deliveries.push(d.finish())
+        } else if ty == "callback_end" {
+            mut_active = false
+        } else if ty == "stop" {
+            if mut_stopped || mut_closed { continue }
+            mut_stopped = true
+            mut_pending.clear()
+            mut_end = obj_of([("kind", jtxt("ended"))])
+            if mut_pin > 0 { mut_pin -= 1 }
+        } else if ty == "close" {
+            if mut_closed { continue }
+            mut_closed = true
+            mut_stopped = true
+            mut_pending.clear()
+            let eo = obj_of([("kind", jtxt("failed")), ("error", jtxt("session closed"))])
+            mut_end = eo
+            if mut_pin > 0 { mut_pin -= 1 }
+        }
+    }
+    let o = std.json.object()
+    o.push("value", mut_value)
+    o.push("deliveries", jlist(mut_deliveries))
+    o.push("pending", jnum(mut_pending.len().to_i64()))
+    o.push("active", std.json.Value.Bool { value: mut_active })
+    o.push("started", std.json.Value.Bool { value: mut_started })
+    o.push("end", mut_end)
+    o.push("pinned", jnum(mut_pin))
+    o.finish().encode()
+}
+
+/// Simulate observeDoc() address following: retirement emits the last value with no ops and
+/// `retired:true`; a later incarnation appears as a root replacement; detach is idempotent and
+/// stops delivery; close ends once with `failed: session closed`.
+pub fn session_observer_events_json(events_json: str) -> str {
+    let events = vlist(pj(events_json))
+    let mut_attached = false
+    let mut_detached = false
+    let mut_closed = false
+    let mut_incarnation: std.json.Value = .Null
+    let mut_value: std.json.Value = .Null
+    let mut_pin = 0i64
+    let mut_calls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_end: std.json.Value = .Null
+    for ei in 0..events.len() {
+        let ev = events[ei].clone()
+        let ty = jstr(ev.clone(), "type")
+        if ty == "acquire" {
+            let v = jget(ev.clone(), "value")
+            if v is .Null { continue }
+            mut_value = v
+            mut_incarnation = jget(ev.clone(), "id")
+            mut_attached = true
+            mut_pin = 1
+        } else if ty == "commit" {
+            if !mut_attached || mut_detached || mut_closed { continue }
+            let id = jget(ev.clone(), "id")
+            let kind = jstr(ev.clone(), "kind")
+            if kind == "retire" {
+                if id.encode() != mut_incarnation.encode() { continue }
+                let c = obj_of([
+                    ("kind", jtxt("value")), ("value", mut_value.clone()),
+                    ("ops", jlist(Vec.new<std.json.Value>())), ("retired", .Bool { value: true }),
+                ])
+                mut_calls.push(c)
+                mut_incarnation = .Null
+                mut_value = .Null
+                if mut_pin > 0 { mut_pin -= 1 }
+            } else if kind == "new" {
+                // New incarnation at the same address (possibly after retirement).
+                if id.encode() == mut_incarnation.encode() { continue }
+                let nv = jget(ev.clone(), "value")
+                let rops: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let b = std.buf.new<std.json.Value>()
+                std.buf.push(mut b, jtxt("r"))
+                std.buf.push(mut b, nv.clone())
+                rops.push(std.json.Value.List { items: b })
+                mut_calls.push(obj_of([
+                    ("kind", jtxt("value")), ("value", nv.clone()),
+                    ("ops", jlist(rops)), ("retired", .Bool { value: false }),
+                ]))
+                mut_incarnation = id
+                mut_value = nv
+                if mut_pin == 0 { mut_pin = 1 }
+            } else {
+                if id.encode() != mut_incarnation.encode() { continue }
+                let nv = jget(ev.clone(), "value")
+                mut_calls.push(obj_of([
+                    ("kind", jtxt("value")), ("value", nv.clone()),
+                    ("ops", jget(ev.clone(), "ops")), ("retired", .Bool { value: false }),
+                ]))
+                mut_value = nv
+            }
+        } else if ty == "detach" {
+            if !mut_attached || mut_detached { continue }
+            mut_detached = true
+            mut_attached = false
+            if mut_pin > 0 { mut_pin -= 1 }
+        } else if ty == "close" {
+            if mut_closed { continue }
+            mut_closed = true
+            if mut_attached { mut_end = obj_of([("kind", jtxt("failed")), ("error", jtxt("session closed"))]) }
+            mut_attached = false
+            if mut_pin > 0 { mut_pin -= 1 }
+        }
+    }
+    let o = std.json.object()
+    o.push("calls", jlist(mut_calls))
+    o.push("end", mut_end)
+    o.push("pinned", jnum(mut_pin))
+    o.push("value", mut_value)
+    o.finish().encode()
+}
+
+/// Session document cache retention: unattached, unpinned documents idle past retention are
+/// evicted; documents held by a transaction stay until the transaction releases them.
+pub fn session_cache_retention_json(cache_json: str, now: i64, retention_ms: i64) -> str {
+    let cache = pj(cache_json)
+    let docs = vlist(jget(cache.clone(), "documents"))
+    let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let evicted: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        let pinned = jbool(d.clone(), "pinned") || jbool(d.clone(), "hasWatch") || jbool(d.clone(), "attached") || jint(d.clone(), "holdCount") > 0
+        let last = jint(d.clone(), "lastUsedAt")
+        let expired = retention_ms >= 0 && now - last >= retention_ms
+        if !pinned && expired { evicted.push(jtxt(jstr(d.clone(), "id"))) }
+        else { kept.push(d.clone()) }
+    }
+    let o = std.json.object()
+    o.push("evicted", jlist(evicted))
+    o.push("kept", jlist(kept))
+    o.push("cached", jnum(kept.len().to_i64()))
+    o.finish().encode()
+}

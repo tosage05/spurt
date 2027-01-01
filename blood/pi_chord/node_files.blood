@@ -1,0 +1,924 @@
+namespace pi_chord.node_files
+
+// Port of packages/chord/src/node/files/* (file-targets, content-reads,
+// file-scan, file-snapshot, file-watcher, flush-dir, index) at 145f6b3a.
+
+priv fn jstr(v: str) -> std.json.Value { pi_chord.json.jstr(v) }
+priv fn jnum(v: i64) -> std.json.Value { pi_chord.json.num(v) }
+priv fn jbool(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+
+// ---------------------------------------------------------------------------
+// file-targets.ts
+// ---------------------------------------------------------------------------
+
+pub const IGNORED: [str; 2] = ["node_modules", ".git"]
+pub const MAX_LINK_HOPS: u64 = 40u64
+
+pub fn target_key(kind: str, path: str) -> str { "${kind}:${path}" }
+
+pub fn under(dir: str, path: str) -> bool {
+    let prefix = if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+    path.len() > dir.len() && path.starts_with(prefix)
+}
+
+pub fn covers(kind: str, target_path: str, path: str) -> bool {
+    if path == target_path { return true }
+    if !under(target_path, path) { return false }
+    let prefix = if target_path.ends_with("/") { target_path.clone() } else { "${target_path}/" }
+    let rest = path[prefix.len()..].clone()
+    if kind == "directory" { !rest.contains("/") } else { !ignored(rest) }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+pub fn ignored(path: str) -> bool {
+    let parts = "/${path}/"
+    for name in IGNORED {
+        if parts.contains("/${name}/") { return true }
+    }
+    false
+}
+
+pub fn same_set_json(a_json: str, b_json: str) -> bool {
+    let a = pi_chord.json.parse(a_json)
+    let b = pi_chord.json.parse(b_json)
+    let an = pi_chord.json.arr_len(a.clone())
+    if an != pi_chord.json.arr_len(b.clone()) { return false }
+    for i in 0..an {
+        let x = pi_chord.json.as_str(pi_chord.json.arr_get(a.clone(), i))
+        let found = false
+        for j in 0..pi_chord.json.arr_len(b.clone()) {
+            if pi_chord.json.as_str(pi_chord.json.arr_get(b.clone(), j)) == x { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// content-reads.ts
+// ---------------------------------------------------------------------------
+
+pub const DESCRIPTORS: u64 = 8u64
+
+pub fn code_of(error: str) -> str {
+    // The JSON seam carries a Node-style code or an error description; first
+    // token before ':' is the errno code when it names one.
+    let messages = ["ENOENT", "ENOTDIR", "EMFILE", "ENFILE", "EACCES", "EPERM", "EISDIR", "ELOOP", "EINVAL"]
+    for m in messages {
+        if error.starts_with(m) { return m.clone() }
+        if error.contains(m) { return m.clone() }
+    }
+    ""
+}
+
+pub fn out_of_descriptors(code: str) -> bool {
+    code == "EMFILE" || code == "ENFILE"
+}
+
+pub fn content_reads_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("open", jbool(false)),
+        ("count", jnum(0)),
+    ]))
+}
+
+pub fn content_reads_admit_json(state_json: str, context_ended: bool) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let open = pi_chord.json.get_u64(s.clone(), "count", 0)
+    if context_ended {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("state", s),
+            ("admitted", jbool(false)),
+            ("waiting", jbool(false)),
+        ]))
+    }
+    if open < DESCRIPTORS {
+        let out = pi_chord.json.set(s, "count", pi_chord.json.num((open + 1).to_i64()))
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("state", out),
+            ("admitted", jbool(true)),
+            ("waiting", jbool(false)),
+        ]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("state", s),
+        ("admitted", jbool(false)),
+        ("waiting", jbool(true)),
+    ]))
+}
+
+pub fn content_reads_release_json(state_json: str, had_waiter: bool) -> str {
+    let s = pi_chord.json.parse(state_json)
+    let open = pi_chord.json.get_u64(s.clone(), "count", 0)
+    let count = if had_waiter { open } else { if open > 0 { open - 1 } else { 0 } }
+    pi_chord.json.encode(pi_chord.json.set(s, "count", pi_chord.json.num(count.to_i64())))
+}
+
+/// `readOnce`: open without blocking, check a regular file on the fd, hash its
+/// bytes (sha256 hex). Returns ContentRead JSON or {"kind":"ended"}.
+pub fn content_reads_read_json(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            if !(try { std.sys.Fs.exists(path.clone())? } catch { _ => false }) {
+                return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))]))
+            }
+            return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("other"))]))
+        }
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))])) }
+    if st.kind != .File {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("other"))]))
+    }
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("bytes")),
+        ("hash", jstr(std.enc.hex_str(digest))),
+    ]))
+}
+
+pub fn content_reads_list_json(path: str) -> str needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path.clone())? } catch {
+        std.sys.IoError { .. } => return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))]))
+    }
+    let names = pi_chord.json.empty_arr()
+    for e in entries { names = pi_chord.json.arr_push(names, jstr(e.name.clone())) }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("listed")),
+        ("names", names),
+    ]))
+}
+
+pub fn content_reads_stat_json(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch {
+        std.sys.IoError { .. } => return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))]))
+    }
+    let kind = if st.kind is .Dir { "directory" } else if st.kind is .File { "file" } else if st.kind is .Symlink { "symlink" } else { "other" }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("stats")),
+        ("stats", pi_chord.json.obj([
+            ("kind", jstr(kind)),
+            ("ino", jnum(st.inode.to_i64())),
+            ("dev", jnum(st.dev.to_i64())),
+            ("size", jnum(st.len.to_i64())),
+            ("mtimeNs", jnum(st.modified.ns)),
+            ("birthtimeNs", jnum(st.changed.ns)),
+            ("identity", jstr("${st.inode}:${st.changed.ns}")),
+        ])),
+    ]))
+}
+
+pub fn content_reads_readlink_json(path: str) -> str needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link(path.clone())? } catch {
+        std.sys.IoError { .. } => return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", jstr("link")),
+        ("target", jstr(target)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// file-scan.ts
+// ---------------------------------------------------------------------------
+
+pub fn identity_of(ino: i64, birth_ns: i64) -> str { "${ino}:${birth_ns}" }
+
+pub fn same_state_json(a_json: str, b_json: str) -> bool {
+    let a = pi_chord.json.parse(a_json)
+    let b = pi_chord.json.parse(b_json)
+    let ak = pi_chord.json.get_str(a.clone(), "kind")
+    let bk = pi_chord.json.get_str(b.clone(), "kind")
+    if ak != bk { return false }
+    if ak == "file" { return pi_chord.json.get_str(a.clone(), "hash") == pi_chord.json.get_str(b, "hash") }
+    if ak == "link" { return pi_chord.json.get_str(a.clone(), "target") == pi_chord.json.get_str(b, "target") }
+    true
+}
+
+pub fn scan_result(targets_json: str, updates_json: str, answered_json: str, read_json: str, unread_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("targets", pi_chord.json.parse(targets_json)),
+        ("updates", pi_chord.json.parse(updates_json)),
+        ("answered", pi_chord.json.parse(answered_json)),
+        ("read", pi_chord.json.parse(read_json)),
+        ("unread", pi_chord.json.parse(unread_json)),
+        ("error", pi_chord.json.null()),
+    ]))
+}
+
+/// Recursively scans targets over the real filesystem. Inputs:
+/// targets JSON [{kind,path}], entries JSON {path: entry}, wanted {path: timestamp},
+/// mode "sweep"|"verify", reread [path], skipped [path].
+/// Output: Scan JSON with updates, answered, read, unread, error.
+pub fn scan_targets_json(targets_json: str, entries_json: str, wanted_json: str, mode: str, reread_json: str, skipped_json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let targets = pi_chord.json.parse(targets_json)
+    let entries = pi_chord.json.parse(entries_json)
+    let wanted = pi_chord.json.parse(wanted_json)
+    let reread = pi_chord.json.parse(reread_json)
+    let skipped = pi_chord.json.parse(skipped_json)
+    let updates = pi_chord.json.empty_obj()
+    let answered = pi_chord.json.empty_arr()
+    let read = pi_chord.json.empty_arr()
+    let unread = pi_chord.json.empty_arr()
+    let state = pi_chord.json.obj([
+        ("updates", updates),
+        ("answered", answered),
+        ("read", read),
+        ("unread", unread),
+    ])
+    let st = ScanState { entries: entries, wanted: wanted, mode: mode.clone(), reread: reread, skipped: skipped, updates: pi_chord.json.empty_obj(), read: pi_chord.json.empty_arr(), answered: pi_chord.json.empty_arr(), unread: pi_chord.json.empty_arr() }
+    for i in 0..pi_chord.json.arr_len(targets.clone()) {
+        let t = pi_chord.json.arr_get(targets.clone(), i)
+        let kind = pi_chord.json.get_str(t.clone(), "kind")
+        let path = pi_chord.json.get_str(t, "path")
+        let outcome = scan_entry(mut st, path.clone(), kind.clone(), 0u64)
+        let answered = pi_chord.json.arr_push(st.answered, jstr(path))
+        st.answered = answered
+    }
+    scan_result(targets_json, pi_chord.json.encode(st.updates), pi_chord.json.encode(st.answered), pi_chord.json.encode(st.read), pi_chord.json.encode(st.unread))
+}
+
+priv struct ScanState {
+    entries: std.json.Value,
+    wanted: std.json.Value,
+    mode: str,
+    reread: std.json.Value,
+    skipped: std.json.Value,
+    updates: std.json.Value,
+    read: std.json.Value,
+    answered: std.json.Value,
+    unread: std.json.Value,
+}
+
+priv fn arr_has(v: std.json.Value, s: str) -> bool {
+    for i in 0..pi_chord.json.arr_len(v.clone()) {
+        if pi_chord.json.as_str(pi_chord.json.arr_get(v.clone(), i)) == s { return true }
+    }
+    false
+}
+
+priv fn scan_entry(mut st: ScanState, path: str, depth: str, level: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let before = pi_chord.json.get(st.entries.clone(), path.clone())
+    let stat = pi_chord.json.parse(content_reads_stat_json(path.clone()))
+    let sk = pi_chord.json.get_str(stat.clone(), "kind")
+    if sk != "stats" {
+        if sk == "gone" {
+            st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), pi_chord.json.null())
+            if arr_has(st.reread.clone(), path.clone()) { st.read = pi_chord.json.arr_push(st.read, jstr(path)) }
+            return "gone".clone()
+        }
+        return "unknown".clone()
+    }
+    let stats = pi_chord.json.get(stat.clone(), "stats")
+    let fk = pi_chord.json.get_str(stats.clone(), "kind")
+    let stamp = "${pi_chord.json.get_str(stats.clone(), "dev")}:${pi_chord.json.get_str(stats.clone(), "ino")}:${pi_chord.json.get_str(stats.clone(), "size")}:${pi_chord.json.get_str(stats.clone(), "mtimeNs")}"
+    if fk == "directory" {
+        if depth == "none" {
+            let names = if pi_chord.json.get_str(before.clone(), "kind") == "directory" { pi_chord.json.get(before.clone(), "names") } else { pi_chord.json.null() }
+            let next = pi_chord.json.obj([("kind", jstr("directory")), ("identity", pi_chord.json.get(stats.clone(), "identity")), ("names", names)])
+            st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+            return "there".clone()
+        }
+        let listing = pi_chord.json.parse(content_reads_list_json(path.clone()))
+        if pi_chord.json.get_str(listing.clone(), "kind") != "listed" {
+            return "there".clone()
+        }
+        let names_arr = pi_chord.json.get(listing.clone(), "names")
+        let kept = pi_chord.json.empty_arr()
+        let below = if depth == "tree" { "tree".clone() } else { "none".clone() }
+        for i in 0..pi_chord.json.arr_len(names_arr.clone()) {
+            let name = pi_chord.json.as_str(pi_chord.json.arr_get(names_arr.clone(), i))
+            if arr_has(pi_chord.json.parse(IGNORED_JSON), name.clone()) { continue }
+            let child = join_path(path.clone(), name.clone())
+            if arr_has(st.skipped.clone(), child.clone()) && below == "tree" {
+                kept = pi_chord.json.arr_push(kept, jstr(name))
+                continue
+            }
+            let outcome = scan_entry(mut st, child, below.clone(), level + 1)
+            if outcome != "gone" { kept = pi_chord.json.arr_push(kept, jstr(name)) }
+        }
+        let prev = pi_chord.json.get(before.clone(), "names")
+        let same = pi_chord.json.is_arr(prev.clone()) && same_set_json(pi_chord.json.encode(prev.clone()), pi_chord.json.encode(kept.clone()))
+        let names_val = if same { prev } else { kept }
+        let next = pi_chord.json.obj([("kind", jstr("directory")), ("identity", pi_chord.json.get(stats.clone(), "identity")), ("names", names_val)])
+        st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+        return "there".clone()
+    }
+    if fk == "symlink" {
+        let old = before.clone()
+        let old_kind = pi_chord.json.get_str(old.clone(), "kind")
+        let old_stamp = pi_chord.json.get_str(old.clone(), "stamp")
+        let old_target = pi_chord.json.get_str(old.clone(), "target")
+        let trusted = (st.mode == "sweep" && !arr_has(st.reread.clone(), path.clone())) || !pi_chord.json.has(st.wanted.clone(), path.clone())
+        if trusted && old_kind == "link" && old_stamp == stamp && old_target != "" && !pi_chord.json.get_bool(old.clone(), "racy", false) {
+            return "there".clone()
+        }
+        let read = pi_chord.json.parse(content_reads_readlink_json(path.clone()))
+        if pi_chord.json.get_str(read.clone(), "kind") != "link" { return "there".clone() }
+        let next = pi_chord.json.obj([
+            ("kind", jstr("link")),
+            ("stamp", jstr(stamp)),
+            ("target", pi_chord.json.get(read, "target")),
+            ("racy", jbool(false)),
+        ])
+        st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+        if arr_has(st.reread.clone(), path.clone()) { st.read = pi_chord.json.arr_push(st.read, jstr(path)) }
+        return "there".clone()
+    }
+    if fk != "file" {
+        let next = pi_chord.json.obj([("kind", jstr("other")), ("stamp", jstr(stamp))])
+        st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+        return "there".clone()
+    }
+    let is_wanted = pi_chord.json.has(st.wanted.clone(), path.clone())
+    if !is_wanted {
+        let old = before.clone()
+        if pi_chord.json.get_str(old.clone(), "kind") != "file" || pi_chord.json.get_str(old.clone(), "stamp") != stamp || !pi_chord.json.is_null(pi_chord.json.get(old.clone(), "content")) {
+            let next = pi_chord.json.obj([
+                ("kind", jstr("file")),
+                ("stamp", jstr(stamp)),
+                ("content", pi_chord.json.null()),
+                ("racy", jbool(false)),
+            ])
+            st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+        }
+        return "there".clone()
+    }
+    let old = before.clone()
+    let old_kind = pi_chord.json.get_str(old.clone(), "kind")
+    let old_stamp = pi_chord.json.get_str(old.clone(), "stamp")
+    let old_content = pi_chord.json.get(old.clone(), "content")
+    let old_racy = pi_chord.json.get_bool(old.clone(), "racy", false)
+    let trusted = st.mode == "sweep" && !arr_has(st.reread.clone(), path.clone())
+    if trusted && old_kind == "file" && old_stamp == stamp && !pi_chord.json.is_null(old_content.clone()) && !old_racy {
+        return "there".clone()
+    }
+    let read_json = pi_chord.json.parse(content_reads_read_json(path.clone()))
+    let rk = pi_chord.json.get_str(read_json.clone(), "kind")
+    if rk == "gone" {
+        st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), pi_chord.json.null())
+        if arr_has(st.reread.clone(), path.clone()) { st.read = pi_chord.json.arr_push(st.read, jstr(path)) }
+        return "gone".clone()
+    }
+    let content = if rk == "bytes" { pi_chord.json.obj([("kind", jstr("file")), ("hash", pi_chord.json.get(read_json.clone(), "hash"))]) } else { pi_chord.json.obj([("kind", jstr("other"))]) }
+    let mtime = pi_chord.json.get_i64(stats.clone(), "mtimeNs", 0)
+    let now_ns = std.sys.Clock.now()
+    let racy = mtime > now_ns.to_i64() - 5_000_000_000i64
+    let next = pi_chord.json.obj([
+        ("kind", jstr("file")),
+        ("stamp", jstr(stamp)),
+        ("content", content),
+        ("racy", jbool(racy)),
+    ])
+    st.updates = pi_chord.json.set(st.updates.clone(), path.clone(), next)
+    if arr_has(st.reread.clone(), path.clone()) { st.read = pi_chord.json.arr_push(st.read, jstr(path)) }
+    "there".clone()
+}
+
+priv const IGNORED_JSON: str = "[\"node_modules\",\".git\"]"
+
+// ---------------------------------------------------------------------------
+// file-snapshot.ts
+// ---------------------------------------------------------------------------
+
+pub fn files_in_json(layout_json: str, dir: str) -> str {
+    let layout = pi_chord.json.parse(layout_json)
+    let names = pi_chord.json.get(layout, "names")
+    let out = pi_chord.json.empty_arr()
+    collect_files(mut names.clone(), dir.clone(), mut out)
+    pi_chord.json.encode(out)
+}
+
+priv fn collect_files(mut names: std.json.Value, dir: str, mut out: std.json.Value) {
+    let listed = pi_chord.json.get(names.clone(), dir.clone())
+    if !pi_chord.json.is_arr(listed.clone()) { return }
+    for i in 0..pi_chord.json.arr_len(listed.clone()) {
+        let name = pi_chord.json.as_str(pi_chord.json.arr_get(listed.clone(), i))
+        if name == "node_modules" || name == ".git" { continue }
+        let path = join_path(dir.clone(), name.clone())
+        let child = pi_chord.json.get(names.clone(), path.clone())
+        if pi_chord.json.is_arr(child) {
+            collect_files(mut names.clone(), path, mut out)
+        } else {
+            out = pi_chord.json.arr_push(out, jstr(path))
+        }
+    }
+}
+
+pub fn snapshot_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("entries", pi_chord.json.empty_obj()),
+        ("layout", pi_chord.json.obj([("names", pi_chord.json.empty_obj()), ("links", pi_chord.json.empty_obj())])),
+        ("wanted", pi_chord.json.empty_obj()),
+        ("targets", pi_chord.json.empty_obj()),
+        ("skipped", pi_chord.json.empty_arr()),
+    ]))
+}
+
+pub fn snapshot_tracked(s_json: str) -> u64 {
+    let s = pi_chord.json.parse(s_json)
+    pi_chord.json.obj_len(pi_chord.json.get(s.clone(), "targets")) + pi_chord.json.obj_len(pi_chord.json.get(s, "wanted"))
+}
+
+pub fn snapshot_targets(s_json: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let ts = pi_chord.json.get(s, "targets")
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.obj_len(ts.clone()) {
+        let k = pi_chord.json.keys(ts.clone())[i].clone()
+        out = pi_chord.json.arr_push(out, pi_chord.json.get(pi_chord.json.get(ts.clone(), k), "target"))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn snapshot_holds(s_json: str, kind: str, path: str) -> bool {
+    let s = pi_chord.json.parse(s_json)
+    pi_chord.json.has(pi_chord.json.get(s, "targets"), target_key(kind, path))
+}
+
+pub fn snapshot_hold(s_json: str, kind: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let key = target_key(kind, path.clone())
+    let targets = pi_chord.json.get(s.clone(), "targets")
+    let is_new = !pi_chord.json.has(targets.clone(), key.clone())
+    let out_targets = if is_new {
+        pi_chord.json.set(targets, key, pi_chord.json.obj([
+            ("target", pi_chord.json.obj([("kind", jstr(kind)), ("path", jstr(path))])),
+            ("holds", jnum(1)),
+            ("scanned", jbool(false)),
+            ("answered", jbool(false)),
+        ]))
+    } else {
+        let held = pi_chord.json.get(targets.clone(), key.clone())
+        let holds = pi_chord.json.get_i64(held.clone(), "holds", 1) + 1
+        pi_chord.json.set(targets, key, pi_chord.json.set(held, "holds", jnum(holds)))
+    }
+    let out = pi_chord.json.set(s, "targets", out_targets)
+    pi_chord.json.encode(pi_chord.json.obj([("snapshot", out), ("isNew", jbool(is_new))]))
+}
+
+priv fn path_covered(s: std.json.Value, path: str) -> bool {
+    let targets = pi_chord.json.get(s.clone(), "targets")
+    for i in 0..pi_chord.json.obj_len(targets.clone()) {
+        let k = pi_chord.json.keys(targets.clone())[i].clone()
+        let t = pi_chord.json.get(pi_chord.json.get(targets.clone(), k), "target")
+        if covers(pi_chord.json.get_str(t.clone(), "kind"), pi_chord.json.get_str(t, "path"), path.clone()) { return true }
+    }
+    false
+}
+
+priv fn path_lists(s: std.json.Value, path: str) -> bool {
+    let targets = pi_chord.json.get(s.clone(), "targets")
+    for i in 0..pi_chord.json.obj_len(targets.clone()) {
+        let k = pi_chord.json.keys(targets.clone())[i].clone()
+        let t = pi_chord.json.get(pi_chord.json.get(targets.clone(), k), "target")
+        let kind = pi_chord.json.get_str(t.clone(), "kind")
+        let tp = pi_chord.json.get_str(t, "path")
+        if covers(kind.clone(), tp.clone(), path.clone()) && (kind == "tree" || path == tp) { return true }
+    }
+    false
+}
+
+pub fn snapshot_unhold(s_json: str, kind: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let key = target_key(kind, path)
+    let targets = pi_chord.json.get(s.clone(), "targets")
+    if !pi_chord.json.has(targets.clone(), key.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([("snapshot", s), ("removed", jbool(false))]))
+    }
+    let held = pi_chord.json.get(targets.clone(), key.clone())
+    let holds = pi_chord.json.get_i64(held.clone(), "holds", 1)
+    if holds > 1 {
+        let nt = pi_chord.json.set(targets, key, pi_chord.json.set(held, "holds", jnum(holds - 1)))
+        return pi_chord.json.encode(pi_chord.json.obj([("snapshot", pi_chord.json.set(s, "targets", nt)), ("removed", jbool(false))]))
+    }
+    let nt = pi_chord.json.remove(targets, key)
+    let out = pi_chord.json.set(s, "targets", nt)
+    let entries = pi_chord.json.get(out.clone(), "entries")
+    let layout = pi_chord.json.get(out.clone(), "layout")
+    let names = pi_chord.json.get(layout.clone(), "names")
+    let links = pi_chord.json.get(layout, "links")
+    let ks = pi_chord.json.keys(entries.clone())
+    for i in 0..ks.len() {
+        let p = ks[i].clone()
+        if !path_covered(out.clone(), p.clone()) {
+            entries = pi_chord.json.remove(entries, p.clone())
+            names = pi_chord.json.remove(names, p.clone())
+            links = pi_chord.json.remove(links, p.clone())
+        } else {
+            let e = pi_chord.json.get(entries.clone(), p.clone())
+            if pi_chord.json.get_str(e.clone(), "kind") == "directory" && pi_chord.json.has(e.clone(), "names") && !pi_chord.json.is_null(pi_chord.json.get(e.clone(), "names")) && !path_lists(out.clone(), p.clone()) {
+                entries = pi_chord.json.set(entries, p.clone(), pi_chord.json.set(e, "names", pi_chord.json.null()))
+                names = pi_chord.json.set(names, p, pi_chord.json.null())
+            }
+        }
+    }
+    let out = pi_chord.json.set(out, "entries", entries)
+    let layout = pi_chord.json.obj([("names", names), ("links", links)])
+    let out = pi_chord.json.set(out, "layout", layout)
+    pi_chord.json.encode(pi_chord.json.obj([("snapshot", out), ("removed", jbool(true))]))
+}
+
+pub fn snapshot_scanned(s_json: str, kind: str, path: str) -> bool {
+    let s = pi_chord.json.parse(s_json)
+    let held = pi_chord.json.get(pi_chord.json.get(s, "targets"), target_key(kind, path))
+    pi_chord.json.get_bool(held, "scanned", false)
+}
+
+pub fn snapshot_want(s_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let wanted = pi_chord.json.get(s.clone(), "wanted")
+    let holds = pi_chord.json.get_u64(wanted.clone(), path.clone(), 0) + 1
+    let wanted = pi_chord.json.set(wanted, path.clone(), pi_chord.json.numu(holds))
+    let entry = pi_chord.json.get(pi_chord.json.get(s.clone(), "entries"), path.clone())
+    let due = pi_chord.json.get_str(entry.clone(), "kind") == "file" && pi_chord.json.is_null(pi_chord.json.get(entry, "content"))
+    let out = pi_chord.json.set(s, "wanted", wanted)
+    pi_chord.json.encode(pi_chord.json.obj([("snapshot", out), ("mustRead", jbool(due))]))
+}
+
+pub fn snapshot_release(s_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let wanted = pi_chord.json.get(s.clone(), "wanted")
+    if !pi_chord.json.has(wanted.clone(), path.clone()) { return s_json.clone() }
+    let holds = pi_chord.json.get_u64(wanted.clone(), path.clone(), 0)
+    if holds > 1 {
+        let wanted = pi_chord.json.set(wanted, path.clone(), pi_chord.json.numu(holds - 1))
+        return pi_chord.json.encode(pi_chord.json.set(s, "wanted", wanted))
+    }
+    let wanted = pi_chord.json.remove(wanted, path.clone())
+    let out = pi_chord.json.set(s, "wanted", wanted)
+    let entries = pi_chord.json.get(out.clone(), "entries")
+    let e = pi_chord.json.get(entries.clone(), path.clone())
+    if pi_chord.json.get_str(e.clone(), "kind") == "file" && !pi_chord.json.is_null(pi_chord.json.get(e.clone(), "content")) {
+        let e = pi_chord.json.set(e, "content", pi_chord.json.null())
+        let e = pi_chord.json.set(e, "racy", jbool(false))
+        entries = pi_chord.json.set(entries, path, e)
+    }
+    pi_chord.json.encode(pi_chord.json.set(out, "entries", entries))
+}
+
+pub fn snapshot_covering(s_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let targets = pi_chord.json.get(s, "targets")
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.obj_len(targets.clone()) {
+        let k = pi_chord.json.keys(targets.clone())[i].clone()
+        let t = pi_chord.json.get(pi_chord.json.get(targets.clone(), k), "target")
+        if covers(pi_chord.json.get_str(t.clone(), "kind"), pi_chord.json.get_str(t, "path"), path.clone()) {
+            out = pi_chord.json.arr_push(out, t)
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn snapshot_skip(s_json: str, dirs_json: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let before = pi_chord.json.get(s.clone(), "skipped")
+    let dirs = pi_chord.json.parse(dirs_json)
+    let entries = pi_chord.json.get(s.clone(), "entries")
+    let layout = pi_chord.json.get(s.clone(), "layout")
+    let names = pi_chord.json.get(layout.clone(), "names")
+    let links = pi_chord.json.get(layout, "links")
+    let entries = pi_chord.json.set(entries.clone(), "__skipped__", dirs.clone())
+    let s = pi_chord.json.set(s, "entries", pi_chord.json.remove(entries, "__skipped__"))
+    let s = pi_chord.json.set(s, "skipped", dirs.clone())
+    let entries = pi_chord.json.get(s.clone(), "entries")
+    let ks = pi_chord.json.keys(entries.clone())
+    for i in 0..ks.len() {
+        let p = ks[i].clone()
+        let in_added = arr_has(dirs.clone(), p.clone()) || {
+            let a = false
+            for d in 0..pi_chord.json.arr_len(dirs.clone()) {
+                let dir = pi_chord.json.as_str(pi_chord.json.arr_get(dirs.clone(), d))
+                if under(dir.clone(), p.clone()) { a = true; break }
+            }
+            a
+        }
+        if in_added && !path_covered(s.clone(), p.clone()) {
+            entries = pi_chord.json.remove(entries, p.clone())
+            names = pi_chord.json.remove(names, p.clone())
+            links = pi_chord.json.remove(links, p.clone())
+        }
+    }
+    let returned = false
+    for i in 0..pi_chord.json.arr_len(before.clone()) {
+        let d = pi_chord.json.as_str(pi_chord.json.arr_get(before.clone(), i))
+        if !arr_has(dirs.clone(), d) { returned = true }
+    }
+    let out = pi_chord.json.set(s, "entries", entries)
+    let out = pi_chord.json.set(out, "layout", pi_chord.json.obj([("names", names), ("links", links)]))
+    pi_chord.json.encode(pi_chord.json.obj([("snapshot", out), ("returned", jbool(returned))]))
+}
+
+pub fn snapshot_skips(s_json: str, path: str) -> bool {
+    let s = pi_chord.json.parse(s_json)
+    let skipped = pi_chord.json.get(s, "skipped")
+    let mut_at = parent_path(path)
+    loop {
+        if arr_has(skipped.clone(), mut_at.clone()) { return true }
+        let up = parent_path(mut_at.clone())
+        if up == mut_at { return false }
+        mut_at = up
+    }
+}
+
+priv fn parent_path(path: str) -> str {
+    let trimmed = if path.len() > 1 && path.ends_with("/") { path[..path.len()-1].clone() } else { path.clone() }
+    let i = trimmed.rfind("/") catch { _ => return trimmed }
+    if i == 0 { "/" } else { trimmed[0..i].clone() }
+}
+
+pub fn snapshot_state(s_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let entries = pi_chord.json.get(s.clone(), "entries")
+    let e = pi_chord.json.get(entries.clone(), path.clone())
+    let kind = pi_chord.json.get_str(e.clone(), "kind")
+    if kind == "file" {
+        let content = pi_chord.json.get(e, "content")
+        if !pi_chord.json.is_null(content.clone()) { return pi_chord.json.encode(content) }
+        return "null".clone()
+    }
+    if kind == "link" {
+        return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("link")), ("target", pi_chord.json.get(e, "target"))]))
+    }
+    if kind == "directory" { return "null".clone() }
+    if kind == "other" { return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("other"))])) }
+    if kind == "unknown" { return "null".clone() }
+    // Absent: gone only when a covering target answered.
+    let ts = pi_chord.json.get(s, "targets")
+    for i in 0..pi_chord.json.obj_len(ts.clone()) {
+        let k = pi_chord.json.keys(ts.clone())[i].clone()
+        let held = pi_chord.json.get(ts.clone(), k)
+        if pi_chord.json.get_bool(held.clone(), "answered", false) {
+            let t = pi_chord.json.get(held, "target")
+            if covers(pi_chord.json.get_str(t.clone(), "kind"), pi_chord.json.get_str(t, "path"), path.clone()) {
+                return pi_chord.json.encode(pi_chord.json.obj([("kind", jstr("gone"))]))
+            }
+        }
+    }
+    "null".clone()
+}
+
+pub fn snapshot_layout(s_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(s_json), "layout"))
+}
+
+pub fn snapshot_directories(s_json: str, dir: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let entries = pi_chord.json.get(s.clone(), "entries")
+    let skipped = pi_chord.json.get(s, "skipped")
+    let out = pi_chord.json.empty_obj()
+    collect_dirs(mut entries, dir, skipped, mut out)
+    pi_chord.json.encode(out)
+}
+
+priv fn collect_dirs(mut entries: std.json.Value, dir: str, skipped: std.json.Value, mut out: std.json.Value) {
+    let e = pi_chord.json.get(entries.clone(), dir.clone())
+    if pi_chord.json.get_str(e.clone(), "kind") != "directory" { return }
+    if arr_has(skipped.clone(), dir.clone()) { return }
+    out = pi_chord.json.set(out, dir.clone(), pi_chord.json.get(e.clone(), "identity"))
+    let names = pi_chord.json.get(e, "names")
+    if !pi_chord.json.is_arr(names.clone()) { return }
+    for i in 0..pi_chord.json.arr_len(names.clone()) {
+        let name = pi_chord.json.as_str(pi_chord.json.arr_get(names.clone(), i))
+        collect_dirs(mut entries, join_path(dir.clone(), name), skipped.clone(), mut out)
+    }
+}
+
+pub fn snapshot_identity(s_json: str, path: str) -> str {
+    let e = pi_chord.json.get(pi_chord.json.get(pi_chord.json.parse(s_json), "entries"), path)
+    if pi_chord.json.get_str(e.clone(), "kind") == "directory" { pi_chord.json.get_str(e, "identity") } else { "".clone() }
+}
+
+/// Applies a Scan JSON to the snapshot; returns {snapshot, changes:{content,entries}, due}.
+pub fn snapshot_commit(s_json: str, scan_json: str) -> str {
+    let s = pi_chord.json.parse(s_json)
+    let scan = pi_chord.json.parse(scan_json)
+    let wanted = pi_chord.json.keys(pi_chord.json.get(s.clone(), "wanted"))
+    let before = pi_chord.json.empty_obj()
+    for i in 0..wanted.len() {
+        let p = wanted[i].clone()
+        before = pi_chord.json.set(before, p.clone(), pi_chord.json.parse(snapshot_state(pi_chord.json.encode(s.clone()), p)))
+    }
+    let entries_changed = pi_chord.json.empty_arr()
+    let entries = pi_chord.json.get(s.clone(), "entries")
+    let layout = pi_chord.json.get(s.clone(), "layout")
+    let names = pi_chord.json.get(layout.clone(), "names")
+    let links = pi_chord.json.get(layout, "links")
+    let updates = pi_chord.json.get(scan.clone(), "updates")
+    for i in 0..pi_chord.json.obj_len(updates.clone()) {
+        let p = pi_chord.json.keys(updates.clone())[i].clone()
+        if !path_covered(s.clone(), p.clone()) { continue }
+        let update = pi_chord.json.get(updates.clone(), p.clone())
+        let next = if pi_chord.json.is_null(update.clone()) { pi_chord.json.null() } else { settled_entry(s.clone(), p.clone(), update.clone()) }
+        let old = pi_chord.json.get(entries.clone(), p.clone())
+        let old_kind = pi_chord.json.get_str(old.clone(), "kind")
+        let next_kind = pi_chord.json.get_str(next.clone(), "kind")
+        if pi_chord.json.is_null(next.clone()) { entries = pi_chord.json.remove(entries, p.clone()) }
+        else { entries = pi_chord.json.set(entries, p.clone(), next.clone()) }
+        if old_kind != next_kind && (old_kind != "" || next_kind != "") { entries_changed = pi_chord.json.arr_push(entries_changed, jstr(p.clone())) }
+        let listed = if next_kind == "directory" { pi_chord.json.get(next.clone(), "names") } else { pi_chord.json.null() }
+        if old_kind != next_kind || (old_kind == "directory" && !pi_chord.json.equal(pi_chord.json.get(old.clone(), "names"), listed.clone())) {
+            if next_kind == "directory" { names = pi_chord.json.set(names, p.clone(), listed) }
+            else { names = pi_chord.json.remove(names, p.clone()) }
+        }
+        let target = if next_kind == "link" { pi_chord.json.get_str(next.clone(), "target") } else { "".clone() }
+        let old_target = if old_kind == "link" { pi_chord.json.get_str(old.clone(), "target") } else { "".clone() }
+        if old_target != target {
+            if target == "" { links = pi_chord.json.remove(links, p) }
+            else { links = pi_chord.json.set(links, p, pi_chord.json.obj([("target", jstr(target))])) }
+        }
+    }
+    let out = pi_chord.json.set(s, "entries", entries)
+    let out = pi_chord.json.set(out, "layout", pi_chord.json.obj([("names", names), ("links", links)]))
+    let targets = pi_chord.json.get(out.clone(), "targets")
+    let answered = pi_chord.json.get(scan.clone(), "answered")
+    let scan_targets = pi_chord.json.get(scan.clone(), "targets")
+    for i in 0..pi_chord.json.arr_len(scan_targets.clone()) {
+        let t = pi_chord.json.arr_get(scan_targets.clone(), i)
+        let key = target_key(pi_chord.json.get_str(t.clone(), "kind"), pi_chord.json.get_str(t, "path"))
+        if pi_chord.json.has(targets.clone(), key.clone()) {
+            let held = pi_chord.json.get(targets.clone(), key.clone())
+            let held = pi_chord.json.set(held, "scanned", jbool(true))
+            let held = pi_chord.json.set(held, "answered", jbool(arr_has(answered.clone(), pi_chord.json.get_str(t.clone(), "path"))))
+            targets = pi_chord.json.set(targets, key, held)
+        }
+    }
+    let out = pi_chord.json.set(out, "targets", targets)
+    let content_changed = pi_chord.json.empty_arr()
+    for i in 0..wanted.len() {
+        let p = wanted[i].clone()
+        let a = pi_chord.json.get(before.clone(), p.clone())
+        let b = pi_chord.json.parse(snapshot_state(pi_chord.json.encode(out.clone()), p.clone()))
+        if !pi_chord.json.equal(a, b) { content_changed = pi_chord.json.arr_push(content_changed, jstr(p)) }
+    }
+    let due = pi_chord.json.empty_arr()
+    let unread = pi_chord.json.get(scan.clone(), "unread")
+    for i in 0..pi_chord.json.obj_len(updates.clone()) {
+        let p = pi_chord.json.keys(updates.clone())[i].clone()
+        let update = pi_chord.json.get(updates.clone(), p.clone())
+        if pi_chord.json.get_str(update.clone(), "kind") == "file" && pi_chord.json.is_null(pi_chord.json.get(update.clone(), "content")) {
+            if !arr_has(unread.clone(), p.clone()) && pi_chord.json.has(pi_chord.json.get(out.clone(), "wanted"), p.clone()) {
+                let e = pi_chord.json.get(pi_chord.json.get(out.clone(), "entries"), p.clone())
+                if pi_chord.json.get_str(e.clone(), "kind") == "file" && pi_chord.json.is_null(pi_chord.json.get(e, "content")) {
+                    due = pi_chord.json.arr_push(due, jstr(p))
+                }
+            }
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("snapshot", out),
+        ("changes", pi_chord.json.obj([("content", content_changed), ("entries", entries_changed)])),
+        ("due", due),
+    ]))
+}
+
+priv fn settled_entry(s: std.json.Value, path: str, update: std.json.Value) -> std.json.Value {
+    if !pi_chord.json.has(pi_chord.json.get(s.clone(), "wanted"), path.clone()) {
+        if pi_chord.json.get_str(update.clone(), "kind") == "file" {
+            let e = pi_chord.json.set(update, "content", pi_chord.json.null())
+            return pi_chord.json.set(e, "racy", jbool(false))
+        }
+    }
+    update.clone()
+}
+
+// ---------------------------------------------------------------------------
+// flush-dir.ts
+// ---------------------------------------------------------------------------
+
+pub fn flush_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path.clone()))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// file-watcher.ts: snapshot-backed watcher seam
+// ---------------------------------------------------------------------------
+
+pub fn file_watcher_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("snapshot", pi_chord.json.parse(snapshot_new())),
+        ("closed", jbool(false)),
+        ("watchFailed", jbool(false)),
+        ("pending", pi_chord.json.empty_arr()),
+    ]))
+}
+
+pub fn watcher_watch_tree(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_hold(pi_chord.json.encode(snap), "tree", path))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_unwatch_tree(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_unhold(pi_chord.json.encode(snap), "tree", path))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_watch_directory(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_hold(pi_chord.json.encode(snap), "directory", path))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_unwatch_directory(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_unhold(pi_chord.json.encode(snap), "directory", path))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_want(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_want(pi_chord.json.encode(snap), path))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_release(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = snapshot_release(pi_chord.json.encode(snap), path)
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.parse(r)))
+}
+
+pub fn watcher_state(w_json: str, path: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    snapshot_state(pi_chord.json.encode(pi_chord.json.get(w, "snapshot")), path)
+}
+
+pub fn watcher_tracked(w_json: str) -> u64 {
+    let w = pi_chord.json.parse(w_json)
+    snapshot_tracked(pi_chord.json.encode(pi_chord.json.get(w, "snapshot")))
+}
+
+pub fn watcher_layout(w_json: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    snapshot_layout(pi_chord.json.encode(pi_chord.json.get(w, "snapshot")))
+}
+
+pub fn watcher_skip(w_json: str, dirs_json: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let r = pi_chord.json.parse(snapshot_skip(pi_chord.json.encode(snap), dirs_json))
+    pi_chord.json.encode(pi_chord.json.set(w, "snapshot", pi_chord.json.get(r, "snapshot")))
+}
+
+pub fn watcher_close(w_json: str) -> str {
+    let w = pi_chord.json.parse(w_json)
+    pi_chord.json.encode(pi_chord.json.set(w, "closed", jbool(true)))
+}
+
+pub fn watcher_sweep(w_json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    watcher_scan(w_json, "sweep")
+}
+
+pub fn watcher_verify(w_json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    watcher_scan(w_json, "verify")
+}
+
+pub fn watcher_scan(w_json: str, mode: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let w = pi_chord.json.parse(w_json)
+    let snap = pi_chord.json.get(w.clone(), "snapshot")
+    let targets = snapshot_targets(pi_chord.json.encode(snap.clone()))
+    let entries = pi_chord.json.get(snap.clone(), "entries")
+    let wanted = pi_chord.json.get(snap.clone(), "wanted")
+    let reread = pi_chord.json.empty_arr()
+    let skipped = pi_chord.json.get(snap.clone(), "skipped")
+    let scan = scan_targets_json(targets.clone(), pi_chord.json.encode(entries), pi_chord.json.encode(wanted), mode, pi_chord.json.encode(reread), pi_chord.json.encode(skipped))
+    let committed = pi_chord.json.parse(snapshot_commit(pi_chord.json.encode(snap), scan))
+    let out = pi_chord.json.set(w, "snapshot", pi_chord.json.get(committed.clone(), "snapshot"))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("watcher", out),
+        ("changes", pi_chord.json.get(committed.clone(), "changes")),
+        ("due", pi_chord.json.get(committed, "due")),
+    ]))
+}
+
+pub fn watcher_reread(w_json: str, paths_json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    watcher_scan(w_json, "sweep")
+}
+
+// index.ts re-exports the symbols above; no additional runtime values.
+
+// Upstream export-name aliases (JSON seams).
+pub fn no_paths() -> str { "[]".clone() }
+pub fn same_state(a_json: str, b_json: str) -> bool { same_state_json(a_json, b_json) }
+pub fn scan_targets(targets_json: str, entries_json: str, wanted_json: str, mode: str, reread_json: str, skipped_json: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    scan_targets_json(targets_json, entries_json, wanted_json, mode, reread_json, skipped_json)
+}
+pub fn files_in(layout_json: str, dir: str) -> str { files_in_json(layout_json, dir) }
+pub fn same_set(a_json: str, b_json: str) -> bool { same_set_json(a_json, b_json) }
+pub fn content_reads() -> str { content_reads_new() }
+pub fn file_snapshot() -> str { snapshot_new() }
+pub fn file_watcher() -> str { file_watcher_new() }

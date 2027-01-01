@@ -1,0 +1,192 @@
+/// Remaining coding-agent utils/*.ts ports not owned by another member:
+/// utils/{output-files,version-check,flush-stdout,abort,child-process,fs-watch,
+///         terminal-question,web-url,text}.ts (pure/JSON seam helpers).
+namespace pi_cli.cli_utils
+
+pub const FS_WATCH_RETRY_DELAY_MS: u64 = 5000
+pub const STDOUT_FLUSH_TIMEOUT_MS: u64 = 1000
+pub const OUTPUT_FILE_MODE: u64 = 0o600
+pub const DEFAULT_VERSION_CHECK_TIMEOUT_MS: u64 = 10000
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+
+/// utils/text.ts: splitBom.
+pub fn split_bom_json(content: str) -> str {
+    let bom = if content.starts_with("\u{FEFF}") { "\u{FEFF}" } else { "" }
+    let text = if bom.len() > 0 { content[bom.len()..].clone() } else { content.clone() }
+    "{\"bom\":${std.json.encode(bom)},\"text\":${std.json.encode(text)}}"
+}
+
+/// utils/frontmatter.ts wrappers (delegating to pi_base.util exact parser).
+pub fn parse_frontmatter_json(content: str) -> str { pi_base.util.parse_frontmatter(content) }
+pub fn strip_frontmatter(content: str) -> str { pi_base.util.strip_frontmatter(content) }
+
+/// utils/web-url.ts wrappers.
+pub fn web_url_json(value: str) -> str {
+    match pi_cli.auth_live.web_url(value) {
+        .Some(u) => std.json.encode(jstr(u)),
+        .None => "null".clone(),
+    }
+}
+pub fn display_url(value: str) -> str { pi_cli.auth_live.display_url(value) }
+
+/// utils/output-files.ts: output path: `<dir>/<prefix>-<random hex><extension>`.
+pub fn output_file_path(tmpdir: str, prefix: str, extension: str, random_hex: str) -> str {
+    std.path.join(tmpdir, "${prefix}-${random_hex}${extension}")
+}
+
+/// Write output file with mode 0600 (best effort on POSIX) and return `{ok,path}` or `{ok:false,error}`.
+pub fn write_output_file_json(tmpdir: str, prefix: str, extension: str, random_hex: str, data: str) -> str needs { std.sys.Fs } {
+    let path = output_file_path(tmpdir, prefix, extension, random_hex)
+    let dir = pi_base.types.dirname(path.clone())
+    if dir.len() > 0 { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false } }
+    let ok = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(data))?; true } catch { std.sys.IoError { .. } => false }
+    if ok { "{\"ok\":true,\"path\":${std.json.encode(path)}}" }
+    else { "{\"ok\":false,\"error\":\"could not write output file\"}" }
+}
+
+/// Output-file stream state helper: `{kind:"saved",path}` or `{kind:"failed",error}`.
+pub fn output_file_result_json(saved: bool, path: str, error: str) -> str {
+    if saved { "{\"kind\":\"saved\",\"path\":${std.json.encode(path)}}" }
+    else { "{\"kind\":\"failed\",\"error\":${std.json.encode(error)}}" }
+}
+
+/// utils/version-check.ts: formatVersionCheckError.
+pub fn format_version_check_error(error_json: str) -> str {
+    let v = jparse(error_json)
+    let root = str_field(v.clone(), "message") ?? ""
+    let mut_root = if root.len() > 0 { root } else { str_field(v.clone(), "name") ?? "" }
+    let causes = field_of(v.clone(), "causes") ?? jparse("[]")
+    let codes: Vec<str> = Vec.new()
+    if causes.is_array() {
+        let i: u64 = 0
+        while i < causes.len() {
+            let c = causes.at(i) ?? std.json.Value.Null
+            if str_field(c.clone(), "code") is .Some(code) {
+                if code.len() > 0 && !codes.contains(code.clone()) { codes.push(code) }
+            }
+            i += 1
+        }
+    }
+    if codes.len() > 0 {
+        let joined = ""
+        for i in 0..codes.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(codes[i].clone())
+        }
+        return "${mut_root} (${joined})"
+    }
+    let mut_cause_msg = ""
+    if causes.is_array() {
+        let i: u64 = 0
+        while i < causes.len() {
+            let c = causes.at(i) ?? std.json.Value.Null
+            if str_field(c, "message") is .Some(m) {
+                if m.len() > 0 { mut_cause_msg = m; break }
+            }
+            i += 1
+        }
+    }
+    if mut_cause_msg.len() > 0 { return "${mut_root} (cause: ${mut_cause_msg})" }
+    mut_root
+}
+
+priv fn parse_semver(s: str) -> Option<(u64, u64, u64, str)> {
+    let t = s.trim().clone()
+    if t.len() == 0 { return .None }
+    // strip build metadata (+...)
+    let plus = try { t.find("+")? } catch { NotFound { .. } => t.len() }
+    let base0 = t[0..plus].clone()
+    // split prerelease (-...)
+    let dash = try { base0.find("-")? } catch { NotFound { .. } => base0.len() }
+    let core = base0[0..dash].clone()
+    let pre = if dash < base0.len() { base0[dash + 1..].clone() } else { "".clone() }
+    let parts = core.split(".")
+    if parts.len() != 3 { return .None }
+    let major = std.num.parse_u64(parts[0].clone()) catch { Malformed { .. } | std.Overflow {} => return .None }
+    let minor = std.num.parse_u64(parts[1].clone()) catch { Malformed { .. } | std.Overflow {} => return .None }
+    let patch = std.num.parse_u64(parts[2].clone()) catch { Malformed { .. } | std.Overflow {} => return .None }
+    .Some((major, minor, patch, pre))
+}
+
+/// comparePackageVersions: semver compare or null when either is invalid.
+pub fn compare_package_versions_json(left: str, right: str) -> str {
+    let l = match parse_semver(left) { .Some(v) => v, .None => return "null".clone() }
+    let r = match parse_semver(right) { .Some(v) => v, .None => return "null".clone() }
+    if l.0 != r.0 { return if l.0 < r.0 { "-1".clone() } else { "1".clone() } }
+    if l.1 != r.1 { return if l.1 < r.1 { "-1".clone() } else { "1".clone() } }
+    if l.2 != r.2 { return if l.2 < r.2 { "-1".clone() } else { "1".clone() } }
+    if l.3 == r.3 { return "0".clone() }
+    if l.3.len() == 0 { return "1".clone() }
+    if r.3.len() == 0 { return "-1".clone() }
+    if l.3 < r.3 { "-1".clone() } else { "1".clone() }
+}
+
+pub fn is_newer_package_version(candidate: str, current: str) -> bool {
+    let cmp = compare_package_versions_json(candidate.clone(), current.clone())
+    if cmp == "1" { return true }
+    if cmp == "-1" || cmp == "0" { return false }
+    candidate.trim() == current.trim() == false
+}
+
+/// checkForNewPiVersion gate (offline / PI_SKIP_VERSION_CHECK disabled).
+pub fn version_check_allowed(offline_set: bool, skip_set: bool) -> bool {
+    !offline_set && !skip_set
+}
+
+/// update decision from a latest release version/note JSON:
+/// `{isNewer, version?, packageName?, note?}`.
+pub fn latest_release_update_json(latest_json: str, current_version: str) -> str {
+    let v = jparse(latest_json)
+    let version = str_field(v.clone(), "version") ?? ""
+    let trimmed = version.trim()
+    if trimmed.len() == 0 { return "{\"isNewer\":false}" }
+    if !is_newer_package_version(trimmed.clone(), current_version) { return "{\"isNewer\":false}" }
+    let o = std.json.object()
+    o.push("isNewer", std.json.Value.Bool { value: true })
+    o.push("version", jstr(trimmed))
+    if str_field(v.clone(), "packageName") is .Some(p) {
+        if p.trim().len() > 0 { o.push("packageName", jstr(p.trim())) }
+    }
+    if str_field(v, "note") is .Some(n) {
+        if n.trim().len() > 0 { o.push("note", jstr(n.trim())) }
+    }
+    std.json.Value.encode(o.finish())
+}
+
+/// utils/abort.ts: operationSignal default non-aborted state and abort reason.
+pub fn abort_reason_json(reason_json: str, has_reason: bool) -> str {
+    if has_reason { return reason_json.clone() }
+    "{\"name\":\"AbortError\",\"message\":\"The operation was aborted\"}"
+}
+
+/// utils/terminal-question.ts: error mapping (EOF/Ctrl+C/reject).
+pub fn terminal_question_error_json(interrupted: bool) -> str {
+    if interrupted { "{\"name\":\"AbortError\",\"message\":\"Aborted\"}" }
+    else { "{\"name\":\"AbortError\",\"message\":\"Question cancelled\"}" }
+}
+
+/// utils/child-process.ts spawn options projection.
+pub fn spawn_options_json(cwd: str, env_json: str, shell: bool, stdio: str) -> str {
+    let o = std.json.object()
+    o.push("cwd", jstr(cwd))
+    o.push("env", jparse(env_json))
+    o.push("shell", std.json.Value.Bool { value: shell })
+    o.push("stdio", jstr(stdio))
+    std.json.Value.encode(o.finish())
+}
+
+/// utils/flush-stdout.ts timeout behavior marker.
+pub fn flush_stdout_timeout_ms() -> u64 { STDOUT_FLUSH_TIMEOUT_MS }

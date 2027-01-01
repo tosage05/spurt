@@ -1,0 +1,1576 @@
+/// `pi mcp` subcommand: add/remove/list/login/logout and exact help/usage text.
+namespace pi_cli.mcp_cli
+
+pub const APP_NAME: str = "pi"
+pub const CONFIG_DIR: str = ".pi"
+pub const DEFAULT_LOGIN_TIMEOUT_SECONDS: u64 = 300
+
+pub fn help_text() -> str {
+    let s: str = r#"Usage:
+  pi mcp add <server> [options] -- <command> [args...]
+  pi mcp add <server> [options] --url <url>
+  pi mcp remove <server> [-l]
+  pi mcp list [--json]
+  pi mcp login <server> [-l] [--timeout <seconds>]
+  pi mcp logout <server> [-l]
+
+Configure and check MCP servers and sign in to OAuth servers without starting a session.
+Reads ~/.pi/agent/mcp.json and, in trusted projects, .pi/mcp.json.
+
+Commands:
+  add <server>            Add or replace a server in mcp.json
+  remove <server>         Remove a server from mcp.json
+  list                    Show state, tools, and errors (exits 1 on failure)
+  login <server>          Sign in through the browser
+  logout <server>         Delete the stored OAuth credentials
+
+Options for add, remove, login, and logout:
+  -l, --local             Use .pi/mcp.json in the current project instead of the global file
+
+Options for add:
+  --url <url>             Streamable HTTP server URL (instead of a command)
+  --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)
+  --cwd <dir>             Working directory for a stdio server
+  --header <KEY=VALUE>    HTTP header (repeatable)
+  --bearer-token-env-var <NAME>
+                          Send "Authorization: Bearer ${NAME}"
+  --oauth-client-id <id>  Pre-registered OAuth client id
+  --oauth-client-secret <secret>
+                          OAuth client secret (may be ${NAME} or !command)
+  --oauth-callback-port <port>
+                          Fixed OAuth callback port
+  --oauth-client-name <name>
+                          Client name sent when registering with the OAuth server
+  --oauth-client-registration <mode>
+                          auto (default), cimd, or dcr
+  --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --description <text>    What the server offers, shown in the system prompt
+
+Other options:
+  --json                  Print the list as JSON
+  --timeout <seconds>     Time limit for the whole sign-in (default: 300)
+"#
+    s
+}
+
+pub fn help_hint() -> str {
+    "Use \"pi mcp --help\" for usage."
+}
+
+fn cmd_result(handled: bool, exit_code: u64, stdout: str, stderr: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(stdout.len() + stderr.len() + 96)
+    b.push_str("{\"handled\":")
+    b.push_str(if handled { "true" } else { "false" })
+    b.push_str(",\"exitCode\":")
+    b.push_u64(exit_code)
+    b.push_str(",\"stdout\":")
+    b.push_str(pi_cli.args.json_escape(stdout))
+    b.push_str(",\"stderr\":")
+    b.push_str(pi_cli.args.json_escape(stderr))
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+fn ok_out(s: str) -> str { cmd_result(true, 0, s, "") }
+fn err_out(s: str) -> str { cmd_result(true, 1, "", s) }
+
+fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn cwd_string() -> str needs { std.sys.Env, std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "" }
+    if resolved.len() > 0 { return resolved }
+    match env_opt("PWD") {
+        .Some(p) => if p.len() > 0 { p } else { ".".clone() },
+        .None => ".".clone(),
+    }
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    match env_opt("HOME") {
+        .Some(h) => if h.len() > 0 { h } else { "." },
+        .None => ".",
+    }
+}
+
+fn agent_dir() -> str needs { std.sys.Env } {
+    match env_opt("PI_CODING_AGENT_DIR") {
+        .Some(d) => if d.len() > 0 { pi_base.types.resolve_path(d) } else { std.path.join(home_dir(), ".pi/agent") },
+        .None => std.path.join(home_dir(), ".pi/agent"),
+    }
+}
+
+fn dir_of(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { return path[..(i - 1)].clone() }
+        i -= 1
+    }
+    "."
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !file_exists(path) { return .None }
+    let r = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(r)
+}
+
+fn write_file_safe(path: str, content: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let dir = dir_of(path)
+    if dir != "." && dir != "/" {
+        let mk = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk { return .Err("failed to write file") }
+    }
+    let ok = try { std.sys.Fs.write_atomic(path, content)?; true } catch { std.sys.IoError { .. } => false }
+    .Ok(ok)
+}
+
+fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    pi_base.types.obj_get(v, key)
+}
+
+fn arr_of_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+struct ParsedOpts {
+    ok: bool
+    error: str
+    positional: Vec<str>
+    value_keys: Vec<str>
+    value_vals: Vec<str>
+    flag_keys: Vec<str>
+    list_keys: Vec<str>
+    list_vals: Vec<str>
+}
+
+fn opt_err(msg: str) -> ParsedOpts {
+    ParsedOpts {
+        ok: false,
+        error: msg.clone(),
+        positional: Vec.new(),
+        value_keys: Vec.new(),
+        value_vals: Vec.new(),
+        flag_keys: Vec.new(),
+        list_keys: Vec.new(),
+        list_vals: Vec.new(),
+    }
+}
+
+fn known_kind(known: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in known {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+fn opt_value_get(p: ParsedOpts, key: str) -> Option<str> {
+    for i in 0..p.value_keys.len() {
+        if p.value_keys[i] == key { return .Some(p.value_vals[i].clone()) }
+    }
+    .None
+}
+
+fn opt_flag_has(p: ParsedOpts, key: str) -> bool {
+    for k in p.flag_keys {
+        if k == key { return true }
+    }
+    false
+}
+
+fn opt_list_get(p: ParsedOpts, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..p.list_keys.len() {
+        if p.list_keys[i] == key { out.push(p.list_vals[i].clone()) }
+    }
+    out
+}
+
+fn opt_values_has(p: ParsedOpts, key: str) -> bool {
+    for k in p.value_keys {
+        if k == key { return true }
+    }
+    false
+}
+
+fn opt_lists_has(p: ParsedOpts, key: str) -> bool {
+    for k in p.list_keys {
+        if k == key { return true }
+    }
+    false
+}
+
+fn parse_options(args: Vec<str>, known: Vec<(str, str)>, max_positionals: Option<u64>) -> ParsedOpts {
+    let p = ParsedOpts {
+        ok: true,
+        error: "",
+        positional: Vec.new(),
+        value_keys: Vec.new(),
+        value_vals: Vec.new(),
+        flag_keys: Vec.new(),
+        list_keys: Vec.new(),
+        list_vals: Vec.new(),
+    }
+    let index: u64 = 0
+    let n = args.len()
+    while index < n {
+        let typed = args[index].clone()
+        let arg = if typed == "-l" { "--local" } else { typed.clone() }
+        let at_max = match max_positionals {
+            .Some(m) => p.positional.len() >= m,
+            .None => false,
+        }
+        if arg == "--" || at_max {
+            let start = if arg == "--" { index + 1 } else { index }
+            let j = start
+            while j < n {
+                p.positional.push(args[j].clone())
+                j += 1
+            }
+            break
+        }
+        if !arg.starts_with("--") {
+            p.positional.push(arg)
+            index += 1
+            continue
+        }
+        let name = arg[2..arg.len()].clone()
+        let kind_opt = known_kind(known.clone(), name.clone())
+        match kind_opt {
+            .None => {
+                return opt_err("Unknown option $typed.\n${help_hint()}")
+            },
+            .Some(kind) => {
+                if kind == "flag" {
+                    p.flag_keys.push(name)
+                    index += 1
+                    continue
+                }
+                if index + 1 >= n {
+                    return opt_err("$arg needs a value.")
+                }
+                index += 1
+                let val = args[index].clone()
+                if kind == "list" {
+                    p.list_keys.push(name)
+                    p.list_vals.push(val)
+                } else {
+                    let mut_replaced = false
+                    for i in 0..p.value_keys.len() {
+                        if p.value_keys[i] == name {
+                            p.value_vals[i] = val.clone()
+                            mut_replaced = true
+                            break
+                        }
+                    }
+                    if !mut_replaced {
+                        p.value_keys.push(name)
+                        p.value_vals.push(val)
+                    }
+                }
+            },
+        }
+        index += 1
+    }
+    p
+}
+
+fn parse_pairs(option: str, pairs: Vec<str>) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = Vec.new()
+    for pair in pairs {
+        let sep = pair.find("=") catch { std.NotFound {} => u64.MAX }
+        if sep == u64.MAX || sep == 0 {
+            return .Err("--$option expects KEY=VALUE, got \"$pair\".".clone())
+        }
+        let k = pair[0..sep].clone()
+        let v = pair[sep + 1..pair.len()].clone()
+        let mut_replaced = false
+        for i in 0..out.len() {
+            if out[i].0 == k {
+                out[i].1 = v.clone()
+                mut_replaced = true
+                break
+            }
+        }
+        if !mut_replaced {
+            out.push((k, v))
+        }
+    }
+    .Ok(out)
+}
+
+fn str_starts_with_http(url: str) -> bool {
+    let l = std.text.ascii_lower_str(url)
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+fn valid_http_url(url: str) -> bool {
+    if !str_starts_with_http(url) { return false }
+    if url.contains(" ") { return false }
+    // reject control chars
+    let bs: [u8] = url
+    for i in 0..bs.len {
+        if bs[i] < 0x20 || bs[i] == 0x7f { return false }
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let rest_idx: u64 = if lower.starts_with("https://") { 8 } else { 7 }
+    if url.len() <= rest_idx { return false }
+    let rest = url[rest_idx..url.len()].clone()
+    let slash = rest.find("/") catch { std.NotFound {} => u64.MAX }
+    let host = if slash == u64.MAX { rest.clone() } else { rest[0..slash].clone() }
+    // strip query/fragment from host for bare hosts
+    let q = host.find("?") catch { std.NotFound {} => u64.MAX }
+    let h1 = if q == u64.MAX { host.clone() } else { host[0..q].clone() }
+    let h2 = h1.find("#") catch { std.NotFound {} => u64.MAX }
+    let host2 = if h2 == u64.MAX { h1.clone() } else { h1[0..h2].clone() }
+    host2.len() > 0
+}
+
+fn valid_server_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let bs: [u8] = name
+    for i in 0..bs.len {
+        let b = bs[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn exposure_value_ok(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value == "codemode" || value == "codemode-deferred" || value == "deferred" || value == "direct" || value == "hidden",
+        _ => false,
+    }
+}
+
+fn validate_built_config(name: str, config: std.json.Value) -> Option<str> {
+    if !valid_server_name(name) {
+        return .Some("invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")")
+    }
+    if !(config is .Object { .. }) {
+        return .Some("server \"$name\" must be an object")
+    }
+    // base fields: description/timeout/protocol/enabled (only description possible from CLI)
+    if obj_get(config, "description") is .Some(v) && !(v is .Str { .. }) {
+        return .Some("server \"$name\": description must be a string")
+    }
+    if obj_get(config, "enabled") is .Some(v) && !(v is .Bool { .. }) {
+        return .Some("server \"$name\": enabled must be a boolean")
+    }
+    let url_opt: Option<str> = match obj_get(config, "url") { .Some(.Str { value }) => .Some(value), _ => .None }
+    if url_opt is .Some(url) {
+        if !valid_http_url(url) {
+            return .Some("server \"$name\": url must be an http or https URL")
+        }
+        if obj_get(config, "oauth") is .Some(o) {
+            // port checked first in validateOAuth after clientId/clientSecret
+            if obj_get(o, "clientId") is .Some(v) && !(v is .Str { .. }) {
+                return .Some("server \"$name\": oauth.clientId must be a string")
+            }
+            if obj_get(o, "clientSecret") is .Some(v) && !(v is .Str { .. }) {
+                return .Some("server \"$name\": oauth.clientSecret must be a string")
+            }
+            if obj_get(o, "callbackPort") is .Some(v) && !(v is .Number { .. }) {
+                return .Some("server \"$name\": oauth.callbackPort must be a port number")
+            }
+            if obj_get(o, "scope") is .Some(v) && !(v is .Str { .. }) {
+                return .Some("server \"$name\": oauth.scope must be a string")
+            }
+            if obj_get(o, "clientName") is .Some(v) {
+                match v {
+                    .Str { value } => if value.trim().len() == 0 {
+                        return .Some("server \"$name\": oauth.clientName must be a non-empty string")
+                    },
+                    _ => return .Some("server \"$name\": oauth.clientName must be a non-empty string"),
+                }
+            }
+            if obj_get(o, "clientRegistration") is .Some(v) {
+                match v {
+                    .Str { value } => {
+                        if !(value == "auto" || value == "dcr" || value == "cimd") {
+                            return .Some("server \"$name\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"")
+                        }
+                        if value == "cimd" {
+                            if obj_get(o, "clientId") is .Some(_) || obj_get(o, "clientName") is .Some(_) {
+                                return .Some("server \"$name\": oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName")
+                            }
+                        }
+                    },
+                    _ => return .Some("server \"$name\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\""),
+                }
+            }
+        }
+    }
+    if obj_get(config, "exposure") is .Some(v) && !exposure_value_ok(v) {
+        return .Some("server \"$name\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\"")
+    }
+    .None
+}
+
+fn js_json_stringify(v: std.json.Value, indent: str, depth: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    js_json_write(mut b, v, indent, depth)
+    b.to_str() ?? ""
+}
+
+fn js_indent(mut b: std.bytes.Bytes, indent: str, depth: u64) {
+    let i: u64 = 0
+    while i < depth {
+        b.push_str(indent)
+        i += 1
+    }
+}
+
+fn js_json_write(mut b: std.bytes.Bytes, v: std.json.Value, indent: str, depth: u64) {
+    match v {
+        .Null => b.push_str("null"),
+        .Bool { value } => b.push_str(if value { "true" } else { "false" }),
+        .Number { value } => b.push_str(value.text.clone()),
+        .Str { value } => b.push_str(pi_cli.args.json_escape(value)),
+        .List { items } => {
+            if items.len() == 0 {
+                b.push_str("[]")
+            } else {
+                b.push_str("[\n")
+                for i in 0..items.len() {
+                    js_indent(mut b, indent, depth + 1)
+                    js_json_write(mut b, items[i].clone(), indent, depth + 1)
+                    if i + 1 < items.len() { b.push_byte(',') }
+                    b.push_byte('\n')
+                }
+                js_indent(mut b, indent, depth)
+                b.push_byte(']')
+            }
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                b.push_str("{}")
+            } else {
+                b.push_str("{\n")
+                for i in 0..keys.len() {
+                    js_indent(mut b, indent, depth + 1)
+                    b.push_str(pi_cli.args.json_escape(keys[i].clone()))
+                    b.push_str(": ")
+                    js_json_write(mut b, values[i].clone(), indent, depth + 1)
+                    if i + 1 < keys.len() { b.push_byte(',') }
+                    b.push_byte('\n')
+                }
+                js_indent(mut b, indent, depth)
+                b.push_byte('}')
+            }
+        },
+    }
+}
+
+fn detect_indent(text: str) -> Option<str> {
+    let i: u64 = 0
+    while i < text.len() {
+        // start of line at i
+        let start = i
+        let j = i
+        while j < text.len() && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+        if j > start && j < text.len() {
+            let c = text.byte(j)
+            if c != '\n' && c != '\r' && c != ' ' && c != '\t' {
+                return .Some(text[start..j].clone())
+            }
+        }
+        // advance to next line
+        while i < text.len() && text.byte(i) != '\n' { i += 1 }
+        if i < text.len() { i += 1 }
+    }
+    .None
+}
+
+fn parse_json_text(stripped: str) -> Result<std.json.Value, str> {
+    let err = pi_base.config.json_error_v8(stripped)
+    if !err.is_empty() { return .Err(err) }
+    match (try { std.json.Value.parse(stripped)? } catch { std.json.Bad { .. } => return .Err("invalid JSON") }) {
+        v => .Ok(v),
+    }
+}
+
+fn add_server_config(path: str, name: str, config: std.json.Value) -> Result<bool, str> needs { std.sys.Fs } {
+    let text_opt = read_text_file(path)
+    let parsed_res: Result<std.json.Value, str> = match text_opt {
+        .Some(raw) => parse_json_text(pi_base.types.strip_bom(raw)),
+        .None => .Ok(pi_base.types.empty_object()),
+    }
+    let parsed = match parsed_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !(parsed is .Object { .. }) {
+        return .Err("$path: expected an object with an \"mcpServers\" object")
+    }
+    let ms_opt = obj_get(parsed, "mcpServers")
+    if ms_opt is .Some(v) && !(v is .Object { .. }) {
+        return .Err("$path: expected an object with an \"mcpServers\" object")
+    }
+    let servers0 = match ms_opt {
+        .Some(v) => v,
+        .None => pi_base.types.empty_object(),
+    }
+    let replaced = pi_base.types.obj_has(servers0.clone(), name)
+    let servers = pi_base.types.obj_set(servers0, name, config)
+    let parsed2 = pi_base.types.obj_set(parsed, "mcpServers", servers)
+    let indent = match text_opt {
+        .Some(raw) => detect_indent(raw) ?? "  ",
+        .None => "  ",
+    }
+    let out = js_json_stringify(parsed2, indent, 0)
+    let content = "${out}\n"
+    match write_file_safe(path, content) {
+        .Ok(true) => .Ok(replaced),
+        _ => .Err("failed to write file"),
+    }
+}
+
+fn remove_server_config(path: str, name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !file_exists(path) { return .Ok(false) }
+    let raw = match read_text_file(path) {
+        .Some(r) => r,
+        .None => return .Ok(false),
+    }
+    let stripped = pi_base.types.strip_bom(raw.clone())
+    let parsed = match parse_json_text(stripped) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !(parsed is .Object { .. }) {
+        return .Err("$path: expected an object with an \"mcpServers\" object")
+    }
+    let ms_opt = obj_get(parsed, "mcpServers")
+    if ms_opt is .Some(v) && !(v is .Object { .. }) {
+        return .Err("$path: expected an object with an \"mcpServers\" object")
+    }
+    if ms_opt is .None { return .Ok(false) }
+    let servers = match ms_opt { .Some(v) => v, .None => pi_base.types.empty_object() }
+    if !pi_base.types.obj_has(servers.clone(), name) { return .Ok(false) }
+    let servers2 = pi_base.types.obj_remove(servers, name)
+    let parsed2 = pi_base.types.obj_set(parsed, "mcpServers", servers2)
+    let indent = detect_indent(raw) ?? "  "
+    let out = js_json_stringify(parsed2, indent, 0)
+    let content = "${out}\n"
+    match write_file_safe(path, content) {
+        .Ok(true) => .Ok(true),
+        _ => .Err("failed to write file"),
+    }
+}
+
+fn parse_js_port(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.len() == 0 { return .None }
+    let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return .None }
+    if !(f > 0.0) || !(f <= 65535.0) { return .None }
+    if f != std.f64.floor(f) { return .None }
+    .Some(f.to_u64())
+}
+
+fn build_add_config(name: str, parsed: ParsedOpts, url_opt: Option<str>) -> Result<std.json.Value, str> {
+    let config = pi_base.types.empty_object()
+    if url_opt is .Some(url) {
+        config = pi_base.types.obj_set(config, "url", pi_base.types.jstr(url))
+        let header_lists = opt_list_get(parsed, "header")
+        let headers_res = parse_pairs("header", header_lists)
+        let mut_headers: Vec<(str, str)> = match headers_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let bearer_opt = opt_value_get(parsed, "bearer-token-env-var")
+        if bearer_opt is .Some(bearer) {
+            let mut_val = "Bearer $"
+            mut_val.push("{")
+            mut_val.push(bearer)
+            mut_val.push("}")
+            let val = mut_val
+            let mut_have = false
+            for i in 0..mut_headers.len() {
+                if mut_headers[i].0 == "Authorization" {
+                    mut_headers[i].1 = val.clone()
+                    mut_have = true
+                }
+            }
+            if !mut_have { mut_headers.push(("Authorization", val)) }
+        }
+        if mut_headers.len() > 0 {
+            let hobj = pi_base.types.empty_object()
+            for pair in mut_headers {
+                hobj = pi_base.types.obj_set(hobj, pair.0, pi_base.types.jstr(pair.1))
+            }
+            config = pi_base.types.obj_set(config, "headers", hobj)
+        }
+        let oauth = pi_base.types.empty_object()
+        let mut_has_oauth = false
+        if opt_value_get(parsed, "oauth-client-id") is .Some(v) {
+            oauth = pi_base.types.obj_set(oauth, "clientId", pi_base.types.jstr(v))
+            mut_has_oauth = true
+        }
+        if opt_value_get(parsed, "oauth-client-secret") is .Some(v) {
+            oauth = pi_base.types.obj_set(oauth, "clientSecret", pi_base.types.jstr(v))
+            mut_has_oauth = true
+        }
+        if opt_value_get(parsed, "oauth-callback-port") is .Some(v) {
+            match parse_js_port(v) {
+                .Some(p) => oauth = pi_base.types.obj_set(oauth, "callbackPort", pi_base.types.ju64(p)),
+                .None => oauth = pi_base.types.obj_set(oauth, "callbackPort", pi_base.types.jstr(v)),
+            }
+            mut_has_oauth = true
+        }
+        if opt_value_get(parsed, "oauth-client-name") is .Some(v) {
+            oauth = pi_base.types.obj_set(oauth, "clientName", pi_base.types.jstr(v))
+            mut_has_oauth = true
+        }
+        if opt_value_get(parsed, "oauth-client-registration") is .Some(v) {
+            oauth = pi_base.types.obj_set(oauth, "clientRegistration", pi_base.types.jstr(v))
+            mut_has_oauth = true
+        }
+        if mut_has_oauth {
+            config = pi_base.types.obj_set(config, "oauth", oauth)
+        }
+    } else {
+        // stdio
+        let positional = parsed.positional
+        let mut_iter = 1u64
+        let command = positional[1].clone()
+        config = pi_base.types.obj_set(config, "command", pi_base.types.jstr(command))
+        if positional.len() > 2 {
+            let args_arr = std.buf.new<std.json.Value>()
+            let i = 2u64
+            while i < positional.len() {
+                std.buf.push(mut args_arr, pi_base.types.jstr(positional[i].clone()))
+                i += 1
+            }
+            config = pi_base.types.obj_set(config, "args", pi_base.types.jlist(args_arr))
+        }
+        let env_lists = opt_list_get(parsed, "env")
+        let env_res = parse_pairs("env", env_lists)
+        let mut_env: Vec<(str, str)> = match env_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if mut_env.len() > 0 {
+            let eobj = pi_base.types.empty_object()
+            for pair in mut_env {
+                eobj = pi_base.types.obj_set(eobj, pair.0, pi_base.types.jstr(pair.1))
+            }
+            config = pi_base.types.obj_set(config, "env", eobj)
+        }
+        if opt_value_get(parsed, "cwd") is .Some(v) {
+            config = pi_base.types.obj_set(config, "cwd", pi_base.types.jstr(v))
+        }
+    }
+    if opt_value_get(parsed, "exposure") is .Some(v) {
+        config = pi_base.types.obj_set(config, "exposure", pi_base.types.jstr(v))
+    }
+    if opt_value_get(parsed, "description") is .Some(v) {
+        config = pi_base.types.obj_set(config, "description", pi_base.types.jstr(v))
+    }
+    // validate in upstream order (name after parsePairs in add)
+    match validate_built_config(name, config.clone()) {
+        .Some(e) => .Err(e),
+        .None => .Ok(config),
+    }
+}
+
+fn option_int(parsed: ParsedOpts) -> Vec<str> {
+    let keys = ["url", "env", "cwd", "header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration", "exposure", "description"]
+    let out: Vec<str> = Vec.new()
+    for k in keys {
+        if opt_values_has(parsed.clone(), k) || opt_lists_has(parsed.clone(), k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+fn first_misplaced(parsed: ParsedOpts, url_is_some: bool) -> Option<str> {
+    let check: Vec<str> = Vec.new()
+    if url_is_some {
+        check.push("env")
+        check.push("cwd")
+    } else {
+        for k in ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration"] {
+            check.push(k.clone())
+        }
+    }
+    for k in check {
+        if opt_values_has(parsed.clone(), k.clone()) || opt_lists_has(parsed.clone(), k.clone()) {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+fn run_add(rest: Vec<str>, project_config: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let usage = "Usage: pi mcp add <server> [options] (--url <url> | -- <command> [args...])\n${help_hint()}"
+    let known: Vec<(str, str)> = [
+        ("local", "flag"), ("url", "value"), ("env", "list"), ("cwd", "value"),
+        ("header", "list"), ("bearer-token-env-var", "value"), ("oauth-client-id", "value"),
+        ("oauth-client-secret", "value"), ("oauth-callback-port", "value"),
+        ("oauth-client-name", "value"), ("oauth-client-registration", "value"),
+        ("exposure", "value"), ("description", "value"),
+    ]
+    let parsed = parse_options(rest, known, .Some(2))
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    let positional = parsed.positional.clone()
+    let name = if positional.len() >= 1 { positional[0].clone() } else { "" }
+    let command_len = if positional.len() >= 2 { positional.len() - 1 } else { 0 }
+    let url_opt = opt_value_get(parsed.clone(), "url")
+    let has_url = url_opt is .Some(_)
+    if name.len() == 0 || has_url == (command_len > 0) {
+        return err_out("$usage\n")
+    }
+    if first_misplaced(parsed.clone(), has_url) is .Some(k) {
+        let side = if has_url { "stdio servers" } else { "HTTP servers (--url)" }
+        return err_out("--$k only applies to $side.\n")
+    }
+    let config = match build_add_config(name.clone(), parsed.clone(), url_opt) {
+        .Ok(c) => c,
+        .Err(e) => return err_out("$e\n"),
+    }
+    let project = opt_flag_has(parsed.clone(), "local")
+    let path = if project { project_config.clone() } else { std.path.join(agent_dir(), "mcp.json") }
+    let scope = if project { "project" } else { "global" }
+    let replaced = match add_server_config(path.clone(), name.clone(), config) {
+        .Ok(r) => r,
+        .Err(e) => return err_out("Could not update $path: $e\n"),
+    }
+    let out = ""
+    out.push(if replaced { "Replaced " } else { "Added " })
+    out.push("$scope MCP server \"$name\" in $path.\n")
+    if project {
+        if !plain_project_trusted(cwd) {
+            out.push("The project is not trusted, so $path is ignored until you start pi in the project and trust it.\n")
+        }
+    }
+    // mayNeedSignIn: url config and no authorization header (case-insensitive)
+    let may_need = if has_url {
+        let cfg = config
+        let h = obj_get(cfg, "headers")
+        let mut_auth = false
+        if h is .Some(.Object { keys, .. }) {
+            for i in 0..keys.len() { if std.text.ascii_lower_str(keys[i].clone()).clone() == "authorization" { mut_auth = true } }
+        }
+        !mut_auth
+    } else { false }
+    out.push("Check it with: pi mcp list")
+    if may_need { out.push(". If it requires sign-in: pi mcp login $name") }
+    out.push("\n")
+    ok_out(out)
+}
+
+fn plain_project_trusted(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    // mcp command trust uses ProjectTrustStore.get === true only; check raw trust file
+    let path = pi_base.config.trust_path(cwd)
+    let raw = match read_text_file(path) { .Some(r) => r, .None => return false }
+    let stripped = pi_base.types.strip_bom(raw)
+    let parsed = try { std.json.Value.parse(stripped)? } catch { std.json.Bad { .. } => return false }
+    if !(parsed is .Object { .. }) { return false }
+    let mut_cur = pi_base.types.resolve_path(cwd)
+    loop {
+        if pi_base.types.obj_get(parsed.clone(), mut_cur.clone()) is .Some(v) {
+            if v is .Bool { value } { return value }
+        }
+        let parent = pi_base.types.dirname(mut_cur.clone())
+        if parent == mut_cur || parent == "/" { break }
+        mut_cur = parent
+    }
+    false
+}
+
+fn run_remove(rest: Vec<str>, project_config: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let known: Vec<(str, str)> = [("local", "flag")]
+    let parsed = parse_options(rest, known, .None)
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    let positional = parsed.positional.clone()
+    let name = if positional.len() >= 1 { positional[0].clone() } else { "" }
+    if name.len() == 0 || positional.len() > 1 {
+        return err_out("Usage: pi mcp remove <server> [-l]\n${help_hint()}\n")
+    }
+    let project = opt_flag_has(parsed, "local")
+    let path = if project { project_config.clone() } else { std.path.join(agent_dir(), "mcp.json") }
+    let scope = if project { "project" } else { "global" }
+    let removed = match remove_server_config(path.clone(), name.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return err_out("Could not update $path: $e\n"),
+    }
+    if removed {
+        return ok_out("Removed $scope MCP server \"$name\" from $path.\n")
+    }
+    let other = find_other_config(cwd, name.clone(), scope.clone())
+    let mut_msg = "No $scope MCP server named \"$name\" in $path."
+    if other is .Some((src, sc)) {
+        mut_msg.push(" It is defined in $src")
+        if sc == "project" { mut_msg.push("; use --local") } else { mut_msg.push("; omit --local") }
+        mut_msg.push(".")
+    }
+    mut_msg.push("\n")
+    err_out(mut_msg)
+}
+
+// Minimal mcp config loader for command existence/messages/list.
+struct LoadedEntry {
+    name: str
+    config: std.json.Value
+    source: str
+    scope: str
+    override_path: Option<str>
+}
+
+struct LoadedConfig {
+    entries: Vec<LoadedEntry>
+    errors: Vec<str>
+    auto_enable: Option<bool>
+}
+
+fn read_mcp_file(path: str, scope: str, entries_in: Vec<LoadedEntry>, errors_in: Vec<str>, auto_in: Option<bool>) -> (Vec<LoadedEntry>, Vec<str>, Option<bool>) needs { std.sys.Fs } {
+    let entries = entries_in.clone()
+    let errors = errors_in.clone()
+    let auto_enable = auto_in
+    let raw_opt = read_text_file(path)
+    if raw_opt is .None { return (entries, errors, auto_enable) }
+    let raw = match raw_opt { .Some(r) => r, .None => "" }
+    let stripped = pi_base.types.strip_bom(raw)
+    let err = pi_base.config.json_error_v8(stripped)
+    if !err.is_empty() {
+        errors.push("$path: $err")
+        return (entries, errors, auto_enable)
+    }
+    let parsed = match parse_json_text(stripped) { .Ok(v) => v, .Err(e) => { errors.push("$path: $e"); return (entries, errors, auto_enable) } }
+    if !(parsed is .Object { .. }) || (obj_get(parsed.clone(), "mcpServers") is .Some(v) && !(v is .Object { .. })) {
+        errors.push("$path: expected an object with an \"mcpServers\" object")
+        return (entries, errors, auto_enable)
+    }
+    if obj_get(parsed.clone(), "autoEnableCodemode") is .Some(av) {
+        if av is .Bool { value } { auto_enable = .Some(value) }
+        else { errors.push("$path: autoEnableCodemode must be a boolean") }
+    }
+    let servers = match obj_get(parsed, "mcpServers") { .Some(v) => v, .None => pi_base.types.empty_object() }
+    if servers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let rawv = values[i].clone()
+            // find existing
+            let mut_idx: Option<u64> = .None
+            for j in 0..entries.len() {
+                if entries[j].name == name { mut_idx = .Some(j) }
+            }
+            // project override: no command/url/type
+            let is_override = scope == "project" && (rawv is .Object { .. }) && !pi_base.types.obj_has(rawv.clone(), "command") && !pi_base.types.obj_has(rawv.clone(), "url") && !pi_base.types.obj_has(rawv.clone(), "type")
+            if is_override {
+                if mut_idx is .None {
+                    errors.push("$path: server \"$name\" needs \"command\" or \"url\", or a global server to override")
+                } else {
+                    let idx = mut_idx ?? 0
+                    // check keys only enabled/exposure/toolExposure
+                    let mut_extra = false
+                    if rawv is .Object { keys: ok, .. } {
+                        for oi in 0..ok.len() {
+                            let k = ok[oi].clone()
+                            if !(k == "enabled" || k == "exposure" || k == "toolExposure") { mut_extra = true }
+                        }
+                    }
+                    if mut_extra {
+                        errors.push("$path: server \"$name\": an override can only set enabled, exposure, toolExposure")
+                    } else {
+                        // merge shallow
+                        let merged = entries[idx].config.clone()
+                        if rawv is .Object { keys: ok, values: ov } {
+                            for j in 0..ok.len() {
+                                merged = pi_base.types.obj_set(merged, ok[j].clone(), ov[j].clone())
+                            }
+                        }
+                        entries[idx].config = merged
+                        entries[idx].override_path = .Some(path.clone())
+                    }
+                }
+                continue
+            }
+            match validate_built_config(name.clone(), rawv.clone()) {
+                .Some(e) => errors.push("$path: $e"),
+                .None => {
+                    if mut_idx is .Some(idx) {
+                        entries[idx].config = rawv
+                        entries[idx].source = path.clone()
+                        entries[idx].scope = scope.clone()
+                        entries[idx].override_path = .None
+                    } else {
+                        entries.push(LoadedEntry { name: name, config: rawv, source: path.clone(), scope: scope.clone(), override_path: .None })
+                    }
+                },
+            }
+        }
+    }
+    (entries, errors, auto_enable)
+}
+
+fn load_mcp_config(cwd: str, project_trusted: bool) -> LoadedConfig needs { std.sys.Env, std.sys.Fs } {
+    let text = pi_mcp.mcp.mcp_config_entries_trusted(cwd, project_trusted)
+    let entries: Vec<LoadedEntry> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    let auto_enable: Option<bool> = .None
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return LoadedConfig { entries: entries, errors: errors, auto_enable: auto_enable } }
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "errors" {
+                if values[i] is .List { items } {
+                    for j in 0..items.len() {
+                        if items[j] is .Str { value } { errors.push(value.clone()) }
+                    }
+                }
+            } else if keys[i] == "autoEnableCodemode" {
+                if values[i] is .Bool { value } { auto_enable = .Some(value) }
+            }
+        }
+    }
+    match obj_get(root, "servers") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let sv = items[i].clone()
+                let name = match obj_get(sv.clone(), "name") { .Some(.Str { value }) => value, _ => "" }
+                let config = obj_get(sv.clone(), "config") ?? pi_base.types.empty_object()
+                let source = match obj_get(sv.clone(), "source") { .Some(.Str { value }) => value, _ => "" }
+                let scope = match obj_get(sv.clone(), "scope") { .Some(.Str { value }) => value, _ => "global" }
+                let mut_override: Option<str> = .None
+                match obj_get(sv, "override") { .Some(.Str { value }) => mut_override = .Some(value), _ => () }
+                entries.push(LoadedEntry { name: name, config: config, source: source, scope: scope, override_path: mut_override })
+            }
+        },
+        _ => (),
+    }
+    LoadedConfig { entries: entries, errors: errors, auto_enable: auto_enable }
+}
+fn find_other_config(cwd: str, name: str, scope: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    // load with project trusted to locate either scope, but report only other scope
+    let loaded = load_mcp_config(cwd, true)
+    for e in loaded.entries {
+        if e.name == name && e.scope != scope { return .Some((e.source.clone(), e.scope.clone())) }
+    }
+    .None
+}
+
+fn edit_distance(a: str, b: str) -> u64 {
+    let bs_len = b.len()
+    let mut_prev: Vec<u64> = Vec.new()
+    let i0: u64 = 0
+    while i0 <= bs_len { mut_prev.push(i0); i0 += 1 }
+    let i: u64 = 1
+    while i <= a.len() {
+        let mut_cur: Vec<u64> = Vec.new()
+        mut_cur.push(i)
+        let j: u64 = 1
+        while j <= bs_len {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let v1 = mut_prev[j] + 1
+            let v2 = mut_cur[j - 1] + 1
+            let v3 = mut_prev[j - 1] + cost
+            let mut_min = v1
+            if v2 < mut_min { mut_min = v2 }
+            if v3 < mut_min { mut_min = v3 }
+            mut_cur.push(mut_min)
+            j += 1
+        }
+        mut_prev = mut_cur
+        i += 1
+    }
+    mut_prev[bs_len]
+}
+
+fn entry_exposure(e: LoadedEntry) -> str {
+    match obj_get(e.config.clone(), "exposure") {
+        .Some(.Str { value }) => if value == "codemode-deferred" { "codemode" } else { value.clone() },
+        _ => "codemode",
+    }
+}
+
+fn entry_auth_provider(e: LoadedEntry) -> Option<str> {
+    match obj_get(e.config.clone(), "auth") {
+        .Some(a) => match obj_get(a, "provider") {
+            .Some(.Str { value }) => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn describe_transport(e: LoadedEntry) -> str {
+    match obj_get(e.config.clone(), "url") {
+        .Some(.Str { value }) => value.clone(),
+        _ => {
+            let cmd = match obj_get(e.config.clone(), "command") { .Some(.Str { value }) => value.clone(), _ => "" }
+            let args = match obj_get(e.config, "args") { .Some(.List { items }) => arr_of_strings(.List { items }), _ => Vec.new() }
+            let out = cmd
+            for a in args { out.push(" "); out.push(a) }
+            out
+        },
+    }
+}
+
+fn run_login_logout(command: str, rest: Vec<str>, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let known: Vec<(str, str)> = if command == "login" {
+        [("local", "flag"), ("timeout", "value")]
+    } else {
+        [("local", "flag")]
+    }
+    let parsed = parse_options(rest, known, .None)
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    let positional = parsed.positional.clone()
+    let name = if positional.len() >= 1 { positional[0].clone() } else { "" }
+    if name.len() == 0 || positional.len() > 1 {
+        return err_out("Usage: pi mcp $command <server> [-l]\n${help_hint()}\n")
+    }
+    let project_trusted = plain_project_trusted(cwd)
+    let loaded = load_mcp_config(cwd, project_trusted)
+    let mut_found: Option<LoadedEntry> = .None
+    for e in loaded.entries.clone() {
+        if e.name == name { mut_found = .Some(e.clone()) }
+    }
+    if mut_found is .None {
+        let names: Vec<str> = Vec.new()
+        for e in loaded.entries.clone() { names.push(e.name.clone()) }
+        let mut_suggestion: Option<str> = .None
+        for cand in names.clone() {
+            if edit_distance(cand.clone(), name.clone()) <= 2 {
+                mut_suggestion = .Some(cand.clone())
+                break
+            }
+        }
+        let mut_msg = "No MCP server named \"$name\"."
+        if mut_suggestion is .Some(sug) { mut_msg.push(" Did you mean \"$sug\"?") }
+        let project_config = std.path.join(cwd, ".pi/mcp.json")
+        if !project_trusted && file_exists(project_config.clone()) {
+            mut_msg.push(" $project_config is ignored because the project is not trusted. Start pi in the project to trust it.")
+        }
+        mut_msg.push(" Configured: ")
+        if names.len() == 0 { mut_msg.push("none") } else {
+            for i in 0..names.len() {
+                if i > 0 { mut_msg.push(", ") }
+                mut_msg.push(names[i].clone())
+            }
+        }
+        mut_msg.push(".\n")
+        return err_out(mut_msg)
+    }
+    let entry = mut_found ?? LoadedEntry { name: name.clone(), config: pi_base.types.empty_object(), source: "", scope: "global", override_path: .None }
+    if opt_flag_has(parsed.clone(), "local") && entry.scope != "project" {
+        return err_out("MCP server \"$name\" is defined in ${entry.source}, not in the project; omit --local.\n")
+    }
+    if entry_auth_provider(entry.clone()) is .Some(prov) {
+        return err_out("MCP server \"$name\" uses the credentials of provider \"$prov\". Run \"pi auth $command $prov\".\n")
+    }
+    let has_url = obj_get(entry.config.clone(), "url") is .Some(.Str { .. })
+    let mut_has_auth_header = false
+    if obj_get(entry.config.clone(), "headers") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() { if std.text.ascii_lower_str(keys[i].clone()).clone() == "authorization" { mut_has_auth_header = true } }
+    }
+    if !has_url || mut_has_auth_header {
+        return err_out("MCP server \"$name\" does not use OAuth. Only HTTP servers without an Authorization header do.\n")
+    }
+    if command == "logout" {
+        return ok_out("No stored credentials for MCP server \"$name\".\n")
+    }
+    // login timeout validation before attempting
+    if opt_value_get(parsed.clone(), "timeout") is .Some(t) {
+        let f = std.num.parse_f64(t.trim()) catch { std.Malformed { .. } => 0.0 }
+        if !(f > 0.0) {
+            return err_out("--timeout must be a positive number of seconds.\n")
+        }
+    }
+    err_out("MCP server \"$name\" failed to connect: unknown error\n")
+}
+
+fn tool_pattern_match(pattern: str, text: str) -> bool {
+    // Glob where * matches any characters.
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == text }
+    let mut_pos: u64 = 0
+    if !parts[0].is_empty() {
+        if !text.starts_with(parts[0].clone()) { return false }
+        mut_pos = parts[0].len()
+    }
+    for i in 1..parts.len() {
+        let seg = parts[i].clone()
+        if i + 1 == parts.len() {
+            if seg.is_empty() { return true }
+            if text.len() < mut_pos + seg.len() { return false }
+            return text[text.len() - seg.len()..].clone() == seg
+        }
+        if seg.is_empty() { continue }
+        let found = text[mut_pos..].find(seg.clone()) catch { std.NotFound {} => u64.MAX }
+        if found == u64.MAX { return false }
+        mut_pos += found + seg.len()
+    }
+    true
+}
+
+fn entry_tool_exposure(config: std.json.Value, tool_name: str) -> str {
+    let server_exposure = entry_exposure(LoadedEntry { name: "", config: config.clone(), source: "", scope: "global", override_path: .None })
+    match obj_get(config, "toolExposure") {
+        .Some(tv) => {
+            if tv is .Object { keys, values } {
+                let exact: Option<str> = .None
+                for i in 0..keys.len() {
+                    if keys[i] == tool_name {
+                        if values[i] is .Str { value } { exact = .Some(value.clone()) }
+                    }
+                }
+                if exact is .Some(v) {
+                    return if v == "codemode-deferred" { "codemode".clone() } else { v }
+                }
+                for i in 0..keys.len() {
+                    let pat = keys[i].clone()
+                    if pat.contains("*") && tool_pattern_match(pat, tool_name.clone()) {
+                        if values[i] is .Str { value } {
+                            return if value == "codemode-deferred" { "codemode".clone() } else { value.clone() }
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    server_exposure
+}
+
+struct ListReport {
+    entry: LoadedEntry
+    enabled: bool
+    state: str
+    tools: Vec<str>
+    tool_exposure: Vec<(str, str)>
+    resources: bool
+    error: str
+}
+
+fn inspect_entry(e: LoadedEntry, cwd: str) -> ListReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, std.os.Libc } {
+    let enabled = !(obj_get(e.config.clone(), "enabled") is .Some(.Bool { value: false }))
+    let report = ListReport { entry: e.clone(), enabled: enabled, state: "disabled", tools: Vec.new(), tool_exposure: Vec.new(), resources: false, error: "" }
+    if !enabled { return report }
+    let wrapped = pi_base.types.obj_of([
+        ("name", pi_base.types.jstr(e.name.clone())),
+        ("config", e.config.clone()),
+    ])
+    let res_text = pi_mcp.mcp.mcp_connect_inspect_workspace(pi_base.types.encode(wrapped), cwd.clone())
+    let rv = try { std.json.Value.parse(res_text)? } catch { std.json.Bad { .. } => return report }
+    let state = match obj_get(rv.clone(), "state") { .Some(.Str { value }) => value, _ => "failed" }
+    report.state = state
+    match obj_get(rv.clone(), "error") { .Some(.Str { value }) => report.error = value, _ => () }
+    match obj_get(rv.clone(), "resources") { .Some(.Bool { value }) => report.resources = value, _ => () }
+    let mut_tools: Vec<str> = Vec.new()
+    match obj_get(rv, "tools") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match obj_get(items[i].clone(), "name") {
+                    .Some(.Str { value: name }) => {
+                        mut_tools.push(name.clone())
+                        let te = entry_tool_exposure(e.config.clone(), name.clone())
+                        if te != entry_exposure(e.clone()) {
+                            report.tool_exposure.push((name, te))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    report.tools = mut_tools
+    report
+}
+
+fn json_array_of_str(items: Vec<str>) -> std.json.Value {
+    let vals = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut vals, pi_base.types.jstr(items[i].clone())) }
+    pi_base.types.jlist(vals)
+}
+
+fn run_list_live(rest: Vec<str>, cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client, std.os.Libc } {
+    let known: Vec<(str, str)> = [("json", "flag")]
+    let parsed = parse_options(rest, known, .None)
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    if parsed.positional.len() > 0 {
+        return err_out("Usage: pi mcp list [--json]\n${help_hint()}\n")
+    }
+    let as_json = opt_flag_has(parsed, "json")
+    let project_config = std.path.join(cwd, ".pi/mcp.json")
+    let project_trusted = plain_project_trusted(cwd)
+    let loaded = load_mcp_config(cwd, project_trusted)
+    let mut_note: Option<str> = .None
+    if !project_trusted && file_exists(project_config.clone()) {
+        mut_note = .Some("$project_config is ignored because the project is not trusted. Start pi in the project to trust it.")
+    }
+    let reports: Vec<ListReport> = Vec.new()
+    let mut_failed = loaded.errors.len() > 0
+    for i in 0..loaded.entries.len() {
+        let rep = inspect_entry(loaded.entries[i].clone(), cwd.clone())
+        if rep.enabled && rep.state != "connected" { mut_failed = true }
+        reports.push(rep)
+    }
+    if as_json {
+        let root = pi_base.types.empty_object()
+        let arr = std.buf.new<std.json.Value>()
+        for i in 0..reports.len() {
+            let rep = reports[i].clone()
+            let e = rep.entry.clone()
+            let mut_obj = pi_base.types.empty_object()
+            mut_obj = pi_base.types.obj_set(mut_obj, "name", pi_base.types.jstr(e.name.clone()))
+            mut_obj = pi_base.types.obj_set(mut_obj, "scope", pi_base.types.jstr(if e.scope == "project" { "project" } else { "global" }))
+            mut_obj = pi_base.types.obj_set(mut_obj, "source", pi_base.types.jstr(e.source.clone()))
+            if e.override_path is .Some(op) {
+                mut_obj = pi_base.types.obj_set(mut_obj, "override", pi_base.types.jstr(op))
+            }
+            mut_obj = pi_base.types.obj_set(mut_obj, "enabled", pi_base.types.jbool(rep.enabled))
+            mut_obj = pi_base.types.obj_set(mut_obj, "exposure", pi_base.types.jstr(entry_exposure(e.clone())))
+            mut_obj = pi_base.types.obj_set(mut_obj, "transport", pi_base.types.jstr(describe_transport(e.clone())))
+            if entry_auth_provider(e.clone()) is .Some(p) {
+                mut_obj = pi_base.types.obj_set(mut_obj, "authProvider", pi_base.types.jstr(p))
+            }
+            mut_obj = pi_base.types.obj_set(mut_obj, "state", pi_base.types.jstr(rep.state.clone()))
+            mut_obj = pi_base.types.obj_set(mut_obj, "tools", json_array_of_str(rep.tools.clone()))
+            if rep.tool_exposure.len() > 0 {
+                let mut_te = pi_base.types.empty_object()
+                for j in 0..rep.tool_exposure.len() {
+                    mut_te = pi_base.types.obj_set(mut_te, rep.tool_exposure[j].0.clone(), pi_base.types.jstr(rep.tool_exposure[j].1.clone()))
+                }
+                mut_obj = pi_base.types.obj_set(mut_obj, "toolExposure", mut_te)
+            }
+            if rep.resources {
+                mut_obj = pi_base.types.obj_set(mut_obj, "resources", pi_base.types.jbool(true))
+            }
+            if rep.state != "connected" && rep.error.len() > 0 {
+                mut_obj = pi_base.types.obj_set(mut_obj, "error", pi_base.types.jstr(rep.error.clone()))
+            }
+            std.buf.push(mut arr, mut_obj)
+        }
+        root = pi_base.types.obj_set(root, "servers", pi_base.types.jlist(arr))
+        root = pi_base.types.obj_set(root, "errors", json_array_of_str(loaded.errors.clone()))
+        if mut_note is .Some(nt) {
+            root = pi_base.types.obj_set(root, "note", pi_base.types.jstr(nt))
+        }
+        let out = js_json_stringify(root, "  ", 0)
+        return cmd_result(true, if mut_failed { 1 } else { 0 }, "${out}\n", "")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    if reports.len() == 0 && loaded.errors.len() == 0 {
+        out.push_str("No MCP servers configured. Add them to ${agent_dir()}/mcp.json or .pi/mcp.json.\n")
+    }
+    for i in 0..reports.len() {
+        let rep = reports[i].clone()
+        let e = rep.entry.clone()
+        let state_text: str = if rep.state == "connected" {
+            let n = rep.tools.len()
+            "connected, ${n} tool${if n == 1 { "" } else { "s" }}"
+        } else if rep.state == "needs-auth" {
+            "needs sign-in"
+        } else {
+            rep.state.clone()
+        }
+        out.push_str("${e.name}: $state_text (${entry_exposure(e.clone())}, ${e.scope})\n")
+        out.push_str("  ${describe_transport(e.clone())}\n")
+        if e.override_path is .Some(op) { out.push_str("  project override: $op\n") }
+        if rep.state == "needs-auth" {
+            if entry_auth_provider(e.clone()) is .Some(prov) {
+                out.push_str("  sign in with: /login $prov in pi\n")
+            } else {
+                out.push_str("  sign in with: pi mcp login ${e.name}\n")
+            }
+        }
+        if rep.tools.len() > 0 {
+            out.push_str("  tools: ")
+            for j in 0..rep.tools.len() {
+                if j > 0 { out.push_str(", ") }
+                out.push_str(rep.tools[j].clone())
+                for k in 0..rep.tool_exposure.len() {
+                    if rep.tool_exposure[k].0 == rep.tools[j] {
+                        out.push_str(" [${rep.tool_exposure[k].1}]")
+                    }
+                }
+            }
+            out.push_byte('\n')
+        }
+        if rep.resources { out.push_str("  offers resources\n") }
+        if rep.error.len() > 0 {
+            out.push_str("  ")
+            let err_lines = rep.error.clone().split("\n")
+            for li in 0..err_lines.len() {
+                if li > 0 { out.push_str("\n  ") }
+                out.push_str(err_lines[li].clone())
+            }
+            out.push_byte('\n')
+        }
+    }
+    for ce in loaded.errors { out.push_str("config error: $ce\n") }
+    if mut_note is .Some(nt) { out.push_str("$nt\n") }
+    cmd_result(true, if mut_failed { 1 } else { 0 }, out.to_str() ?? "", "")
+}
+
+fn obj_arr_len(v: std.json.Value) -> u64 {
+    match obj_get(v, "tools") { .Some(.List { items }) => items.len(), _ => 0u64 }
+}
+
+fn run_login_logout_live(command: str, rest: Vec<str>, cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.os.Libc } {
+    let known: Vec<(str, str)> = if command == "login" {
+        [("local", "flag"), ("timeout", "value")]
+    } else {
+        [("local", "flag")]
+    }
+    let parsed = parse_options(rest, known, .None)
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    let positional = parsed.positional.clone()
+    let name = if positional.len() >= 1 { positional[0].clone() } else { "" }
+    if name.len() == 0 || positional.len() > 1 {
+        return err_out("Usage: pi mcp $command <server> [-l]\n${help_hint()}\n")
+    }
+    let project_trusted = plain_project_trusted(cwd)
+    let loaded = load_mcp_config(cwd, project_trusted)
+    let mut_found: Option<LoadedEntry> = .None
+    for e in loaded.entries.clone() {
+        if e.name == name { mut_found = .Some(e.clone()) }
+    }
+    if mut_found is .None {
+        let names: Vec<str> = Vec.new()
+        for e in loaded.entries.clone() { names.push(e.name.clone()) }
+        let mut_suggestion: Option<str> = .None
+        for cand in names.clone() {
+            if edit_distance(cand.clone(), name.clone()) <= 2 {
+                mut_suggestion = .Some(cand.clone())
+                break
+            }
+        }
+        let mut_msg = "No MCP server named \"$name\"."
+        if mut_suggestion is .Some(sug) { mut_msg.push(" Did you mean \"$sug\"?") }
+        let project_config = std.path.join(cwd, ".pi/mcp.json")
+        if !project_trusted && file_exists(project_config.clone()) {
+            mut_msg.push(" $project_config is ignored because the project is not trusted. Start pi in the project to trust it.")
+        }
+        mut_msg.push(" Configured: ")
+        if names.len() == 0 { mut_msg.push("none") } else {
+            for i in 0..names.len() {
+                if i > 0 { mut_msg.push(", ") }
+                mut_msg.push(names[i].clone())
+            }
+        }
+        mut_msg.push(".\n")
+        return err_out(mut_msg)
+    }
+    let entry = mut_found ?? LoadedEntry { name: name.clone(), config: pi_base.types.empty_object(), source: "", scope: "global", override_path: .None }
+    if opt_flag_has(parsed.clone(), "local") && entry.scope != "project" {
+        return err_out("MCP server \"$name\" is defined in ${entry.source}, not in the project; omit --local.\n")
+    }
+    if entry_auth_provider(entry.clone()) is .Some(prov) {
+        return err_out("MCP server \"$name\" uses the credentials of provider \"$prov\". Run \"pi auth $command $prov\".\n")
+    }
+    let url_opt = match obj_get(entry.config.clone(), "url") { .Some(.Str { value }) => value, _ => "" }
+    let mut_has_auth_header = false
+    if obj_get(entry.config.clone(), "headers") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() { if std.text.ascii_lower_str(keys[i].clone()).clone() == "authorization" { mut_has_auth_header = true } }
+    }
+    if url_opt.len() == 0 || mut_has_auth_header {
+        return err_out("MCP server \"$name\" does not use OAuth. Only HTTP servers without an Authorization header do.\n")
+    }
+    if command == "logout" {
+        let removed = pi_mcp.mcp.mcp_oauth_remove_credentials(name.clone(), url_opt.clone())
+        if removed {
+            return ok_out("Signed out of MCP server \"$name\".\n")
+        }
+        return ok_out("No stored credentials for MCP server \"$name\".\n")
+    }
+    let mut_timeout_seconds: f64 = 300.0
+    if opt_value_get(parsed.clone(), "timeout") is .Some(t) {
+        let f = std.num.parse_f64(t.trim()) catch { std.Malformed { .. } => 0.0 }
+        if !(f > 0.0) || f != f || f > 1e18 {
+            return err_out("--timeout must be a positive number of seconds.\n")
+        }
+        mut_timeout_seconds = f
+    }
+    let timeout_ms = (mut_timeout_seconds * 1000.0).to_u64()
+    let wrapped = pi_base.types.obj_of([
+        ("name", pi_base.types.jstr(name.clone())),
+        ("config", entry.config.clone()),
+    ])
+    let inspect_text = pi_mcp.mcp.mcp_connect_inspect_workspace(pi_base.types.encode(wrapped), cwd.clone())
+    let iv = try { std.json.Value.parse(inspect_text)? } catch { std.json.Bad { .. } => pi_base.types.empty_object() }
+    let state = match obj_get(iv.clone(), "state") { .Some(.Str { value }) => value, _ => "failed" }
+    if state == "connected" {
+        let n = obj_arr_len(iv)
+        return ok_out("Already signed in to MCP server \"$name\" (${n} tools).\n")
+    }
+    if state != "needs-auth" {
+        let err = match obj_get(iv, "error") { .Some(.Str { value }) => if value.len() > 0 { value } else { "unknown error".clone() }, _ => "unknown error".clone() }
+        return err_out("MCP server \"$name\" failed to connect: $err\n")
+    }
+    let config_json = pi_base.types.encode(entry.config.clone())
+    let sign_text = pi_mcp.mcp.mcp_oauth_sign_in(name.clone(), url_opt.clone(), config_json, cwd.clone(), timeout_ms)
+    let sv = try { std.json.Value.parse(sign_text)? } catch { std.json.Bad { .. } => pi_base.types.empty_object() }
+    let sign_output = match obj_get(sv.clone(), "output") { .Some(.Str { value }) => value, _ => "" }
+    let ok = match obj_get(sv.clone(), "ok") { .Some(.Bool { value }) => value, _ => false }
+    if !ok {
+        let cancelled = match obj_get(sv.clone(), "cancelled") { .Some(.Bool { value }) => value, _ => false }
+        if cancelled {
+            let secs = std.f64.round(mut_timeout_seconds)
+            return cmd_result(true, 1, sign_output, "Sign-in to MCP server \"$name\" was cancelled or not completed within ${secs.to_u64()} seconds.\n")
+        }
+        let err = match obj_get(sv, "error") { .Some(.Str { value }) => value, _ => "unknown error".clone() }
+        return cmd_result(true, 1, sign_output, "Sign-in to MCP server \"$name\" failed: $err\n")
+    }
+    let again_text = pi_mcp.mcp.mcp_connect_inspect_workspace(pi_base.types.encode(wrapped), cwd)
+    let av = try { std.json.Value.parse(again_text)? } catch { std.json.Bad { .. } => pi_base.types.empty_object() }
+    let astate = match obj_get(av.clone(), "state") { .Some(.Str { value }) => value, _ => "failed" }
+    if astate != "connected" {
+        let err = match obj_get(av, "error") { .Some(.Str { value }) => if value.len() > 0 { value } else { "unknown error".clone() }, _ => "unknown error".clone() }
+        return err_out("Signed in, but MCP server \"$name\" failed to connect: $err\n")
+    }
+    let n = obj_arr_len(av)
+    let mut_out = sign_output.clone()
+    mut_out.push("Signed in to MCP server \"$name\" (${n} tools).\n")
+    cmd_result(true, 0, mut_out, "")
+}
+
+pub fn run_mcp_vec_live(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.os.Libc } {
+    let argv = args.clone()
+    let cwd = cwd_string()
+    let project_config = std.path.join(cwd, ".pi/mcp.json")
+    let start: u64 = if argv.len() > 0 && argv[0] == "mcp" { 1 } else { 0 }
+    let command = if argv.len() > start { argv[start].clone() } else { "" }
+    let mut_args: Vec<str> = Vec.new()
+    let i = start + 1
+    while i < argv.len() {
+        mut_args.push(argv[i].clone())
+        i += 1
+    }
+    let mut_has_help = false
+    for a in argv.clone() {
+        if a == "--help" || a == "-h" { mut_has_help = true }
+    }
+    if command.len() == 0 || command == "help" || mut_has_help {
+        return ok_out(help_text())
+    }
+    if command == "add" { return run_add(mut_args, project_config, cwd) }
+    if command == "remove" { return run_remove(mut_args, project_config, cwd) }
+    if command == "list" { return run_list_live(mut_args, cwd) }
+    if command == "login" || command == "logout" { return run_login_logout_live(command, mut_args, cwd) }
+    err_out("Unknown mcp command \"$command\".\n${help_hint()}\n")
+}
+
+pub fn run_mcp_json(args_json: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let args = pi_cli.args.parse_argv_list(args_json)
+    return run_mcp_vec(args)
+}
+
+pub fn run_mcp_vec(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let argv = args.clone()
+    let cwd = cwd_string()
+    let project_config = std.path.join(cwd, ".pi/mcp.json")
+    // args include leading "mcp"
+    let start: u64 = if argv.len() > 0 && argv[0] == "mcp" { 1 } else { 0 }
+    let command = if argv.len() > start { argv[start].clone() } else { "" }
+    let mut_args: Vec<str> = Vec.new()
+    let i = start + 1
+    while i < argv.len() {
+        mut_args.push(argv[i].clone())
+        i += 1
+    }
+    let mut_has_help = false
+    for a in argv.clone() {
+        if a == "--help" || a == "-h" { mut_has_help = true }
+    }
+    if command.len() == 0 || command == "help" || mut_has_help {
+        return ok_out(help_text())
+    }
+    if command == "add" { return run_add(mut_args, project_config, cwd) }
+    if command == "remove" { return run_remove(mut_args, project_config, cwd) }
+    if command == "list" {
+        let rest = mut_args.clone()
+    let known: Vec<(str, str)> = [("json", "flag")]
+    let parsed = parse_options(rest, known, .None)
+    if !parsed.ok { return err_out("${parsed.error}\n") }
+    if parsed.positional.len() > 0 {
+        return err_out("Usage: pi mcp list [--json]\n${help_hint()}\n")
+    }
+    let as_json = opt_flag_has(parsed, "json")
+    let project_config = std.path.join(cwd, ".pi/mcp.json")
+    let project_trusted = plain_project_trusted(cwd)
+    let loaded = load_mcp_config(cwd, project_trusted)
+    let mut_note: Option<str> = .None
+    if !project_trusted && file_exists(project_config.clone()) {
+        mut_note = .Some("$project_config is ignored because the project is not trusted. Start pi in the project to trust it.")
+    }
+    // No connection support in standalone: enabled servers report disconnected; errors for config.
+    let mut_failed = loaded.errors.len() > 0
+    if as_json {
+        let b = std.bytes.Bytes.with_capacity(256)
+        b.push_str("{\n  \"servers\": [")
+        if loaded.entries.len() > 0 { b.push_byte('\n') }
+        for i in 0..loaded.entries.len() {
+            let e = loaded.entries[i]
+            let enabled = !(obj_get(e.config.clone(), "enabled") is .Some(.Bool { value: false }))
+            if enabled { mut_failed = true }
+            b.push_str("    {\n")
+            b.push_str("      \"name\": ")
+            b.push_str(pi_cli.args.json_escape(e.name.clone()))
+            b.push_str(",\n      \"scope\": ")
+            b.push_str(pi_cli.args.json_escape(if e.scope == "project" { "project" } else { "global" }))
+            b.push_str(",\n      \"source\": ")
+            b.push_str(pi_cli.args.json_escape(e.source.clone()))
+            if e.override_path is .Some(op) {
+                b.push_str(",\n      \"override\": ")
+                b.push_str(pi_cli.args.json_escape(op))
+            }
+            b.push_str(",\n      \"enabled\": ")
+            b.push_str(if enabled { "true" } else { "false" })
+            b.push_str(",\n      \"exposure\": ")
+            b.push_str(pi_cli.args.json_escape(entry_exposure(e.clone())))
+            b.push_str(",\n      \"transport\": ")
+            b.push_str(pi_cli.args.json_escape(describe_transport(e.clone())))
+            if entry_auth_provider(e.clone()) is .Some(p) {
+                b.push_str(",\n      \"authProvider\": ")
+                b.push_str(pi_cli.args.json_escape(p))
+            }
+            b.push_str(",\n      \"state\": ")
+            if !enabled { b.push_str("\"disabled\"") } else { b.push_str("\"disconnected\"") }
+            b.push_str(",\n      \"tools\": []\n    }")
+            if i + 1 < loaded.entries.len() { b.push_byte(',') }
+            b.push_byte('\n')
+        }
+        if loaded.entries.len() == 0 { b.push_byte(']') } else { b.push_str("  ]") }
+        b.push_str(",\n  \"errors\": [")
+        for i in 0..loaded.errors.len() {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(pi_cli.args.json_escape(loaded.errors[i].clone()))
+        }
+        b.push_str("]")
+        if mut_note is .Some(nt) {
+            b.push_str(",\n  \"note\": ")
+            b.push_str(pi_cli.args.json_escape(nt))
+        }
+        b.push_str("\n}\n")
+        return cmd_result(true, if mut_failed { 1 } else { 0 }, b.to_str() ?? "", "")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    if loaded.entries.len() == 0 && loaded.errors.len() == 0 {
+        out.push_str("No MCP servers configured. Add them to ${agent_dir()}/mcp.json or .pi/mcp.json.\n")
+    }
+    for e in loaded.entries.clone() {
+        let enabled = !(obj_get(e.config.clone(), "enabled") is .Some(.Bool { value: false }))
+        if enabled { mut_failed = true }
+        let state = if !enabled { "disabled" } else { "disconnected" }
+        out.push_str("${e.name}: $state (${entry_exposure(e.clone())}, ${e.scope})\n")
+        out.push_str("  ${describe_transport(e.clone())}\n")
+        if e.override_path is .Some(op) { out.push_str("  project override: $op\n") }
+    }
+    for ce in loaded.errors { out.push_str("config error: $ce\n") }
+    if mut_note is .Some(nt) { out.push_str("$nt\n") }
+    return cmd_result(true, if mut_failed { 1 } else { 0 }, out.to_str() ?? "", "")
+    }
+    if command == "login" || command == "logout" { return run_login_logout(command, mut_args, cwd) }
+    err_out("Unknown mcp command \"$command\".\n${help_hint()}\n")
+}

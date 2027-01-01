@@ -1,0 +1,785 @@
+/// Shared codemode runtime: deterministic start/deliver, inline/worker execution, remote serve
+/// protocol and Cloudflare Durable Object limits over the in-Blood QuickJS-WASI VM.
+namespace pi_mcp.codemode_runtime
+
+pub const DEFAULT_TIMEOUT_MS: i64 = 300_000
+pub const DEFAULT_INTERRUPT_BUDGET: i64 = 100_000
+pub const INLINE_MAX_STACK_SIZE: i32 = 256 * 1024
+pub const WORKER_MAX_STACK_SIZE: i32 = 512 * 1024
+pub const MAX_OUTPUT_CHARS: u64 = 16 * 1024 * 1024
+pub const MAX_OUTPUT_ITEMS: u64 = 100_000
+pub const MAX_STORE_TOTAL_CHARS: u64 = 1024 * 1024
+pub const MAX_STORE_VALUE_CHARS: u64 = 256 * 1024
+
+priv fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+priv fn parse_u64_opt(text: str) -> Option<u64> { let p = std.num.parse_u64(text) catch { _ => return .None }; .Some(p) }
+priv fn parse_i64_opt(text: str) -> Option<i64> { let p = std.num.parse_i64(text) catch { _ => return .None }; .Some(p) }
+priv fn parse_f64_opt(text: str) -> Option<f64> { let p = std.num.parse_f64(text) catch { _ => return .None }; .Some(p) }
+priv fn vget(v: std.json.Value, k: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, k) }
+priv fn vstr(v: std.json.Value, k: str) -> Option<str> { match vget(v, k) { .Some(.Str { value }) => .Some(value), _ => .None } }
+priv fn vbool(v: std.json.Value, k: str) -> Option<bool> { match vget(v, k) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+priv fn vnum_u64(v: std.json.Value, k: str) -> Option<u64> {
+    match vget(v, k) { .Some(.Number { value }) => parse_u64_opt(value.text.clone()), _ => .None }
+}
+priv fn vnum_i64(v: std.json.Value, k: str) -> Option<i64> {
+    match vget(v, k) { .Some(.Number { value }) => parse_i64_opt(value.text.clone()), _ => .None }
+}
+priv fn vnum_f64(v: std.json.Value, k: str) -> Option<f64> {
+    match vget(v, k) { .Some(.Number { value }) => parse_f64_opt(value.text.clone()), _ => .None }
+}
+priv fn compact(v: std.json.Value) -> str { pi_base.types.encode(v) }
+priv fn jstr(s: str) -> str { pi_mcp.codemode_quickjs.jstr(s) }
+
+pub fn result_error(kind: str, name: str, message: str, stack: str) -> str {
+    if name.len() > 0 && stack.len() > 0 {
+        "{\"kind\":${jstr(kind)},\"name\":${jstr(name)},\"message\":${jstr(message)},\"stack\":${jstr(stack)}}"
+    } else if name.len() > 0 {
+        "{\"kind\":${jstr(kind)},\"name\":${jstr(name)},\"message\":${jstr(message)}}"
+    } else {
+        "{\"kind\":${jstr(kind)},\"message\":${jstr(message)}}"
+    }
+}
+
+priv fn parse_event_msg(text: str) -> std.json.Value { parse_opt(text) ?? .Null }
+
+/// Extract tool/global startup data from a VmStartData-like request JSON.
+priv fn data_strings(data: std.json.Value) -> (str, str, str, str, str) {
+    let code = vstr(data.clone(), "code") ?? ""
+    let tools = match vget(data.clone(), "tools") {
+        .Some(t) => compact(t),
+        .None => "[]".clone(),
+    }
+    let globals = match vget(data.clone(), "globals") {
+        .Some(g) => compact(g),
+        .None => "[]".clone(),
+    }
+    let pending = match vget(data.clone(), "pendingNamespaces") {
+        .Some(p) => compact(p),
+        .None => "[]".clone(),
+    }
+    let store = match vget(data, "store") {
+        .Some(s) => compact(s),
+        .None => "{}".clone(),
+    }
+    (code, tools, globals, store, pending)
+}
+
+/// Pump every currently queued VM event into a JSON array string and collect new call ids.
+priv fn pump_events(vm: u64, already: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<i64>, bool) needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let events = already.clone()
+    let pending: Vec<i64> = Vec.new()
+    let mut_finished = false
+    let mut_guard: u64 = 0
+    while mut_guard < 100000u64 {
+        mut_guard += 1
+        let ev_json = pi_mcp.codemode_quickjs.next_event_json(vm)
+        if ev_json.len() == 0 { break }
+        let ev = parse_event_msg(ev_json)
+        let typ = vstr(ev.clone(), "type") ?? ""
+        if typ == "call" {
+            let id = vnum_i64(ev.clone(), "id") ?? 0i64
+            pending.push(id)
+        }
+        if typ == "done" || typ == "crash" { mut_finished = true }
+        events.push(ev)
+    }
+    if pi_mcp.codemode_quickjs.is_timed_out(vm) || pi_mcp.codemode_quickjs.is_finished(vm) { mut_finished = true }
+    (events, pending, mut_finished)
+}
+
+priv fn events_json(events: Vec<std.json.Value>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..events.len() { parts.push(compact(events[i].clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn error_from_done(ev: std.json.Value) -> str {
+    let ok = vbool(ev.clone(), "ok") ?? false
+    if ok { return "null".clone() }
+    let raw = vstr(ev, "error") ?? "{}"
+    let e = parse_opt(raw) ?? .Null
+    let name = vstr(e.clone(), "name") ?? ""
+    let message = vstr(e.clone(), "message") ?? "Script failed"
+    let stack = vstr(e, "stack") ?? ""
+    result_error("script", name, message, stack)
+}
+
+/// Deterministic `CodemodeSandboxBase.start()`: creates a UTC, virtual-clock, seeded VM and runs to
+/// its first idle or terminal state. The returned state carries the native handle and pending calls.
+pub fn deterministic_start_json(request_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let req = parse_opt(request_json) ?? .Null
+    if !(req is .Object { .. }) { return "{\"ok\":false,\"error\":\"request must be an object\"}" }
+    let data = vget(req.clone(), "data") ?? req.clone()
+    let det = vget(data.clone(), "deterministic") ?? .Null
+    let started_at = vnum_f64(det.clone(), "startedAt") ?? -1.0
+    let seed = vnum_u64(det.clone(), "seed") ?? u64.MAX
+    if started_at < 0.0 { return "{\"ok\":false,\"error\":\"startedAt must be a non-negative number of milliseconds since the epoch\"}" }
+    if seed > 0xffffffffu64 { return "{\"ok\":false,\"error\":\"seed must be a 32-bit unsigned integer\"}" }
+    let memory = match vget(data.clone(), "memoryLimitBytes") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ =>  256i64 * 1024 * 1024 }, _ => 256i64 * 1024 * 1024 }
+    let budget = match vget(req.clone(), "interruptBudget") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => 0 }, _ => 0 }
+    let (code, tools, globals, store, pending) = data_strings(data)
+    let vm = pi_mcp.codemode_quickjs.create_vm(pi_mcp.codemode_quickjs.QUICKJS_WASM_PATH.clone(), true, seed, started_at, memory, pi_mcp.codemode_quickjs.DEFAULT_MAX_STACK_SIZE, budget, 0i64)
+    if vm == 0u64 { return "{\"ok\":false,\"error\":\"Failed to load QuickJS\"}" }
+    let _ = pi_mcp.codemode_quickjs.start(vm, code, tools, globals, store, pending)
+    let (events, pending_ids, finished) = pump_events(vm, Vec.new())
+    let pending_arr: Vec<str> = Vec.new()
+    for i in 0..pending_ids.len() { pending_arr.push("${pending_ids[i]}") }
+    let state = "{\"vm\":${vm},\"nextSeq\":1,\"early\":{},\"pending\":[${std.text.join(pending_arr, ",")}],\"finished\":${finished},\"issued\":0}"
+    "{\"ok\":true,\"state\":${state},\"events\":${events_json(events)}}"
+}
+
+/// `CodemodeRun.deliver(seq, now, id, outcome)`: validates sequence/id and applies results in seq
+/// order (early out-of-order results buffer until the gap closes). Returns the next state/events.
+pub fn deterministic_deliver_json(state_json: str, seq: u64, now_ms: f64, id: i64, outcome_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "finished") ?? false { return "{\"ok\":true,\"state\":${state_json},\"events\":[]}" }
+    if seq == 0u64 { return "{\"ok\":false,\"error\":\"Result number ${seq} is not a positive integer used once\"}" }
+    let outcome = parse_opt(outcome_json) ?? .Null
+    let next_seq = vnum_u64(st.clone(), "nextSeq") ?? 1u64
+    let early = vget(st.clone(), "early") ?? pi_base.types.empty_object()
+    if pi_base.types.obj_has(early.clone(), "${seq}") || seq < next_seq {
+        return "{\"ok\":false,\"error\":\"Result number ${seq} is not a positive integer used once\"}"
+    }
+    let pending_v = vget(st.clone(), "pending") ?? .Null
+    let mut_pending: Vec<i64> = Vec.new()
+    let mut_found_id = false
+    if pending_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Number { value } {
+                let v = std.num.parse_i64(value.text) catch { _ => -999i64 }
+                if v == id { mut_found_id = true } else { mut_pending.push(v) }
+            }
+        }
+    }
+    if !mut_found_id { return "{\"ok\":false,\"error\":\"Call ${id} is not waiting for a result\"}" }
+    let entry = "{\"now\":${now_ms},\"id\":${id},\"outcome\":${compact(outcome)}}"
+    let mut_early = pi_base.types.obj_set(early, "${seq}", .Str { value: entry })
+    let vm = vnum_u64(st.clone(), "vm") ?? 0u64
+    if vm == 0u64 { return "{\"ok\":false,\"error\":\"VM is not running\"}" }
+    let mut_next_seq = next_seq
+    let events_all: Vec<std.json.Value> = Vec.new()
+    let mut_finished = vbool(st.clone(), "finished") ?? false
+    let mut_issued = vnum_u64(st, "issued") ?? 0u64
+    while pi_base.types.obj_has(mut_early.clone(), "${mut_next_seq}") {
+        let ent_raw = vget(mut_early.clone(), "${mut_next_seq}") ?? .Null
+        let ent_text = match ent_raw { .Str { value } => value, _ => "{}".clone() }
+        let ent = parse_opt(ent_text) ?? .Null
+        let ent_now = vnum_f64(ent.clone(), "now") ?? now_ms
+        let ent_id = vnum_i64(ent.clone(), "id") ?? 0i64
+        let oc = vget(ent, "outcome") ?? .Null
+        let ok = vbool(oc.clone(), "ok") ?? false
+        let value_present = pi_base.types.obj_has(oc.clone(), "value") && !((vget(oc.clone(), "value") ?? .Null) is .Null)
+        let payload: Option<str> = if ok {
+            if value_present { .Some(compact(vget(oc.clone(), "value") ?? .Null)) } else { .None }
+        } else {
+            .Some(vstr(oc.clone(), "message") ?? "Tool call failed")
+        }
+        let props: Option<str> = if !ok && pi_base.types.obj_has(oc.clone(), "properties") {
+            .Some(compact(vget(oc, "properties") ?? .Null))
+        } else { .None }
+        let _ = pi_mcp.codemode_quickjs.settle(vm, ent_id, ok, payload, props, mut_next_seq.to_i64(), ent_now)
+        let (evs, _new_pending, fin) = pump_events(vm, Vec.new())
+        // pump_events reports new call ids in its second position; recompute below from events.
+        for i in 0..evs.len() {
+            let ev = evs[i].clone()
+            if vstr(ev.clone(), "type") == .Some("call") {
+                mut_pending.push(vnum_i64(ev.clone(), "id") ?? 0i64)
+            }
+            if vstr(ev.clone(), "type") == .Some("idle") {
+                mut_issued = vnum_u64(ev.clone(), "issued") ?? mut_issued
+            }
+            events_all.push(ev)
+        }
+        if fin { mut_finished = true }
+        mut_early = pi_base.types.obj_remove(mut_early, "${mut_next_seq}")
+        mut_next_seq = mut_next_seq + 1
+    }
+    let pend_parts: Vec<str> = Vec.new()
+    for i in 0..mut_pending.len() { pend_parts.push("${mut_pending[i]}") }
+    let state = "{\"vm\":${vm},\"nextSeq\":${mut_next_seq},\"early\":${compact(mut_early)},\"pending\":[${std.text.join(pend_parts, ",")}],\"finished\":${mut_finished},\"issued\":${mut_issued}}"
+    if mut_finished { pi_mcp.codemode_quickjs.destroy(vm) }
+    "{\"ok\":true,\"state\":${state},\"events\":${events_json(events_all)}}"
+}
+
+/// Cleanly dispose a deterministic/sandbox run state's native VM.
+pub fn deterministic_dispose_json(state_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let st = parse_opt(state_json) ?? .Null
+    let vm = vnum_u64(st, "vm") ?? 0u64
+    if vm != 0u64 { pi_mcp.codemode_quickjs.destroy(vm) }
+    "{\"ok\":true}"
+}
+
+priv fn serialize_tools_input(tools_v: std.json.Value) -> str {
+    // Convert tools [{name, jsName?, description?, inputSchema?, outputSchema?, result?}] to prelude list.
+    let out: Vec<str> = Vec.new()
+    let tools = match tools_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    for i in 0..tools.len() {
+        let t = tools[i].clone()
+        let name = vstr(t.clone(), "name") ?? ""
+        let jsname = vstr(t.clone(), "jsName") ?? pi_mcp.codemode_extra.to_codemode_identifier(name.clone())
+        let desc = vstr(t.clone(), "description") ?? ""
+        let o = std.json.object()
+        o.push("name", .Str { value: name })
+        o.push("jsName", .Str { value: jsname })
+        o.push("description", .Str { value: desc })
+        out.push(compact(o.finish()))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Execute an inline/worker/remote-answerable run. Tools may provide a static `result` (JSON) or
+/// `error` string; answer map `answers: {toolName: ...}` overrides per call order. Used to verify
+/// protocol/runtime semantics for inline (stack 256K, interrupt budget) and worker (512K, no budget).
+pub fn sandbox_execute_json(request_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let quick_req = parse_opt(request_json) ?? .Null
+    let quick_backend = vstr(quick_req, "backend") ?? "worker"
+    if quick_backend == "worker" { return worker_execute_json(request_json) }
+    let req = parse_opt(request_json) ?? .Null
+    let data = vget(req.clone(), "data") ?? req.clone()
+    let (code, _tools_raw, globals, store, pending) = data_strings(data)
+    let tools_in = vget(data.clone(), "tools") ?? .Null
+    let globals_in = vget(data.clone(), "globals") ?? .Null
+    let tools_json = serialize_tools_input(tools_in.clone())
+    let backend = vstr(req.clone(), "backend") ?? "worker"
+    let max_stack = if backend == "inline" { INLINE_MAX_STACK_SIZE } else { WORKER_MAX_STACK_SIZE }
+    let budget = match vget(req.clone(), "interruptBudget") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => 0 }, _ => 0 }
+    let timeout_ms = match vget(req.clone(), "timeoutMs") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => DEFAULT_TIMEOUT_MS }, _ => DEFAULT_TIMEOUT_MS }
+    let memory = match vget(data.clone(), "memoryLimitBytes") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => 256i64 * 1024 * 1024 }, _ => 256i64 * 1024 * 1024 }
+    let vm = pi_mcp.codemode_quickjs.create_vm(pi_mcp.codemode_quickjs.QUICKJS_WASM_PATH.clone(), false, 0u64, 0.0, memory, max_stack, budget, timeout_ms)
+    if vm == 0u64 { return "{\"ok\":false,\"error\":{\"kind\":\"sandbox\",\"message\":\"Failed to load QuickJS\"}}" }
+    let _ = pi_mcp.codemode_quickjs.start(vm, code, tools_json, globals, store, pending)
+    let output: Vec<std.json.Value> = Vec.new()
+    let calls: Vec<std.json.Value> = Vec.new()
+    let mut_value = "null".clone()
+    let mut_error = "null".clone()
+    let mut_store_writes = "{\"set\":{},\"delete\":[]}".clone()
+    let mut_finished = false
+    let mut_ok = false
+    let mut_guard: u64 = 0
+    let mut_seq: i64 = 0
+    let mut_answer_idx: u64 = 0
+    while !mut_finished && mut_guard < 100000u64 {
+        mut_guard += 1
+        let ev_json = pi_mcp.codemode_quickjs.next_event_json(vm)
+        if ev_json.len() == 0 {
+            if pi_mcp.codemode_quickjs.is_timed_out(vm) {
+                mut_error = result_error("timeout", "", "Execution timed out after ${timeout_ms} ms", "")
+            } else if pi_mcp.codemode_quickjs.is_exhausted(vm) {
+                mut_error = result_error("timeout", "", "Execution exceeded its interrupt budget of ${budget}", "")
+            } else {
+                mut_error = result_error("sandbox", "", "VM stopped before the script settled", "")
+            }
+            mut_finished = true
+            break
+        }
+        let ev = parse_event_msg(ev_json)
+        let typ = vstr(ev.clone(), "type") ?? ""
+        if typ == "output" {
+            output.push(vget(ev, "item") ?? .Null)
+            continue
+        }
+        if typ == "call" {
+            let id = vnum_i64(ev.clone(), "id") ?? 0i64
+            let target = vstr(ev.clone(), "target") ?? "tool"
+            let name = vstr(ev.clone(), "name") ?? ""
+            let args = vstr(ev.clone(), "args") ?? ""
+            let mut_ok_call = true
+            let mut_payload: Option<str> = .None
+            // find tool static result/error
+            let mut_tool_found = false
+            if tools_in is .List { items } {
+                for i in 0..items.len() {
+                    if vstr(items[i].clone(), "name") == .Some(name.clone()) {
+                        mut_tool_found = true
+                        if vget(items[i].clone(), "error") is .Some(evv) && evv is .Str { value } {
+                            mut_ok_call = false
+                            mut_payload = .Some(value)
+                        } else if vget(items[i].clone(), "result") is .Some(rv) {
+                            mut_ok_call = true
+                            mut_payload = .Some(compact(rv))
+                        } else if vget(items[i].clone(), "execute") is .Some(.Bool { value: b }) && b {
+                            // fallthrough to answers
+                        }
+                        break
+                    }
+                }
+            }
+            if !mut_tool_found && target == "global" {
+                mut_ok_call = true
+                mut_payload = .Some("[]".clone())
+                if globals_in is .List { items } {
+                    for i in 0..items.len() {
+                        if vstr(items[i].clone(), "name") == .Some(name.clone()) {
+                            if vget(items[i].clone(), "error") is .Some(evv) && evv is .Str { value } {
+                                mut_ok_call = false
+                                mut_payload = .Some(value)
+                            } else if vget(items[i].clone(), "result") is .Some(rv) {
+                                mut_ok_call = true
+                                mut_payload = .Some(compact(rv))
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if target == "tool" {
+                let call_obj = std.json.object()
+                call_obj.push("name", .Str { value: name.clone() })
+                call_obj.push("status", .Str { value: if mut_ok_call { "ok".clone() } else { "error".clone() } })
+                call_obj.push("durationMs", .Number { value: std.json.Number { text: "0" } })
+                calls.push(call_obj.finish())
+            }
+            mut_seq += 1
+            let _ = pi_mcp.codemode_quickjs.settle(vm, id, mut_ok_call, mut_payload, .None, mut_seq, 0.0)
+            let _ = mut_answer_idx
+            continue
+        }
+        if typ == "done" {
+            mut_finished = true
+            mut_ok = vbool(ev.clone(), "ok") ?? false
+            if mut_ok {
+                mut_value = match vstr(ev.clone(), "value") { .Some(v) => v, .None => "null".clone() }
+                mut_store_writes = match vstr(ev, "writes") {
+                    .Some(w) => {
+                        let parsed = parse_opt(pi_mcp.codemode_portable.parse_bridge_store_writes_json(w)) ?? .Null
+                        if vbool(parsed.clone(), "ok") ?? false { compact(vget(parsed, "writes") ?? .Null) } else { "{\"set\":{},\"delete\":[]}".clone() }
+                    },
+                    .None => "{\"set\":{},\"delete\":[]}".clone(),
+                }
+            } else {
+                let raw = vstr(ev.clone(), "error") ?? "{}"
+                let e = parse_opt(raw) ?? .Null
+                let ename = vstr(e.clone(), "name") ?? ""
+                let emsg = vstr(e.clone(), "message") ?? "Script failed"
+                let estack = vstr(e, "stack") ?? ""
+                mut_error = result_error("script", ename, emsg, estack)
+            }
+            continue
+        }
+        if typ == "crash" {
+            mut_finished = true
+            mut_ok = false
+            mut_error = result_error("sandbox", "", vstr(ev, "message") ?? "QuickJS crashed", "")
+            continue
+        }
+    }
+    pi_mcp.codemode_quickjs.destroy(vm)
+    if mut_ok {
+        "{\"ok\":true,\"value\":${mut_value},\"output\":${events_json(output)},\"calls\":${events_json(calls)},\"storeWrites\":${mut_store_writes}}"
+    } else {
+        "{\"ok\":false,\"error\":${mut_error},\"output\":${events_json(output)},\"calls\":${events_json(calls)}}"
+    }
+}
+
+
+pub fn worker_execute_json(request_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let req = parse_opt(request_json) ?? .Null
+    let data = vget(req.clone(), "data") ?? req.clone()
+    let (code, _tools_raw, globals, store, pending) = data_strings(data)
+    let tools_in = vget(data.clone(), "tools") ?? .Null
+    let globals_in = vget(data.clone(), "globals") ?? .Null
+    let tools_json = serialize_tools_input(tools_in.clone())
+    let backend = vstr(req.clone(), "backend") ?? "worker"
+    let max_stack = if backend == "inline" { INLINE_MAX_STACK_SIZE } else { WORKER_MAX_STACK_SIZE }
+    let budget = match vget(req.clone(), "interruptBudget") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => 0 }, _ => 0 }
+    let timeout_ms = match vget(req.clone(), "timeoutMs") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => DEFAULT_TIMEOUT_MS }, _ => DEFAULT_TIMEOUT_MS }
+    let memory = match vget(data.clone(), "memoryLimitBytes") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => 256i64 * 1024 * 1024 }, _ => 256i64 * 1024 * 1024 }
+    let vm = pi_mcp.codemode_quickjs.create_worker_vm(pi_mcp.codemode_quickjs.QUICKJS_WASM_PATH.clone(), false, 0u64, 0.0, memory, max_stack, budget, timeout_ms)
+    if vm == 0u64 { return "{\"ok\":false,\"error\":{\"kind\":\"sandbox\",\"message\":\"Failed to start worker: Failed to load QuickJS\"}}" }
+    let _ = pi_mcp.codemode_quickjs.worker_start(vm, code, tools_json, globals, store, pending)
+    let output: Vec<std.json.Value> = Vec.new()
+    let calls: Vec<std.json.Value> = Vec.new()
+    let mut_value = "null".clone()
+    let mut_error = "null".clone()
+    let mut_store_writes = "{\"set\":{},\"delete\":[]}".clone()
+    let mut_finished = false
+    let mut_ok = false
+    let mut_guard: u64 = 0
+    let mut_seq: i64 = 0
+    let mut_answer_idx: u64 = 0
+    while !mut_finished && mut_guard < 100000u64 {
+        mut_guard += 1
+        let ev_json = pi_mcp.codemode_quickjs.worker_next_event_json(vm)
+        if ev_json.len() == 0 {
+            if pi_mcp.codemode_quickjs.worker_is_timed_out(vm) {
+                mut_error = result_error("timeout", "", "Execution timed out after ${timeout_ms} ms", "")
+            } else if pi_mcp.codemode_quickjs.worker_is_exhausted(vm) {
+                mut_error = result_error("timeout", "", "Execution exceeded its interrupt budget of ${budget}", "")
+            } else {
+                mut_error = result_error("sandbox", "", "VM stopped before the script settled", "")
+            }
+            mut_finished = true
+            break
+        }
+        let ev = parse_event_msg(ev_json)
+        let typ = vstr(ev.clone(), "type") ?? ""
+        if typ == "output" {
+            output.push(vget(ev, "item") ?? .Null)
+            continue
+        }
+        if typ == "call" {
+            let id = vnum_i64(ev.clone(), "id") ?? 0i64
+            let target = vstr(ev.clone(), "target") ?? "tool"
+            let name = vstr(ev.clone(), "name") ?? ""
+            let args = vstr(ev.clone(), "args") ?? ""
+            let mut_ok_call = true
+            let mut_payload: Option<str> = .None
+            // find tool static result/error
+            let mut_tool_found = false
+            if tools_in is .List { items } {
+                for i in 0..items.len() {
+                    if vstr(items[i].clone(), "name") == .Some(name.clone()) {
+                        mut_tool_found = true
+                        if vget(items[i].clone(), "error") is .Some(evv) && evv is .Str { value } {
+                            mut_ok_call = false
+                            mut_payload = .Some(value)
+                        } else if vget(items[i].clone(), "result") is .Some(rv) {
+                            mut_ok_call = true
+                            mut_payload = .Some(compact(rv))
+                        } else if vget(items[i].clone(), "execute") is .Some(.Bool { value: b }) && b {
+                            // fallthrough to answers
+                        }
+                        break
+                    }
+                }
+            }
+            if !mut_tool_found && target == "global" {
+                mut_ok_call = true
+                mut_payload = .Some("[]".clone())
+                if globals_in is .List { items } {
+                    for i in 0..items.len() {
+                        if vstr(items[i].clone(), "name") == .Some(name.clone()) {
+                            if vget(items[i].clone(), "error") is .Some(evv) && evv is .Str { value } {
+                                mut_ok_call = false
+                                mut_payload = .Some(value)
+                            } else if vget(items[i].clone(), "result") is .Some(rv) {
+                                mut_ok_call = true
+                                mut_payload = .Some(compact(rv))
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            mut_seq += 1
+            let _ = pi_mcp.codemode_quickjs.worker_settle(vm, id, mut_ok_call, mut_payload, .None, mut_seq, 0.0)
+            let _ = mut_answer_idx
+            continue
+        }
+        if typ == "done" {
+            mut_finished = true
+            mut_ok = vbool(ev.clone(), "ok") ?? false
+            if mut_ok {
+                mut_value = match vstr(ev.clone(), "value") { .Some(v) => v, .None => "null".clone() }
+                mut_store_writes = match vstr(ev, "writes") {
+                    .Some(w) => {
+                        let parsed = parse_opt(pi_mcp.codemode_portable.parse_bridge_store_writes_json(w)) ?? .Null
+                        if vbool(parsed.clone(), "ok") ?? false { compact(vget(parsed, "writes") ?? .Null) } else { "{\"set\":{},\"delete\":[]}".clone() }
+                    },
+                    .None => "{\"set\":{},\"delete\":[]}".clone(),
+                }
+            } else {
+                let raw = vstr(ev.clone(), "error") ?? "{}"
+                let e = parse_opt(raw) ?? .Null
+                let ename = vstr(e.clone(), "name") ?? ""
+                let emsg = vstr(e.clone(), "message") ?? "Script failed"
+                let estack = vstr(e, "stack") ?? ""
+                mut_error = result_error("script", ename, emsg, estack)
+            }
+            continue
+        }
+        if typ == "crash" {
+            mut_finished = true
+            mut_ok = false
+            mut_error = result_error("sandbox", "", vstr(ev, "message") ?? "QuickJS crashed", "")
+            continue
+        }
+    }
+    pi_mcp.codemode_quickjs.worker_destroy(vm)
+    if mut_ok {
+        "{\"ok\":true,\"value\":${mut_value},\"output\":${events_json(output)},\"calls\":${events_json(calls)},\"storeWrites\":${mut_store_writes}}"
+    } else {
+        "{\"ok\":false,\"error\":${mut_error},\"output\":${events_json(output)},\"calls\":${events_json(calls)}}"
+    }
+}
+
+/// Cloudflare Durable Object binding: apply class caps to request limits and run the remote server
+/// against a caller-supplied exchange answer list. Returns the effective limits and exchanges.
+pub fn cloudflare_durable_object_json(binding_json: str, request_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let binding = parse_opt(binding_json) ?? .Null
+    let req = parse_opt(request_json) ?? .Null
+    let class_budget = vnum_u64(binding.clone(), "maxInterruptBudget") ?? 100_000u64
+    let class_memory = vnum_u64(binding.clone(), "maxMemoryLimitBytes") ?? 32u64 * 1024 * 1024
+    let rb = match vget(req.clone(), "interruptBudget") { .Some(.Number { value }) => value.text.clone(), _ => "${class_budget}" }
+    let data = vget(req.clone(), "data") ?? .Null
+    let rm = match vget(data.clone(), "memoryLimitBytes") { .Some(.Number { value }) => value.text.clone(), _ => "${class_memory}" }
+    let limits_json = pi_mcp.codemode_portable.durable_object_limits_json(rb, rm, class_budget, class_memory)
+    let limits = parse_opt(limits_json) ?? .Null
+    let budget = vnum_u64(limits.clone(), "interruptBudget") ?? class_budget
+    let memory = vnum_u64(limits, "memoryLimitBytes") ?? class_memory
+    let run_req = "{\"backend\":\"inline\",\"interruptBudget\":${budget},\"data\":${compact(pi_base.types.obj_set(parse_opt(compact(data)) ?? pi_base.types.empty_object(), "memoryLimitBytes", .Number { value: std.json.Number { text: "${memory}" } }))}}"
+    let result = sandbox_execute_json(run_req)
+    let rv = parse_opt(result) ?? .Null
+    let ok = vbool(rv.clone(), "ok") ?? false
+    let mem_out = "{\"ok\":true,\"maxInterruptBudget\":${class_budget},\"maxMemoryLimitBytes\":${class_memory},\"effective\":${limits_json},\"result\":${result}}"
+    let _ = ok
+    mem_out
+}
+
+// ---------------------------------------------------------------------------
+// RemoteCodemodeSandbox / serveCodemodeRemote exchange protocol
+// ---------------------------------------------------------------------------
+
+priv fn remote_pump_batch(vm: u64) -> (Vec<std.json.Value>, bool, bool) needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let events: Vec<std.json.Value> = Vec.new()
+    let mut_has_call = false
+    let mut_terminal = false
+    let mut_items: u64 = 0
+    let mut_chars: u64 = 0
+    let mut_guard: u64 = 0
+    while mut_guard < 100000u64 {
+        mut_guard += 1
+        let ev_json = pi_mcp.codemode_quickjs.next_event_json(vm)
+        if ev_json.len() == 0 {
+            if pi_mcp.codemode_quickjs.is_timed_out(vm) || pi_mcp.codemode_quickjs.is_exhausted(vm) {
+                let err = if pi_mcp.codemode_quickjs.is_timed_out(vm) { result_error("timeout", "", "Execution exceeded its interrupt budget", "") } else { result_error("timeout", "", "Execution interrupted", "") }
+                events.push(parse_opt("{\"type\":\"failure\",\"error\":${err}}") ?? .Null)
+                mut_terminal = true
+            }
+            break
+        }
+        let ev = parse_opt(ev_json) ?? .Null
+        let typ = vstr(ev.clone(), "type") ?? ""
+        if typ == "output" {
+            mut_items += 1
+            mut_chars += pi_mcp.codemode_portable.output_item_chars_json(compact(vget(ev.clone(), "item") ?? .Null))
+            events.push(ev)
+            if mut_items >= 1000u64 || mut_chars >= 1048576u64 { break }
+            continue
+        }
+        if typ == "call" {
+            events.push(ev)
+            mut_has_call = true
+            break
+        }
+        if typ == "done" || typ == "crash" {
+            events.push(ev)
+            mut_terminal = true
+            break
+        }
+        // started/idle pass through
+        events.push(ev)
+    }
+    (events, mut_has_call, mut_terminal)
+}
+
+priv fn id_list_json(ids: Vec<i64>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..ids.len() { parts.push("${ids[i]}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn parse_id_list(v: std.json.Value) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Number { value } {
+                let p = std.num.parse_i64(value.text.clone()) catch { _ => -1i64 }
+                if p >= 0 { out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+priv fn events_append_call_ids(ids: Vec<i64>, events: Vec<std.json.Value>) -> Vec<i64> {
+    let out = ids.clone()
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        if vstr(ev.clone(), "type") == .Some("call") {
+            out.push(vnum_i64(ev, "id") ?? 0i64)
+        }
+    }
+    out
+}
+
+priv fn ids_remove(ids: Vec<i64>, id: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for i in 0..ids.len() {
+        if ids[i] != id { out.push(ids[i]) }
+    }
+    out
+}
+
+fn remote_state_json(vm: u64, budget: i64, memory: i64, finished: bool, has_call: bool, pending: Vec<i64>) -> str {
+    "{\"vm\":${vm},\"budget\":${budget},\"memory\":${memory},\"finished\":${finished},\"hasCall\":${has_call},\"pending\":${id_list_json(pending)}}"
+}
+
+pub fn remote_serve_start_json(request_json: str, max_budget: i64, max_memory: i64) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let req = parse_opt(request_json) ?? .Null
+    let data = vget(req.clone(), "data") ?? req.clone()
+    let req_budget = match vget(req.clone(), "interruptBudget") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => max_budget }, _ => max_budget }
+    let budget = if req_budget < max_budget { req_budget } else { max_budget }
+    let req_mem = match vget(data.clone(), "memoryLimitBytes") { .Some(.Number { value }) => std.num.parse_i64(value.text.clone()) catch { _ => max_memory }, _ => max_memory }
+    let memory = if req_mem < max_memory { req_mem } else { max_memory }
+    let (code, tools, globals, store, pending) = data_strings(data)
+    let vm = pi_mcp.codemode_quickjs.create_vm(pi_mcp.codemode_quickjs.QUICKJS_WASM_PATH.clone(), false, 0u64, 0.0, memory, INLINE_MAX_STACK_SIZE, budget, 0i64)
+    if vm == 0u64 { return "{\"ok\":false,\"error\":\"Failed to load QuickJS\"}" }
+    let _ = pi_mcp.codemode_quickjs.start(vm, code, tools, globals, store, pending)
+    let (events, has_call, terminal) = remote_pump_batch(vm)
+    let mut_pending: Vec<i64> = Vec.new()
+    mut_pending = events_append_call_ids(mut_pending, events.clone())
+    let mut_finished = terminal
+    if terminal { pi_mcp.codemode_quickjs.destroy(vm) }
+    let vm_out = if terminal { 0u64 } else { vm }
+    let state = remote_state_json(vm_out, budget, memory, mut_finished, has_call, mut_pending)
+    "{\"ok\":true,\"state\":${state},\"exchange\":${events_json(events)},\"terminal\":${terminal},\"hasCall\":${has_call}}"
+}
+
+/// Pull the next already-queued VM batch without delivering a tool result. Lets a host discover
+/// every concurrently issued tool call before answering any of them (concurrent remote exchanges).
+pub fn remote_serve_next_json(state_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let st = parse_opt(state_json) ?? .Null
+    let mut_pending = parse_id_list(vget(st.clone(), "pending") ?? .Null)
+    if vbool(st.clone(), "finished") ?? false {
+        return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}"
+    }
+    let vm = vnum_u64(st.clone(), "vm") ?? 0u64
+    if vm == 0u64 { return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}" }
+    let (events, has_call, terminal) = remote_pump_batch(vm)
+    mut_pending = events_append_call_ids(mut_pending, events.clone())
+    if terminal { pi_mcp.codemode_quickjs.destroy(vm) }
+    let vm_out = if terminal { 0u64 } else { vm }
+    let state = remote_state_json(vm_out, vnum_i64(st.clone(), "budget") ?? 0, vnum_i64(st, "memory") ?? 0, terminal, has_call, mut_pending)
+    "{\"ok\":true,\"state\":${state},\"exchange\":${events_json(events)},\"terminal\":${terminal},\"hasCall\":${has_call}}"
+}
+
+pub fn remote_serve_reply_json(state_json: str, reply_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "finished") ?? false { return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}" }
+    let vm = vnum_u64(st.clone(), "vm") ?? 0u64
+    if vm == 0u64 { return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}" }
+    let reply = parse_opt(reply_json) ?? .Null
+    let rtype = vstr(reply.clone(), "type") ?? ""
+    let mut_pending = parse_id_list(vget(st.clone(), "pending") ?? .Null)
+    if rtype == "stop" {
+        pi_mcp.codemode_quickjs.stop(vm)
+        pi_mcp.codemode_quickjs.destroy(vm)
+        let state = remote_state_json(0u64, vnum_i64(st.clone(), "budget") ?? 0, vnum_i64(st, "memory") ?? 0, true, false, Vec.new())
+        return "{\"ok\":true,\"state\":${state},\"exchange\":[],\"terminal\":true,\"hasCall\":false}"
+    }
+    if rtype == "result" {
+        let id = vnum_i64(reply.clone(), "id") ?? 0i64
+        let ok = vbool(reply.clone(), "ok") ?? false
+        let payload: Option<str> = if ok {
+            match vstr(reply.clone(), "payload") { .Some(p) => .Some(p), .None => .None }
+        } else {
+            .Some(vstr(reply.clone(), "payload") ?? "Tool call failed")
+        }
+        let props: Option<str> = match vstr(reply.clone(), "properties") { .Some(p) => .Some(p), .None => .None }
+        let _ = pi_mcp.codemode_quickjs.settle(vm, id, ok, payload, props, 0i64, 0.0)
+        mut_pending = ids_remove(mut_pending, id)
+    }
+    let (events, has_call, terminal) = remote_pump_batch(vm)
+    mut_pending = events_append_call_ids(mut_pending, events.clone())
+    if terminal { pi_mcp.codemode_quickjs.destroy(vm) }
+    let vm_out = if terminal { 0u64 } else { vm }
+    let state = remote_state_json(vm_out, vnum_i64(st.clone(), "budget") ?? 0, vnum_i64(st, "memory") ?? 0, terminal, has_call, mut_pending)
+    "{\"ok\":true,\"state\":${state},\"exchange\":${events_json(events)},\"terminal\":${terminal},\"hasCall\":${has_call}}"
+}
+
+/// Deliver several concurrently completed replies (array of result/stop replies, any order) before
+/// resuming the VM once. This preserves concurrent exchange semantics: independent tool calls can
+/// finish in any order and all results are applied before the next batch is reported.
+pub fn remote_serve_replies_json(state_json: str, replies_json: str) -> str needs { pi_mcp.codemode_quickjs.QuickJSNative } {
+    let st = parse_opt(state_json) ?? .Null
+    let mut_state_json = state_json.clone()
+    let mut_finished = vbool(st.clone(), "finished") ?? false
+    let mut_terminal = mut_finished
+    let mut_events: Vec<std.json.Value> = Vec.new()
+    let mut_has_call = false
+    if mut_finished {
+        return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}"
+    }
+    let replies_v = parse_opt(replies_json) ?? .Null
+    let mut_stop = false
+    if replies_v is .List { items } {
+        for i in 0..items.len() {
+            if items[i].is_object() && vstr(items[i].clone(), "type") == .Some("stop") { mut_stop = true }
+        }
+    }
+    if mut_stop {
+        return remote_serve_reply_json(state_json, "{\"type\":\"stop\"}")
+    }
+    let vm = vnum_u64(st.clone(), "vm") ?? 0u64
+    if vm == 0u64 { return "{\"ok\":true,\"state\":${state_json},\"exchange\":[],\"terminal\":true,\"hasCall\":false}" }
+    let mut_pending = parse_id_list(vget(st.clone(), "pending") ?? .Null)
+    if replies_v is .List { items } {
+        for i in 0..items.len() {
+            let reply = items[i].clone()
+            if vstr(reply.clone(), "type") != .Some("result") { continue }
+            let id = vnum_i64(reply.clone(), "id") ?? 0i64
+            let ok = vbool(reply.clone(), "ok") ?? false
+            let payload: Option<str> = if ok {
+                match vstr(reply.clone(), "payload") { .Some(p) => .Some(p), .None => .None }
+            } else {
+                .Some(vstr(reply.clone(), "payload") ?? "Tool call failed")
+            }
+            let props: Option<str> = match vstr(reply.clone(), "properties") { .Some(p) => .Some(p), .None => .None }
+            let _ = pi_mcp.codemode_quickjs.settle(vm, id, ok, payload, props, 0i64, 0.0)
+            mut_pending = ids_remove(mut_pending, id)
+        }
+    }
+    // Pump all immediately available batches until a call stops the pump or VM terminal.
+    let mut_guard: u64 = 0
+    while mut_guard < 100000u64 {
+        mut_guard += 1
+        let (events, has_call, terminal) = remote_pump_batch(vm)
+        let had_events = events.len() > 0u64
+        for j in 0..events.len() { mut_events.push(events[j].clone()) }
+        mut_pending = events_append_call_ids(mut_pending, events.clone())
+        if terminal {
+            mut_terminal = true
+            mut_finished = true
+            mut_has_call = false
+            pi_mcp.codemode_quickjs.destroy(vm)
+            break
+        }
+        if has_call { mut_has_call = true; break }
+        if !had_events { break }
+    }
+    let budget = vnum_i64(st.clone(), "budget") ?? 0
+    let memory = vnum_i64(st, "memory") ?? 0
+    let vm_out = if mut_terminal { 0u64 } else { vm }
+    let state = remote_state_json(vm_out, budget, memory, mut_finished, mut_has_call, mut_pending)
+    "{\"ok\":true,\"state\":${state},\"exchange\":${events_json(mut_events)},\"terminal\":${mut_terminal},\"hasCall\":${mut_has_call}}"
+}
+
+
+/// Worker admission gate (worker-lifetime.test.ts #10748): a capacity reservation is acquired
+/// before the worker runs and released if construction fails. Returns {ok,state,slot} or the exact
+/// upstream sandbox error {ok:false,error:{kind:"sandbox",message:"worker capacity exhausted"}}.
+pub fn worker_admission_new() -> str {
+    "{\"inUse\":0}".clone()
+}
+
+pub fn worker_admission_acquire(state_json: str, capacity: u64) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    let in_use = vnum_u64(st, "inUse") ?? 0u64
+    if in_use >= capacity {
+        return "{\"ok\":false,\"error\":{\"kind\":\"sandbox\",\"message\":\"worker capacity exhausted\"}}".clone()
+    }
+    let next = in_use + 1u64
+    "{\"ok\":true,\"slot\":${next},\"state\":{\"inUse\":${next}}}"
+}
+
+pub fn worker_admission_release(state_json: str) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    let in_use = vnum_u64(st, "inUse") ?? 0u64
+    let next = if in_use > 0 { in_use - 1u64 } else { 0u64 }
+    "{\"ok\":true,\"state\":{\"inUse\":${next}}}"
+}

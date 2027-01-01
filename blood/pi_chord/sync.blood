@@ -1,0 +1,1886 @@
+namespace pi_chord.sync
+
+// Port of packages/chord/src/sync/* (remote.ts, lines.ts, files.ts, filesystem.ts, state.ts,
+// batch.ts, client.ts, index.ts) at commit 145f6b3a, as JSON-string seams.
+
+pub struct SyncError { pub name: str, pub message: str }
+
+pub const LOG_VERSION: i64 = 2
+pub const LOG_START: i64 = 0
+pub const SYNC_PROTOCOL: i64 = 1
+pub const BATCH_BYTES: u64 = 8 * 1024 * 1024
+pub const APPLY_BYTES: u64 = 4 * 1024 * 1024
+pub const OUTBOX_PAGE: u64 = 100
+pub const PAGE_BYTES: u64 = 1024 * 1024
+pub const FIRST_PAGE: u64 = 10
+pub const READ_CHUNK: u64 = 256 * 1024
+pub const CHUNK: u64 = 64 * 1024
+pub const MAX_GZIP_OUT: u64 = 64 * 1024 * 1024
+
+priv fn js(s: str) -> std.json.Value { pi_chord.json.jstr(s) }
+priv fn jb(v: bool) -> std.json.Value { pi_chord.json.bool(v) }
+priv fn sp(s: str) -> std.json.Value { pi_chord.json.parse(s) }
+
+// ---------------------------------------------------------------------------
+// lines.ts
+// ---------------------------------------------------------------------------
+
+fn safe_int_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let mut_at: u64 = 0
+    if text.byte(0) == 45 { mut_at = 1; if text.len() == 1 { return false } }
+    let i = mut_at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    let v = std.num.parse_i64(text.clone()) ?? 0
+    if v > 9007199254740991 || v < -9007199254740991 { return false }
+    true
+}
+
+priv fn js_string(v: std.json.Value) -> str {
+    if v is .Null { return "null" }
+    if v is .Bool { value: b } { return if b { "true" } else { "false" } }
+    if v is .Str { value: s } { return s.clone() }
+    if v is .Number { value: n } { return n.text.clone() }
+    if v is .List { .. } {
+        return ""
+    }
+    "[object Object]"
+}
+
+pub fn is_log_format_error(error_name: str) -> bool {
+    error_name == "LogFormatError"
+}
+
+pub fn encode_log_line(commit_json: str) -> str {
+    let c = pi_chord.json.parse(commit_json)
+    let line = pi_chord.json.obj([
+        ("v", pi_chord.json.num(LOG_VERSION)),
+        ("seq", pi_chord.json.get(c.clone(), "seq")),
+        ("nextId", pi_chord.json.get(c.clone(), "nextId")),
+        ("writes", pi_chord.json.get(c, "writes")),
+    ])
+    "${pi_chord.json.encode(line)}\n"
+}
+
+pub fn decode_log_line(text: str, number: i64) -> str fails { SyncError } {
+    let parsed = pi_chord.json.parse_bool_ok(text)
+    if !parsed.1 {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} is not JSON" }
+    }
+    let value = parsed.0
+    if !(value is .Object { .. }) {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} is not an object" }
+    }
+    let v = pi_chord.json.get(value.clone(), "v")
+    let v_text = if pi_chord.json.is_num(v.clone()) { pi_chord.json.encode(v.clone()) } else { js_string(v.clone()) }
+    let v_ok = pi_chord.json.is_num(v.clone()) && pi_chord.json.get_i64(value.clone(), "v", -999999) == LOG_VERSION
+    if !v_ok {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} has unknown version ${v_text}" }
+    }
+    let seq_v = pi_chord.json.get(value.clone(), "seq")
+    let seq_text = if seq_v is .Number { value: n } { n.text.clone() } else { pi_chord.json.encode(seq_v.clone()) }
+    let seq_ok = false
+    if seq_v is .Number { value: n } {
+        if safe_int_text(n.text.clone()) {
+            let sv = pi_chord.json.as_i64(seq_v.clone())
+            if sv >= 1 { seq_ok = true }
+        }
+    }
+    if !seq_ok {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} has no valid sequence" }
+    }
+    let next_v = pi_chord.json.get(value.clone(), "nextId")
+    let next_ok = false
+    if next_v is .Number { value: n } {
+        if safe_int_text(n.text.clone()) { next_ok = true }
+    }
+    if !next_ok {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} has no valid next id" }
+    }
+    if !pi_chord.json.has(value.clone(), "writes") || !pi_chord.json.is_arr(pi_chord.json.get(value.clone(), "writes")) {
+        fail SyncError { name: "LogFormatError", message: "Log line ${number} has no writes" }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("seq", seq_v),
+        ("nextId", next_v),
+        ("writes", pi_chord.json.get(value, "writes")),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// batch.ts
+// ---------------------------------------------------------------------------
+
+fn hex_of(bytes: [u8]) -> str { pi_chord.links.to_hex(bytes) }
+
+fn gzip_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let enc = std.compress.gzip.compress(bytes.view_of())
+    pi_chord.links.to_hex(enc.view_of())
+}
+
+fn gunzip_hex(hex: str) -> str fails { SyncError } {
+    let bytes = try { pi_chord.links.from_hex(hex)? } catch { pi_chord.links.LinkError { .. } => {
+        fail SyncError { name: "LogFormatError", message: "The body is not hex" }
+    } }
+    let dec = try { std.compress.gzip.decompress(bytes.view_of(), MAX_GZIP_OUT)? } catch { _ => {
+        fail SyncError { name: "LogFormatError", message: "The body is not gzip" }
+    } }
+    let text = try { std.text.from_utf8(dec)? } catch { _ => {
+        fail SyncError { name: "LogFormatError", message: "The body is not UTF-8" }
+    } }
+    text
+}
+
+/// The lines of decompressed text without their newlines; a body that ends inside a line is an error.
+fn split_lines_checked(text: str, number_start: i64) -> Vec<str> fails { SyncError } {
+    let out = Vec.new<str>()
+    let mut_start: u64 = 0
+    let mut_line = number_start
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10 {
+            out.push(text[mut_start..i].clone())
+            mut_start = i + 1
+            mut_line += 1
+        }
+        i += 1
+    }
+    if mut_start < text.len() {
+        fail SyncError { name: "LogFormatError", message: "The body ends inside log line ${mut_line + 1}" }
+    }
+    out
+}
+
+pub fn encode_log_lines(lines_json: str) -> str {
+    let lines = pi_chord.json.parse(lines_json)
+    let text = ""
+    if lines is .List { .. } {
+        for i in 0..pi_chord.json.arr_len(lines.clone()) {
+            text = "${text}${pi_chord.json.as_str(pi_chord.json.arr_get(lines.clone(), i))}"
+        }
+    }
+    gzip_hex(text)
+}
+
+pub fn decode_batch_lines(body_hex: str) -> str fails { SyncError } {
+    let text = gunzip_hex(body_hex)?
+    let lines = split_lines_checked(text, 0)?
+    let chunks = Vec.new<str>()
+    let mut_prev: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let commit = decode_log_line(line.clone(), i.to_i64() + 1)?
+        let seq = pi_chord.json.get_i64(pi_chord.json.parse(commit.clone()), "seq", 0)
+        if seq <= mut_prev {
+            fail SyncError { name: "LogFormatError", message: "Log line ${i.to_i64() + 1} does not increase the sequence" }
+        }
+        mut_prev = seq
+        chunks.push(pi_chord.json.encode(pi_chord.json.obj([
+            ("commit", pi_chord.json.parse(commit)),
+            ("bytes", pi_chord.json.numu(line.len() + 1)),
+        ])))
+    }
+    let out = pi_chord.json.empty_arr()
+    for i in 0..chunks.len() { out = pi_chord.json.arr_push(out, pi_chord.json.parse(chunks[i].clone())) }
+    pi_chord.json.encode(out)
+}
+
+pub fn decode_batch(body_hex: str) -> str fails { SyncError } {
+    let lines = pi_chord.json.parse(decode_batch_lines(body_hex)?)
+    let out = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(lines.clone()) {
+        out = pi_chord.json.arr_push(out, pi_chord.json.get(pi_chord.json.arr_get(lines.clone(), i), "commit"))
+    }
+    pi_chord.json.encode(out)
+}
+
+pub fn encode_batch(commits_json: str) -> str {
+    let commits = pi_chord.json.parse(commits_json)
+    let lines = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        lines = pi_chord.json.arr_push(lines, js(encode_log_line(pi_chord.json.encode(c))))
+    }
+    encode_log_lines(pi_chord.json.encode(lines))
+}
+
+pub fn encode_snapshot(parts_json: str) -> str {
+    let parts = pi_chord.json.parse(parts_json)
+    let text = ""
+    if parts is .List { .. } {
+        for i in 0..pi_chord.json.arr_len(parts.clone()) {
+            text = "${text}${pi_chord.json.encode(pi_chord.json.arr_get(parts.clone(), i))}\n"
+        }
+    }
+    gzip_hex(text)
+}
+
+pub fn decode_snapshot(body_hex: str) -> str fails { SyncError } {
+    let text = gunzip_hex(body_hex)?
+    let lines = split_lines_loose(text)
+    let out = pi_chord.json.empty_arr()
+    let mut_line: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        mut_line += 1
+        let parsed = pi_chord.json.parse_bool_ok(trimmed)
+        if !parsed.1 {
+            fail SyncError { name: "SyncError", message: "jsonl: line ${mut_line} is not JSON" }
+        }
+        out = pi_chord.json.arr_push(out, parsed.0)
+    }
+    pi_chord.json.encode(out)
+}
+
+fn split_lines_loose(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let mut_start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10 {
+            out.push(text[mut_start..i].clone())
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < text.len() { out.push(text[mut_start..].clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// files.ts
+// ---------------------------------------------------------------------------
+
+pub fn file_result_ok(value_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jb(true)), ("value", pi_chord.json.parse(value_json))]))
+}
+
+pub fn file_result_err(message: str, code: str) -> str {
+    let err = pi_chord.json.obj([("message", js(message))])
+    let err = if code != "" { pi_chord.json.set(err, "code", js(code)) } else { err }
+    pi_chord.json.encode(pi_chord.json.obj([("ok", jb(false)), ("error", err)]))
+}
+
+pub fn is_not_found(result_json: str) -> bool {
+    let r = pi_chord.json.parse(result_json)
+    if pi_chord.json.get_bool(r.clone(), "ok", true) { return false }
+    let err = pi_chord.json.get(r, "error")
+    pi_chord.json.get_str(err, "code") == "not_found"
+}
+
+pub fn unwrap_file_result(result_json: str) -> str fails { SyncError } {
+    let r = pi_chord.json.parse(result_json)
+    if pi_chord.json.get_bool(r.clone(), "ok", false) {
+        return pi_chord.json.encode(pi_chord.json.get(r, "value"))
+    }
+    let err = pi_chord.json.get(r, "error")
+    fail SyncError { name: "Error", message: pi_chord.json.get_str(err, "message") }
+}
+
+// ---------------------------------------------------------------------------
+// remote.ts
+// ---------------------------------------------------------------------------
+
+pub fn remote_head(listing_json: str) -> i64 {
+    let listing = pi_chord.json.parse(listing_json)
+    let chain = pi_chord.json.empty_obj()
+    let batches = pi_chord.json.get(listing.clone(), "batches")
+    for i in 0..pi_chord.json.arr_len(batches.clone()) {
+        let b = pi_chord.json.arr_get(batches.clone(), i)
+        let key = "${pi_chord.json.get_i64(b.clone(), "after", 0)}"
+        chain = pi_chord.json.set(chain, key, b)
+    }
+    let mut_at: i64 = LOG_START
+    let mut_guard: u64 = 0
+    while mut_guard < 1000000 {
+        let key = "${mut_at}"
+        if !pi_chord.json.has(chain.clone(), key.clone()) { break }
+        let next = pi_chord.json.get(chain.clone(), key)
+        mut_at = pi_chord.json.get_i64(next, "to", 0)
+        mut_guard += 1
+    }
+    mut_at
+}
+
+pub fn remote_history(listing_json: str, from_json: str) -> str {
+    let listing = pi_chord.json.parse(listing_json)
+    let from_v = pi_chord.json.parse(from_json)
+    let is_restore = pi_chord.json.is_null(from_v.clone()) || (pi_chord.json.is_num(from_v.clone()) && pi_chord.json.as_i64(from_v.clone()) == LOG_START)
+    let chain = pi_chord.json.empty_obj()
+    let listing_batches = pi_chord.json.get(listing.clone(), "batches")
+    for i in 0..pi_chord.json.arr_len(listing_batches.clone()) {
+        let b = pi_chord.json.arr_get(listing_batches.clone(), i)
+        chain = pi_chord.json.set(chain, "${pi_chord.json.get_i64(b.clone(), "after", 0)}", b)
+    }
+    let mut_snapshot = pi_chord.json.null()
+    let mut_at: i64 = LOG_START
+    let batches = pi_chord.json.empty_arr()
+    let mut_batches = batches.clone()
+    if is_restore {
+        let snaps = pi_chord.json.get(listing.clone(), "snapshots")
+        let max_snap: i64 = -1
+        let has_snap = false
+        for i in 0..pi_chord.json.arr_len(snaps.clone()) {
+            let v = pi_chord.json.as_i64(pi_chord.json.arr_get(snaps.clone(), i))
+            if !has_snap || v > max_snap { max_snap = v; has_snap = true }
+        }
+        if has_snap { mut_snapshot = pi_chord.json.num(max_snap); mut_at = max_snap } else { mut_at = LOG_START }
+    } else {
+        mut_at = pi_chord.json.as_i64(from_v.clone())
+        let from_i = mut_at
+        let mut_found = false
+        for i in 0..pi_chord.json.arr_len(listing_batches.clone()) {
+            let b = pi_chord.json.arr_get(listing_batches.clone(), i)
+            let ba = pi_chord.json.get_i64(b.clone(), "after", 0)
+            let bt = pi_chord.json.get_i64(b.clone(), "to", 0)
+            if ba < from_i && from_i < bt {
+                mut_batches = pi_chord.json.arr_push(mut_batches, b.clone())
+                mut_at = bt
+                mut_found = true
+                break
+            }
+        }
+        let _ = mut_found
+    }
+    let mut_guard: u64 = 0
+    while mut_guard < 1000000 {
+        let key = "${mut_at}"
+        if !pi_chord.json.has(chain.clone(), key.clone()) { break }
+        let next = pi_chord.json.get(chain.clone(), key)
+        mut_batches = pi_chord.json.arr_push(mut_batches, next.clone())
+        mut_at = pi_chord.json.get_i64(next, "to", 0)
+        mut_guard += 1
+    }
+    let mut_archive: i64 = -1
+    if is_restore {
+        let n = pi_chord.json.arr_len(mut_batches.clone())
+        let mut_i: i64 = n.to_i64() - 1
+        while mut_i >= 0 {
+            let b = pi_chord.json.arr_get(mut_batches.clone(), mut_i.to_u64())
+            if pi_chord.json.get_bool(b, "archive", false) { mut_archive = mut_i; break }
+            mut_i -= 1
+        }
+    }
+    if mut_archive >= 0 {
+        let sliced = Vec.new<std.json.Value>()
+        let start = mut_archive.to_u64()
+        let n = pi_chord.json.arr_len(mut_batches.clone())
+        let mut_out = pi_chord.json.empty_arr()
+        for i in start..n { mut_out = pi_chord.json.arr_push(mut_out, pi_chord.json.arr_get(mut_batches.clone(), i)) }
+        return pi_chord.json.encode(pi_chord.json.obj([("batches", mut_out), ("head", pi_chord.json.num(mut_at))]))
+    }
+    let out = pi_chord.json.obj([("batches", mut_batches)])
+    let out = if pi_chord.json.is_null(mut_snapshot.clone()) { out } else { pi_chord.json.set(out, "snapshot", mut_snapshot) }
+    pi_chord.json.encode(pi_chord.json.set(out, "head", pi_chord.json.num(mut_at)))
+}
+
+pub fn history_unavailable_message(head: i64) -> str {
+    "The remote history does not continue from ${head}"
+}
+
+pub fn refusal_reasons() -> str {
+    pi_chord.json.encode(pi_chord.json.arr([js("content_mismatch"), js("next_id_regression"), js("protocol_too_old")]))
+}
+
+// ---------------------------------------------------------------------------
+// Virtual SyncFileSystem (files.ts interface) used by filesystem.ts and state.ts
+// ---------------------------------------------------------------------------
+
+pub fn fs_new() -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("files", pi_chord.json.empty_obj()),
+        ("dirs", pi_chord.json.obj([("/", jb(true))])),
+        ("flushed", pi_chord.json.empty_arr()),
+        ("clock", pi_chord.json.null()),
+    ]))
+}
+
+fn str_to_hex(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    pi_chord.links.to_hex(b.view_of())
+}
+
+fn hex_to_str(hex: str) -> str fails { SyncError } {
+    let bytes = try { pi_chord.links.from_hex(hex)? } catch { pi_chord.links.LinkError { .. } => {
+        fail SyncError { name: "SyncError", message: "invalid hex" }
+    } }
+    try { std.text.from_utf8(bytes)?.clone() } catch { _ => { fail SyncError { name: "SyncError", message: "invalid UTF-8" } } }
+}
+
+fn fs_has_dir(fs: std.json.Value, path: str) -> bool {
+    pi_chord.json.get_bool(pi_chord.json.get(fs.clone(), "dirs"), path, false)
+}
+
+fn fs_list_dir_raw(fs_json: str, path: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    if !pi_chord.json.get_bool(dirs.clone(), path.clone(), false) {
+        return file_result_err("not found: ${path}", "not_found")
+    }
+    let prefix = if path == "/" { "/" } else { "${path}/" }
+    let entries = Vec.new<str>()
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let fks = pi_chord.json.keys(files.clone())
+    for i in 0..fks.len() {
+        let p = fks[i].clone()
+        if p.starts_with(prefix.clone()) {
+            let rest = p[prefix.len()..].clone()
+            if !rest.contains("/") && rest.len() > 0 {
+                entries.push(pi_chord.json.encode(pi_chord.json.obj([("name", js(rest)), ("kind", js("file"))])))
+            }
+        }
+    }
+    let dks = pi_chord.json.keys(dirs.clone())
+    for i in 0..dks.len() {
+        let p = dks[i].clone()
+        if p != path && p.starts_with(prefix.clone()) {
+            let rest = p[prefix.len()..].clone()
+            if !rest.contains("/") && rest.len() > 0 {
+                entries.push(pi_chord.json.encode(pi_chord.json.obj([("name", js(rest)), ("kind", js("directory"))])))
+            }
+        }
+    }
+    // sort by name
+    let i: u64 = 1
+    while i < entries.len() {
+        let j = i
+        while j > 0 {
+            let a = pi_chord.json.get_str(pi_chord.json.parse(entries[j - 1].clone()), "name")
+            let b = pi_chord.json.get_str(pi_chord.json.parse(entries[j].clone()), "name")
+            if a > b {
+                let tmp = entries[j - 1].clone()
+                entries[j - 1] = entries[j].clone()
+                entries[j] = tmp
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    let arr = pi_chord.json.empty_arr()
+    for k in 0..entries.len() { arr = pi_chord.json.arr_push(arr, pi_chord.json.parse(entries[k].clone())) }
+    file_result_ok(pi_chord.json.encode(arr))
+}
+
+fn fs_read_binary_raw(fs_json: str, path: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let files = pi_chord.json.get(fs, "files")
+    if !pi_chord.json.has(files.clone(), path.clone()) {
+        return file_result_err("not found: ${path}", "not_found")
+    }
+    file_result_ok(pi_chord.json.encode(pi_chord.json.get(files, path)))
+}
+
+fn fs_write_binary_raw(fs_json: str, path: str, content_hex: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let files = pi_chord.json.set(files, path, js(content_hex))
+    pi_chord.json.encode(pi_chord.json.set(fs, "files", files))
+}
+
+fn fs_remove_internal(fs_json: str, path: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let new_files = pi_chord.json.empty_obj()
+    let fks = pi_chord.json.keys(files.clone())
+    for i in 0..fks.len() {
+        let p = fks[i].clone()
+        let pfx = "${path}/"
+        if p != path && !p.starts_with(pfx) { new_files = pi_chord.json.set(new_files, p.clone(), pi_chord.json.get(files.clone(), p)) }
+    }
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    let new_dirs = pi_chord.json.empty_obj()
+    let dks = pi_chord.json.keys(dirs.clone())
+    for i in 0..dks.len() {
+        let p = dks[i].clone()
+        let pfx = "${path}/"
+        if p != path && !p.starts_with(pfx) { new_dirs = pi_chord.json.set(new_dirs, p.clone(), pi_chord.json.get(dirs.clone(), p)) }
+    }
+    let fs = pi_chord.json.set(fs, "files", new_files)
+    pi_chord.json.encode(pi_chord.json.set(fs, "dirs", new_dirs))
+}
+
+fn fs_make_dir_raw(fs_json: str, path: str, recursive: bool) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    if path.len() == 0 { return fs_json.clone() }
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    let segments = Vec.new<str>()
+    let mut_start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 {
+            if i > mut_start { segments.push(path[mut_start..i].clone()) }
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < path.len() { segments.push(path[mut_start..].clone()) }
+    let mut_acc = if path.starts_with("/") { "" } else { "." }
+    for k in 0..segments.len() {
+        let seg = segments[k].clone()
+        mut_acc = if mut_acc == "" { "/${seg}" } else if mut_acc == "." { seg } else { "${mut_acc}/${seg}" }
+        if !recursive && k + 1 == segments.len() {
+            // parent must exist
+        }
+        dirs = pi_chord.json.set(dirs, mut_acc.clone(), jb(true))
+    }
+    pi_chord.json.encode(pi_chord.json.set(fs, "dirs", dirs))
+}
+
+fn fs_flush_raw(fs_json: str, path: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let flushed = pi_chord.json.get(fs.clone(), "flushed")
+    let flushed = pi_chord.json.arr_push(flushed, js(path))
+    pi_chord.json.encode(pi_chord.json.set(fs, "flushed", flushed))
+}
+
+fn fs_rename_raw(fs_json: str, from: str, to: str) -> str {
+    let fs = pi_chord.json.parse(fs_json)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    if !pi_chord.json.has(files.clone(), from.clone()) { return fs_json.clone() }
+    let content = pi_chord.json.get(files.clone(), from.clone())
+    let files = pi_chord.json.set(files, to, content)
+    let files = pi_chord.json.remove(files, from)
+    pi_chord.json.encode(pi_chord.json.set(fs, "files", files))
+}
+
+fn pad16(value: i64) -> str {
+    let digits = "${value}"
+    let out = ""
+    let pad = if digits.len() < 16 { 16 - digits.len() } else { 0 }
+    for _ in 0..pad { out = "${out}0" }
+    "${out}${digits}"
+}
+
+fn join_path(a: str, b: str) -> str {
+    if a.ends_with("/") { "${a}${b}" } else { "${a}/${b}" }
+}
+
+pub fn check_session_id(session_id: str) -> str fails { SyncError } {
+    let valid = session_id.len() > 0
+    if valid {
+        let b = session_id.byte(0)
+        let first_ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !first_ok { valid = false }
+    }
+    if valid {
+        let i: u64 = 1
+        while i < session_id.len() {
+            let b = session_id.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+            if !ok { valid = false; break }
+            i += 1
+        }
+    }
+    if !valid {
+        fail SyncError { name: "Error", message: "Invalid session ID for a sync directory: ${session_id}" }
+    }
+    session_id.clone()
+}
+
+fn parse_hex_digits(name: str, suffix: str) -> i64 {
+    if !name.ends_with(suffix.clone()) { return -1 }
+    let stem = name[0..name.len() - suffix.len()].clone()
+    if stem.len() != 16 { return -1 }
+    let i: u64 = 0
+    while i < 16 {
+        let b = stem.byte(i)
+        if b < 48 || b > 57 { return -1 }
+        i += 1
+    }
+    let v = std.num.parse_i64(stem) ?? -1
+    v
+}
+
+// ---------------------------------------------------------------------------
+// filesystem.ts — FileSystemSyncRemote
+// ---------------------------------------------------------------------------
+
+pub fn filesystem_sync_remote_new(fs_json: str, root: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", js("fs-remote")),
+        ("root", js(root)),
+        ("fs", pi_chord.json.parse(fs_json)),
+    ]))
+}
+
+pub fn filesystem_sync_remote_fs(remote_json: str) -> str {
+    pi_chord.json.encode(pi_chord.json.get(pi_chord.json.parse(remote_json), "fs"))
+}
+
+fn r_root(remote_json: str) -> str {
+    pi_chord.json.get_str(pi_chord.json.parse(remote_json), "root")
+}
+
+fn r_set_fs(remote_json: str, fs_value: std.json.Value) -> str {
+    let r = pi_chord.json.parse(remote_json)
+    pi_chord.json.encode(pi_chord.json.set(r, "fs", fs_value))
+}
+
+fn r_fs_val(remote_json: str) -> std.json.Value {
+    pi_chord.json.get(pi_chord.json.parse(remote_json), "fs")
+}
+
+fn r_read_hex(remote_json: str, path: str) -> Option<str> {
+    let fs = r_fs_val(remote_json)
+    let files = pi_chord.json.get(fs, "files")
+    if pi_chord.json.has(files.clone(), path) { return .Some(pi_chord.json.get_str(files, path)) }
+    .None
+}
+
+fn r_read_text(remote_json: str, path: str) -> Option<str> fails { SyncError } {
+    let hex = r_read_hex(remote_json, path)
+    if hex is .None { return .None }
+    if hex is .Some(h) { return .Some(hex_to_str(h)?) }
+    .None
+}
+
+fn r_del_file(remote_json: str, path: str) -> str {
+    let fs = r_fs_val(remote_json)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let files = pi_chord.json.remove(files, path)
+    let fs = pi_chord.json.set(fs, "files", files)
+    r_set_fs(remote_json, fs)
+}
+
+fn r_write_hex(remote_json: str, path: str, hex: str) -> str {
+    let fs = r_fs_val(remote_json)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let files = pi_chord.json.set(files, path, js(hex))
+    let fs = pi_chord.json.set(fs, "files", files)
+    r_set_fs(remote_json, fs)
+}
+
+fn r_write_text(remote_json: str, path: str, text: str) -> str {
+    r_write_hex(remote_json, path, str_to_hex(text))
+}
+
+fn r_flush(remote_json: str, path: str) -> str {
+    let fs = r_fs_val(remote_json)
+    let flushed = pi_chord.json.get(fs.clone(), "flushed")
+    let fs = pi_chord.json.set(fs, "flushed", pi_chord.json.arr_push(flushed, js(path)))
+    r_set_fs(remote_json, fs)
+}
+
+fn r_make_dir(remote_json: str, path: str, recursive: bool) -> str fails { SyncError } {
+    let fs = r_fs_val(remote_json)
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    let segments = Vec.new<str>()
+    let mut_start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 {
+            if i > mut_start { segments.push(path[mut_start..i].clone()) }
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < path.len() { segments.push(path[mut_start..].clone()) }
+    let mut_acc = if path.starts_with("/") { "" } else { "." }
+    for k in 0..segments.len() {
+        let seg = segments[k].clone()
+        mut_acc = if mut_acc == "" { "/${seg}" } else if mut_acc == "." { seg } else { "${mut_acc}/${seg}" }
+        dirs = pi_chord.json.set(dirs, mut_acc.clone(), jb(true))
+    }
+    let fs = pi_chord.json.set(fs, "dirs", dirs)
+    r_set_fs(remote_json, fs)
+}
+
+fn r_has_dir(remote_json: str, path: str) -> bool {
+    let fs = r_fs_val(remote_json)
+    pi_chord.json.get_bool(pi_chord.json.get(fs, "dirs"), path, false)
+}
+
+fn r_list_entries(remote_json: str, path: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let fs = r_fs_val(remote_json)
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    if !pi_chord.json.get_bool(dirs, path.clone(), false) { return out }
+    let prefix = if path == "/" { "/" } else { "${path}/" }
+    let names = Vec.new<str>()
+    let kinds = Vec.new<str>()
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let fks = pi_chord.json.keys(files.clone())
+    for i in 0..fks.len() {
+        let p = fks[i].clone()
+        if p.starts_with(prefix.clone()) {
+            let rest = p[prefix.len()..].clone()
+            if rest.len() > 0 && !rest.contains("/") { names.push(rest); kinds.push("file".clone()) }
+        }
+    }
+    let dks = pi_chord.json.keys(dirs.clone())
+    for i in 0..dks.len() {
+        let p = dks[i].clone()
+        if p != path && p.starts_with(prefix.clone()) {
+            let rest = p[prefix.len()..].clone()
+            if rest.len() > 0 && !rest.contains("/") { names.push(rest); kinds.push("directory".clone()) }
+        }
+    }
+    let n = names.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            if names[j - 1] > names[j] {
+                let tn = names[j - 1].clone()
+                let tk = kinds[j - 1].clone()
+                names[j - 1] = names[j].clone()
+                kinds[j - 1] = kinds[j].clone()
+                names[j] = tn
+                kinds[j] = tk
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+    for i in 0..n {
+        out.push(pi_chord.json.obj([("name", js(names[i].clone())), ("kind", js(kinds[i].clone()))]))
+    }
+    out
+}
+
+fn r_path(remote_json: str, parts: Vec<str>) -> str fails { SyncError } {
+    let mut_p = r_root(remote_json)
+    for i in 0..parts.len() { mut_p = join_path(mut_p, parts[i].clone()) }
+    mut_p
+}
+
+fn remote_slot(remote_json: str, session_id: str, after: i64) -> Option<std.json.Value> fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let path = join_path(join_path(join_path(root, sid), "slots"), "${pad16(after)}.json")
+    let text_opt = r_read_text(remote_json, path)?
+    if text_opt is .None { return .None }
+    if text_opt is .Some(text) {
+        let parsed = pi_chord.json.parse(text)
+        if parsed is .Object { .. } { return .Some(parsed) }
+        return .None
+    }
+    .None
+}
+
+fn remote_head_file(remote_json: str, session_id: str) -> Option<std.json.Value> fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let path = join_path(join_path(root, sid), "head.json")
+    let text_opt = r_read_text(remote_json, path)?
+    if text_opt is .None { return .None }
+    if text_opt is .Some(text) {
+        let parsed_bool = pi_chord.json.parse_bool_ok(text)
+        if !parsed_bool.1 { return .None }
+        let parsed = parsed_bool.0
+        if !(parsed is .Object { .. }) { return .None }
+        let head_v = pi_chord.json.get(parsed.clone(), "head")
+        if !(head_v is .Number { .. }) { return .None }
+        let head_i = pi_chord.json.as_i64(head_v.clone())
+        if head_i < 0 || head_i > 9007199254740991 { return .None }
+        let out = pi_chord.json.empty_obj()
+        out = pi_chord.json.set(out, "head", head_v)
+        let dev_v = pi_chord.json.get(parsed.clone(), "device")
+        if pi_chord.json.is_str(dev_v.clone()) { out = pi_chord.json.set(out, "device", dev_v) }
+        let at_v = pi_chord.json.get(parsed.clone(), "at")
+        if pi_chord.json.is_num(at_v.clone()) && pi_chord.json.is_str(dev_v.clone()) { out = pi_chord.json.set(out, "at", at_v) }
+        return .Some(out)
+    }
+    .None
+}
+
+fn remote_chain_end(remote_json: str, session_id: str, at: i64) -> str fails { SyncError } {
+    let mut_head = at
+    let mut_last = pi_chord.json.null()
+    let mut_guard: u64 = 0
+    while mut_guard < 1000000 {
+        let next = remote_slot(remote_json, session_id, mut_head)?
+        if next is .None { break }
+        if next is .Some(slot) {
+            mut_last = slot.clone()
+            mut_head = pi_chord.json.get_i64(slot, "to", 0)
+        }
+        mut_guard += 1
+    }
+    let out = pi_chord.json.obj([("head", pi_chord.json.num(mut_head))])
+    let out = if pi_chord.json.is_null(mut_last.clone()) { out } else { pi_chord.json.set(out, "last", mut_last) }
+    pi_chord.json.encode(out)
+}
+
+fn remote_make_directories(remote_json: str, session_id: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    if !r_has_dir(remote_json, root.clone()) {
+        fail SyncError { name: "Error", message: "not found: ${root}" }
+    }
+    let session_path = join_path(root.clone(), sid.clone())
+    let r = r_make_dir(remote_json, join_path(session_path.clone(), "slots"), true)?
+    let r = r_make_dir(r, join_path(session_path.clone(), "batches"), true)?
+    let r = r_flush(r, session_path.clone())
+    r_flush(r, root)
+}
+
+fn remote_write_atomic(remote_json: str, dir_path: str, name: str, body_hex: str) -> str {
+    let path = join_path(dir_path.clone(), name.clone())
+    let temp = join_path(dir_path.clone(), "${name}.tmp")
+    let r = r_write_hex(remote_json, temp.clone(), body_hex)
+    let r = r_flush(r, temp.clone())
+    // rename temp -> path
+    let fs = r_fs_val(r)
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let content = pi_chord.json.get(files.clone(), temp.clone())
+    let files = pi_chord.json.set(files, path.clone(), content)
+    let files = pi_chord.json.remove(files, temp)
+    let fs = pi_chord.json.set(fs, "files", files)
+    let r = r_set_fs(r, fs)
+    r_flush(r, dir_path)
+}
+
+pub fn fs_remote_put_batch(
+    remote_json: str, session_id: str, after: i64, to: i64, device: str,
+    body_hex: str, archive: bool, now_ms: i64
+) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let existing = remote_slot(remote_json, sid.clone(), after)?
+    if existing is .Some(slot) {
+        let res = pi_chord.json.obj([
+            ("type", js("exists")),
+            ("to", pi_chord.json.get(slot.clone(), "to")),
+            ("device", pi_chord.json.get(slot, "device")),
+        ])
+        return pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("result", res)]))
+    }
+    let filed = remote_head_file(remote_json, sid.clone())?
+    let filed_head = if filed is .Some(h) { pi_chord.json.get_i64(h, "head", 0) } else { LOG_START }
+    let chain = pi_chord.json.parse(remote_chain_end(remote_json, sid.clone(), filed_head)?)
+    let head = pi_chord.json.get_i64(chain, "head", filed_head)
+    if after != head {
+        let res = pi_chord.json.obj([("type", js("not_head")), ("head", pi_chord.json.num(head))])
+        return pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("result", res)]))
+    }
+    let root = r_root(remote_json)
+    let session_path = join_path(root.clone(), sid.clone())
+    let mut_r = remote_json.clone()
+    if filed is .None { mut_r = remote_make_directories(mut_r, sid.clone())? }
+    let batches_dir = join_path(session_path.clone(), "batches")
+    let slots_dir = join_path(session_path.clone(), "slots")
+    mut_r = remote_write_atomic(mut_r, batches_dir, "${pad16(after)}.batch", body_hex)
+    let slot = pi_chord.json.obj([
+        ("after", pi_chord.json.num(after)),
+        ("to", pi_chord.json.num(to)),
+        ("device", js(device.clone())),
+    ])
+    let slot = if archive { pi_chord.json.set(slot, "archive", jb(true)) } else { slot }
+    let slot_hex = str_to_hex(pi_chord.json.encode(slot))
+    mut_r = remote_write_atomic(mut_r, slots_dir, "${pad16(after)}.json", slot_hex)
+    let head_file = pi_chord.json.obj([
+        ("head", pi_chord.json.num(to)),
+        ("device", js(device)),
+        ("at", pi_chord.json.num(now_ms)),
+    ])
+    mut_r = remote_write_atomic(mut_r, session_path, "head.json", str_to_hex(pi_chord.json.encode(head_file)))
+    let res = pi_chord.json.obj([("type", js("created"))])
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(mut_r)), ("result", res)]))
+}
+
+pub fn fs_remote_get_batch(remote_json: str, session_id: str, after: i64) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let slot = remote_slot(remote_json, sid.clone(), after)?
+    if slot is .None { return pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("body", pi_chord.json.null())])) }
+    if slot is .Some(s) {
+        if pi_chord.json.get_bool(s, "folded", false) {
+            return pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("body", pi_chord.json.null())]))
+        }
+    }
+    let root = r_root(remote_json)
+    let path = join_path(join_path(join_path(root, sid), "batches"), "${pad16(after)}.batch")
+    let body = r_read_hex(remote_json, path)
+    let out = if body is .Some(h) { js(h) } else { pi_chord.json.null() }
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("body", out)]))
+}
+
+pub fn fs_remote_get_snapshot(remote_json: str, session_id: str, to: i64) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let path = join_path(join_path(join_path(root, sid), "snapshots"), "${pad16(to)}.batch")
+    let body = r_read_hex(remote_json, path)
+    let out = if body is .Some(h) { js(h) } else { pi_chord.json.null() }
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("body", out)]))
+}
+
+pub fn fs_remote_put_snapshot(remote_json: str, session_id: str, to: i64, body_hex: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let session_path = join_path(root, sid.clone())
+    if !r_has_dir(remote_json, session_path.clone()) {
+        fail SyncError { name: "Error", message: "not found: ${session_path}" }
+    }
+    let mut_r = r_make_dir(remote_json, join_path(session_path.clone(), "snapshots"), true)?
+    mut_r = r_flush(mut_r, session_path.clone())
+    mut_r = remote_write_atomic(mut_r, join_path(session_path, "snapshots"), "${pad16(to)}.batch", body_hex)
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(mut_r))]))
+}
+
+pub fn fs_remote_fold_batches(remote_json: str, session_id: str, afters_json: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let afters = pi_chord.json.parse(afters_json)
+    let mut_r = remote_json.clone()
+    let root = r_root(mut_r)
+    let session_path = join_path(root, sid.clone())
+    for i in 0..pi_chord.json.arr_len(afters.clone()) {
+        let after = pi_chord.json.as_i64(pi_chord.json.arr_get(afters.clone(), i))
+        let slot = remote_slot(mut_r, sid.clone(), after)?
+        if slot is .Some(s) {
+            if !pi_chord.json.get_bool(s.clone(), "folded", false) {
+                let folded = pi_chord.json.set(s, "folded", jb(true))
+                mut_r = remote_write_atomic(mut_r, join_path(session_path.clone(), "slots"), "${pad16(after)}.json", str_to_hex(pi_chord.json.encode(folded)))
+                let body_path = join_path(join_path(session_path.clone(), "batches"), "${pad16(after)}.batch")
+                mut_r = r_del_file(mut_r, body_path)
+            }
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(mut_r))]))
+}
+
+pub fn fs_remote_delete_snapshots(remote_json: str, session_id: str, snapshots_json: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let snaps = pi_chord.json.parse(snapshots_json)
+    let mut_r = remote_json.clone()
+    let root = r_root(mut_r)
+    let session_path = join_path(root, sid.clone())
+    for i in 0..pi_chord.json.arr_len(snaps.clone()) {
+        let to = pi_chord.json.as_i64(pi_chord.json.arr_get(snaps.clone(), i))
+        let path = join_path(join_path(session_path.clone(), "snapshots"), "${pad16(to)}.batch")
+        mut_r = r_del_file(mut_r, path)
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(mut_r))]))
+}
+
+pub fn fs_remote_list(remote_json: str, session_id: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let session_path = join_path(root, sid)
+    let batches = pi_chord.json.empty_arr()
+    let slots_entries = r_list_entries(remote_json, join_path(session_path.clone(), "slots"))
+    for i in 0..slots_entries.len() {
+        let e = slots_entries[i].clone()
+        let name = pi_chord.json.get_str(e.clone(), "name")
+        let after = parse_hex_digits(name, ".json")
+        if after >= 0 {
+            let slot = remote_slot(remote_json, session_id.clone(), after)?
+            if slot is .Some(s) { batches = pi_chord.json.arr_push(batches, s) }
+        }
+    }
+    let snapshots = pi_chord.json.empty_arr()
+    let snap_entries = r_list_entries(remote_json, join_path(session_path, "snapshots"))
+    for i in 0..snap_entries.len() {
+        let name = pi_chord.json.get_str(snap_entries[i].clone(), "name")
+        let to = parse_hex_digits(name, ".batch")
+        if to >= 0 { snapshots = pi_chord.json.arr_push(snapshots, pi_chord.json.num(to)) }
+    }
+    let listing = pi_chord.json.obj([("batches", batches), ("snapshots", snapshots)])
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("listing", listing)]))
+}
+
+pub fn fs_remote_put_meta(remote_json: str, session_id: str, meta_json: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let mut_r = remote_json.clone()
+    let root = r_root(mut_r)
+    let session_path = join_path(root, sid.clone())
+    let filed = remote_head_file(mut_r, sid.clone())?
+    if filed is .None { mut_r = remote_make_directories(mut_r, sid.clone())? }
+    mut_r = remote_write_atomic(mut_r, session_path, "meta.json", str_to_hex(meta_json))
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(mut_r))]))
+}
+
+pub fn fs_remote_get_meta(remote_json: str, session_id: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let root = r_root(remote_json)
+    let path = join_path(join_path(root, sid), "meta.json")
+    let body = r_read_text(remote_json, path)?
+    let out = if body is .Some(text) { pi_chord.json.parse(text) } else { pi_chord.json.null() }
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("meta", out)]))
+}
+
+fn remote_head_info(remote_json: str, session_id: str) -> str fails { SyncError } {
+    let filed = remote_head_file(remote_json, session_id.clone())?
+    let filed_head = if filed is .Some(h) { pi_chord.json.get_i64(h.clone(), "head", 0) } else { LOG_START }
+    let chain = pi_chord.json.parse(remote_chain_end(remote_json, session_id.clone(), filed_head)?)
+    let head = pi_chord.json.get_i64(chain.clone(), "head", filed_head)
+    let last = pi_chord.json.get(chain, "last")
+    if !pi_chord.json.is_null(last.clone()) {
+        return pi_chord.json.encode(pi_chord.json.obj([
+            ("head", pi_chord.json.num(head)),
+            ("device", pi_chord.json.get(last, "device")),
+        ]))
+    }
+    if filed is .Some(h) {
+        let dev = pi_chord.json.get(h.clone(), "device")
+        let at = pi_chord.json.get(h.clone(), "at")
+        let has_dev = pi_chord.json.has(h.clone(), "device") && pi_chord.json.is_str(dev.clone())
+        if has_dev || head == LOG_START {
+            let out = pi_chord.json.obj([("head", pi_chord.json.num(head))])
+            let out = if has_dev { pi_chord.json.set(out, "device", dev) } else { out }
+            let out = if has_dev && pi_chord.json.has(h.clone(), "at") { pi_chord.json.set(out, "at", at) } else { out }
+            return pi_chord.json.encode(out)
+        }
+    }
+    if head == LOG_START { return pi_chord.json.encode(pi_chord.json.obj([("head", pi_chord.json.num(head))])) }
+    // Legacy head file without device: find slot starting last below head.
+    let root = r_root(remote_json)
+    let session_path = join_path(root, session_id.clone())
+    let entries = r_list_entries(remote_json, join_path(session_path, "slots"))
+    let mut_start: i64 = -1
+    for i in 0..entries.len() {
+        let name = pi_chord.json.get_str(entries[i].clone(), "name")
+        let after = parse_hex_digits(name, ".json")
+        if after >= 0 && after < head && (mut_start < 0 || after > mut_start) { mut_start = after }
+    }
+    if mut_start >= 0 {
+        let end = remote_slot(remote_json, session_id, mut_start)?
+        if end is .Some(slot) {
+            if pi_chord.json.get_i64(slot.clone(), "to", 0) == head {
+                return pi_chord.json.encode(pi_chord.json.obj([
+                    ("head", pi_chord.json.num(head)), ("device", pi_chord.json.get(slot, "device")),
+                ]))
+            }
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("head", pi_chord.json.num(head))]))
+}
+
+pub fn fs_remote_sessions(remote_json: str, _cursor: str) -> str fails { SyncError } {
+    let root = r_root(remote_json)
+    let entries = r_list_entries(remote_json, root.clone())
+    let names = Vec.new<str>()
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if pi_chord.json.get_str(e.clone(), "kind") == "directory" {
+            let name = pi_chord.json.get_str(e, "name")
+            if try { check_session_id(name.clone())?; true } catch { _ => { false } } { names.push(name) }
+        }
+    }
+    names.sort()
+    let sessions = pi_chord.json.empty_arr()
+    for i in 0..names.len() {
+        let id = names[i].clone()
+        let info = pi_chord.json.parse(remote_head_info(remote_json, id.clone())?)
+        let meta_res = pi_chord.json.parse(fs_remote_get_meta(remote_json, id.clone())?)
+        let meta = pi_chord.json.get(meta_res, "meta")
+        let row = pi_chord.json.obj([("id", js(id.clone())), ("head", pi_chord.json.get(info.clone(), "head"))])
+        if !pi_chord.json.is_null(meta.clone()) { row = pi_chord.json.set(row, "meta", meta) }
+        if pi_chord.json.has(info.clone(), "device") { row = pi_chord.json.set(row, "headDevice", pi_chord.json.get(info.clone(), "device")) }
+        if pi_chord.json.has(info.clone(), "at") { row = pi_chord.json.set(row, "headAt", pi_chord.json.get(info, "at")) }
+        sessions = pi_chord.json.arr_push(sessions, row)
+    }
+    let changes = pi_chord.json.obj([("sessions", sessions), ("cursor", js("")), ("more", jb(false))])
+    pi_chord.json.encode(pi_chord.json.obj([("remote", pi_chord.json.parse(remote_json)), ("changes", changes)]))
+}
+
+// ---------------------------------------------------------------------------
+// state.ts — FileSyncStateStore
+// ---------------------------------------------------------------------------
+
+pub fn file_sync_state_new(fs_json: str, directory: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("kind", js("file-sync-state")),
+        ("directory", js(directory)),
+        ("fs", pi_chord.json.parse(fs_json)),
+    ]))
+}
+
+fn s_set_fs(store_json: str, fs_value: std.json.Value) -> str {
+    let s = pi_chord.json.parse(store_json)
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs_value))
+}
+
+fn s_read_text(store_json: str, path: str) -> Option<str> {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s, "fs")
+    let files = pi_chord.json.get(fs, "files")
+    if !pi_chord.json.has(files.clone(), path) { return .None }
+    let hex = pi_chord.json.get_str(files, path)
+    let got = try { hex_to_str(hex)? } catch { SyncError { .. } => { return .None } }
+    .Some(got)
+}
+
+fn s_write_text(store_json: str, path: str, text: str) -> str {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s.clone(), "fs")
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let files = pi_chord.json.set(files, path, js(str_to_hex(text)))
+    let fs = pi_chord.json.set(fs, "files", files)
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs))
+}
+
+fn s_del_file(store_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s.clone(), "fs")
+    let files = pi_chord.json.get(fs.clone(), "files")
+    let files = pi_chord.json.remove(files, path)
+    let fs = pi_chord.json.set(fs, "files", files)
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs))
+}
+
+fn s_make_dir(store_json: str, path: str, recursive: bool) -> str {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s.clone(), "fs")
+    let dirs = pi_chord.json.get(fs.clone(), "dirs")
+    let segments = Vec.new<str>()
+    let mut_start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 {
+            if i > mut_start { segments.push(path[mut_start..i].clone()) }
+            mut_start = i + 1
+        }
+        i += 1
+    }
+    if mut_start < path.len() { segments.push(path[mut_start..].clone()) }
+    let mut_acc = if path.starts_with("/") { "" } else { "." }
+    for k in 0..segments.len() {
+        let seg = segments[k].clone()
+        mut_acc = if mut_acc == "" { "/${seg}" } else if mut_acc == "." { seg } else { "${mut_acc}/${seg}" }
+        dirs = pi_chord.json.set(dirs, mut_acc.clone(), jb(true))
+    }
+    let fs = pi_chord.json.set(fs, "dirs", dirs)
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs))
+}
+
+fn s_flush(store_json: str, path: str) -> str {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s.clone(), "fs")
+    let flushed = pi_chord.json.get(fs.clone(), "flushed")
+    let fs = pi_chord.json.set(fs, "flushed", pi_chord.json.arr_push(flushed, js(path)))
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs))
+}
+
+fn s_rename(store_json: str, from: str, to: str) -> str {
+    let s = pi_chord.json.parse(store_json)
+    let fs = pi_chord.json.get(s.clone(), "fs")
+    let files = pi_chord.json.get(fs.clone(), "files")
+    if !pi_chord.json.has(files.clone(), from.clone()) { return store_json.clone() }
+    let content = pi_chord.json.get(files.clone(), from.clone())
+    let files = pi_chord.json.set(files, to, content)
+    let files = pi_chord.json.remove(files, from)
+    let fs = pi_chord.json.set(fs, "files", files)
+    pi_chord.json.encode(pi_chord.json.set(s, "fs", fs))
+}
+
+fn state_of_file(text: str) -> Option<std.json.Value> {
+    let parsed = pi_chord.json.parse_bool_ok(text)
+    if !parsed.1 { return .None }
+    let stored = parsed.0
+    if !(stored is .Object { .. }) { return .None }
+    let out = pi_chord.json.empty_obj()
+    let sh = pi_chord.json.get(stored.clone(), "syncedHead")
+    if !pi_chord.json.is_null(sh.clone()) || pi_chord.json.has(stored.clone(), "syncedHead") {
+        if pi_chord.json.is_null(sh.clone()) { return .None }
+        if !pi_chord.json.is_num(sh.clone()) { return .None }
+        let v = pi_chord.json.as_i64(sh.clone())
+        if v < 0 { return .None }
+        out = pi_chord.json.set(out, "syncedHead", sh)
+    }
+    let hash = pi_chord.json.get(stored.clone(), "syncedHash")
+    if pi_chord.json.has(stored.clone(), "syncedHash") {
+        if !pi_chord.json.is_str(hash.clone()) { return .None }
+        out = pi_chord.json.set(out, "syncedHash", hash)
+    }
+    let pulling = pi_chord.json.get(stored.clone(), "pulling")
+    if pi_chord.json.has(stored.clone(), "pulling") {
+        if !pi_chord.json.is_num(pulling.clone()) { return .None }
+        if pi_chord.json.as_i64(pulling.clone()) < 0 { return .None }
+        out = pi_chord.json.set(out, "pulling", pulling)
+    }
+    .Some(out)
+}
+
+fn sid_path_check(store_json: str, session_id: str, suffix: str) -> str fails { SyncError } {
+    let sid = check_session_id(session_id)?
+    let dir = pi_chord.json.get_str(pi_chord.json.parse(store_json), "directory")
+    join_path(dir, "${sid}${suffix}")
+}
+
+pub fn file_sync_state_get(store_json: str, session_id: str) -> str fails { SyncError } {
+    let path = sid_path_check(store_json, session_id, ".json")?
+    let text = s_read_text(store_json, path)
+    if text is .None { return pi_chord.json.encode(pi_chord.json.obj([("store", pi_chord.json.parse(store_json)), ("state", pi_chord.json.null())])) }
+    if text is .Some(t) {
+        let st = state_of_file(t)
+        let val = if st is .Some(v) { v } else { pi_chord.json.null() }
+        return pi_chord.json.encode(pi_chord.json.obj([("store", pi_chord.json.parse(store_json)), ("state", val)]))
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("store", pi_chord.json.parse(store_json)), ("state", pi_chord.json.null())]))
+}
+
+pub fn file_sync_state_set(store_json: str, session_id: str, state_json: str) -> str fails { SyncError } {
+    let dir = pi_chord.json.get_str(pi_chord.json.parse(store_json), "directory")
+    let mut_s = s_make_dir(store_json, dir.clone(), true)
+    let path = sid_path_check(mut_s, session_id.clone(), ".json")?
+    let temp = sid_path_check(mut_s, session_id.clone(), ".json.tmp")?
+    let state = pi_chord.json.parse(state_json)
+    mut_s = s_write_text(mut_s, temp.clone(), pi_chord.json.encode(state))
+    mut_s = s_flush(mut_s, temp.clone())
+    mut_s = s_rename(mut_s, temp, path)
+    mut_s = s_flush(mut_s, dir)
+    pi_chord.json.encode(pi_chord.json.obj([("store", pi_chord.json.parse(mut_s))]))
+}
+
+pub fn file_sync_state_delete(store_json: str, session_id: str) -> str fails { SyncError } {
+    let path = sid_path_check(store_json, session_id, ".json")?
+    let mut_s = s_del_file(store_json, path)
+    pi_chord.json.encode(pi_chord.json.obj([("store", pi_chord.json.parse(mut_s))]))
+}
+
+// ---------------------------------------------------------------------------
+// client.ts
+// ---------------------------------------------------------------------------
+
+pub fn store_head(store_json: str) -> i64 {
+    let s = pi_chord.json.parse(store_json)
+    pi_chord.json.get_i64(s, "lastSeq", 0)
+}
+
+pub fn shared_head(state_json: str, local: i64) -> i64 {
+    let st = pi_chord.json.parse(state_json)
+    if pi_chord.json.is_null(st.clone()) { return LOG_START }
+    if pi_chord.json.has(st.clone(), "pulling") && !pi_chord.json.is_null(pi_chord.json.get(st.clone(), "pulling")) {
+        let p = pi_chord.json.get_i64(st.clone(), "pulling", 0)
+        if local <= p { return local }
+    }
+    if pi_chord.json.has(st.clone(), "syncedHead") { return pi_chord.json.get_i64(st, "syncedHead", LOG_START) }
+    LOG_START
+}
+
+pub fn read_outbox(store_json: str, after: i64, limit: u64) -> str fails { SyncError } {
+    let store = pi_chord.json.parse(store_json)
+    let outbox = pi_chord.json.get(store.clone(), "outbox")
+    if pi_chord.json.is_null(outbox.clone()) {
+        fail SyncError { name: "OutboxUnavailableError", message: "The session's store has no outbox: open it with { outbox: true } to sync it" }
+    }
+    let floor = pi_chord.json.get_i64(outbox.clone(), "floor", 0)
+    if after < floor {
+        fail SyncError { name: "OutboxUnavailableError", message: "The outbox starts after ${floor}, past the synced head ${after}" }
+    }
+    let commits = pi_chord.json.get(outbox.clone(), "commits")
+    let out = pi_chord.json.empty_arr()
+    let taken: u64 = 0
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        let seq = pi_chord.json.get_i64(c.clone(), "seq", 0)
+        if seq > after && taken < limit {
+            out = pi_chord.json.arr_push(out, c)
+            taken += 1
+        }
+    }
+    pi_chord.json.encode(out)
+}
+
+fn commit_at(store_json: str, seq: i64) -> Option<std.json.Value> {
+    let store = pi_chord.json.parse(store_json)
+    let outbox = pi_chord.json.get(store.clone(), "outbox")
+    if pi_chord.json.is_null(outbox.clone()) { return .None }
+    let floor = pi_chord.json.get_i64(outbox.clone(), "floor", 0)
+    let last = pi_chord.json.get_i64(store, "lastSeq", 0)
+    if seq <= floor || seq > last { return .None }
+    let commits = pi_chord.json.get(outbox, "commits")
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        if pi_chord.json.get_i64(c.clone(), "seq", 0) == seq { return .Some(c) }
+    }
+    .None
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let n = b.to_u64()
+    let hi = n / 16
+    let lo = n % 16
+    "${digits[hi..hi+1].clone()}${digits[lo..lo+1].clone()}"
+}
+
+pub fn fingerprint(commit_json: str) -> str {
+    let line = encode_log_line(commit_json)
+    let bytes = std.bytes.of_str(line)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    let out = ""
+    for i in 0..32u64 { out = "${out}${hex_byte(digest[i])}" }
+    out
+}
+
+fn outbox_range(store_json: str, after: i64) -> Option<std.json.Value> {
+    let store = pi_chord.json.parse(store_json)
+    let outbox = pi_chord.json.get(store.clone(), "outbox")
+    if pi_chord.json.is_null(outbox.clone()) { return .None }
+    let commits = pi_chord.json.get(outbox, "commits")
+    let lines = pi_chord.json.empty_arr()
+    let mut_to: i64 = -1
+    let mut_bytes: u64 = 0
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        let seq = pi_chord.json.get_i64(c.clone(), "seq", 0)
+        if seq <= after { continue }
+        let line = encode_log_line(pi_chord.json.encode(c.clone()))
+        if mut_to >= 0 && mut_bytes + line.len() > BATCH_BYTES { break }
+        mut_bytes += line.len()
+        lines = pi_chord.json.arr_push(lines, js(line))
+        mut_to = seq
+        if mut_bytes >= BATCH_BYTES { break }
+    }
+    if mut_to < 0 { return .None }
+    .Some(pi_chord.json.obj([("to", pi_chord.json.num(mut_to)), ("lines", lines)]))
+}
+
+fn export_snapshot(store_json: str) -> str fails { SyncError } {
+    let store = pi_chord.json.parse(store_json)
+    let parts = pi_chord.json.get(store.clone(), "exportParts")
+    let parts = if parts is .List { .. } { parts } else {
+        pi_chord.json.arr([pi_chord.json.obj([
+            ("kind", js("manifest")), ("lastSeq", pi_chord.json.get(store, "lastSeq")),
+        ])])
+    }
+    let n = pi_chord.json.arr_len(parts.clone())
+    if n == 0 {
+        fail SyncError { name: "Error", message: "A store export does not start with its manifest" }
+    }
+    let first = pi_chord.json.arr_get(parts.clone(), 0)
+    if pi_chord.json.get_str(first.clone(), "kind") != "manifest" {
+        fail SyncError { name: "Error", message: "A store export does not start with its manifest" }
+    }
+    let to = pi_chord.json.get_i64(first.clone(), "lastSeq", 0)
+    let body = encode_snapshot(pi_chord.json.encode(parts))
+    pi_chord.json.encode(pi_chord.json.obj([("to", pi_chord.json.num(to)), ("body", js(body))]))
+}
+
+fn trim_outbox(store_json: str, through: i64) -> str {
+    let store = pi_chord.json.parse(store_json)
+    let outbox = pi_chord.json.get(store.clone(), "outbox")
+    if pi_chord.json.is_null(outbox.clone()) { return store_json.clone() }
+    let floor = pi_chord.json.get_i64(outbox.clone(), "floor", 0)
+    if through <= floor { return store_json.clone() }
+    let commits = pi_chord.json.get(outbox.clone(), "commits")
+    let kept = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        if pi_chord.json.get_i64(c.clone(), "seq", 0) > through { kept = pi_chord.json.arr_push(kept, c) }
+    }
+    let outbox = pi_chord.json.set(outbox.clone(), "floor", pi_chord.json.num(through))
+    let outbox = pi_chord.json.set(outbox, "commits", kept)
+    pi_chord.json.encode(pi_chord.json.set(store, "outbox", outbox))
+}
+
+fn apply_batch_sim(store_json: str, commits: std.json.Value) -> str {
+    let store = pi_chord.json.parse(store_json)
+    let mut_last = pi_chord.json.get_i64(store.clone(), "lastSeq", 0)
+    for i in 0..pi_chord.json.arr_len(commits.clone()) {
+        let c = pi_chord.json.arr_get(commits.clone(), i)
+        let seq = pi_chord.json.get_i64(c.clone(), "seq", 0)
+        if seq > mut_last { mut_last = seq }
+    }
+    pi_chord.json.encode(pi_chord.json.set(store, "lastSeq", pi_chord.json.num(mut_last)))
+}
+
+fn apply_body(store_json: str, body_hex: str, to: i64) -> str fails { SyncError } {
+    let lines = pi_chord.json.parse(decode_batch_lines(body_hex)?)
+    let mut_store = store_json.clone()
+    let mut_chunk = pi_chord.json.empty_arr()
+    let mut_bytes: u64 = 0
+    for i in 0..pi_chord.json.arr_len(lines.clone()) {
+        let row = pi_chord.json.arr_get(lines.clone(), i)
+        let commit = pi_chord.json.get(row.clone(), "commit")
+        let bytes = pi_chord.json.get_u64(row.clone(), "bytes", 0)
+        let seq = pi_chord.json.get_i64(commit.clone(), "seq", 0)
+        if seq > to {
+            fail SyncError { name: "LogFormatError", message: "A batch ending at ${to} holds commit ${seq}" }
+        }
+        if seq <= pi_chord.json.get_i64(pi_chord.json.parse(mut_store.clone()), "lastSeq", 0) { continue }
+        mut_chunk = pi_chord.json.arr_push(mut_chunk, commit)
+        mut_bytes += bytes
+        if mut_bytes >= APPLY_BYTES {
+            mut_store = apply_batch_sim(mut_store, mut_chunk.clone())
+            mut_chunk = pi_chord.json.empty_arr()
+            mut_bytes = 0
+        }
+    }
+    if pi_chord.json.arr_len(mut_chunk.clone()) > 0 { mut_store = apply_batch_sim(mut_store, mut_chunk) }
+    let last = pi_chord.json.get_i64(pi_chord.json.parse(mut_store.clone()), "lastSeq", 0)
+    if last != to {
+        fail SyncError { name: "LogFormatError", message: "A batch ending at ${to} stops at ${last}" }
+    }
+    mut_store
+}
+
+fn import_store_sim(base_json: str, parts_json: str) -> str fails { SyncError } {
+    let parts = pi_chord.json.parse(parts_json)
+    let mut_last: i64 = 0
+    let mut_found = false
+    for i in 0..pi_chord.json.arr_len(parts.clone()) {
+        let p = pi_chord.json.arr_get(parts.clone(), i)
+        if p is .Object { .. } && pi_chord.json.get_str(p.clone(), "kind") == "manifest" && pi_chord.json.has(p.clone(), "lastSeq") {
+            mut_last = pi_chord.json.get_i64(p, "lastSeq", 0)
+            mut_found = true
+            break
+        }
+    }
+    if !mut_found {
+        fail SyncError { name: "SyncError", message: "a store archive has no manifest" }
+    }
+    let store = pi_chord.json.parse(base_json)
+    let store = if store is .Object { .. } { store } else { pi_chord.json.empty_obj() }
+    let store = pi_chord.json.set(store, "lastSeq", pi_chord.json.num(mut_last))
+    let store = pi_chord.json.set(store, "outbox", pi_chord.json.obj([
+        ("floor", pi_chord.json.num(mut_last)), ("commits", pi_chord.json.empty_arr()),
+    ]))
+    pi_chord.json.encode(store)
+}
+
+pub fn upload_session(options_json: str) -> str fails { SyncError } {
+    let opts = pi_chord.json.parse(options_json)
+    let sid = pi_chord.json.get_str(opts.clone(), "sessionId")
+    let _ = check_session_id(sid.clone())?
+    let device = pi_chord.json.get_str(opts.clone(), "device")
+    let source = pi_chord.json.get(opts.clone(), "source")
+    let remote = pi_chord.json.get(opts.clone(), "remote")
+    let state_store = pi_chord.json.get(opts.clone(), "state")
+    let now_ms = pi_chord.json.get_i64(opts.clone(), "nowMs", 0)
+    let outbox = pi_chord.json.get(source.clone(), "outbox")
+    if pi_chord.json.is_null(outbox.clone()) {
+        fail SyncError { name: "OutboxUnavailableError", message: "The session's store has no outbox: open it with { outbox: true } to sync it" }
+    }
+    let saved_res = pi_chord.json.parse(file_sync_state_get(pi_chord.json.encode(state_store.clone()), sid.clone())?)
+    let saved = pi_chord.json.get(saved_res.clone(), "state")
+    let mut_state_store = pi_chord.json.encode(pi_chord.json.get(saved_res, "store"))
+    let mut_source = pi_chord.json.encode(source)
+    let mut_remote = pi_chord.json.encode(remote)
+    let mut_synced = shared_head(pi_chord.json.encode(saved.clone()), store_head(mut_source.clone()))
+    if !pi_chord.json.is_null(saved.clone()) && pi_chord.json.has(saved.clone(), "syncedHash") && pi_chord.json.has(saved.clone(), "syncedHead") && pi_chord.json.get_i64(saved.clone(), "syncedHead", 0) == mut_synced {
+        let commit = commit_at(mut_source.clone(), mut_synced)
+        if commit is .Some(c) {
+            if fingerprint(pi_chord.json.encode(c)) != pi_chord.json.get_str(saved.clone(), "syncedHash") {
+                let result = pi_chord.json.obj([
+                    ("type", js("behind")),
+                    ("head", pi_chord.json.num(store_head(mut_source.clone()))),
+                    ("syncedHead", pi_chord.json.num(mut_synced)),
+                ])
+                return pi_chord.json.encode(pi_chord.json.obj([
+                    ("ok", jb(true)), ("result", result), ("remote", pi_chord.json.parse(mut_remote)),
+                    ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+                ]))
+            }
+        }
+    }
+    let mut_uploaded = pi_chord.json.null()
+    let mut_guard: u64 = 0
+    while mut_guard < 1000000 {
+        mut_guard += 1
+        let head = store_head(mut_source.clone())
+        if head < mut_synced {
+            let result = pi_chord.json.obj([
+                ("type", js("behind")), ("head", pi_chord.json.num(head)), ("syncedHead", pi_chord.json.num(mut_synced)),
+            ])
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("ok", jb(true)), ("result", result), ("remote", pi_chord.json.parse(mut_remote)),
+                ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+            ]))
+        }
+        let outbox_now = pi_chord.json.get(pi_chord.json.parse(mut_source.clone()), "outbox")
+        let floor = pi_chord.json.get_i64(outbox_now.clone(), "floor", 0)
+        let mut_to: i64 = 0
+        let mut_body = ""
+        let mut_archive = false
+        if floor > mut_synced {
+            let snapshot = pi_chord.json.parse(export_snapshot(mut_source.clone())?)
+            mut_to = pi_chord.json.get_i64(snapshot.clone(), "to", 0)
+            mut_body = pi_chord.json.get_str(snapshot, "body")
+            mut_archive = true
+        } else {
+            let range = outbox_range(mut_source.clone(), mut_synced)
+            if range is .None {
+                if pi_chord.json.is_null(mut_uploaded.clone()) {
+                    return pi_chord.json.encode(pi_chord.json.obj([
+                        ("ok", jb(true)), ("result", pi_chord.json.obj([("type", js("idle"))])),
+                        ("remote", pi_chord.json.parse(mut_remote)), ("state", pi_chord.json.parse(mut_state_store)),
+                        ("source", pi_chord.json.parse(mut_source)),
+                    ]))
+                }
+                let result = pi_chord.json.obj([
+                    ("type", js("uploaded")), ("head", pi_chord.json.num(pi_chord.json.get_i64(mut_uploaded, "value", 0))),
+                ])
+                return pi_chord.json.encode(pi_chord.json.obj([
+                    ("ok", jb(true)), ("result", result), ("remote", pi_chord.json.parse(mut_remote)),
+                    ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+                ]))
+            }
+            if range is .Some(rv) {
+                mut_to = pi_chord.json.get_i64(rv.clone(), "to", 0)
+                let lines = pi_chord.json.get(rv, "lines")
+                mut_body = encode_log_lines(pi_chord.json.encode(lines))
+            }
+        }
+        let after = mut_synced
+        let put = pi_chord.json.parse(fs_remote_put_batch(mut_remote.clone(), sid.clone(), after, mut_to, device.clone(), mut_body, mut_archive, now_ms)?)
+        mut_remote = pi_chord.json.encode(pi_chord.json.get(put.clone(), "remote"))
+        let result = pi_chord.json.get(put, "result")
+        let rtype = pi_chord.json.get_str(result.clone(), "type")
+        if rtype == "refused" {
+            let res = pi_chord.json.obj([("type", js("refused")), ("reason", pi_chord.json.get(result.clone(), "reason"))])
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("ok", jb(true)), ("result", res), ("remote", pi_chord.json.parse(mut_remote)),
+                ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+            ]))
+        }
+        if rtype == "not_head" {
+            let rhe = pi_chord.json.get_i64(result.clone(), "head", 0)
+            let res = if rhe == LOG_START {
+                pi_chord.json.obj([("type", js("remote_empty")), ("at", pi_chord.json.num(after))])
+            } else {
+                pi_chord.json.obj([("type", js("diverged")), ("at", pi_chord.json.num(after))])
+            }
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("ok", jb(true)), ("result", res), ("remote", pi_chord.json.parse(mut_remote)),
+                ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+            ]))
+        }
+        if rtype == "exists" && pi_chord.json.get_str(result.clone(), "device") != device {
+            let res = pi_chord.json.obj([("type", js("diverged")), ("at", pi_chord.json.num(after))])
+            return pi_chord.json.encode(pi_chord.json.obj([
+                ("ok", jb(true)), ("result", res), ("remote", pi_chord.json.parse(mut_remote)),
+                ("state", pi_chord.json.parse(mut_state_store)), ("source", pi_chord.json.parse(mut_source)),
+            ]))
+        }
+        if rtype == "created" { mut_synced = mut_to } else { mut_synced = pi_chord.json.get_i64(result.clone(), "to", mut_synced) }
+        let commit = commit_at(mut_source.clone(), mut_synced)
+        let new_state = pi_chord.json.obj([("syncedHead", pi_chord.json.num(mut_synced))])
+        let new_state = if commit is .Some(c) {
+            pi_chord.json.set(new_state, "syncedHash", js(fingerprint(pi_chord.json.encode(c))))
+        } else { new_state }
+        let set_res = pi_chord.json.parse(file_sync_state_set(mut_state_store.clone(), sid.clone(), pi_chord.json.encode(new_state))?)
+        mut_state_store = pi_chord.json.encode(pi_chord.json.get(set_res, "store"))
+        let trimmable = if mut_synced < store_head(mut_source.clone()) { mut_synced } else { store_head(mut_source.clone()) }
+        let floor2 = pi_chord.json.get_i64(pi_chord.json.get(pi_chord.json.parse(mut_source.clone()), "outbox"), "floor", 0)
+        if trimmable > floor2 { mut_source = trim_outbox(mut_source.clone(), trimmable) }
+        if rtype == "created" { mut_uploaded = pi_chord.json.obj([("value", pi_chord.json.num(mut_to))]) }
+    }
+    fail SyncError { name: "Error", message: "upload loop did not settle" }
+}
+
+priv fn local_at(store_opt: std.json.Value) -> i64 {
+    if pi_chord.json.is_null(store_opt.clone()) { return LOG_START }
+    store_head(pi_chord.json.encode(store_opt))
+}
+
+pub fn pull_session(options_json: str) -> str fails { SyncError } {
+    let opts = pi_chord.json.parse(options_json)
+    let sid = pi_chord.json.get_str(opts.clone(), "sessionId")
+    let _ = check_session_id(sid.clone())?
+    let local = pi_chord.json.get(opts.clone(), "local")
+    let local_kind = pi_chord.json.get_str(local.clone(), "kind")
+    let mut_remote = pi_chord.json.encode(pi_chord.json.get(opts.clone(), "store"))
+    let state_store = pi_chord.json.get(opts.clone(), "state")
+    let mut_state_store = pi_chord.json.encode(state_store)
+    let saved_res = pi_chord.json.parse(file_sync_state_get(mut_state_store.clone(), sid.clone())?)
+    let saved = pi_chord.json.get(saved_res.clone(), "state")
+    let mut_state_store = pi_chord.json.encode(pi_chord.json.get(saved_res, "store"))
+    let mut_target = if local_kind == "store" { pi_chord.json.get(local.clone(), "store") } else { pi_chord.json.null() }
+    let mut_marked = false
+    let mut_result: std.json.Value = pi_chord.json.null()
+    let listing_res = pi_chord.json.parse(fs_remote_list(mut_remote.clone(), sid.clone())?)
+    mut_remote = pi_chord.json.encode(pi_chord.json.get(listing_res.clone(), "remote"))
+    let listing = pi_chord.json.get(listing_res, "listing")
+    let at_start = local_at(mut_target.clone())
+    let synced = shared_head(pi_chord.json.encode(saved.clone()), at_start)
+    if at_start > synced {
+        fail SyncError {
+            name: "UnsyncedCommitsError",
+            message: "This copy of session ${sid} is at ${at_start}, past what it shares with the remote (${synced})",
+        }
+    }
+    try {
+        let history = pi_chord.json.parse(remote_history(pi_chord.json.encode(listing.clone()), pi_chord.json.encode(pi_chord.json.num(at_start))))
+        let bodies = pi_chord.json.empty_arr()
+        let snap = pi_chord.json.get(history.clone(), "snapshot")
+        if pi_chord.json.has(history.clone(), "snapshot") && !pi_chord.json.is_null(snap.clone()) {
+            bodies = pi_chord.json.arr_push(bodies, pi_chord.json.obj([
+                ("kind", js("snapshot")), ("to", snap.clone()), ("archive", jb(true)),
+            ]))
+        }
+        let hb = pi_chord.json.get(history.clone(), "batches")
+        for i in 0..pi_chord.json.arr_len(hb.clone()) {
+            let b = pi_chord.json.arr_get(hb.clone(), i)
+            let is_archive = pi_chord.json.get_bool(b.clone(), "archive", false)
+            bodies = pi_chord.json.arr_push(bodies, pi_chord.json.obj([
+                ("kind", js("batch")), ("to", pi_chord.json.get(b.clone(), "to")),
+                ("after", pi_chord.json.get(b.clone(), "after")), ("archive", jb(is_archive)),
+            ]))
+        }
+        for i in 0..pi_chord.json.arr_len(bodies.clone()) {
+            let body = pi_chord.json.arr_get(bodies.clone(), i)
+            let to = pi_chord.json.get_i64(body.clone(), "to", 0)
+            if to <= local_at(mut_target.clone()) { continue }
+            let opened = if pi_chord.json.get_str(body.clone(), "kind") == "snapshot" {
+                pi_chord.json.parse(fs_remote_get_snapshot(mut_remote.clone(), sid.clone(), to)?)
+            } else {
+                pi_chord.json.parse(fs_remote_get_batch(mut_remote.clone(), sid.clone(), pi_chord.json.get_i64(body.clone(), "after", 0))?)
+            }
+            let mut_remote = pi_chord.json.encode(pi_chord.json.get(opened.clone(), "remote"))
+            let body_hex_v = pi_chord.json.get(opened, "body")
+            if pi_chord.json.is_null(body_hex_v.clone()) {
+                fail SyncError { name: "HistoryUnavailableError", message: history_unavailable_message(local_at(mut_target.clone())) }
+            }
+            let body_hex = pi_chord.json.as_str(body_hex_v)
+            mut_marked = true
+            let mark = pi_chord.json.obj([
+                ("syncedHead", pi_chord.json.num(local_at(mut_target.clone()))),
+                ("pulling", pi_chord.json.num(to)),
+            ])
+            let set_res = pi_chord.json.parse(file_sync_state_set(mut_state_store.clone(), sid.clone(), pi_chord.json.encode(mark))?)
+            mut_state_store = pi_chord.json.encode(pi_chord.json.get(set_res, "store"))
+            if pi_chord.json.get_bool(body.clone(), "archive", false) {
+                if !pi_chord.json.is_null(mut_target.clone()) || local_kind != "empty" {
+                    fail SyncError { name: "HistoryUnavailableError", message: history_unavailable_message(local_at(mut_target.clone())) }
+                }
+                let parts = decode_snapshot(body_hex)?
+                let base = if local_kind == "empty" { pi_chord.json.get(local.clone(), "backend") } else { pi_chord.json.empty_obj() }
+                let imported = pi_chord.json.parse(import_store_sim(pi_chord.json.encode(base), parts)?)
+                if pi_chord.json.get_i64(imported.clone(), "lastSeq", 0) != to {
+                    fail SyncError { name: "LogFormatError", message: "A store archive ending at ${to} holds ${pi_chord.json.get_i64(imported.clone(), "lastSeq", 0)}" }
+                }
+                mut_target = imported
+            } else {
+                if pi_chord.json.is_null(mut_target.clone()) {
+                    let base = pi_chord.json.get(local.clone(), "backend")
+                    let base = if base is .Object { .. } { base } else { pi_chord.json.empty_obj() }
+                    mut_target = pi_chord.json.set(base, "outbox", pi_chord.json.obj([
+                        ("floor", pi_chord.json.num(LOG_START)), ("commits", pi_chord.json.empty_arr()),
+                    ]))
+                }
+                let applied = apply_body(pi_chord.json.encode(mut_target.clone()), body_hex, to)?
+                mut_target = pi_chord.json.parse(applied)
+            }
+            let clear = pi_chord.json.obj([("syncedHead", pi_chord.json.num(local_at(mut_target.clone())))])
+            let set_res2 = pi_chord.json.parse(file_sync_state_set(mut_state_store.clone(), sid.clone(), pi_chord.json.encode(clear))?)
+            mut_state_store = pi_chord.json.encode(pi_chord.json.get(set_res2, "store"))
+        }
+        if pi_chord.json.is_null(mut_target.clone()) {
+            let base = pi_chord.json.get(local.clone(), "backend")
+            let base = if base is .Object { .. } { base } else { pi_chord.json.empty_obj() }
+            mut_target = pi_chord.json.set(base, "outbox", pi_chord.json.obj([
+                ("floor", pi_chord.json.num(LOG_START)), ("commits", pi_chord.json.empty_arr()),
+            ]))
+        }
+        let head = local_at(mut_target.clone())
+        let rhead = remote_head(pi_chord.json.encode(listing.clone()))
+        if head < rhead {
+            fail SyncError { name: "HistoryUnavailableError", message: history_unavailable_message(head) }
+        }
+        let clear = pi_chord.json.obj([("syncedHead", pi_chord.json.num(head))])
+        let set_res3 = pi_chord.json.parse(file_sync_state_set(mut_state_store.clone(), sid.clone(), pi_chord.json.encode(clear))?)
+        mut_state_store = pi_chord.json.encode(pi_chord.json.get(set_res3, "store"))
+        let outbox = pi_chord.json.get(mut_target.clone(), "outbox")
+        if !pi_chord.json.is_null(outbox.clone()) && head > pi_chord.json.get_i64(outbox.clone(), "floor", 0) {
+            mut_target = pi_chord.json.parse(trim_outbox(pi_chord.json.encode(mut_target.clone()), head))
+        }
+        mut_result = pi_chord.json.obj([
+            ("ok", jb(true)),
+            ("store", mut_target.clone()),
+            ("head", pi_chord.json.num(head)),
+            ("remote", pi_chord.json.parse(mut_remote)),
+            ("state", pi_chord.json.parse(mut_state_store)),
+        ])
+    } catch { SyncError { name, message } => {
+        if mut_marked {
+            let clear = pi_chord.json.obj([("syncedHead", pi_chord.json.num(local_at(mut_target.clone())))])
+            let set_res = pi_chord.json.parse(file_sync_state_set(mut_state_store.clone(), sid.clone(), pi_chord.json.encode(clear))?)
+            mut_state_store = pi_chord.json.encode(pi_chord.json.get(set_res, "store"))
+        }
+        fail SyncError { name: name, message: message }
+    } }
+    pi_chord.json.encode(mut_result)
+}
+
+pub fn fold_session(options_json: str) -> str fails { SyncError } {
+    let opts = pi_chord.json.parse(options_json)
+    let sid = pi_chord.json.get_str(opts.clone(), "sessionId")
+    let _ = check_session_id(sid.clone())?
+    let mut_remote = pi_chord.json.encode(pi_chord.json.get(opts.clone(), "store"))
+    let scratch = pi_chord.json.get(opts.clone(), "scratch")
+    let listing_res = pi_chord.json.parse(fs_remote_list(mut_remote.clone(), sid.clone())?)
+    let listing = pi_chord.json.get(listing_res, "listing")
+    let history = pi_chord.json.parse(remote_history(pi_chord.json.encode(listing.clone()), "null"))
+    let batches = pi_chord.json.get(history.clone(), "batches")
+    let has_snap = pi_chord.json.has(history.clone(), "snapshot") && !pi_chord.json.is_null(pi_chord.json.get(history.clone(), "snapshot"))
+    if pi_chord.json.arr_len(batches.clone()) + (if has_snap { 1 } else { 0 }) < 2 {
+        return pi_chord.json.encode(pi_chord.json.obj([("ok", jb(true)), ("snapshot", pi_chord.json.null()), ("remote", pi_chord.json.parse(mut_remote))]))
+    }
+    // Scratch state store with root "/" directory existing.
+    let scratch_fs = pi_chord.json.parse(fs_new())
+    let dirs = pi_chord.json.obj([("/", jb(true)), ("/scratch", jb(true))])
+    scratch_fs = pi_chord.json.set(scratch_fs, "dirs", dirs)
+    let scratch_store = file_sync_state_new(pi_chord.json.encode(scratch_fs), "/scratch")
+    let pull_opts = pi_chord.json.obj([
+        ("sessionId", js(sid.clone())),
+        ("store", pi_chord.json.parse(mut_remote.clone())),
+        ("local", pi_chord.json.obj([("kind", js("empty")), ("backend", scratch.clone())])),
+        ("state", pi_chord.json.parse(scratch_store.clone())),
+    ])
+    let pulled = pi_chord.json.parse(pull_session(pi_chord.json.encode(pull_opts))?)
+    let restored = pi_chord.json.get(pulled.clone(), "store")
+    mut_remote = pi_chord.json.encode(pi_chord.json.get(pulled.clone(), "remote"))
+    let snap = pi_chord.json.parse(export_snapshot(pi_chord.json.encode(restored.clone()))?)
+    let to = pi_chord.json.get_i64(snap.clone(), "to", 0)
+    let body = pi_chord.json.get_str(snap, "body")
+    let put = pi_chord.json.parse(fs_remote_put_snapshot(mut_remote.clone(), sid.clone(), to, body)?)
+    mut_remote = pi_chord.json.encode(pi_chord.json.get(put, "remote"))
+    let afters = pi_chord.json.empty_arr()
+    let batches2 = pi_chord.json.get(listing.clone(), "batches")
+    for i in 0..pi_chord.json.arr_len(batches2.clone()) {
+        let b = pi_chord.json.arr_get(batches2.clone(), i)
+        if pi_chord.json.get_i64(b.clone(), "to", 0) <= to && !pi_chord.json.get_bool(b.clone(), "folded", false) {
+            afters = pi_chord.json.arr_push(afters, pi_chord.json.get(b, "after"))
+        }
+    }
+    let fold = pi_chord.json.parse(fs_remote_fold_batches(mut_remote.clone(), sid.clone(), pi_chord.json.encode(afters))?)
+    mut_remote = pi_chord.json.encode(pi_chord.json.get(fold, "remote"))
+    let old_snaps = pi_chord.json.empty_arr()
+    let snaps = pi_chord.json.get(listing.clone(), "snapshots")
+    for i in 0..pi_chord.json.arr_len(snaps.clone()) {
+        let at = pi_chord.json.as_i64(pi_chord.json.arr_get(snaps.clone(), i))
+        if at < to { old_snaps = pi_chord.json.arr_push(old_snaps, pi_chord.json.num(at)) }
+    }
+    let del = pi_chord.json.parse(fs_remote_delete_snapshots(mut_remote.clone(), sid.clone(), pi_chord.json.encode(old_snaps))?)
+    mut_remote = pi_chord.json.encode(pi_chord.json.get(del, "remote"))
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", jb(true)), ("snapshot", pi_chord.json.num(to)), ("remote", pi_chord.json.parse(mut_remote)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// FlushScheduler (client.ts)
+// ---------------------------------------------------------------------------
+
+pub fn flush_scheduler_new(options_json: str) -> str {
+    let o = pi_chord.json.parse(options_json)
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("intervalMs", pi_chord.json.num(pi_chord.json.get_i64(o.clone(), "intervalMs", 5000))),
+        ("urgentMs", pi_chord.json.num(pi_chord.json.get_i64(o.clone(), "urgentMs", 200))),
+        ("retryMs", pi_chord.json.num(pi_chord.json.get_i64(o.clone(), "retryMs", 1000))),
+        ("maxRetryMs", pi_chord.json.num(pi_chord.json.get_i64(o.clone(), "maxRetryMs", 60000))),
+        ("due", pi_chord.json.null()),
+        ("disarm", jb(false)),
+        ("running", jb(false)),
+        ("pendingDue", pi_chord.json.null()),
+        ("failures", pi_chord.json.numu(0)),
+        ("notBefore", pi_chord.json.null()),
+        ("closed", jb(false)),
+        ("timers", pi_chord.json.numu(0)),
+        ("onErrors", pi_chord.json.numu(0)),
+    ]))
+}
+
+pub fn flush_scheduler_notify(scheduler_json: str, urgent: bool, now_ms: i64) -> str {
+    let s = pi_chord.json.parse(scheduler_json)
+    if pi_chord.json.get_bool(s.clone(), "closed", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(false)), ("delay", pi_chord.json.num(0))]))
+    }
+    let delay = if urgent { pi_chord.json.get_i64(s.clone(), "urgentMs", 200) } else { pi_chord.json.get_i64(s.clone(), "intervalMs", 5000) }
+    let due = now_ms + delay
+    if pi_chord.json.get_bool(s.clone(), "running", false) {
+        let cur = pi_chord.json.get(s.clone(), "pendingDue")
+        let next = if pi_chord.json.is_null(cur.clone()) { pi_chord.json.num(due) } else { pi_chord.json.num(if pi_chord.json.as_i64(cur) < due { pi_chord.json.as_i64(pi_chord.json.get(s.clone(), "pendingDue")) } else { due }) }
+        let s = pi_chord.json.set(s, "pendingDue", next)
+        return pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(false)), ("delay", pi_chord.json.num(0))]))
+    }
+    let not_before = pi_chord.json.get(s.clone(), "notBefore")
+    let wanted = if pi_chord.json.is_null(not_before.clone()) { due } else { let nb = pi_chord.json.as_i64(not_before); if nb > due { nb } else { due } }
+    let cur_due = pi_chord.json.get(s.clone(), "due")
+    if !pi_chord.json.is_null(cur_due.clone()) && pi_chord.json.as_i64(cur_due) <= wanted {
+        return pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(false)), ("delay", pi_chord.json.num(0))]))
+    }
+    let s = pi_chord.json.set(s.clone(), "due", pi_chord.json.num(wanted))
+    let s = pi_chord.json.set(s, "disarm", jb(true))
+    let timers = pi_chord.json.get_u64(s.clone(), "timers", 0) + 1
+    let s = pi_chord.json.set(s, "timers", pi_chord.json.numu(timers))
+    let ms = wanted - now_ms
+    let d = if ms > 0 { ms } else { 0 }
+    pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(true)), ("delay", pi_chord.json.num(d))]))
+}
+
+pub fn flush_scheduler_run(scheduler_json: str, _now_ms: i64) -> str {
+    let s = pi_chord.json.parse(scheduler_json)
+    let s = pi_chord.json.set(s.clone(), "disarm", jb(false))
+    let s = pi_chord.json.set(s, "due", pi_chord.json.null())
+    let s = pi_chord.json.set(s, "running", jb(true))
+    pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("flush", jb(true))]))
+}
+
+pub fn flush_scheduler_complete(scheduler_json: str, failed: bool, now_ms: i64) -> str {
+    let s = pi_chord.json.parse(scheduler_json)
+    let mut_retry = pi_chord.json.null()
+    let failures = pi_chord.json.get_u64(s.clone(), "failures", 0)
+    let mut_on_errors = pi_chord.json.get_u64(s.clone(), "onErrors", 0)
+    let mut_failures = failures
+    if failed {
+        mut_on_errors += 1
+        let retry_ms = pi_chord.json.get_i64(s.clone(), "retryMs", 1000)
+        let max_ms = pi_chord.json.get_i64(s.clone(), "maxRetryMs", 60000)
+        let mut_delay: i64 = retry_ms
+        let mut_k: u64 = 0
+        while mut_k < failures {
+            if mut_delay >= max_ms { mut_delay = max_ms; break }
+            mut_delay = mut_delay * 2
+            mut_k += 1
+        }
+        if mut_delay > max_ms { mut_delay = max_ms }
+        let retry = now_ms + mut_delay
+        mut_retry = pi_chord.json.num(retry)
+        mut_failures += 1
+        let s = pi_chord.json.set(s, "notBefore", pi_chord.json.num(retry))
+        // keep
+    } else {
+        mut_failures = 0
+    }
+    let s = pi_chord.json.set(s, "failures", pi_chord.json.numu(mut_failures))
+    let s = pi_chord.json.set(s, "onErrors", pi_chord.json.numu(mut_on_errors))
+    let s = pi_chord.json.set(s, "running", jb(false))
+    if pi_chord.json.get_bool(s.clone(), "closed", false) {
+        return pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(false)), ("delay", pi_chord.json.num(0))]))
+    }
+    let pending = pi_chord.json.get(s.clone(), "pendingDue")
+    let s = pi_chord.json.set(s, "pendingDue", pi_chord.json.null())
+    let due = if !pi_chord.json.is_null(mut_retry.clone()) { mut_retry.clone() } else { pending.clone() }
+    if pi_chord.json.is_null(due.clone()) {
+        let s = pi_chord.json.set(s, "due", pi_chord.json.null())
+        pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(false)), ("delay", pi_chord.json.num(0))]))
+    } else {
+        let not_before = pi_chord.json.get(s.clone(), "notBefore")
+        let wanted = if !pi_chord.json.is_null(not_before.clone()) && pi_chord.json.as_i64(not_before) > pi_chord.json.as_i64(due.clone()) {
+            pi_chord.json.as_i64(not_before)
+        } else { pi_chord.json.as_i64(due) }
+        let s = pi_chord.json.set(s, "due", pi_chord.json.num(wanted))
+        let s = pi_chord.json.set(s, "disarm", jb(true))
+        let timers = pi_chord.json.get_u64(s.clone(), "timers", 0) + 1
+        let s = pi_chord.json.set(s, "timers", pi_chord.json.numu(timers))
+        let ms = wanted - now_ms
+        let d = if ms > 0 { ms } else { 0 }
+        pi_chord.json.encode(pi_chord.json.obj([("scheduler", s), ("arm", jb(true)), ("delay", pi_chord.json.num(d))]))
+    }
+}
+
+pub fn flush_scheduler_close(scheduler_json: str, _now_ms: i64) -> str {
+    let s = pi_chord.json.parse(scheduler_json)
+    let s = pi_chord.json.set(s.clone(), "closed", jb(true))
+    let s = pi_chord.json.set(s, "disarm", jb(false))
+    let s = pi_chord.json.set(s, "due", pi_chord.json.null())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("scheduler", s), ("flushNow", jb(true)),
+        ("awaitingRunning", pi_chord.json.get(pi_chord.json.parse(scheduler_json), "running")),
+    ]))
+}
+
+pub fn sync_protocol() -> i64 { SYNC_PROTOCOL }
+pub fn log_version() -> i64 { LOG_VERSION }
+pub fn log_start() -> i64 { LOG_START }
+pub fn batch_bytes() -> u64 { BATCH_BYTES }
+pub fn apply_bytes() -> u64 { APPLY_BYTES }

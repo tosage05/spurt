@@ -1,0 +1,481 @@
+/// Live AI telemetry observation: first-chunk, content-block events, bounded error status and
+/// low-cardinality metrics (packages/ai/src/telemetry.ts).
+namespace pi_providers.telemetry_runtime
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn jindex_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { let s = ""; s.push_u64(n); return s }
+        if x.as_i64() is .Some(n) { let s = ""; s.push_i64(n); return s }
+        if x.as_f64() is .Some(f) { let s = ""; std.text.push_f64_shortest_compact(mut s, f); return s }
+        if x.as_str() is .Some(t) { return t.clone() }
+    }
+    "".clone()
+}
+
+fn push_num(mut out: str, x: f64) { pi_providers.media.push_num(mut out, x) }
+
+pub const AI_TELEMETRY_SCHEMA_VERSION: u64 = 1
+
+fn utf16_len(s: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            count += 1
+            i += 1
+        } else if b < 0xe0u8 {
+            count += 1
+            i += 2
+        } else if b < 0xf0u8 {
+            count += 1
+            i += 3
+        } else {
+            count += 2
+            i += 4
+        }
+    }
+    count
+}
+
+fn bounded_error(message: str) -> str {
+    if message.len() <= 500 { return message.clone() }
+    let cut = std.text.floor_char_boundary(message, 500)
+    message[0..cut].clone()
+}
+
+fn count_lookup(ids: Vec<u64>, vals: Vec<u64>, key: u64) -> u64 {
+    for i in 0..ids.len() {
+        if ids[i] == key { return vals[i] }
+    }
+    0u64
+}
+
+fn count_store(mut ids: Vec<u64>, mut vals: Vec<u64>, key: u64, value: u64) {
+    for i in 0..ids.len() {
+        if ids[i] == key {
+            vals[i] = value
+            return
+        }
+    }
+    ids.push(key)
+    vals.push(value)
+}
+
+fn count_take(mut ids: Vec<u64>, mut vals: Vec<u64>, key: u64) -> u64 {
+    let out = 0u64
+    let mut_found = false
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == key {
+            out = vals[i]
+            mut_found = true
+        }
+        i += 1u64
+    }
+    if mut_found {
+        let nids: Vec<u64> = Vec.new()
+        let nvals: Vec<u64> = Vec.new()
+        let j: u64 = 0u64
+        while j < ids.len() {
+            if ids[j] != key {
+                nids.push(ids[j])
+                nvals.push(vals[j])
+            }
+            j += 1u64
+        }
+        ids = nids
+        vals = nvals
+    }
+    out
+}
+
+fn block_event_json(block_type: str, index: u64, chars: u64, tool: Option<str>) -> str {
+    let out = std.text.with_capacity(128)
+    out.push("{\"name\":\"pi.ai.block\",\"attributes\":{\"type\":")
+    out.push(std.json.encode(block_type))
+    out.push(",\"index\":")
+    out.push_u64(index)
+    out.push(",\"chars\":")
+    out.push_u64(chars)
+    if tool is .Some(t) {
+        out.push(",\"tool\":")
+        out.push(std.json.encode(t))
+    }
+    out.push("}}")
+    out
+}
+
+/// Derive telemetry events from normalized stream events when present; fallback synthesis from
+/// final completion fields for non-streaming results.
+fn telemetry_events_json(comp: std.json.Value, tcs: std.json.Value) -> str {
+    let out = std.text.with_capacity(256)
+    let stream_events = comp.get_view("streamEvents") ?? std.json.Value.Null
+    if stream_events.is_array() && stream_events.len() > 0u64 {
+        out.push("[{\"name\":\"pi.ai.first_chunk\",\"attributes\":{}}")
+        let cnt_idx: Vec<u64> = Vec.new()
+        let cnt_val: Vec<u64> = Vec.new()
+        let ci: u64 = 0u64
+        while ci < stream_events.len() {
+            if stream_events.at_view(ci) is .Some(ev) {
+                let et = jstr(ev.clone(), "type")
+                let idx_raw = ev.get_view("contentIndex")
+                let idx: u64 = if idx_raw is .Some(ix) {
+                    if ix.as_u64() is .Some(u) { u } else if ix.as_f64() is .Some(f) { f.to_u64() } else { 0u64 }
+                } else { 0u64 }
+                if et == "toolcall_delta" {
+                    let delta = jstr(ev.clone(), "delta")
+                    let old = count_lookup(cnt_idx, cnt_val, idx)
+                    let nv = old + utf16_len(delta)
+                    count_store(mut cnt_idx, mut cnt_val, idx, nv)
+                } else if et == "text_end" {
+                    let content = jstr(ev.clone(), "content")
+                    out.push(",")
+                    out.push(block_event_json("text".clone(), idx, utf16_len(content), .None))
+                } else if et == "thinking_end" {
+                    let content = jstr(ev.clone(), "content")
+                    out.push(",")
+                    out.push(block_event_json("thinking".clone(), idx, utf16_len(content), .None))
+                } else if et == "toolcall_end" {
+                    let chars = count_take(mut cnt_idx, mut cnt_val, idx)
+                    let tool_name = if ev.get_view("toolCall") is .Some(tc) { jstr(tc, "name") } else { jstr(ev.clone(), "toolName") }
+                    out.push(",")
+                    out.push(block_event_json("tool_call".clone(), idx, chars, .Some(tool_name)))
+                }
+            }
+            ci += 1u64
+        }
+        out.push("]")
+        return out
+    }
+    out.push("[{\"name\":\"pi.ai.first_chunk\",\"attributes\":{}}")
+    let content = jstr(comp.clone(), "content")
+    let thinking = jstr(comp.clone(), "thinking")
+    let idx = 0u64
+    if content.len() > 0 {
+        out.push(",")
+        out.push(block_event_json("text".clone(), idx, utf16_len(content), .None))
+        idx += 1u64
+    }
+    if thinking.len() > 0 {
+        out.push(",")
+        out.push(block_event_json("thinking".clone(), idx, utf16_len(thinking), .None))
+        idx += 1u64
+    }
+    if tcs.is_array() {
+        let i: u64 = 0
+        while i < tcs.len() {
+            if tcs.at_view(i) is .Some(tc) {
+                let args_val = tc.get_view("arguments") ?? std.json.Value.Null
+                let args_text = if args_val is .Str { args_val.as_str() ?? "" } else { std.json.Value.encode(args_val.to_owned()) }
+                out.push(",")
+                out.push(block_event_json("tool_call".clone(), idx, utf16_len(args_text), .Some(jstr(tc.clone(), "name"))))
+            }
+            i += 1u64
+            idx += 1u64
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Build live telemetry observation JSON from a normalized completion/result.
+/// `telemetry_json`: {poll?:bool, parentId?:string, spanId?:string}. Returns JSON
+/// `{span:{name, attributes, events, status, durationMs}, metrics:[...]}`.
+pub fn build_request_telemetry_json(
+    provider: str,
+    api: str,
+    model: str,
+    reasoning_json: str,
+    completion_json: str,
+    elapsed_ms: f64,
+    telemetry_json: str,
+) -> str needs { std.sys.Clock } {
+    let comp = jparse(completion_json)
+    let tel = jparse(telemetry_json)
+    let poll = pi_providers.media.val_bool(tel.clone(), "poll", false)
+    let stop = jstr(comp.clone(), "stopReason")
+    let stop_final = if stop.len() == 0 { "stop".clone() } else { stop.clone() }
+    let error_message = jstr(comp.clone(), "error")
+    let tcs = comp.get_view("toolCalls") ?? std.json.Value.Null
+    let usage = comp.get_view("usage") ?? std.json.Value.Null
+    let response_id = jstr(comp.clone(), "responseId")
+    let usage_input = pi_providers.media.val_f64(usage.clone(), "input", 0.0)
+    let usage_output = pi_providers.media.val_f64(usage.clone(), "output", 0.0)
+    let usage_cache_read = pi_providers.media.val_f64(usage.clone(), "cacheRead", 0.0)
+    let usage_cache_write = pi_providers.media.val_f64(usage.clone(), "cacheWrite", 0.0)
+    let cost = usage.get_view("cost") ?? std.json.Value.Null
+    let cost_total = pi_providers.media.val_f64(cost, "total", 0.0)
+    let reasoning_text = if reasoning_json.len() > 0 { jparse(reasoning_json) } else { std.json.Value.Null }
+    let has_reasoning = reasoning_text.as_str() is .Some(_)
+    let mut_reasoning = if has_reasoning { reasoning_text.as_str() ?? "" } else { "" }
+
+    let span_name = if poll { "pi.ai.poll" } else { "pi.ai.request" }
+    let out = std.text.with_capacity(2048)
+    out.push("{\"span\":{\"name\":")
+    out.push(std.json.encode(span_name))
+    out.push(",\"attributes\":{\"provider\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"api\":")
+    out.push(std.json.encode(api))
+    out.push(",\"model\":")
+    out.push(std.json.encode(model))
+    if has_reasoning {
+        out.push(",\"reasoning\":")
+        out.push(std.json.encode(mut_reasoning.clone()))
+    }
+    out.push(",\"stop\":")
+    out.push(std.json.encode(stop_final.clone()))
+    out.push(",\"usage.input\":")
+    push_num(mut out, usage_input)
+    out.push(",\"usage.output\":")
+    push_num(mut out, usage_output)
+    out.push(",\"usage.cache_read\":")
+    push_num(mut out, usage_cache_read)
+    out.push(",\"usage.cache_write\":")
+    push_num(mut out, usage_cache_write)
+    out.push(",\"cost.total\":")
+    push_num(mut out, cost_total)
+    out.push(",\"response.id\":")
+    out.push(std.json.encode(response_id))
+    let events_json = telemetry_events_json(comp.clone(), tcs)
+    let has_events = events_json.len() > 2u64
+    out.push("},\"events\":")
+    out.push(events_json)
+    out.push(",\"status\":")
+    if stop_final == "error" {
+        out.push("{\"status\":\"error\",\"error\":{\"name\":\"provider_error\",\"message\":")
+        out.push(std.json.encode(bounded_error(error_message)))
+        out.push("}}")
+    } else {
+        out.push("{\"status\":\"ok\"}")
+    }
+    out.push(",\"durationMs\":")
+    push_num(mut out, elapsed_ms)
+    out.push("},\"metrics\":[")
+    if has_events {
+        out.push("{\"name\":\"pi.ai.first_chunk.duration\",\"kind\":\"histogram\",\"value\":")
+        push_num(mut out, 0.0)
+        out.push(",\"attributes\":{\"provider\":")
+        out.push(std.json.encode(provider))
+        out.push(",\"model\":")
+        out.push(std.json.encode(model))
+        out.push("},\"unit\":\"ms\"},")
+    }
+    out.push("{\"name\":\"pi.ai.request.duration\",\"kind\":\"histogram\",\"value\":")
+    push_num(mut out, elapsed_ms)
+    out.push(",\"attributes\":{\"provider\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"model\":")
+    out.push(std.json.encode(model))
+    out.push(",\"stop\":")
+    out.push(std.json.encode(stop_final.clone()))
+    out.push("},\"unit\":\"ms\"}")
+    if !(poll && (stop_final == "pending" || stop_final == "deferred")) {
+        let kinds = ["input", "output", "cache_read", "cache_write"]
+        let vals = [usage_input, usage_output, usage_cache_read, usage_cache_write]
+        let ki: u64 = 0
+        while ki < 4u64 {
+            out.push(",{\"name\":\"pi.ai.tokens\",\"kind\":\"counter\",\"value\":")
+            push_num(mut out, vals[ki])
+            out.push(",\"attributes\":{\"provider\":")
+            out.push(std.json.encode(provider))
+            out.push(",\"model\":")
+            out.push(std.json.encode(model))
+            out.push(",\"kind\":")
+            out.push(std.json.encode(kinds[ki]))
+            out.push("},\"unit\":\"token\"}")
+            ki += 1u64
+        }
+        out.push(",{\"name\":\"pi.ai.cost\",\"kind\":\"counter\",\"value\":")
+        push_num(mut out, cost_total)
+        out.push(",\"attributes\":{\"provider\":")
+        out.push(std.json.encode(provider))
+        out.push(",\"model\":")
+        out.push(std.json.encode(model))
+        out.push("},\"unit\":\"USD\"}")
+    }
+    out.push("]}")
+    out
+}
+
+fn append_existing_events(mut out: str, evs: std.json.Value) -> u64 {
+    let mut_count = 0u64
+    if evs.is_array() {
+        let i: u64 = 0
+        while i < evs.len() {
+            if evs.at_view(i) is .Some(x) {
+                if mut_count > 0u64 { out.push(",") }
+                out.push(std.json.Value.encode(x.to_owned()))
+                mut_count += 1u64
+            }
+            i += 1u64
+        }
+    }
+    mut_count
+}
+
+/// Stateful observer step: apply one normalized stream event to observer state JSON and return the
+/// updated state `{first, toolChars, events}`. Counts tool deltas per content index without ever
+/// inspecting tool arguments.
+pub fn observer_apply_event(observer_json: str, event_json: str) -> str {
+    let st = jparse(observer_json)
+    let ev = jparse(event_json)
+    let etype = jstr(ev.clone(), "type")
+    let was_first = pi_providers.media.val_bool(st.clone(), "first", true)
+    let counts = st.get_view("toolChars") ?? std.json.Value.Null
+    let old_events = st.get_view("events") ?? std.json.Value.Null
+
+    let drop_ci = if etype == "toolcall_end" { jindex_text(ev.clone(), "contentIndex") } else { "" }
+    let mut_out = std.text.with_capacity(512)
+    mut_out.push("{\"first\":false,\"toolChars\":{")
+    let first = true
+    if counts is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if drop_ci.len() > 0 && keys[i] == drop_ci { i += 1u64; continue }
+            if !first { mut_out.push(",") }
+            first = false
+            mut_out.push(std.json.encode(keys[i].clone()))
+            mut_out.push(":")
+            let n = if values[i].as_u64() is .Some(u) { u } else if values[i].as_f64() is .Some(f) { f.to_u64() } else { 0u64 }
+            mut_out.push_u64(n)
+            i += 1u64
+        }
+    }
+    if etype == "toolcall_delta" {
+        let ci = jindex_text(ev.clone(), "contentIndex")
+        let delta = jstr(ev.clone(), "delta")
+        let old = if counts.get_view(ci.clone()) is .Some(v) {
+            if v.as_u64() is .Some(n) { n } else if v.as_f64() is .Some(f) { f.to_u64() } else { 0u64 }
+        } else { 0u64 }
+        let new_val = old + utf16_len(delta)
+        if counts.get_view(ci.clone()) is .None {
+            if !first { mut_out.push(",") }
+            mut_out.push(std.json.encode(ci.clone()))
+            mut_out.push(":")
+            mut_out.push_u64(new_val)
+        } else {
+            // replace value in place: rebuild map portion on next call path
+            // Re-emit object with updated key.
+            let rebuilt = std.text.with_capacity(128)
+            rebuilt.push("{")
+            let f2 = true
+            if counts is .Object { keys, values } {
+                let j: u64 = 0
+                while j < keys.len() {
+                    if !f2 { rebuilt.push(",") }
+                    f2 = false
+                    rebuilt.push(std.json.encode(keys[j].clone()))
+                    rebuilt.push(":")
+                    let vv = if keys[j] == ci { new_val } else if values[j].as_u64() is .Some(u) { u } else { 0u64 }
+                    rebuilt.push_u64(vv)
+                    j += 1u64
+                }
+            }
+            rebuilt.push("}")
+            // Reset mut_out prefix up to map start.
+            let prefix = "{\"first\":false,\"toolChars\":"
+            mut_out = std.text.with_capacity(512)
+            mut_out.push(prefix)
+            mut_out.push(rebuilt)
+            mut_out.push(",\"events\":[")
+            let existing_count = append_existing_events(mut mut_out, old_events)
+            if was_first {
+                if existing_count > 0u64 { mut_out.push(",") }
+                mut_out.push("{\"name\":\"pi.ai.first_chunk\",\"attributes\":{}}")
+            }
+            mut_out.push("]}")
+            return mut_out
+        }
+    }
+    mut_out.push("},\"events\":[")
+    let existing_count = append_existing_events(mut mut_out, old_events)
+    let mut_has_any = existing_count > 0u64
+    if was_first {
+        if mut_has_any { mut_out.push(",") }
+        mut_out.push("{\"name\":\"pi.ai.first_chunk\",\"attributes\":{}}")
+        mut_has_any = true
+    }
+    if etype == "text_end" {
+        let ci_raw = ev.get_view("contentIndex")
+        let idx = if ci_raw is .Some(ix) { if ix.as_u64() is .Some(u) { u } else if ix.as_f64() is .Some(f) { f.to_u64() } else { 0u64 } } else { 0u64 }
+        let content = jstr(ev.clone(), "content")
+        if mut_has_any { mut_out.push(",") }
+        mut_out.push(block_event_json("text".clone(), idx, utf16_len(content), .None))
+    } else if etype == "thinking_end" {
+        let ci_raw = ev.get_view("contentIndex")
+        let idx = if ci_raw is .Some(ix) { if ix.as_u64() is .Some(u) { u } else if ix.as_f64() is .Some(f) { f.to_u64() } else { 0u64 } } else { 0u64 }
+        let content = jstr(ev.clone(), "content")
+        if mut_has_any { mut_out.push(",") }
+        mut_out.push(block_event_json("thinking".clone(), idx, utf16_len(content), .None))
+    } else if etype == "toolcall_end" {
+        let ci = jindex_text(ev.clone(), "contentIndex")
+        let chars = if counts.get_view(ci.clone()) is .Some(v) {
+            if v.as_u64() is .Some(n) { n } else { 0u64 }
+        } else { 0u64 }
+        let idx: u64 = std.num.parse_u64(ci.clone()) catch { _ => 0u64 }
+        let tool_name = if ev.get_view("toolCall") is .Some(tc) { jstr(tc, "name") } else { jstr(ev.clone(), "toolName") }
+        if mut_has_any { mut_out.push(",") }
+        mut_out.push(block_event_json("tool_call".clone(), idx, chars, .Some(tool_name)))
+    }
+    mut_out.push("]}")
+    mut_out
+}
+
+
+/// Apply the observer to an ordered array of normalized stream events, one event at a time.
+/// This is the live per-event hook: each raw SSE event's normalized events update observer state
+/// before the next event is processed.
+pub fn observe_events_json(observer_json: str, events_json: str) -> str {
+    let evs = jparse(events_json)
+    let mut_state = if observer_json.len() == 0 { "{}".clone() } else { observer_json.clone() }
+    if evs.is_array() {
+        let i: u64 = 0
+        while i < evs.len() {
+            if evs.at_view(i) is .Some(ev) {
+                mut_state = observer_apply_event(mut_state, std.json.Value.encode(ev.to_owned()))
+            }
+            i += 1u64
+        }
+    }
+    mut_state
+}
+
+/// Observe a completion JSON as its normalized events arrive; fallback synthesis for non-streaming.
+pub fn observe_completion_json(observer_json: str, completion_json: str) -> str {
+    let comp = jparse(completion_json)
+    if comp.get_view("streamEvents") is .Some(evs) {
+        if evs.is_array() && evs.len() > 0u64 {
+            return observe_events_json(observer_json, std.json.Value.encode(evs.to_owned()))
+        }
+    }
+    if comp.get_view("events") is .Some(evs) {
+        if evs.is_array() && evs.len() > 0u64 {
+            return observe_events_json(observer_json, std.json.Value.encode(evs.to_owned()))
+        }
+    }
+    let mut_state = observer_apply_event(observer_json, "{\"type\":\"start\"}")
+    let content = jstr(comp.clone(), "content")
+    if content.len() > 0u64 {
+        let out = std.text.with_capacity(content.len() + 64)
+        out.push("{\"type\":\"text_end\",\"contentIndex\":0,\"content\":")
+        out.push(std.json.encode(content))
+        out.push("}")
+        mut_state = observer_apply_event(mut_state, out)
+    }
+    let thinking = jstr(comp, "thinking")
+    if thinking.len() > 0u64 {
+        let out = std.text.with_capacity(thinking.len() + 64)
+        out.push("{\"type\":\"thinking_end\",\"contentIndex\":1,\"content\":")
+        out.push(std.json.encode(thinking))
+        out.push("}")
+        mut_state = observer_apply_event(mut_state, out)
+    }
+    mut_state
+}

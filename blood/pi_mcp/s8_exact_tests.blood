@@ -1,0 +1,267 @@
+/// S8 exact-gold regressions: RPC entry IDs/new_session events, MCP 404 session-expired
+/// reconnect once, live `pi mcp list` inspection state/tools/errors, and OAuth sign-in timeout.
+namespace pi_mcp.s8_exact_tests
+
+priv fn jparse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn jf(v: std.json.Value, key: str) -> std.json.Value {
+    std.json.Value.get(v, key) ?? std.json.Value.Null
+}
+
+priv fn js(v: std.json.Value, key: str) -> str {
+    (jf(v, key)).as_str() ?? ""
+}
+
+priv fn jb(v: std.json.Value, key: str) -> bool {
+    (jf(v, key)).as_bool() ?? false
+}
+
+priv fn jc(v: std.json.Value, needle: str) -> bool {
+    std.text.show(v).contains(needle)
+}
+
+priv fn jlen(v: std.json.Value) -> u64 {
+    match v { .List { items } => items.len(), _ => 0u64 }
+}
+
+priv fn body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } => data.clone(),
+        .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        .Empty => "",
+    }
+}
+
+priv fn json_headers() -> http.ClientHeaders {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    h.set("Content-Type", "application/json") ?? ()
+    h
+}
+
+priv struct SeqPlan {
+    opens: u64 = 0,
+    mode: u64 = 0,
+    max_mode: u64 = 0,
+}
+
+priv layer SeqHttp(plan: std.sync.Shared<std.sync.Mutex<SeqPlan>>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let req_text = body_text(req.clone())
+        let req_v = jparse(req_text.clone())
+        let method = js(req_v, "method")
+        let id_val = jf(req_v, "id")
+        let headers = req.headers.clone()
+        let sid = headers.get("mcp-session-id") ?? ""
+        std.sync.Shared.with_mutex<SeqPlan, ()>(plan, |mut s: SeqPlan| {
+            http.ClientStubCtrl.clear_routes()
+            let path = "/mcp"
+            if s.mode == 3u64 {
+                http.ClientStubCtrl.on_post(path, 401u16, "login required")
+            } else if s.mode == 4u64 {
+                // explicit non-OAuth Authorization header receives 401
+                http.ClientStubCtrl.on_post(path, 401u16, "denied")
+            } else if method == "initialize" {
+                let new_sid = if s.opens == 0u64 { "session-1".clone() } else { "session-2".clone() }
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id_val)},\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"seq\",\"version\":\"1\"}}}"
+                let h = json_headers()
+                h.set("Mcp-Session-Id", new_sid) ?? ()
+                http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, 200u16, h, std.bytes.of_str(body)))
+            } else if method == "notifications/initialized" {
+                http.ClientStubCtrl.on_post(path, 202u16, "")
+            } else if method == "tools/list" {
+                if s.mode == 1u64 || (s.mode == 0u64 && sid == "session-1") {
+                    http.ClientStubCtrl.on_post(path, 404u16, "gone")
+                } else {
+                    let body = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id_val)},\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+                    let h = json_headers()
+                    http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, 200u16, h, std.bytes.of_str(body)))
+                }
+            } else {
+                http.ClientStubCtrl.on_post(path, 202u16, "")
+            }
+            s.opens += 1
+        })
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "S8 RPC entry IDs are 8 random lowercase hex chars, collision-checked, and new_session emits no session_switch" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("HOME", "/home/s8")
+        let p1 = jparse(pi_mcp.rpc.rpc_handle_json(r#"{"id":"1","type":"prompt","message":"one"}"#, r#"{"model":{"provider":"t","id":"m"}}"#))
+        let st1 = jf(p1, "state")
+        let entries1 = jf(st1.clone(), "entries")
+        let e1 = match entries1 { .List { items } => items[0].clone(), _ => std.json.Value.Null }
+        let id1 = js(e1.clone(), "id")
+        assert id1.len() == 8u64
+        for i in 0..id1.len() {
+            let b = id1.byte(i)
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            assert hex
+        }
+        // Second entry ID is distinct and not e1/e2.
+        let p2 = jparse(pi_mcp.rpc.rpc_handle_json(r#"{"id":"2","type":"prompt","message":"two"}"#, std.text.show(st1.clone())))
+        let entries2 = jf(jf(p2, "state"), "entries")
+        let e2 = match entries2 { .List { items } => items[1].clone(), _ => std.json.Value.Null }
+        let id2 = js(e2, "id")
+        assert id2.len() == 8u64 && id2 != id1 && id2 != "e2"
+        // Pre-seeded collision: if next generated ID matches seed, generateId retries; assert never duplicates.
+        let st_collide = "{\"model\":{\"provider\":\"t\",\"id\":\"m\"},\"entries\":[{\"type\":\"message\",\"id\":\"${id1}\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":[]}}],\"messages\":[]}"
+        let pc = jparse(pi_mcp.rpc.rpc_handle_json(r#"{"id":"3","type":"prompt","message":"three"}"#, st_collide))
+        let entries3 = jf(jf(pc, "state"), "entries")
+        let e_new = match entries3 { .List { items } => items[1].clone(), _ => std.json.Value.Null }
+        assert js(e_new, "id") != id1
+        // new_session: upstream modes/rpc emits only the response, no session_switch event.
+        let ns = jparse(pi_mcp.rpc.rpc_handle_json(r#"{"id":"4","type":"new_session"}"#, r#"{"sessionId":"seed"}"#))
+        assert jb(jf(ns, "response"), "success")
+        assert !std.text.show(jf(ns, "events")).contains("session_switch")
+        assert jlen(jf(ns, "events")) == 0u64
+        // New session id is UUID v7 (36 chars, version 7 nibble).
+        let nsid = js(jf(ns, "state"), "sessionId")
+        assert nsid.len() == 36u64
+        assert nsid.byte(14) == '7'
+    }
+}
+
+test "S8 MCP HTTP 404 session-expired retries once on a fresh session and succeeds" {
+    let plan = std.sync.Shared.new_mutex<SeqPlan>(SeqPlan { opens: 0u64, mode: 0u64, max_mode: 0u64 })
+    defer std.sync.Shared.release_mutex(move plan)
+    provide { SeqHttp(plan), std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let out = pi_mcp.mcp.mcp_client_call("{\"url\":\"https://example.test/mcp\"}", "tools/list", "")
+        let v = jparse(out)
+        assert jb(v, "ok")
+        assert jc(jf(v, "result"), "\"name\":\"echo\"")
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "S8 MCP HTTP 404 session-expired retries only once and then surfaces MCP session expired" {
+    let plan = std.sync.Shared.new_mutex<SeqPlan>(SeqPlan { opens: 0u64, mode: 1u64, max_mode: 0u64 })
+    defer std.sync.Shared.release_mutex(move plan)
+    provide { SeqHttp(plan), std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let out = pi_mcp.mcp.mcp_client_call("{\"url\":\"https://example.test/mcp\"}", "tools/list", "")
+        let v = jparse(out)
+        assert !jb(v, "ok")
+        assert js(v, "error") == "MCP session expired"
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "S8 MCP inspect reports connected tools/resources, needs-auth and explicit auth failure exactly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/s8")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/unauth", 401u16, "login required")
+        let res = pi_mcp.mcp.mcp_connect_inspect_workspace("{\"name\":\"u\",\"config\":{\"url\":\"https://example.test/unauth\"}}", "/work")
+        let rv = jparse(res)
+        assert js(rv, "state") == "needs-auth"
+        assert js(rv, "error") == ""
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/explicit", 401u16, "denied")
+        let res2 = pi_mcp.mcp.mcp_connect_inspect_workspace("{\"name\":\"e\",\"config\":{\"url\":\"https://example.test/explicit\",\"headers\":{\"Authorization\":\"Bearer x\"}}}", "/work")
+        let rv2 = jparse(res2)
+        assert js(rv2, "state") == "failed"
+        assert js(rv2, "error") == "MCP server requires authentication"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/fail", 500u16, "down")
+        let res3 = pi_mcp.mcp.mcp_connect_inspect_workspace("{\"name\":\"f\",\"config\":{\"url\":\"https://example.test/fail\"}}", "/work")
+        let rv3 = jparse(res3)
+        assert js(rv3, "state") == "failed"
+        assert std.text.show(rv3).contains("MCP HTTP request failed with status 500: down")
+    }
+}
+
+test "S8 MCP inspect connects over HTTP and reports tools and resources" {
+    let plan = std.sync.Shared.new_mutex<SeqPlan>(SeqPlan { opens: 0u64, mode: 2u64, max_mode: 0u64 })
+    defer std.sync.Shared.release_mutex(move plan)
+    provide { SeqHttp(plan), std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.os.Libc, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let res = pi_mcp.mcp.mcp_connect_inspect_workspace("{\"name\":\"seq\",\"config\":{\"url\":\"https://example.test/mcp\"}}", "/work")
+        let rv = jparse(res)
+        assert js(rv, "state") == "connected"
+        assert jb(rv, "resources")
+        assert jc(rv, "\"name\":\"echo\"")
+        assert js(rv, "error") == ""
+    }
+}
+
+priv fn s8_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slash = path.rfind("/") catch { std.NotFound {} => u64.MAX }
+    if slash != u64.MAX && slash > 0 {
+        std.sys.Fs.make_dir_all(path[0..slash].clone())?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "S8 OAuth sign-in times out cleanly and logs authorization URL; logout removes stored credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Random.Live, std.sys.Net.Live, std.os.Libc, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/s8oauth")
+        std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        let meta = "{\"issuer\":\"https://example.test\",\"authorization_endpoint\":\"https://example.test/authorize\",\"token_endpoint\":\"https://example.test/token\",\"registration_endpoint\":\"https://example.test/register\",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/.well-known/oauth-protected-resource/mcp" }, 404u16, ""))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/.well-known/oauth-authorization-server" }, 200u16, meta))
+        let reg = "{\"client_id\":\"client-1\",\"redirect_uris\":[\"http://127.0.0.1/callback\"]}"
+        http.ClientStubCtrl.on_post("/register", 201u16, reg)
+        let res = pi_mcp.mcp.mcp_oauth_sign_in("issues", "https://example.test/mcp", "{}", "/work", 200u64)
+        let rv = jparse(res)
+        assert !jb(rv, "ok")
+        assert jb(rv, "cancelled")
+        assert js(rv, "error") == ""
+        assert js(rv, "output").contains("Sign in to MCP server \"issues\" in your browser:\nhttps://example.test/authorize?")
+        // Credentials state saved with oauthState and PKCE verifier.
+        let auth_text = std.sys.Fs.read_text("/home/s8oauth/.pi/agent/mcp-auth.json")?
+        assert auth_text.contains("\"oauthState\"")
+        assert auth_text.contains("\"codeVerifier\"")
+        // logout removes the stored credentials under the canonical key and legacy key.
+        s8_write_file("/home/s8oauth/.pi/agent/mcp-auth.json", "{\n  \"mcp__issues|https://example.test/mcp\": {\"serverUrl\":\"https://example.test/mcp\"},\n  \"https://example.test/mcp\": {\"serverUrl\":\"https://example.test/mcp\"}\n}\n")?
+        assert pi_mcp.mcp.mcp_oauth_remove_credentials("issues", "https://example.test/mcp")
+        let after = std.sys.Fs.read_text("/home/s8oauth/.pi/agent/mcp-auth.json")?
+        assert !after.contains("mcp__issues|")
+        // Upstream remove deletes the canonical key first; the legacy entry is removed on the next call.
+        assert pi_mcp.mcp.mcp_oauth_remove_credentials("issues", "https://example.test/mcp")
+        assert !pi_mcp.mcp.mcp_oauth_remove_credentials("issues", "https://example.test/mcp")
+    }
+}
+
+test "S8 MCP inspect connects to a stdio server and reports tools" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("s8stdio")?
+        defer std.test.TempDir.close_quiet(move td)
+        let script = td.join("srv.py")?
+        let body = r#"import sys, json
+while True:
+    line = sys.stdin.readline()
+    if not line: break
+    try: m = json.loads(line)
+    except Exception: continue
+    if 'method' not in m: continue
+    method = m.get('method'); mid = m.get('id')
+    if method == 'initialize':
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"s8std","version":"1"}}}), flush=True)
+    elif method == 'tools/list':
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}), flush=True)
+    elif mid is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#
+        s8_write_file(script, body)?
+        let cfg = "{\"name\":\"s8\",\"config\":{\"command\":\"/usr/bin/python3\",\"args\":[\"${script}\"]}}"
+        let res = pi_mcp.mcp.mcp_connect_inspect_workspace(cfg, td.path())
+        let rv = jparse(res)
+        assert js(rv, "state") == "connected"
+        assert jb(rv, "resources")
+        assert jc(rv, "\"name\":\"echo\"")
+        assert js(rv, "error") == ""
+    }
+}

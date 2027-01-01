@@ -1,0 +1,150 @@
+/// I3 codemode runtime parity tests: concurrent remote exchange callbacks (one call per exchange,
+/// concurrent RPC replies out of order), stop/terminal protocol, and Cloudflare Durable Object caps.
+namespace pi_mcp.i3_runtime_tests
+
+priv fn parse_v(text: str) -> std.json.Value { pi_base.types.parse_or_null(text) }
+priv fn vget(v: std.json.Value, k: str) -> std.json.Value { pi_base.types.obj_get(v, k) ?? std.json.Value.Null }
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_base.types.value_as_str(pi_base.types.obj_get(v, k) ?? std.json.Value.Null) }
+priv fn vbool(v: std.json.Value, k: str) -> bool { pi_base.types.value_as_bool(pi_base.types.obj_get(v, k) ?? std.json.Value.Null, false) }
+priv fn arr_len(v: std.json.Value, k: str) -> u64 { pi_base.types.arr_len(vget(v, k)) }
+priv fn arr_at(v: std.json.Value, k: str, i: u64) -> std.json.Value { pi_base.types.arr_get(vget(v, k), i) ?? .Null }
+priv fn vnum_i64(v: std.json.Value, k: str) -> i64 { pi_base.types.value_as_i64(pi_base.types.obj_get(v, k) ?? std.json.Value.Null, 0) }
+
+test "I3 codemode remote concurrent exchanges discover both calls and apply out-of-order replies" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"interruptBudget":100000,"data":{"code":"const [a, b] = await Promise.all([tools.a(), tools.b()]); text(\"done\"); return [a, b];","tools":[{"name":"a","jsName":"a","description":"A"},{"name":"b","jsName":"b","description":"B"}],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":4194304}}"#
+        let start = parse_v(pi_mcp.codemode_runtime.remote_serve_start_json(req, 100000i64, 33554432i64))
+        assert vbool(start.clone(), "ok")
+        assert vbool(start.clone(), "hasCall")
+        assert !vbool(start.clone(), "terminal")
+        let id1: i64 = 0
+        let ex1 = arr_len(start.clone(), "exchange")
+        let i: u64 = 0u64
+        while i < ex1 {
+            let ev = arr_at(start.clone(), "exchange", i)
+            if vstr(ev.clone(), "type") == "call" { id1 = vnum_i64(ev, "id") }
+            i += 1u64
+        }
+        assert id1 != 0
+        assert arr_len(vget(start.clone(), "state"), "pending") == 1u64
+        let st1 = pi_base.types.encode(vget(start, "state"))
+        // Second concurrent call is pulled as its own exchange batch before answering either.
+        let nxt = parse_v(pi_mcp.codemode_runtime.remote_serve_next_json(st1))
+        assert vbool(nxt.clone(), "ok") && vbool(nxt.clone(), "hasCall") && !vbool(nxt.clone(), "terminal")
+        let id2: i64 = 0
+        let ex2 = arr_len(nxt.clone(), "exchange")
+        let j: u64 = 0u64
+        while j < ex2 {
+            let ev = arr_at(nxt.clone(), "exchange", j)
+            if vstr(ev.clone(), "type") == "call" { id2 = vnum_i64(ev, "id") }
+            j += 1u64
+        }
+        assert id2 != 0 && id2 != id1
+        assert arr_len(vget(nxt.clone(), "state"), "pending") == 2u64
+        let st2 = pi_base.types.encode(vget(nxt, "state"))
+        // Independently completed tool calls reply concurrently, in reverse order.
+        let replies = "[{\"type\":\"result\",\"id\":${id2},\"ok\":true,\"payload\":\"\\\"B\\\"\"},{\"type\":\"result\",\"id\":${id1},\"ok\":true,\"payload\":\"\\\"A\\\"\"}]"
+        let fin = parse_v(pi_mcp.codemode_runtime.remote_serve_replies_json(st2, replies))
+        assert vbool(fin.clone(), "ok")
+        assert vbool(fin.clone(), "terminal")
+        assert !vbool(fin.clone(), "hasCall")
+        assert arr_len(vget(fin.clone(), "state"), "pending") == 0u64
+        let exn = arr_len(fin.clone(), "exchange")
+        let mut_done = false
+        let mut_saw_text = false
+        let k: u64 = 0u64
+        while k < exn {
+            let ev = arr_at(fin.clone(), "exchange", k)
+            if vstr(ev.clone(), "type") == "done" {
+                mut_done = true
+                assert vbool(ev.clone(), "ok")
+                assert vstr(ev, "value") == "[\"A\",\"B\"]"
+            }
+            if vstr(ev.clone(), "type") == "output" {
+                let item = vget(ev, "item")
+                if vstr(item, "text") == "done" { mut_saw_text = true }
+            }
+            k += 1u64
+        }
+        assert mut_done && mut_saw_text
+        // Terminal state is inert for later replies.
+        let after = pi_mcp.codemode_runtime.remote_serve_reply_json(pi_base.types.encode(vget(fin, "state")), "{\"type\":\"result\",\"id\":1,\"ok\":true,\"payload\":\"1\"}")
+        let av = parse_v(after)
+        assert vbool(av.clone(), "terminal") && arr_len(av, "exchange") == 0u64
+    }
+}
+
+test "I3 codemode remote stop reply disposes VM and never reports terminal done" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"data":{"code":"const r = await tools.wait(); return r;","tools":[{"name":"wait","jsName":"wait","description":""}],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":4194304}}"#
+        let start = parse_v(pi_mcp.codemode_runtime.remote_serve_start_json(req, 100000i64, 33554432i64))
+        assert vbool(start.clone(), "hasCall")
+        let st = pi_base.types.encode(vget(start, "state"))
+        let stopped = parse_v(pi_mcp.codemode_runtime.remote_serve_reply_json(st, "{\"type\":\"stop\"}"))
+        assert vbool(stopped.clone(), "ok") && vbool(stopped.clone(), "terminal")
+        assert arr_len(stopped.clone(), "exchange") == 0u64
+        assert vnum_i64(vget(stopped, "state"), "vm") == 0i64
+    }
+}
+
+test "I3 codemode cloudflare durable object binding applies caps and runs VM" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        // Defaults: 100000 budget, 32 MiB memory; request can only lower them.
+        let cf = parse_v(pi_mcp.codemode_runtime.cloudflare_durable_object_json(
+            r#"{}"#,
+            r#"{"interruptBudget":200000,"data":{"code":"return 9;","tools":[],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":67108864}}"#))
+        assert vbool(cf.clone(), "ok")
+        let eff = vget(cf.clone(), "effective")
+        assert pi_base.types.value_as_u64(vget(eff.clone(), "interruptBudget"), 0) == 100000u64
+        assert pi_base.types.value_as_u64(vget(eff, "memoryLimitBytes"), 0) == 33554432u64
+        let res = vget(cf, "result")
+        assert vbool(res.clone(), "ok")
+        assert pi_base.types.encode(vget(res, "value")) == "9"
+    }
+}
+
+test "I3 codemode store snapshot load copies and delete writes" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let req = r#"{"backend":"inline","timeoutMs":5000,"data":{"code":"const seen = load(\"counter\"); store(\"counter\", seen + 1); store(\"list\", [1, {a: null}]); store(\"old\", undefined); return [seen, load(\"counter\"), load(\"missing\"), load(\"old\")];","tools":[],"globals":[],"pendingNamespaces":[],"store":{"counter":"41","old":"\"x\""}}}"#
+        let r = parse_v(pi_mcp.codemode_runtime.sandbox_execute_json(req))
+        assert vbool(r.clone(), "ok")
+        assert pi_base.types.encode(vget(r.clone(), "value")) == "[41,42,null,null]"
+        let sw = vget(r, "storeWrites")
+        let set = vget(sw.clone(), "set")
+        assert pi_base.types.value_as_u64(vget(set.clone(), "counter"), 0) == 42u64
+        assert pi_base.types.encode(vget(set, "list")) == "[1,{\"a\":null}]"
+        let dels = vget(sw, "delete")
+        assert pi_base.types.arr_len(dels) == 1u64
+        assert pi_base.types.value_as_str(pi_base.types.arr_get(dels, 0u64) ?? .Null) == "old"
+        // Copies: mutating loaded values does not change store snapshots.
+        let req2 = r#"{"backend":"inline","timeoutMs":5000,"data":{"code":"const value = load(\"obj\"); value.a = 2; const kept = {b: 1}; store(\"kept\", kept); kept.b = 2; return [load(\"obj\").a, load(\"kept\").b];","tools":[],"globals":[],"pendingNamespaces":[],"store":{"obj":"{\"a\":1}"}}}"#
+        let r2 = parse_v(pi_mcp.codemode_runtime.sandbox_execute_json(req2))
+        assert vbool(r2.clone(), "ok")
+        assert pi_base.types.encode(vget(r2, "value")) == "[1,1]"
+    }
+}
+
+test "I3 codemode global extensions and worker admission capacity" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        // Globals behave like tools but are not recorded in calls; static result/error extensions.
+        let req = r#"{"backend":"inline","timeoutMs":5000,"data":{"code":"const r = await attach({ref: 1}); let msg = \"\"; try { await failGlobal(); } catch (e) { msg = e.message; } return [r, msg];","tools":[],"globals":[{"name":"attach","result":{"ok":true}},{"name":"failGlobal","error":"global failed"}],"pendingNamespaces":[],"store":{}}}"#
+        let r = parse_v(pi_mcp.codemode_runtime.sandbox_execute_json(req))
+        assert vbool(r.clone(), "ok")
+        assert pi_base.types.encode(vget(r.clone(), "value")) == "[{\"ok\":true},\"global failed\"]"
+        assert pi_base.types.arr_len(vget(r, "calls")) == 0u64
+        // Capacity admission exact error and release on construction failure.
+        let s0 = pi_mcp.codemode_runtime.worker_admission_new()
+        let a1 = parse_v(pi_mcp.codemode_runtime.worker_admission_acquire(s0, 1u64))
+        assert vbool(a1.clone(), "ok")
+        let s1 = pi_base.types.encode(vget(a1, "state"))
+        let a2 = parse_v(pi_mcp.codemode_runtime.worker_admission_acquire(s1, 1u64))
+        assert !vbool(a2.clone(), "ok")
+        let err = vget(a2, "error")
+        assert vstr(err.clone(), "kind") == "sandbox"
+        assert vstr(err, "message") == "worker capacity exhausted"
+        let rel = parse_v(pi_mcp.codemode_runtime.worker_admission_release(s1))
+        let s2 = pi_base.types.encode(vget(rel, "state"))
+        let a3 = parse_v(pi_mcp.codemode_runtime.worker_admission_acquire(s2, 1u64))
+        assert vbool(a3, "ok")
+    }
+}

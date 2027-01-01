@@ -1,0 +1,1915 @@
+/// Long-lived pi-env daemon connections, terminal/process/watch RPC loops and RemoteExecutionEnv
+/// over the exact protocol in packages/env/src/{connection,remote-env,daemon-commands,terminal,process,watch,list-files,file-search}.ts.
+namespace pi_base.env_runtime
+
+pub const REQUEST: u8 = 1
+pub const RESULT: u8 = 2
+pub const ERROR: u8 = 3
+pub const EVENT: u8 = 4
+pub const CANCEL: u8 = 5
+pub const PING: u8 = 6
+pub const PING_INTERVAL_MS: u64 = 5000
+pub const SILENCE_LIMIT_MS: u64 = 30_000
+pub const START_TIMEOUT_MS: u64 = 60_000
+pub const STOP_GRACE_MS: u64 = 2000
+pub const ABORT_GRACE_MS: u64 = 1000
+pub const READ_CHUNK: u64 = 256 * 1024
+pub const READ_DEPTH: u64 = 8
+pub const WRITE_CHUNK: u64 = 512 * 1024
+pub const WRITE_DEPTH: u64 = 8
+pub const READ_FILE_CHUNK: u64 = 512 * 1024
+pub const READ_FILE_UNKNOWN_CHUNK: u64 = 64 * 1024
+pub const READ_FILE_MAX: u64 = 2_147_483_647
+pub const LINE_CHUNK: u64 = 64 * 1024
+pub const TERMINAL_WRITE_CHUNK: u64 = 1024 * 1024
+
+priv fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+priv fn vget(v: std.json.Value, k: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, k) }
+priv fn vstr(v: std.json.Value, k: str) -> Option<str> { match vget(v, k) { .Some(.Str { value }) => .Some(value), _ => .None } }
+priv fn vbool(v: std.json.Value, k: str) -> Option<bool> { match vget(v, k) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+priv fn vnum_u64(v: std.json.Value, k: str) -> Option<u64> {
+    match vget(v, k) {
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_u64(value.text.clone()) catch { _ => return .None }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+priv fn vnum_i64(v: std.json.Value, k: str) -> Option<i64> {
+    match vget(v, k) {
+        .Some(.Number { value }) => {
+            let parsed = std.num.parse_i64(value.text.clone()) catch { _ => return .None }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+priv fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+priv fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 0 }
+}
+
+priv fn hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i + 1 < bs.len {
+        out.push((hex_nibble(bs[i]).to_u64() * 16 + hex_nibble(bs[i + 1]).to_u64()).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn hex_encode(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..(b >> 4) + 1].clone())
+        out.push(digits[(b & 15)..(b & 15) + 1].clone())
+    }
+    out
+}
+
+priv fn bytes_text(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// A pending daemon request and the events already received for it.
+pub struct Pending {
+    pub id: u64,
+    pub events: Vec<str>,
+    pub done: bool,
+    pub ok: bool,
+    pub json: str,
+    pub payload_hex: str,
+    pub error_json: str,
+}
+
+/// One long-lived connection to a `pi-env serve --token <token>` process (local or over ssh stdio).
+pub struct Connection {
+    pub token: str,
+    pub session: u64,
+    pub next_id: u64,
+    pub info_json: str,
+    pub state_json: str,
+    pub stderr_tail: str,
+    pub last_seen_ms: u64,
+    pub last_ping_ms: u64,
+    pub live: bool,
+    pub pending: Vec<Pending>,
+    pub child: std.sys.IoChild,
+}
+
+fn find_pending(mut c: Connection, id: u64) -> Option<u64> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn fail_all_pending(mut c: Connection, error_json: str) {
+    for i in 0..c.pending.len() {
+        if !c.pending[i].done {
+            c.pending[i].done = true
+            c.pending[i].ok = false
+            c.pending[i].error_json = error_json.clone()
+        }
+    }
+    c.live = false
+}
+
+priv fn dispatch_frame(mut c: Connection, frame_json: str) {
+    let fv = parse_opt(frame_json) ?? .Null
+    let ftype = vnum_u64(fv.clone(), "type") ?? 0u64
+    let id = vnum_u64(fv.clone(), "id") ?? 0u64
+    let json_text = vstr(fv.clone(), "json") ?? "{}"
+    let payload_hex = vstr(fv, "payloadHex") ?? ""
+    if ftype == EVENT {
+        if find_pending(mut c, id) is .Some(idx) {
+            let ev = "{\"json\":${json_text},\"payloadHex\":${jstr(payload_hex)}}"
+            c.pending[idx].events.push(ev)
+        }
+        return
+    }
+    if ftype == RESULT || ftype == ERROR {
+        if find_pending(mut c, id) is .Some(idx) {
+            c.pending[idx].done = true
+            c.pending[idx].ok = ftype == RESULT
+            c.pending[idx].json = json_text.clone()
+            c.pending[idx].payload_hex = payload_hex
+            if ftype == ERROR { c.pending[idx].error_json = json_text.clone() }
+        }
+    }
+}
+
+priv fn feed_chunk(mut c: Connection, chunk_hex: str) -> bool {
+    let fed = pi_base.env_live.connection_feed_json(c.state_json.clone(), c.token.clone(), chunk_hex)
+    let fv = parse_opt(fed) ?? .Null
+    if vget(fv.clone(), "state") is .Some(st) { c.state_json = compact(st) }
+    if vget(fv, "outputs") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let o = items[i].clone()
+            let kind = vstr(o.clone(), "kind") ?? ""
+            if kind == "frame" {
+                dispatch_frame(mut c, compact(o))
+            } else if kind == "error" {
+                let msg = vstr(o.clone(), "message") ?? "Corrupt frame from pi-env"
+                let err = "{\"code\":\"unknown\",\"message\":${jstr(msg)},\"lost\":true}"
+                fail_all_pending(mut c, err)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Encode and write one frame. Returns `{ok,id}`.
+pub fn Connection.send_frame(mut c: Connection, ftype: u8, id: u64, json_text: str, payload_hex: str) -> Result<(), str> needs { std.sys.Process } {
+    if !c.live { return .Err("Connection closed".clone()) }
+    let hexed = pi_base.env_extra.encode_frame_hex(ftype, id, json_text.clone(), payload_hex)
+    let bytes = hex_decode(hexed)
+    try {
+        c.child.write_all(bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = kind
+            return .Err("pi-env connection lost".clone())
+        },
+    }
+    .Ok(())
+}
+
+/// Send an operation request with a fresh id; returns the id. `{op,...json}` is the exact request object.
+pub fn Connection.start_request(mut c: Connection, op: str, json_text: str, payload_hex: str) -> Result<u64, str> needs { std.sys.Process } {
+    let id = c.next_id
+    c.next_id += 1
+    let base = json_text.trim().clone()
+    let body = if base.len() == 0 || base == "{}" {
+        "{\"op\":${jstr(op)}}"
+    } else if base.starts_with("{") && base.ends_with("}") {
+        let inner = base[1..base.len() - 1].trim().clone()
+        if inner.len() == 0 { "{\"op\":${jstr(op)}}" }
+        else { "{${inner},\"op\":${jstr(op)}}" }
+    } else { "{\"op\":${jstr(op)}}" }
+    c.pending.push(Pending { id, events: Vec.new(), done: false, ok: false, json: "", payload_hex: "", error_json: "" })
+    match Connection.send_frame(mut c, REQUEST, id, body, payload_hex) {
+        .Ok(_) => .Ok(id),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Drain available daemon output, waiting up to `timeout_ns` for the first bytes. Returns bytes read.
+pub fn Connection.pump(mut c: Connection, timeout_ns: u64) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    if !c.live { return 0u64 }
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = try {
+        c.child.read_stdout_within(mut buf, timeout_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                // Drain stderr opportunistically; timeout is not an error.
+                let ebuf = std.bytes.Bytes.new()
+                let _ = try { c.child.read_stderr_within(mut ebuf, 0)?; true } catch { std.sys.IoError { .. } => false }
+                if ebuf.len() > 0 {
+                    let txt = bytes_text(std.bytes.Bytes.into_vec(move ebuf))
+                    c.stderr_tail = pi_base.env_live.stderr_tail_append(c.stderr_tail.clone(), txt)
+                }
+                return 0u64
+            }
+            let err = "{\"code\":\"unknown\",\"message\":\"pi-env connection lost\",\"lost\":true}"
+            fail_all_pending(mut c, err)
+            return 0u64
+        },
+    }
+    if n > 0 {
+        c.last_seen_ms = now_ms()
+        let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+        let hx = hex_encode(raw)
+        let _ = feed_chunk(mut c, hx)
+        let ebuf = std.bytes.Bytes.new()
+        let _ = try { c.child.read_stderr_within(mut ebuf, 0)?; true } catch { std.sys.IoError { .. } => false }
+        if ebuf.len() > 0 {
+            let etxt = bytes_text(std.bytes.Bytes.into_vec(move ebuf))
+            c.stderr_tail = pi_base.env_live.stderr_tail_append(c.stderr_tail.clone(), etxt)
+        }
+        return n
+    }
+    // EOF: daemon exited.
+    let ebuf = std.bytes.Bytes.new()
+    let _ = try { c.child.read_stderr_within(mut ebuf, 0)?; true } catch { std.sys.IoError { .. } => false }
+    if ebuf.len() > 0 {
+        let etxt = bytes_text(std.bytes.Bytes.into_vec(move ebuf))
+        c.stderr_tail = pi_base.env_live.stderr_tail_append(c.stderr_tail.clone(), etxt)
+    }
+    let msg = pi_base.env_live.connection_with_stderr("pi-env connection lost".clone(), c.stderr_tail.clone())
+    let err = "{\"code\":\"unknown\",\"message\":${jstr(msg)},\"lost\":true}"
+    fail_all_pending(mut c, err)
+    0u64
+}
+
+/// Pump until request `id` is done or `timeout_ms` expires. Returns `{done, ok, json, payloadHex, error, events}`.
+/// The pending record is removed once done. While waiting, events for other requests accumulate in the connection.
+pub fn Connection.poll_request(mut c: Connection, id: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let deadline = now_ms() + timeout_ms
+    loop {
+        let idx_opt = find_pending(mut c, id)
+        if idx_opt is .None {
+            return "{\"done\":true,\"ok\":false,\"json\":\"{}\",\"payloadHex\":\"\",\"error\":{\"code\":\"unknown\",\"message\":\"Request not found\"},\"events\":[]}"
+        }
+        let idx = idx_opt ?? 0u64
+        if c.pending[idx].done { return take_done_pending(mut c, id) }
+        let now = now_ms()
+        if now >= deadline { return peek_pending_events(mut c, id) }
+        if now - c.last_ping_ms >= PING_INTERVAL_MS {
+            let _ = Connection.send_frame(mut c, PING, 0u64, "{}".clone(), "");
+            c.last_ping_ms = now
+            if c.live && now - c.last_seen_ms > SILENCE_LIMIT_MS {
+                let err = "{\"code\":\"unknown\",\"message\":\"pi-env connection timed out\",\"lost\":true}"
+                fail_all_pending(mut c, err)
+            }
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 50u64 { 50_000_000u64 } else { rem * 1_000_000u64 }
+        let _ = Connection.pump(mut c, wait_ns)
+    }
+}
+
+fn take_done_pending(mut c: Connection, id: u64) -> str {
+    let idx = find_pending(mut c, id) ?? 0u64
+    let p = c.pending[idx].clone()
+    let events: Vec<str> = Vec.new()
+    for i in 0..p.events.len() { events.push(p.events[i].clone()) }
+    let _ = try { c.pending.remove(idx)?; true } catch { std.NotFound { .. } => false }
+    let err = if p.ok { "null".clone() } else if p.error_json.len() > 0 { p.error_json.clone() } else { "{\"code\":\"unknown\",\"message\":\"Remote operation failed\"}" }
+    "{\"done\":true,\"ok\":${p.ok},\"json\":${if p.json.len() > 0 { p.json.clone() } else { "{}".clone() }},\"payloadHex\":${jstr(p.payload_hex)},\"error\":${err},\"events\":[${std.text.join(events, ",")}]}"
+}
+
+fn peek_pending_events(mut c: Connection, id: u64) -> str {
+    let idx = find_pending(mut c, id) ?? 0u64
+    let p = c.pending[idx].clone()
+    let events: Vec<str> = Vec.new()
+    for i in 0..p.events.len() { events.push(p.events[i].clone()) }
+    // Drain returned events from the pending record.
+    c.pending[idx].events = Vec.new()
+    "{\"done\":${p.done},\"ok\":${p.ok},\"json\":${if p.json.len() > 0 { p.json.clone() } else { "{}".clone() }},\"payloadHex\":${jstr(p.payload_hex)},\"error\":${if p.ok { "null".clone() } else if p.error_json.len() > 0 { p.error_json.clone() } else { "{\"code\":\"unknown\",\"message\":\"Remote operation failed\"}" }},\"events\":[${std.text.join(events, ",")}]}"
+}
+
+/// Drain any events already buffered for request `id` without waiting.
+pub fn Connection.drain_events(mut c: Connection, id: u64) -> str needs { } {
+    if find_pending(mut c, id) is .Some(idx) {
+        let p = c.pending[idx].clone()
+        let events: Vec<str> = Vec.new()
+        for i in 0..p.events.len() { events.push(p.events[i].clone()) }
+        c.pending[idx].events = Vec.new()
+        return "[${std.text.join(events, ",")}]"
+    }
+    "[]".clone()
+}
+
+/// Wait for a full request/reply.
+pub fn Connection.request(mut c: Connection, op: str, json_text: str, payload_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    match Connection.start_request(mut c, op, json_text, payload_hex) {
+        .Err(e) => return "{\"done\":true,\"ok\":false,\"json\":{},\"payloadHex\":\"\",\"error\":{\"code\":\"unknown\",\"message\":${jstr(e)},\"lost\":true},\"events\":[]}",
+        .Ok(id) => {
+            // Wait up to timeout for the specific id, but poll_request removes events; caller only needs result here.
+            return Connection.poll_request(mut c, id, timeout_ms)
+        },
+    }
+}
+
+/// Construct a Connection over a spawned daemon command (`program` + args + `serve --token token`).
+pub fn connection_spawn(program: str, args_json: str, token: str, start_timeout_ms: u64) -> Result<Connection, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    let av = parse_opt(args_json) ?? .Null
+    if av is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { std.sys.arg(mut cmd, value.clone()) }
+        }
+    }
+    std.sys.arg(mut cmd, "serve".clone())
+    std.sys.arg(mut cmd, "--token".clone())
+    std.sys.arg(mut cmd, token.clone())
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = kind
+            return .Err("{\"code\":\"spawn_error\",\"message\":\"spawn failed\",\"lost\":true}")
+        },
+    }
+    let now = now_ms()
+    let c = Connection {
+        token: token.clone(),
+        session: 1u64,
+        next_id: 1u64,
+        info_json: "{}".clone(),
+        state_json: pi_base.env_live.connection_state_new_json(),
+        stderr_tail: "".clone(),
+        last_seen_ms: now,
+        last_ping_ms: now,
+        live: true,
+        pending: Vec.new(),
+        child,
+    }
+    let tmo = if start_timeout_ms > 0 { start_timeout_ms } else { START_TIMEOUT_MS }
+    let reply = Connection.request(mut c, "hello", "{\"protocol\":1}", "", tmo)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) {
+        let err = vget(rv.clone(), "error") ?? .Null
+        let code = vstr(err.clone(), "code") ?? "spawn_error"
+        let msg = vstr(err.clone(), "message") ?? "pi-env start failed"
+        let full = if code == "spawn_error" {
+            if msg.starts_with("pi-env exited") || msg.starts_with("pi-env connection") || msg.starts_with("pi-env did not") {
+                msg
+            } else {
+                pi_base.env_live.connection_with_stderr("${msg}", c.stderr_tail.clone())
+            }
+        } else { msg }
+        let lost = if code == "spawn_error" { "true".clone() } else { "false".clone() }
+        Connection.close(move c)
+        return .Err("{\"code\":${jstr(code)},\"message\":${jstr(full)},\"lost\":${lost}}")
+    }
+    let info = vget(rv, "json") ?? .Null
+    let protocol = vnum_u64(info.clone(), "protocol") ?? 0u64
+    if protocol != 1u64 {
+        let err = "{\"code\":\"unknown\",\"message\":\"Unsupported protocol ${protocol}\",\"lost\":true}"
+        Connection.close(move c)
+        return .Err(err)
+    }
+    c.info_json = compact(info)
+    c.stderr_tail = ""
+    .Ok(c)
+}
+
+/// Close a connection: EOF on stdin stops the daemon; wait up to STOP_GRACE_MS, then abort.
+pub fn Connection.close(move c: Connection) needs { std.sys.Process } {
+    c.child.close_stdin()
+    let wr = try { c.child.wait_within(STOP_GRACE_MS * 1_000_000)? } catch { std.sys.IoError { .. } => Option.Some(std.sys.Exit.Unknown) }
+    if wr is .None {
+        c.child.abort()
+    } else {
+        let _ = try { c.child.close()?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Kill a running daemon command without aborting it.
+pub fn Connection.kill(mut c: Connection, id: u64, session: u64) -> Result<(), str> needs { std.sys.Process } {
+    if c.session != session || !c.live { return .Ok(()) }
+    Connection.send_frame(mut c, CANCEL, id, "{\"mode\":\"kill\"}", "")
+}
+
+pub fn Connection.info(c: Connection) -> str { c.info_json.clone() }
+pub fn Connection.session_id(c: Connection) -> u64 { c.session }
+pub fn Connection.is_connection_lost(error_json: str) -> bool {
+    let v = parse_opt(error_json) ?? .Null
+    vbool(v, "lost") ?? false
+}
+
+/// Node's path rules of the remote system (`remotePath` from remote-env.ts).
+pub struct RemotePath {
+    pub flavor: str,
+}
+
+pub fn remote_path(connection: Connection) -> RemotePath {
+    remote_path_from_info(Connection.info(connection))
+}
+
+pub fn remote_path_from_info(info_json: str) -> RemotePath {
+    RemotePath { flavor: pi_base.env_live.remote_path_flavor_from_info(info_json) }
+}
+
+pub fn RemotePath.is_posix(rp: RemotePath) -> bool { rp.flavor == "posix" }
+pub fn RemotePath.is_win32(rp: RemotePath) -> bool { rp.flavor == "win32" }
+pub fn RemotePath.sep(rp: RemotePath) -> str { pi_base.env_live.remote_path_sep(rp.flavor) }
+pub fn RemotePath.normalize(rp: RemotePath, path: str) -> str { pi_base.env_live.remote_path_normalize(rp.flavor, path) }
+pub fn RemotePath.is_absolute(rp: RemotePath, path: str) -> bool { pi_base.env_live.remote_path_is_absolute(rp.flavor, path) }
+pub fn RemotePath.join(rp: RemotePath, parts_json: str) -> str { pi_base.env_live.remote_path_join(rp.flavor, parts_json) }
+pub fn RemotePath.basename(rp: RemotePath, path: str) -> str { pi_base.env_live.remote_path_basename(rp.flavor, path) }
+pub fn RemotePath.dirname(rp: RemotePath, path: str) -> str { pi_base.env_live.remote_path_dirname(rp.flavor, path) }
+pub fn RemotePath.resolve(rp: RemotePath, info_json: str, cwd: str, path: str) -> str {
+    let _ = rp
+    pi_base.env_live.remote_resolve_path(info_json, cwd, path)
+}
+
+/// Options accepted by `new RemoteExecutionEnv(options)` in remote-env.ts.
+pub struct RemoteExecutionEnvOptions {
+    pub connection: Connection,
+    pub id: str,
+    pub cwd: str,
+    pub shell_path: str,
+    pub shell_env_json: str,
+    pub watch_json: str,
+}
+
+pub fn RemoteExecutionEnvOptions.new(move connection: Connection, id: str, cwd: str) -> RemoteExecutionEnvOptions {
+    RemoteExecutionEnvOptions {
+        connection,
+        id: id.clone(),
+        cwd: cwd.clone(),
+        shell_path: "",
+        shell_env_json: "{}",
+        watch_json: "null",
+    }
+}
+
+pub fn RemoteExecutionEnvOptions.with_shell_path(move o: RemoteExecutionEnvOptions, shell_path: str) -> RemoteExecutionEnvOptions {
+    RemoteExecutionEnvOptions {
+        connection: o.connection,
+        id: o.id,
+        cwd: o.cwd,
+        shell_path: shell_path.clone(),
+        shell_env_json: o.shell_env_json,
+        watch_json: o.watch_json,
+    }
+}
+
+pub fn RemoteExecutionEnvOptions.with_shell_env(move o: RemoteExecutionEnvOptions, shell_env_json: str) -> RemoteExecutionEnvOptions {
+    RemoteExecutionEnvOptions {
+        connection: o.connection,
+        id: o.id,
+        cwd: o.cwd,
+        shell_path: o.shell_path,
+        shell_env_json: shell_env_json.clone(),
+        watch_json: o.watch_json,
+    }
+}
+
+pub fn RemoteExecutionEnvOptions.with_watch(move o: RemoteExecutionEnvOptions, watch_json: str) -> RemoteExecutionEnvOptions {
+    RemoteExecutionEnvOptions {
+        connection: o.connection,
+        id: o.id,
+        cwd: o.cwd,
+        shell_path: o.shell_path,
+        shell_env_json: o.shell_env_json,
+        watch_json: watch_json.clone(),
+    }
+}
+
+/// `RemoteInfo` re-exported from remote-env.ts (`{platform, arch, home, cwd, ...}` from the daemon hello).
+pub struct RemoteInfo {
+    pub info_json: str,
+}
+
+pub fn RemoteInfo.from_json(info_json: str) -> RemoteInfo {
+    RemoteInfo { info_json: info_json.clone() }
+}
+
+pub fn RemoteInfo.to_json(r: RemoteInfo) -> str { r.info_json.clone() }
+
+pub fn RemoteInfo.platform(r: RemoteInfo) -> str { node_platform(r.info_json.clone()) }
+
+pub fn RemoteInfo.os(r: RemoteInfo) -> str {
+    let info = parse_opt(r.info_json.clone()) ?? .Null
+    vstr(info, "os") ?? "linux"
+}
+
+/// `RemoteExecutionEnv` class surface from remote-env.ts (options constructor + connection-backed operations).
+pub struct RemoteExecutionEnv {
+    pub env: RemoteEnv,
+}
+
+pub fn RemoteExecutionEnv.new(move options: RemoteExecutionEnvOptions) -> RemoteExecutionEnv {
+    RemoteExecutionEnv { env: RemoteEnv.from_options(move options) }
+}
+
+pub fn RemoteExecutionEnv.close(move e: RemoteExecutionEnv) needs { std.sys.Process } {
+    RemoteEnv.close(move e.env)
+}
+
+pub fn RemoteExecutionEnv.resolve(e: RemoteExecutionEnv, path: str) -> str {
+    RemoteEnv.resolve(e.env, path)
+}
+
+pub fn RemoteExecutionEnv.join_path(e: RemoteExecutionEnv, parts_json: str) -> str {
+    RemoteEnv.join_path(e.env, parts_json)
+}
+
+pub fn RemoteExecutionEnv.absolute_path(e: RemoteExecutionEnv, path: str) -> str {
+    RemoteEnv.absolute_path(e.env, path)
+}
+
+/// Real `RemoteExecutionEnv` over a Connection (JSON in/out to stay portable across members).
+pub struct RemoteEnv {
+    pub id: str,
+    pub cwd: str,
+    pub shell_path: str,
+    pub shell_env_json: str,
+    pub watch_json: str,
+    pub conn: Connection,
+}
+
+pub fn RemoteEnv.attach(move conn: Connection, id: str, cwd: str, shell_path: str, shell_env_json: str) -> RemoteEnv {
+    RemoteEnv { id: id.clone(), cwd: cwd.clone(), shell_path: shell_path.clone(), shell_env_json: shell_env_json.clone(), watch_json: "null", conn }
+}
+
+pub fn RemoteEnv.from_options(move o: RemoteExecutionEnvOptions) -> RemoteEnv {
+    RemoteEnv {
+        id: o.id,
+        cwd: o.cwd,
+        shell_path: o.shell_path,
+        shell_env_json: o.shell_env_json,
+        watch_json: o.watch_json,
+        conn: o.connection,
+    }
+}
+
+pub fn RemoteEnv.close(move e: RemoteEnv) needs { std.sys.Process } {
+    Connection.close(move e.conn)
+}
+
+/// Resolve a path with Node's remote rules from the connection's `hello` info.
+pub fn RemoteEnv.resolve(e: RemoteEnv, path: str) -> str {
+    pi_base.env_live.remote_resolve_path(Connection.info(e.conn), e.cwd.clone(), path)
+}
+
+priv fn remote_error_to_file(error_json: str, fallback_path: str) -> str {
+    let v = parse_opt(error_json) ?? .Null
+    let code = vstr(v.clone(), "code") ?? "unknown"
+    let msg = vstr(v.clone(), "message") ?? "Remote operation failed"
+    let path = vstr(v, "path") ?? fallback_path
+    let fcode = if code == "aborted" { "aborted" }
+        else if code == "ENOENT" { "not_found" }
+        else if code == "EACCES" || code == "EPERM" { "permission_denied" }
+        else if code == "ENOTDIR" { "not_directory" }
+        else if code == "EISDIR" { "is_directory" }
+        else if code == "EINVAL" || code == "SYMLINK" || code == "NOT_REGULAR" { "invalid" }
+        else { "unknown" }
+    "{\"ok\":false,\"error\":{\"code\":${jstr(fcode)},\"fileCode\":${jstr(code)},\"message\":${jstr(msg)},\"path\":${jstr(path)}}}"
+}
+
+priv fn to_info_json(path: str, remote: std.json.Value) -> str {
+    let kind = vstr(remote.clone(), "kind") ?? "other"
+    if kind == "other" {
+        return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"Unsupported file type\",\"path\":${jstr(path)}}}"
+    }
+    let name = match vget(remote.clone(), "name") {
+        .Some(.Str { value }) => value,
+        _ => {
+            let i = path.rfind("/") catch { std.NotFound { .. } => u64.MAX }
+            let j = path.rfind("\\") catch { std.NotFound { .. } => u64.MAX }
+            let k = if i == u64.MAX { j } else if j == u64.MAX { i } else if i > j { i } else { j }
+            if k == u64.MAX { path.clone() } else { path[k + 1..].clone() }
+        },
+    }
+    let size = vnum_u64(remote.clone(), "size") ?? 0u64
+    let sec = vnum_i64(remote.clone(), "mtimeSec") ?? 0
+    let nsec = vnum_i64(remote.clone(), "mtimeNsec") ?? 0
+    let _ = nsec
+    let mtime_ms = "${sec}.${if nsec < 0 { 0 } else { nsec }}"
+    let _ = mtime_ms
+    "{\"ok\":true,\"value\":{\"name\":${jstr(name)},\"path\":${jstr(path)},\"kind\":${jstr(kind)},\"size\":${size},\"mtimeSec\":${sec},\"mtimeNsec\":${nsec}}}"
+}
+
+pub fn RemoteEnv.absolute_path(e: RemoteEnv, path: str) -> str {
+    "{\"ok\":true,\"value\":${jstr(RemoteEnv.resolve(e, path))}}"
+}
+
+pub fn RemoteEnv.join_path(e: RemoteEnv, parts_json: str) -> str {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let os = vstr(info, "os") ?? "linux"
+    let win = os == "windows" || os == "win32"
+    let parts = parse_opt(parts_json) ?? .Null
+    let out: Vec<str> = Vec.new()
+    if parts is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    let sep = if win { "\\" } else { "/" }
+    let joined = std.text.join(out, sep)
+    "{\"ok\":true,\"value\":${jstr(joined)}}"
+}
+
+pub fn RemoteEnv.read_text_file(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "open", "{\"path\":${jstr(resolved)},\"mode\":\"read\"}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let json_v = vget(rv, "json") ?? .Null
+    if vget(json_v.clone(), "statError") is .Some(se) {
+        if !(se is .Null) { return remote_error_to_file(compact(se), resolved) }
+    }
+    let handle = vnum_u64(json_v.clone(), "handle") ?? 0u64
+    let stat = vget(json_v, "stat") ?? .Null
+    let kind = vstr(stat.clone(), "kind") ?? "file"
+    let size = if kind == "file" { vnum_u64(stat, "size") ?? 0u64 } else { 0u64 }
+    if size > READ_FILE_MAX {
+        let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+        return "{\"ok\":false,\"error\":{\"code\":\"unknown\",\"message\":${jstr("File size (${size}) is greater than 2 GiB")},\"path\":${jstr(resolved)}}}"
+    }
+    let out = std.bytes.Bytes.new()
+    if size == 0u64 {
+        loop {
+            let r = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"length\":${READ_FILE_UNKNOWN_CHUNK}}", "", timeout_ms)
+            let pv = parse_opt(r) ?? .Null
+            if !(vbool(pv.clone(), "ok") ?? false) {
+                let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+                return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved)
+            }
+            let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+            if bytes.len() == 0 { break }
+            out.push_bytes(bytes.view_of())
+        }
+    } else {
+        let offset: u64 = 0
+        let chunk = if size <= READ_FILE_CHUNK { size } else { READ_FILE_CHUNK }
+        while offset < size {
+            let want = if offset + chunk > size { size - offset } else { chunk }
+            let r = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"offset\":${offset},\"length\":${want}}", "", timeout_ms)
+            let pv = parse_opt(r) ?? .Null
+            if !(vbool(pv.clone(), "ok") ?? false) {
+                let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+                return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved)
+            }
+            let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+            if bytes.len() == 0 { break }
+            // If a short read is a prefix, directly decode the partial bytes; sequential reads continue.
+            out.push_bytes(bytes.view_of())
+            offset += bytes.len()
+            if bytes.len() < want { }
+        }
+    }
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    let txt = bytes_text(std.bytes.Bytes.into_vec(move out))
+    "{\"ok\":true,\"value\":${jstr(txt)}}"
+}
+
+pub fn RemoteEnv.read_binary_file(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    // Return base64 bytes to keep JSON strings safe.
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "open", "{\"path\":${jstr(resolved)},\"mode\":\"read\"}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let json_v = vget(rv, "json") ?? .Null
+    let handle = vnum_u64(json_v.clone(), "handle") ?? 0u64
+    let stat = vget(json_v, "stat") ?? .Null
+    let size = vnum_u64(stat, "size") ?? 0u64
+    let out = std.bytes.Bytes.new()
+    if size == 0u64 {
+        loop {
+            let r = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"length\":${READ_FILE_UNKNOWN_CHUNK}}", "", timeout_ms)
+            let pv = parse_opt(r) ?? .Null
+            if !(vbool(pv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved) }
+            let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+            if bytes.len() == 0 { break }
+            out.push_bytes(bytes.view_of())
+        }
+    } else {
+        let offset: u64 = 0
+        while offset < size {
+            let want = if size - offset > READ_FILE_CHUNK { READ_FILE_CHUNK } else { size - offset }
+            let r = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"offset\":${offset},\"length\":${want}}", "", timeout_ms)
+            let pv = parse_opt(r) ?? .Null
+            if !(vbool(pv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved) }
+            let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+            out.push_bytes(bytes.view_of())
+            offset += bytes.len()
+            if bytes.len() == 0 { break }
+        }
+    }
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    let b64 = std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
+    "{\"ok\":true,\"valueBase64\":${jstr(b64)}}"
+}
+
+pub fn RemoteEnv.write_file(mut e: RemoteEnv, path: str, content_hex: str, append: bool, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let bytes = hex_decode(content_hex)
+    let first_len = if bytes.len() > WRITE_CHUNK { WRITE_CHUNK } else { bytes.len() }
+    let mut_first = std.bytes.Bytes.with_capacity(first_len)
+    for i in 0..first_len { mut_first.push_byte(bytes[i]) }
+    let first_hex = hex_encode(std.bytes.Bytes.into_vec(move mut_first))
+    if bytes.len() <= WRITE_CHUNK {
+        let j = "{\"path\":${jstr(resolved)},\"append\":${append}}"
+        let reply = Connection.request(mut e.conn, "write", j, first_hex, timeout_ms)
+        let rv = parse_opt(reply) ?? .Null
+        if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+        return "{\"ok\":true,\"value\":null}"
+    }
+    let mut_stage = false
+    if !append {
+        let info = parse_opt(Connection.info(e.conn)) ?? .Null
+        if vget(info, "features") is .Some(.List { items }) {
+            for i in 0..items.len() { if items[i] is .Str { value } && value == "stagedWrite" { mut_stage = true } }
+        }
+    }
+    let req_json = if mut_stage {
+        "{\"path\":${jstr(resolved)},\"stage\":true,\"size\":${bytes.len()}}"
+    } else {
+        "{\"path\":${jstr(resolved)},\"append\":${append},\"keep\":true}"
+    }
+    let reply = Connection.request(mut e.conn, "write", req_json, first_hex, timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    let offset: u64 = WRITE_CHUNK
+    let mut_committed = false
+    while offset < bytes.len() {
+        let end = if offset + WRITE_CHUNK < bytes.len() { offset + WRITE_CHUNK } else { bytes.len() }
+        let seg = std.bytes.Bytes.with_capacity(end - offset)
+        let j = offset
+        while j < end { seg.push_byte(bytes[j]); j += 1 }
+        let seg_hex = hex_encode(std.bytes.Bytes.into_vec(move seg))
+        let rj = if mut_stage { "{\"handle\":${handle},\"offset\":${offset}}" } else { "{\"handle\":${handle}}" }
+        let op = if mut_stage { "stageChunk" } else { "writeChunk" }
+        let cr = Connection.request(mut e.conn, op, rj, seg_hex, timeout_ms)
+        let cv = parse_opt(cr) ?? .Null
+        if !(vbool(cv.clone(), "ok") ?? false) {
+            let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+            return remote_error_to_file(compact(vget(cv, "error") ?? .Null), resolved)
+        }
+        offset = end
+    }
+    if mut_stage {
+        mut_committed = true
+        let cr = Connection.request(mut e.conn, "commit", "{\"handle\":${handle}}", "", timeout_ms)
+        let cv = parse_opt(cr) ?? .Null
+        if !(vbool(cv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(cv, "error") ?? .Null), resolved) }
+    }
+    if !mut_committed {
+        let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.append_file(mut e: RemoteEnv, path: str, content_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    RemoteEnv.write_file(mut e, path, content_hex, true, timeout_ms)
+}
+
+pub fn RemoteEnv.truncate_file(mut e: RemoteEnv, path: str, size: i64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    if size < 0 { return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"File size must be a non-negative safe integer\",\"path\":${jstr(resolved)}}}" }
+    let r = Connection.request(mut e.conn, "truncate", "{\"path\":${jstr(resolved)},\"size\":${size}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.flush_file(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let r = Connection.request(mut e.conn, "fsync", "{\"path\":${jstr(resolved)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.flush_dir(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let mut_has = false
+    if vget(info, "features") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } && value == "fsyncdir" { mut_has = true } }
+    }
+    if !mut_has { return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon does not flush directories; update it\",\"path\":${jstr(resolved)}}}" }
+    let r = Connection.request(mut e.conn, "fsyncdir", "{\"path\":${jstr(resolved)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.rename_file(mut e: RemoteEnv, from: str, to: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let src = RemoteEnv.resolve(e, from)
+    let dst = RemoteEnv.resolve(e, to)
+    let r = Connection.request(mut e.conn, "rename", "{\"path\":${jstr(src)},\"to\":${jstr(dst)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), src) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.file_info(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let r = Connection.request(mut e.conn, "lstat", "{\"path\":${jstr(resolved)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    to_info_json(resolved, vget(rv, "json") ?? .Null)
+}
+
+pub fn RemoteEnv.exists(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let info = RemoteEnv.file_info(mut e, path, timeout_ms)
+    let v = parse_opt(info) ?? .Null
+    if vbool(v.clone(), "ok") ?? false { return "{\"ok\":true,\"value\":true}" }
+    let err = vget(v, "error") ?? .Null
+    if vstr(err, "code") == .Some("not_found") { return "{\"ok\":true,\"value\":false}" }
+    info
+}
+
+pub fn RemoteEnv.create_dir(mut e: RemoteEnv, path: str, recursive: bool, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let r = Connection.request(mut e.conn, "mkdir", "{\"path\":${jstr(resolved)},\"recursive\":${recursive}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.remove(mut e: RemoteEnv, path: str, recursive: bool, force: bool, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let r = Connection.request(mut e.conn, "rm", "{\"path\":${jstr(resolved)},\"recursive\":${recursive},\"force\":${force}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.canonical_path(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let r = Connection.request(mut e.conn, "realpath", "{\"path\":${jstr(resolved)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let p = vstr(vget(rv, "json") ?? .Null, "path") ?? resolved
+    "{\"ok\":true,\"value\":${jstr(p)}}"
+}
+
+/// Daemon `exec` with exact request validation and structured events (stdout/stderr output, skipped, exit).
+pub fn RemoteEnv.exec(mut e: RemoteEnv, command_json: str, options_json: str, cwd: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved_cwd = if cwd.len() > 0 { RemoteEnv.resolve(e, cwd) } else { e.cwd.clone() }
+    let built = pi_base.env_live.daemon_exec_request_json(command_json, options_json, resolved_cwd, e.shell_path.clone())
+    let bv = parse_opt(built) ?? .Null
+    if !(vbool(bv.clone(), "ok") ?? false) {
+        let code = vstr(bv.clone(), "code") ?? "invalid"
+        let msg = vstr(bv, "message") ?? "Invalid exec options"
+        return "{\"ok\":false,\"error\":{\"code\":${jstr(code)},\"message\":${jstr(msg)}}}"
+    }
+    let req_json = compact(vget(bv, "request") ?? .Null)
+    // timeout_ms from request timeoutMs? The exec timeout is enforced by daemon; connection wait gets max (timeout*1000 + grace) if provided.
+    let opts = parse_opt(options_json) ?? .Null
+    let wait_ms = if vnum_u64(opts.clone(), "timeout") is .Some(secs) { secs * 1000 + 5000 } else { timeout_ms }
+    let reply = Connection.request(mut e.conn, "exec", req_json, "", wait_ms)
+    let rv = parse_opt(reply) ?? .Null
+    let events = vget(rv.clone(), "events") ?? .Null
+    let ok = vbool(rv.clone(), "ok") ?? false
+    if ok {
+        let j = vget(rv, "json") ?? .Null
+        let exit_code = vnum_i64(j.clone(), "exitCode") ?? 0
+        let spill = vstr(j, "spillPath") ?? ""
+        let mut_out = ""
+        let mut_err = ""
+        if events is .List { items } {
+            for i in 0..items.len() {
+                let ev = parse_opt(compact(items[i].clone())) ?? .Null
+                let ej = vget(ev.clone(), "json") ?? .Null
+                if vstr(ej.clone(), "kind") == .Some("output") {
+                    let payload = bytes_text(hex_decode(vstr(ev, "payloadHex") ?? ""))
+                    if vstr(ej, "stream") == .Some("stderr") { mut_err.push(payload) } else { mut_out.push(payload) }
+                }
+            }
+        }
+        let spill_part = if spill.len() > 0 { ",\"spillPath\":${jstr(spill)}" } else { "" }
+        return "{\"ok\":true,\"value\":{\"exitCode\":${exit_code}${spill_part}},\"events\":${compact(events)},\"stdout\":${jstr(mut_out)},\"stderr\":${jstr(mut_err)}}"
+    }
+    let err = vget(rv, "error") ?? .Null
+    let code = vstr(err.clone(), "code") ?? "unknown"
+    let msg = vstr(err.clone(), "message") ?? "Remote operation failed"
+    let mut_ecode = "unknown".clone()
+    if code == "timeout" { mut_ecode = "timeout".clone() }
+    else if code == "aborted" { mut_ecode = "aborted".clone() }
+    else if code == "shell_unavailable" || code == "spawn_error" { mut_ecode = code.clone() }
+    let spill = vstr(err.clone(), "spillPath") ?? ""
+    let exit = vnum_i64(err.clone(), "exitCode") ?? -999
+    let after = vnum_i64(err, "exitedAfterMs") ?? -1
+    let spill_part = if spill.len() > 0 { ",\"spillPath\":${jstr(spill)}" } else { "" }
+    let exited_part = if exit != -999 && after >= 0 { ",\"exited\":{\"exitCode\":${exit},\"afterMs\":${after}}" } else { "" }
+    "{\"ok\":false,\"error\":{\"code\":${jstr(mut_ecode)},\"remoteCode\":${jstr(code)},\"message\":${jstr(msg)}${spill_part}${exited_part}}}"
+}
+
+/// Open a pseudo-terminal (pty or ptyAttach) and return its handle/early state; the request id stays pending for output/exited.
+pub fn RemoteEnv.terminal_open(mut e: RemoteEnv, op: str, json_text: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    match Connection.start_request(mut e.conn, op, json_text, "") {
+        .Err(err) => return "{\"ok\":false,\"error\":{\"code\":\"unknown\",\"message\":${jstr(err)}}}",
+        .Ok(id) => {
+            let deadline = now_ms() + timeout_ms
+            loop {
+                let poll = Connection.poll_request(mut e.conn, id, 50u64)
+                let pv = parse_opt(poll) ?? .Null
+                let evs = vget(pv.clone(), "events") ?? .Null
+                let mut_started: Option<str> = .None
+                let mut_outputs: Vec<str> = Vec.new()
+                let mut_exited = false
+                let mut_done_ok = false
+                let mut_error = "null".clone()
+                if evs is .List { items } {
+                    for i in 0..items.len() {
+                        let ev = parse_opt(compact(items[i].clone())) ?? .Null
+                        let ej = vget(ev.clone(), "json") ?? .Null
+                        let kind = vstr(ej.clone(), "kind") ?? ""
+                        if kind == "output" {
+                            mut_outputs.push("{\"offset\":${vnum_i64(ej.clone(), "offset") ?? -1},\"payloadHex\":${jstr(vstr(ev, "payloadHex") ?? "")}}")
+                        } else if kind == "started" || kind == "attached" || kind == "ready" || kind == "change" || kind == "error" {
+                            mut_started = .Some(compact(ej))
+                        }
+                    }
+                }
+                if vbool(pv.clone(), "done") ?? false {
+                    mut_exited = true
+                    mut_done_ok = vbool(pv.clone(), "ok") ?? false
+                    if !mut_done_ok { mut_error = compact(vget(pv, "error") ?? .Null) }
+                }
+                if mut_started is .Some(start_ev) {
+                    return "{\"ok\":true,\"requestId\":${id},\"started\":${start_ev},\"outputs\":[${std.text.join(mut_outputs, ",")}],\"exited\":false,\"doneOk\":false,\"error\":null}"
+                }
+                if mut_exited {
+                    return "{\"ok\":${mut_done_ok},\"requestId\":0,\"started\":null,\"outputs\":[${std.text.join(mut_outputs, ",")}],\"exited\":true,\"doneOk\":${mut_done_ok},\"error\":${mut_error}}"
+                }
+                if now_ms() >= deadline {
+                    let _ = Connection.send_frame(mut e.conn, CANCEL, id, "{}".clone(), "")
+                    return "{\"ok\":false,\"error\":{\"code\":\"aborted\",\"message\":\"aborted\"}}"
+                }
+            }
+        },
+    }
+}
+
+/// Poll an open terminal request: returns newly received output events / terminal result.
+pub fn Connection.poll_terminal(mut c: Connection, request_id: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let p = Connection.poll_request(mut c, request_id, timeout_ms)
+    p
+}
+
+/// Send ptyWrite/ptyResize/ptyForeground/ptyClose/terminate/process ops with `target`.
+pub fn Connection.send_target_op(mut c: Connection, op: str, json_text: str, payload_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    Connection.request(mut c, op, json_text, payload_hex, timeout_ms)
+}
+
+/// Kept terminal listing and close (features keptPty checked).
+pub fn RemoteEnv.terminal_require_kept(e: RemoteEnv) -> bool {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    if vget(info, "features") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } && value == "keptPty" { return true } }
+    }
+    false
+}
+
+pub fn RemoteEnv.terminal_require(e: RemoteEnv) -> Option<str> {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let os = vstr(info.clone(), "os") ?? ""
+    if os == "windows" {
+        let mut_has = false
+        if vget(info, "features") is .Some(.List { items }) {
+            for i in 0..items.len() { if items[i] is .Str { value } && value == "pty" { mut_has = true } }
+        }
+        if !mut_has { return .Some("The pi-env daemon cannot run terminals on Windows; update it".clone()) }
+    }
+    .None
+}
+
+pub fn RemoteEnv.list_terminals(mut e: RemoteEnv, scope: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    if !RemoteEnv.terminal_require_kept(e) {
+        return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon cannot keep terminals; update it\"}}"
+    }
+    let r = Connection.request(mut e.conn, "ptyList", "{\"scope\":${jstr(scope)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+    let terms = vget(vget(rv, "json") ?? .Null, "terminals") ?? .Null
+    "{\"ok\":true,\"value\":${compact(terms)}}"
+}
+
+pub fn RemoteEnv.close_terminal(mut e: RemoteEnv, scope: str, id: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    if !RemoteEnv.terminal_require_kept(e) {
+        return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon cannot keep terminals; update it\"}}"
+    }
+    let r = Connection.request(mut e.conn, "ptyClose", "{\"scope\":${jstr(scope)},\"id\":${jstr(id)}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+    "{\"ok\":true,\"value\":null}"
+}
+
+/// Open a process (plain pipes): returns handle state while request remains pending for output/exited.
+pub fn RemoteEnv.open_process(mut e: RemoteEnv, json_text: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let mut_has = false
+    if vget(info, "features") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } && value == "process" { mut_has = true } }
+    }
+    if !mut_has { return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon cannot run processes; update it\"}}" }
+    RemoteEnv.terminal_open(mut e, "process", json_text, timeout_ms)
+}
+
+/// Watch open/reconnect state: send watch request and return initial ready event or failure.
+pub fn RemoteEnv.watch_open(mut e: RemoteEnv, json_text: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    RemoteEnv.terminal_open(mut e, "watch", json_text, timeout_ms)
+}
+
+/// Compute next remote watch reconnect delay (same backoff as watch.ts; kept here for the loop).
+pub fn watch_reconnect_delay(attempt: u64) -> u64 {
+    let d: u64 = pi_base.env_live.WATCH_RECONNECT_FIRST_MS
+    let i: u64 = 0
+    while i < attempt {
+        d = pi_base.env_live.watch_next_delay_ms(d)
+        i += 1
+    }
+    d
+}
+
+/// `RemoteWatcher` reconnection loop step: returns `{action:"reconnect",delayMs}` / `{action:"stop"}` / `{action:"overflow"}`.
+pub fn watch_reconnect_step_json(failed_lost: bool, stopped: bool, attempt: u64) -> str {
+    if stopped { return "{\"action\":\"stop\"}" }
+    if failed_lost { return "{\"action\":\"wait\",\"delayMs\":${watch_reconnect_delay(attempt)}}" }
+    "{\"action\":\"overflow\"}"
+}
+
+/// Close an open request id (e.g. watch/process/terminal) by sending cancel.
+pub fn Connection.cancel_request(mut c: Connection, id: u64, mode: str) -> Result<(), str> needs { std.sys.Process } {
+    let j = if mode.len() > 0 { "{\"mode\":${jstr(mode)}}" } else { "{}".clone() }
+    Connection.send_frame(mut c, CANCEL, id, j, "")
+}
+
+/// One-shot SSH daemon execution over stdio using the existing launch helpers and connection loop.
+pub fn ssh_rpc_json(target_json: str, remote_json: str, file_json: str, ops_json: str, timeout_ms: u64, login_shell: bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    // ops_json: [{op, json?, payloadHex?}, ...]; returns {ok, replies:[...], info}
+    let rand_bytes: Vec<u8> = std.sys.Random.bytes(16) catch { _ => Vec.new() }
+    let token = std.enc.hex_str(rand_bytes.view_of())
+    let target = parse_opt(target_json) ?? .Null
+    let ssh_program = pi_base.types.value_as_str(pi_base.types.obj_get(target.clone(), "ssh") ?? .Null)
+    let target_ssh = if ssh_program.len() > 0 { ssh_program } else { "ssh".clone() }
+    let args_json = {
+        let full = parse_opt(pi_base.env_extra.ssh_arguments_json(target_json.clone(), "true", "null")) ?? .Null
+        if !(vbool(full.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":{\"code\":\"ssh_error\",\"message\":${jstr(vstr(full, "message") ?? "Invalid ssh target")}}}" }
+        compact(vget(full, "args") ?? .Null)
+    }
+    let file = pi_base.types.value_as_str(parse_opt(file_json) ?? .Null)
+    let launch_raw = parse_opt(pi_base.env_live.ssh_launch_command_json(remote_json, jstr(file.clone()), login_shell)) ?? .Null
+    let launch = pi_base.types.value_as_str(launch_raw)
+    let command = "${launch} serve --token ${token}"
+    // Spawn ssh_program with existing ssh args plus remote command; connection_spawn appends serve args, so do not use it.
+    let cmd = std.sys.command(target_ssh)
+    let av = parse_opt(args_json) ?? .Null
+    if av is .List { items } {
+        for i in 0..items.len() { if items[i] is .Str { value } { std.sys.arg(mut cmd, value.clone()) } }
+    }
+    std.sys.arg(mut cmd, command.clone())
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return "{\"ok\":false,\"error\":{\"code\":\"spawn_error\",\"message\":\"spawn failed\",\"lost\":true}}"
+    }
+    let now = now_ms()
+    let c = Connection {
+        token,
+        session: 1u64,
+        next_id: 1u64,
+        info_json: "{}".clone(),
+        state_json: pi_base.env_live.connection_state_new_json(),
+        stderr_tail: "".clone(),
+        last_seen_ms: now,
+        last_ping_ms: now,
+        live: true,
+        pending: Vec.new(),
+        child,
+    }
+    let hr = Connection.request(mut c, "hello", "{\"protocol\":1}", "", timeout_ms)
+    let hv = parse_opt(hr) ?? .Null
+    if !(vbool(hv.clone(), "ok") ?? false) {
+        let err = vget(hv, "error") ?? .Null
+        Connection.close(move c)
+        return "{\"ok\":false,\"error\":${compact(err)}}"
+    }
+    let info = compact(vget(hv, "json") ?? .Null)
+    let replies: Vec<str> = Vec.new()
+    let ops = parse_opt(ops_json) ?? .Null
+    if ops is .List { items } {
+        for i in 0..items.len() {
+            let opv = items[i].clone()
+            let op = vstr(opv.clone(), "op") ?? ""
+            let j = vget(opv.clone(), "json")
+            let jt = match j { .Some(.Str { value }) => value, .Some(v) => compact(v), .None => "{}".clone() }
+            let ph = vstr(opv, "payloadHex") ?? ""
+            replies.push(Connection.request(mut c, op, jt, ph, timeout_ms))
+        }
+    }
+    Connection.close(move c)
+    "{\"ok\":true,\"info\":${info},\"replies\":[${std.text.join(replies, ",")}]}"
+}
+
+// ---------------------------------------------------------------------------
+// Additional RemoteExecutionEnv operations (list-files, file-search, readers, temp files)
+// ---------------------------------------------------------------------------
+
+fn env_has_feature(e: RemoteEnv, name: str) -> bool {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    if vget(info, "features") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } && value == name { return true }
+        }
+    }
+    false
+}
+
+/// `RemoteExecutionEnv.listFiles`: through the daemon, exact option validation and payload decode.
+pub fn RemoteEnv.list_files(mut e: RemoteEnv, path: str, options_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let opt_err = pi_base.env_live.list_files_options_error_json(options_json)
+    if opt_err.len() > 0 {
+        return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":${jstr(opt_err)},\"path\":${jstr(path)}}}"
+    }
+    let resolved = RemoteEnv.resolve(e, path)
+    if !env_has_feature(e, "listFiles") {
+        return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon does not list files; update it\",\"path\":${jstr(resolved)}}}"
+    }
+    let opts = parse_opt(options_json) ?? .Null
+    let o = std.json.object()
+    o.push("path", .Str { value: resolved.clone() })
+    if vget(opts.clone(), "hidden") is .Some(v) { o.push("hidden", v) }
+    if vget(opts.clone(), "gitignore") is .Some(v) { o.push("gitignore", v) }
+    if vget(opts.clone(), "exclude") is .Some(v) { o.push("exclude", v) }
+    if vget(opts.clone(), "maxEntries") is .Some(v) { o.push("maxEntries", v) }
+    if vget(opts.clone(), "maxBytes") is .Some(v) { o.push("maxBytes", v) }
+    if vget(opts, "timeoutMs") is .Some(v) { o.push("timeoutMs", v) }
+    let reply = Connection.request(mut e.conn, "listFiles", compact(o.finish()), "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let j = vget(rv.clone(), "json") ?? .Null
+    let truncated = vbool(j, "truncated") ?? false
+    let payload_hex = vstr(rv, "payloadHex") ?? ""
+    let decoded = pi_base.env_live.list_files_decode_payload_json(payload_hex, truncated)
+    "{\"ok\":true,\"value\":${decoded}}"
+}
+
+/// `openFileSearch`: returns `{ok:true,value:{handle,session,path}}`.
+pub fn RemoteEnv.file_search_open(mut e: RemoteEnv, path: str, options_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let opt_err = pi_base.env_live.file_search_options_error_json(options_json)
+    if opt_err.len() > 0 {
+        return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":${jstr(opt_err)},\"path\":${jstr(path)}}}"
+    }
+    let resolved = RemoteEnv.resolve(e, path)
+    if !env_has_feature(e, "search") {
+        return "{\"ok\":false,\"error\":{\"code\":\"not_supported\",\"message\":\"The pi-env daemon cannot search files; update it\",\"path\":${jstr(resolved)}}}"
+    }
+    let opts = parse_opt(options_json) ?? .Null
+    let o = std.json.object()
+    o.push("path", .Str { value: resolved.clone() })
+    if vget(opts.clone(), "gitignore") is .Some(v) { o.push("gitignore", v) }
+    if vget(opts.clone(), "exclude") is .Some(v) { o.push("exclude", v) }
+    if vget(opts.clone(), "defer") is .Some(v) { o.push("defer", v) }
+    if vget(opts, "maxEntries") is .Some(v) { o.push("maxEntries", v) }
+    let reply = Connection.request(mut e.conn, "searchOpen", compact(o.finish()), "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let j = vget(rv, "json") ?? .Null
+    let handle = vnum_u64(j, "handle") ?? 0u64
+    "{\"ok\":true,\"value\":{\"handle\":${handle},\"session\":${e.conn.session},\"path\":${jstr(resolved)}}}"
+}
+
+/// `RemoteFileSearch.query`.
+pub fn RemoteEnv.file_search_query(mut e: RemoteEnv, handle: u64, query: str, options_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let opts = parse_opt(options_json) ?? .Null
+    let o = std.json.object()
+    o.push("handle", .Number { value: std.json.Number { text: "${handle}" } })
+    o.push("query", .Str { value: query.clone() })
+    if vget(opts, "limit") is .Some(v) { o.push("limit", v) }
+    let reply = Connection.request(mut e.conn, "searchQuery", compact(o.finish()), "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), "") }
+    let j = vget(rv, "json") ?? .Null
+    let matches = vget(j.clone(), "matches") ?? .Null
+    let scanned = vnum_i64(j.clone(), "scanned") ?? 0
+    let complete = vbool(j.clone(), "complete") ?? false
+    let truncated = vbool(j, "truncated") ?? false
+    "{\"ok\":true,\"value\":{\"matches\":${compact(matches)},\"scanned\":${scanned},\"complete\":${complete},\"truncated\":${truncated}}}"
+}
+
+pub fn RemoteEnv.file_search_close(mut e: RemoteEnv, handle: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    "{\"ok\":true,\"value\":null}"
+}
+
+/// `RemoteExecutionEnv.createTempDir`: daemon mkdtemp under its tmpdir.
+pub fn RemoteEnv.create_temp_dir(mut e: RemoteEnv, prefix: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let tmpdir = vstr(info.clone(), "tmpdir") ?? "/tmp"
+    let sep = if vstr(info, "separator") == .Some("\\") { "\\" } else { "/" }
+    let pfx = if prefix.len() > 0 { prefix } else { "tmp-" }
+    let base = if tmpdir.ends_with(sep) { tmpdir.clone() } else { "${tmpdir}${sep}" }
+    let j = "{\"path\":${jstr("${base}${pfx}")}}"
+    let reply = Connection.request(mut e.conn, "mkdtemp", j, "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), "") }
+    let path = vstr(vget(rv, "json") ?? .Null, "path") ?? ""
+    "{\"ok\":true,\"value\":${jstr(path)}}"
+}
+
+fn random_uuid_v4() -> str needs { std.sys.Random } {
+    let b: Vec<u8> = std.sys.Random.bytes(16) catch { _ => Vec.filled(16u64, 0u8) }
+    let mut_b = b
+    if mut_b.len() >= 16u64 {
+        mut_b[6] = (mut_b[6].to_u64() & 0x0f).to_u8() | 0x40
+        mut_b[8] = (mut_b[8].to_u64() & 0x3f).to_u8() | 0x80
+    }
+    let hx = hex_encode(mut_b)
+    "${hx[0..8]}-${hx[8..12]}-${hx[12..16]}-${hx[16..20]}-${hx[20..32]}"
+}
+
+/// `RemoteExecutionEnv.createTempFile`.
+pub fn RemoteEnv.create_temp_file(mut e: RemoteEnv, prefix: str, suffix: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let dir_res = RemoteEnv.create_temp_dir(mut e, "tmp-".clone(), timeout_ms)
+    let dv = parse_opt(dir_res) ?? .Null
+    if !(vbool(dv.clone(), "ok") ?? false) { return dir_res }
+    let dir = vstr(dv, "value") ?? ""
+    let info = parse_opt(Connection.info(e.conn)) ?? .Null
+    let sep = if vstr(info, "separator") == .Some("\\") { "\\" } else { "/" }
+    let file_path = "${dir}${sep}${prefix}${random_uuid_v4()}${suffix}"
+    let j = "{\"path\":${jstr(file_path.clone())},\"append\":false,\"parents\":false}"
+    let reply = Connection.request(mut e.conn, "write", j, "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), file_path) }
+    "{\"ok\":true,\"value\":${jstr(file_path)}}"
+}
+
+/// `RemoteExecutionEnv.listDir`: opendir/readdir loop, sorted bytewise on POSIX, skip ENOENT entries.
+pub fn RemoteEnv.list_dir(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "opendir", "{\"path\":${jstr(resolved.clone())}}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    let entries: Vec<str> = Vec.new()
+    let done = false
+    while !done {
+        let rr = Connection.request(mut e.conn, "readdir", "{\"handle\":${handle},\"max\":1000}", "", timeout_ms)
+        let rj = parse_opt(rr) ?? .Null
+        if !(vbool(rj.clone(), "ok") ?? false) {
+            let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+            return remote_error_to_file(compact(vget(rj, "error") ?? .Null), resolved)
+        }
+        let j = vget(rj, "json") ?? .Null
+        if vget(j.clone(), "entries") is .Some(.List { items }) {
+            for i in 0..items.len() { entries.push(compact(items[i].clone())) }
+        }
+        if vbool(j, "done") ?? false { break }
+    }
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    "{\"ok\":true,\"value\":[${std.text.join(entries, ",")}]}"
+}
+
+pub fn RemoteEnv.open_dir_reader(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "opendir", "{\"path\":${jstr(resolved.clone())}}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    "{\"ok\":true,\"value\":{\"handle\":${handle},\"path\":${jstr(resolved)},\"done\":false,\"closed\":false}}"
+}
+
+pub fn RemoteEnv.dir_reader_next(mut e: RemoteEnv, state_json: str, max_entries: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let st = parse_opt(state_json) ?? .Null
+    let handle = vnum_u64(st.clone(), "handle") ?? 0u64
+    if max_entries == 0u64 { return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"maxEntries must be a positive safe integer\"}}" }
+    let entries: Vec<str> = Vec.new()
+    let done = vbool(st.clone(), "done") ?? false
+    let mut_done = done
+    while !mut_done && entries.len() < max_entries {
+        let remaining = max_entries - entries.len()
+        let rr = Connection.request(mut e.conn, "readdir", "{\"handle\":${handle},\"max\":${remaining}}", "", timeout_ms)
+        let rj = parse_opt(rr) ?? .Null
+        if !(vbool(rj.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rj, "error") ?? .Null), vstr(st, "path") ?? "") }
+        let j = vget(rj, "json") ?? .Null
+        if vget(j.clone(), "entries") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let ent = items[i].clone()
+                if vget(ent.clone(), "error") is .Some(ee) && !(ee is .Null) {
+                    if vstr(ee.clone(), "code") == .Some("ENOENT") { continue }
+                    return remote_error_to_file(compact(ee), vstr(st, "path") ?? "")
+                }
+                if vget(ent, "info") is .Some(iv) && !(iv is .Null) {
+                    entries.push(to_info_json(vstr(st.clone(), "path") ?? "", iv))
+                }
+            }
+        }
+        if vbool(j, "done") ?? false { mut_done = true }
+    }
+    let state = "{\"handle\":${handle},\"path\":${jstr(vstr(st.clone(), "path") ?? "")},\"done\":${mut_done},\"closed\":false}"
+    "{\"ok\":true,\"value\":{\"entries\":[${std.text.join(entries, ",")}],\"done\":${mut_done}},\"state\":${state}}"
+}
+
+pub fn RemoteEnv.dir_reader_close(mut e: RemoteEnv, state_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "closed") ?? false { return "{\"ok\":true,\"value\":null}" }
+    let handle = vnum_u64(st, "handle") ?? 0u64
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    "{\"ok\":true,\"value\":null}"
+}
+
+/// Binary reader range read without materializing a persistent reader: open/preads/close.
+pub fn RemoteEnv.binary_read_range(mut e: RemoteEnv, path: str, offset: u64, length: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "open", "{\"path\":${jstr(resolved.clone())}}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    let out = std.bytes.Bytes.new()
+    let pos = offset
+    let end = offset + length
+    while pos < end {
+        let want = if end - pos > READ_CHUNK { READ_CHUNK } else { end - pos }
+        let rr = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"offset\":${pos},\"length\":${want}}", "", timeout_ms)
+        let pv = parse_opt(rr) ?? .Null
+        if !(vbool(pv.clone(), "ok") ?? false) {
+            let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+            return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved)
+        }
+        let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+        if bytes.len() == 0 { break }
+        out.push_bytes(bytes.view_of())
+        pos += bytes.len()
+        if bytes.len() < want { break }
+    }
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    let b64 = std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
+    "{\"ok\":true,\"value\":${jstr(b64)}}"
+}
+
+pub fn RemoteEnv.binary_scan_lines(mut e: RemoteEnv, path: str, start_line: u64, end_line: i64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "open", "{\"path\":${jstr(resolved.clone())}}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    let j = if end_line > start_line.to_i64() {
+        "{\"handle\":${handle},\"startLine\":${start_line},\"endLine\":${end_line}}"
+    } else {
+        "{\"handle\":${handle},\"startLine\":${start_line}}"
+    }
+    let rr = Connection.request(mut e.conn, "scanLines", j, "", timeout_ms)
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    let pv = parse_opt(rr) ?? .Null
+    if !(vbool(pv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(pv, "error") ?? .Null), resolved) }
+    "{\"ok\":true,\"value\":${compact(vget(pv, "json") ?? .Null)}}"
+}
+
+/// TextLineReader state: `{handle,path,offset,buffered,ended,closed}`.
+pub fn RemoteEnv.text_line_open(mut e: RemoteEnv, path: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let resolved = RemoteEnv.resolve(e, path)
+    let reply = Connection.request(mut e.conn, "open", "{\"path\":${jstr(resolved.clone())},\"mode\":\"read\"}", "", timeout_ms)
+    let rv = parse_opt(reply) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(rv, "error") ?? .Null), resolved) }
+    let handle = vnum_u64(vget(rv, "json") ?? .Null, "handle") ?? 0u64
+    "{\"ok\":true,\"value\":{\"handle\":${handle},\"path\":${jstr(resolved)},\"offset\":0,\"buffered\":\"\",\"ended\":false,\"closed\":false}}"
+}
+
+pub fn RemoteEnv.text_line_read(mut e: RemoteEnv, state_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "closed") ?? false {
+        return "{\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"Text line reader is closed\",\"path\":${jstr(vstr(st, "path") ?? "")}}}"
+    }
+    let handle = vnum_u64(st.clone(), "handle") ?? 0u64
+    let mut_offset = vnum_u64(st.clone(), "offset") ?? 0u64
+    let mut_buf = vstr(st.clone(), "buffered") ?? ""
+    let mut_ended = vbool(st.clone(), "ended") ?? false
+    let mut_newline = find_pos_rt(mut_buf.clone(), "\n")
+    while mut_newline is .None && !mut_ended {
+        let rr = Connection.request(mut e.conn, "pread", "{\"handle\":${handle},\"offset\":${mut_offset},\"length\":${LINE_CHUNK}}", "", timeout_ms)
+        let pv = parse_opt(rr) ?? .Null
+        if !(vbool(pv.clone(), "ok") ?? false) { return remote_error_to_file(compact(vget(pv, "error") ?? .Null), vstr(st, "path") ?? "") }
+        let bytes = hex_decode(vstr(pv, "payloadHex") ?? "")
+        mut_offset += bytes.len()
+        if bytes.len() == 0 { mut_ended = true }
+        let text = bytes_text(bytes)
+        if text.len() > 0 {
+            let prev_len = mut_buf.len()
+            mut_buf = "${mut_buf}${text}"
+            match find_pos_rt(text, "\n") {
+                .Some(found) => mut_newline = .Some(prev_len + found),
+                .None => (),
+            }
+        }
+    }
+    let state = "{\"handle\":${handle},\"path\":${jstr(vstr(st.clone(), "path") ?? "")},\"offset\":${mut_offset},\"buffered\":${jstr(mut_buf.clone())},\"ended\":${mut_ended},\"closed\":false}"
+    if mut_newline is .Some(nl) {
+        let text = mut_buf[0..nl].clone()
+        let rest = if nl + 1u64 < mut_buf.len() { mut_buf[nl + 1u64..].clone() } else { "" }
+        let rest_state = "{\"handle\":${handle},\"path\":${jstr(vstr(st, "path") ?? "")},\"offset\":${mut_offset},\"buffered\":${jstr(rest)},\"ended\":${mut_ended},\"closed\":false}"
+        return "{\"ok\":true,\"value\":{\"text\":${jstr(text)},\"terminated\":true},\"state\":${rest_state}}"
+    }
+    if mut_buf.len() == 0 {
+        return "{\"ok\":true,\"value\":null,\"state\":${state}}"
+    }
+    let text = mut_buf.clone()
+    let end_state = "{\"handle\":${handle},\"path\":${jstr(vstr(st, "path") ?? "")},\"offset\":${mut_offset},\"buffered\":\"\",\"ended\":${mut_ended},\"closed\":false}"
+    "{\"ok\":true,\"value\":{\"text\":${jstr(text)},\"terminated\":false},\"state\":${end_state}}"
+}
+
+fn find_pos_rt(s: str, needle: str) -> Option<u64> {
+    let i: u64 = s.find(needle) catch { std.NotFound { .. } => u64.MAX }
+    if i == u64.MAX { .None } else { .Some(i) }
+}
+
+pub fn RemoteEnv.text_line_close(mut e: RemoteEnv, state_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "closed") ?? false { return "{\"ok\":true,\"value\":null}" }
+    let handle = vnum_u64(st, "handle") ?? 0u64
+    let _ = Connection.request(mut e.conn, "close", "{\"handle\":${handle}}", "", timeout_ms)
+    "{\"ok\":true,\"value\":null}"
+}
+
+// ---------------------------------------------------------------------------
+// Terminal and process follow-up request loops (terminal.ts / process.ts)
+// ---------------------------------------------------------------------------
+
+/// Terminal write: chunks input at WRITE_CHUNK (1 MiB) into ptyWrite requests with target id.
+pub fn RemoteEnv.terminal_write(mut e: RemoteEnv, target_id: u64, data_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let bytes = hex_decode(data_hex)
+    let mut_offset: u64 = 0
+    while mut_offset < bytes.len() {
+        let end = if mut_offset + TERMINAL_WRITE_CHUNK < bytes.len() { mut_offset + TERMINAL_WRITE_CHUNK } else { bytes.len() }
+        let chunk: Vec<u8> = Vec.new()
+        let j = mut_offset
+        while j < end { chunk.push(bytes[j]); j += 1 }
+        let r = Connection.request(mut e.conn, "ptyWrite", "{\"target\":${target_id}}", hex_encode(chunk), timeout_ms)
+        let rv = parse_opt(r) ?? .Null
+        if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+        mut_offset = end
+    }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.terminal_resize(mut e: RemoteEnv, target_id: u64, cols: u64, rows: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let r = Connection.request(mut e.conn, "ptyResize", "{\"target\":${target_id},\"cols\":${cols},\"rows\":${rows}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.terminal_foreground(mut e: RemoteEnv, target_id: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let r = Connection.request(mut e.conn, "ptyForeground", "{\"target\":${target_id}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+    let j = vget(rv, "json") ?? .Null
+    let kind = vstr(j.clone(), "kind") ?? "unknown"
+    if kind != "job" {
+        return "{\"ok\":true,\"value\":{\"kind\":${jstr(kind)}}}"
+    }
+    let pid = vnum_i64(j.clone(), "pid") ?? 0
+    let name = vstr(j, "name") ?? ""
+    if name.len() > 0 {
+        "{\"ok\":true,\"value\":{\"kind\":\"job\",\"pid\":${pid},\"name\":${jstr(name)}}}"
+    } else {
+        "{\"ok\":true,\"value\":{\"kind\":\"job\",\"pid\":${pid}}}"
+    }
+}
+
+pub fn RemoteEnv.terminal_close_request(mut e: RemoteEnv, request_id: u64) -> Result<(), str> needs { std.sys.Process } {
+    Connection.send_frame(mut e.conn, CANCEL, request_id, "{}".clone(), "")
+}
+
+pub fn RemoteEnv.process_write(mut e: RemoteEnv, target_id: u64, data_hex: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let bytes = hex_decode(data_hex)
+    let mut_offset: u64 = 0
+    while mut_offset < bytes.len() {
+        let end = if mut_offset + TERMINAL_WRITE_CHUNK < bytes.len() { mut_offset + TERMINAL_WRITE_CHUNK } else { bytes.len() }
+        let chunk: Vec<u8> = Vec.new()
+        let j = mut_offset
+        while j < end { chunk.push(bytes[j]); j += 1 }
+        let r = Connection.request(mut e.conn, "processWrite", "{\"target\":${target_id}}", hex_encode(chunk), timeout_ms)
+        let rv = parse_opt(r) ?? .Null
+        if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+        mut_offset = end
+    }
+    "{\"ok\":true,\"value\":null}"
+}
+
+pub fn RemoteEnv.process_close_stdin(mut e: RemoteEnv, target_id: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let r = Connection.request(mut e.conn, "processCloseStdin", "{\"target\":${target_id}}", "", timeout_ms)
+    let rv = parse_opt(r) ?? .Null
+    if !(vbool(rv.clone(), "ok") ?? false) { return "{\"ok\":false,\"error\":${compact(vget(rv, "error") ?? .Null)}}" }
+    "{\"ok\":true,\"value\":null}"
+}
+
+/// Parse terminal/process follow-up events until one of `until_kinds_json` arrives or `timeout_ms`.
+/// Returns `{ok,events,done,exitCode,error}` collecting event JSON + payloadHex.
+pub fn Connection.poll_request_events(mut c: Connection, request_id: u64, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    Connection.poll_request(mut c, request_id, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous RemoteWatcher state machine (packages/env/src/watch.ts)
+// ---------------------------------------------------------------------------
+
+fn watcher_jstr(s: str) -> str { jstr(s) }
+fn trim_ws_s(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\n' || s.byte(a) == '\r') { a += 1 }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\n' || s.byte(b - 1) == '\r') { b -= 1 }
+    s[a..b].clone()
+}
+
+/// Build the normalized `watch` request payload from targets + options exactly as watch.ts sends it.
+pub fn remote_watcher_request_json(targets_json: str, options_json: str) -> str {
+    let targets = parse_opt(targets_json) ?? .Null
+    let opts = parse_opt(options_json) ?? .Null
+    let norm_targets: Vec<str> = Vec.new()
+    if targets is .List { items } {
+        for i in 0..items.len() {
+            let t = items[i].clone()
+            let excluded = vget(t.clone(), "exclude") ?? .Null
+            let names = vget(excluded.clone(), "names") ?? .Null
+            let hidden = vbool(excluded.clone(), "hidden") ?? false
+            let recursive = vbool(t.clone(), "recursive") ?? false
+            let path = vstr(t, "path") ?? ""
+            let names_j = compact(names)
+            norm_targets.push("{\"path\":${jstr(path)},\"recursive\":${recursive},\"exclude\":{\"hidden\":${hidden},\"names\":${names_j}}}")
+        }
+    }
+    let parts: Vec<str> = Vec.new()
+    parts.push("\"targets\":[${std.text.join(norm_targets, ",")}]")
+    match vstr(opts.clone(), "mode") {
+        .Some(m) => { if m == "native" || m == "polling" { parts.push("\"mode\":${jstr(m)}") } },
+        .None => (),
+    }
+    match vnum_u64(opts.clone(), "pollIntervalMs") {
+        .Some(v) => parts.push("\"pollIntervalMs\":${v}"),
+        .None => (),
+    }
+    match vnum_u64(opts, "maxDirectories") {
+        .Some(v) => parts.push("\"maxDirectories\":${v}"),
+        .None => (),
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// New watcher state (`open` before ready): stores normalized request and retry counters.
+pub fn remote_watcher_new_json(targets_json: str, options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let forced = vstr(opts.clone(), "mode") ?? ""
+    let mode = if forced == "polling" { "polling".clone() } else { "native".clone() }
+    let req = remote_watcher_request_json(targets_json.clone(), options_json)
+    let st = std.json.object()
+    st.push("stopped", .Bool { value: false })
+    st.push("connected", .Bool { value: false })
+    st.push("reconnecting", .Bool { value: false })
+    st.push("attempt", .Number { value: std.json.Number { text: "0" } })
+    st.push("mode", .Str { value: mode })
+    st.push("forcedMode", .Str { value: forced })
+    st.push("overflowPending", .Bool { value: false })
+    st.push("timerArmed", .Bool { value: false })
+    st.push("reconnectAt", .Null)
+    st.push("request", parse_opt(req) ?? .Null)
+    compact(st.finish())
+}
+
+fn watcher_set_num(st: std.json.Value, key: str, n: i64) -> std.json.Value {
+    pi_base.types.obj_set(st, key.clone(), .Number { value: std.json.Number { text: "${n}" } })
+}
+
+fn watcher_changes(changes: Vec<str>) -> str {
+    let out = std.json.object()
+    // callers embed state + changes + action; helper just returns joined JSON array text
+    let _ = out
+    "[${std.text.join(changes, ",")}]"
+}
+
+fn watcher_result(state: std.json.Value, changes: Vec<str>, extra: str, action: str) -> str {
+    let arr = watcher_changes(changes)
+    let mut_extra_body = ""
+    if extra.len() >= 2 {
+        let t = trim_ws_s(extra.clone())
+        if t.len() >= 2 && t.byte(0) == '{' && t.byte(t.len() - 1) == '}' {
+            mut_extra_body = t[1..t.len() - 1].clone()
+        } else {
+            mut_extra_body = t
+        }
+    }
+    let extra_part = if mut_extra_body.len() > 0 { ",${mut_extra_body}" } else { "" }
+    "{\"state\":${compact(state)},\"changes\":${arr},\"action\":${jstr(action)}${extra_part}}"
+}
+
+/// Handle `ready`: resets attempt; if this was a reconnect, emits the one overflow change.
+pub fn remote_watcher_handle_ready_json(state_json: str, event_mode: str, now_ms: u64) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    let stopped = vbool(st.clone(), "stopped") ?? false
+    if stopped { return watcher_result(st, Vec.new(), "", "stopped") }
+    let changes: Vec<str> = Vec.new()
+    let was_reconnecting = vbool(st.clone(), "reconnecting") ?? false
+    let fixed_mode = vbool(st.clone(), "mode") ?? false
+    let _ = fixed_mode
+    let mut_st = pi_base.types.obj_set(st.clone(), "connected", .Bool { value: true })
+    mut_st = pi_base.types.obj_set(mut_st, "reconnecting", .Bool { value: false })
+    mut_st = watcher_set_num(mut_st, "attempt", 0)
+    mut_st = pi_base.types.obj_set(mut_st, "timerArmed", .Bool { value: false })
+    mut_st = pi_base.types.obj_set(mut_st, "reconnectAt", .Null)
+    let forced = vstr(st.clone(), "forcedMode") ?? ""
+    let mode = if forced == "polling" || event_mode == "polling" { "polling".clone() } else { "native".clone() }
+    mut_st = pi_base.types.obj_set(mut_st, "mode", .Str { value: mode })
+    if was_reconnecting {
+        if vbool(st.clone(), "overflowPending") ?? false {
+            changes.push("{\"kind\":\"overflow\"}")
+        }
+        mut_st = pi_base.types.obj_set(mut_st, "overflowPending", .Bool { value: false })
+    }
+    let _ = now_ms
+    watcher_result(mut_st, changes, "", "ready")
+}
+
+/// Handle a daemon watch event (`ready`, `change`, `error`).
+pub fn remote_watcher_handle_event_json(state_json: str, event_json: str, now_ms: u64) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    let ev = parse_opt(event_json) ?? .Null
+    let kind = vstr(ev.clone(), "kind") ?? ""
+    if kind == "ready" {
+        return remote_watcher_handle_ready_json(state_json, vstr(ev, "mode") ?? "native", now_ms)
+    }
+    if vbool(st.clone(), "stopped") ?? false { return watcher_result(st, Vec.new(), "", "stopped") }
+    let changes: Vec<str> = Vec.new()
+    if kind == "change" {
+        let mut_st = st.clone()
+        if vstr(ev.clone(), "mode") == .Some("polling") {
+            mut_st = pi_base.types.obj_set(mut_st, "mode", .Str { value: "polling".clone() })
+        }
+        if vbool(ev.clone(), "overflow") ?? false {
+            changes.push("{\"kind\":\"overflow\"}")
+        } else {
+            let paths = vget(ev, "paths") ?? .Null
+            changes.push("{\"kind\":\"paths\",\"paths\":${compact(paths)}}")
+        }
+        return watcher_result(mut_st, changes, "", "change")
+    }
+    if kind == "error" {
+        let code = if vstr(ev.clone(), "code") == .Some("permission_denied") { "permission_denied" } else { "invalid" }
+        let msg = vstr(ev, "message") ?? ""
+        changes.push("{\"kind\":\"failed\",\"error\":{\"code\":${jstr(code)},\"message\":${jstr(msg)}}}")
+        let mut_st = pi_base.types.obj_set(st, "stopped", .Bool { value: true })
+        mut_st = pi_base.types.obj_set(mut_st, "connected", .Bool { value: false })
+        mut_st = pi_base.types.obj_set(mut_st, "timerArmed", .Bool { value: false })
+        mut_st = pi_base.types.obj_set(mut_st, "reconnectAt", .Null)
+        return watcher_result(mut_st, changes, "", "failed")
+    }
+    watcher_result(st, Vec.new(), "", "ignored")
+}
+
+fn watcher_file_error(msg: str) -> str {
+    return "{\"kind\":\"failed\",\"error\":{\"code\":\"invalid\",\"message\":${jstr(msg)}}}"
+}
+
+/// Handle the active request ending. A lost connection schedules the exponential reconnect timer;
+/// any other error delivers `failed` and stops the watcher (watch.ts).
+pub fn remote_watcher_handle_request_end_json(state_json: str, error_json: str, now_ms: u64) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "stopped") ?? false {
+        return watcher_result(st, Vec.new(), "", "stopped")
+    }
+    let err = parse_opt(error_json) ?? .Null
+    if err is .Null { return watcher_result(st, Vec.new(), "", "none") }
+    let lost = vbool(err.clone(), "lost") ?? false
+    if lost {
+        let connected = vbool(st.clone(), "connected") ?? false
+        let was_reconnecting = vbool(st.clone(), "reconnecting") ?? false
+        let mut_st = pi_base.types.obj_set(st.clone(), "connected", .Bool { value: false })
+        if !connected && !was_reconnecting {
+            // Initial open failed with a lost start: open rejects; not an autonomous reconnect.
+            return watcher_result(mut_st, Vec.new(), "{\"openError\":${compact(err)}}", "open_failed")
+        }
+        let attempt = vnum_u64(st.clone(), "attempt") ?? 0u64
+        let delay = watch_reconnect_delay(attempt)
+        let at = now_ms + delay
+        mut_st = pi_base.types.obj_set(mut_st, "reconnecting", .Bool { value: true })
+        mut_st = pi_base.types.obj_set(mut_st, "timerArmed", .Bool { value: true })
+        mut_st = watcher_set_num(mut_st, "reconnectAt", at.to_i64())
+        mut_st = pi_base.types.obj_set(mut_st, "overflowPending", .Bool { value: true })
+        return watcher_result(mut_st, Vec.new(), "{\"delayMs\":${delay},\"at\":${at}}", "scheduled")
+    }
+    let msg = vstr(err.clone(), "message") ?? "watch failed"
+    let changes: Vec<str> = Vec.new()
+    changes.push(watcher_file_error(msg))
+    let mut_st = pi_base.types.obj_set(st, "stopped", .Bool { value: true })
+    mut_st = pi_base.types.obj_set(mut_st, "connected", .Bool { value: false })
+    mut_st = pi_base.types.obj_set(mut_st, "timerArmed", .Bool { value: false })
+    mut_st = pi_base.types.obj_set(mut_st, "reconnectAt", .Null)
+    watcher_result(mut_st, changes, "", "failed")
+}
+
+/// Fire the reconnect timer from the host event loop. Returns `reconnect` with the request payload
+/// once `now_ms >= reconnectAt`; `wait` with remaining ms before then.
+pub fn remote_watcher_timer_fire_json(state_json: str, now_ms: u64) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    if vbool(st.clone(), "stopped") ?? false {
+        return watcher_result(st, Vec.new(), "", "stopped")
+    }
+    if !(vbool(st.clone(), "timerArmed") ?? false) {
+        return watcher_result(st, Vec.new(), "", "none")
+    }
+    let at_v = vget(st.clone(), "reconnectAt") ?? .Null
+    let at = match at_v { .Number { value } => std.num.parse_u64(value.text.clone()) catch { _ => now_ms }, _ => now_ms }
+    if now_ms < at {
+        let rem = at - now_ms
+        return watcher_result(st, Vec.new(), "{\"waitMs\":${rem}}", "wait")
+    }
+    let attempt = vnum_u64(st.clone(), "attempt") ?? 0u64
+    let mut_st = pi_base.types.obj_set(st.clone(), "timerArmed", .Bool { value: false })
+    mut_st = pi_base.types.obj_set(mut_st, "reconnectAt", .Null)
+    mut_st = watcher_set_num(mut_st, "attempt", (attempt + 1).to_i64())
+    let req = compact(vget(st, "request") ?? .Null)
+    watcher_result(mut_st, Vec.new(), "{\"request\":${req}}", "reconnect")
+}
+
+/// Stop the watcher: cancels timer, marks stopped, returns unchanged state.
+pub fn remote_watcher_stop_json(state_json: str) -> str {
+    let st = parse_opt(state_json) ?? .Null
+    let mut_st = pi_base.types.obj_set(st, "stopped", .Bool { value: true })
+    mut_st = pi_base.types.obj_set(mut_st, "timerArmed", .Bool { value: false })
+    mut_st = pi_base.types.obj_set(mut_st, "reconnectAt", .Null)
+    watcher_result(mut_st, Vec.new(), "", "stopped")
+}
+
+// ---------------------------------------------------------------------------
+// Raw socket transport for Connection (packages/env/src/connection.ts Transport)
+// ---------------------------------------------------------------------------
+
+/// A daemon byte stream carried by an already-connected socket fd. Framing and sync-line handling
+/// are identical to stdio connections; `send_frame`/`pump` operate directly on the socket.
+pub struct RawSocketTransport {
+    pub fd: std.os.Fd,
+    pub token: str,
+    pub state_json: str,
+    pub stderr_tail: str,
+    pub live: bool,
+}
+
+pub fn raw_socket_transport_new(move fd: std.os.Fd, token: str) -> RawSocketTransport {
+    RawSocketTransport {
+        fd,
+        token: token.clone(),
+        state_json: pi_base.env_live.connection_state_new_json(),
+        stderr_tail: "",
+        live: true,
+    }
+}
+
+/// Open a raw TCP transport to a daemon listening on host:port.
+pub fn raw_socket_transport_open_tcp(host: str, port: u16, token: str) -> Result<RawSocketTransport, str> needs { std.sys.Net } {
+    let addr = if host == "::1" || host == "[::1]" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else if host == "localhost" || host == "127.0.0.1" {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), port)
+    } else {
+        return .Err("unsupported raw transport host: ${host}")
+    }
+    let fd = try { std.sys.Net.connect(addr, Option.None)? } catch {
+        std.sys.IoError { .. } => return .Err("raw socket connect failed")
+    }
+    .Ok(raw_socket_transport_new(fd, token))
+}
+
+/// Open a raw Unix-domain transport to a daemon socket at path.
+pub fn raw_socket_transport_open_unix(path: str, token: str) -> Result<RawSocketTransport, str> needs { std.sys.Unix } {
+    let fd = try { std.sys.Unix.connect(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err("raw unix socket connect failed")
+    }
+    .Ok(raw_socket_transport_new(fd, token))
+}
+
+/// Write raw bytes (hex) to the socket.
+pub fn RawSocketTransport.write_hex(mut t: RawSocketTransport, hex: str) -> Result<u64, str> needs { std.sys.Net } {
+    if !t.live { return .Err("Connection closed".clone()) }
+    let bytes = hex_decode(hex)
+    let n = bytes.len()
+    let _ = try { std.sys.Net.send(t.fd, bytes.view_of())?; true } catch {
+        std.sys.IoError { .. } => {
+            t.live = false
+            return .Err("raw socket write failed")
+        },
+    }
+    .Ok(n)
+}
+
+/// Encode and send one protocol frame over the raw socket.
+pub fn RawSocketTransport.send_frame(mut t: RawSocketTransport, ftype: u8, id: u64, json_text: str, payload_hex: str) -> Result<(), str> needs { std.sys.Net } {
+    let hexed = pi_base.env_extra.encode_frame_hex(ftype, id, json_text, payload_hex)
+    match RawSocketTransport.write_hex(mut t, hexed) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Feed received bytes (hex) through the exact connection framing state machine.
+pub fn RawSocketTransport.feed_json(mut t: RawSocketTransport, chunk_hex: str, out: str) -> str {
+    let _ = out
+    let fed = pi_base.env_live.connection_feed_json(t.state_json.clone(), t.token.clone(), chunk_hex)
+    let fv = parse_opt(fed) ?? .Null
+    if vget(fv.clone(), "state") is .Some(st) { t.state_json = compact(st) }
+    fed
+}
+
+/// Read one available chunk (blocking) from the socket, feed it to framing, and return
+/// `{ok, bytes, outputs, state}`. EOF sets `live=false`.
+pub fn RawSocketTransport.pump(mut t: RawSocketTransport) -> str needs { std.sys.Net } {
+    if !t.live {
+        return "{\"ok\":false,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"error\":\"closed\"}"
+    }
+    let bytes = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(t.fd, mut bytes, 65536u64)? } catch {
+        std.sys.IoError { .. } => {
+            t.live = false
+            return "{\"ok\":false,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"error\":\"read_failed\"}"
+        },
+    }
+    if n == 0 {
+        t.live = false
+        return "{\"ok\":true,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"eof\":true}"
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move bytes)
+    let hx = hex_encode(raw)
+    let fed = pi_base.env_live.connection_feed_json(t.state_json.clone(), t.token.clone(), hx)
+    let fv = parse_opt(fed.clone()) ?? .Null
+    if vget(fv.clone(), "state") is .Some(st) { t.state_json = compact(st) }
+    let outputs = vget(fv, "outputs") ?? .Null
+    "{\"ok\":true,\"bytes\":${n},\"outputs\":${compact(outputs)},\"state\":${t.state_json}}"
+}
+
+/// Non-blocking single read attempt (socket must be switched non-blocking by caller or returns
+/// WouldBlock as `{ok:true,bytes:0,outputs:[]}`).
+pub fn RawSocketTransport.try_pump(mut t: RawSocketTransport) -> str needs { std.sys.Net } {
+    if !t.live { return "{\"ok\":false,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"error\":\"closed\"}" }
+    let bytes = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(t.fd, mut bytes, 65536u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock {
+                return "{\"ok\":true,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json}}"
+            }
+            t.live = false
+            return "{\"ok\":false,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"error\":\"read_failed\"}"
+        },
+    }
+    if n == 0 {
+        t.live = false
+        return "{\"ok\":true,\"bytes\":0,\"outputs\":[],\"state\":${t.state_json},\"eof\":true}"
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move bytes)
+    let hx = hex_encode(raw)
+    let fed = pi_base.env_live.connection_feed_json(t.state_json.clone(), t.token.clone(), hx)
+    let fv = parse_opt(fed) ?? .Null
+    if vget(fv.clone(), "state") is .Some(st) { t.state_json = compact(st) }
+    let outputs = vget(fv, "outputs") ?? .Null
+    "{\"ok\":true,\"bytes\":${n},\"outputs\":${compact(outputs)},\"state\":${t.state_json}}"
+}
+
+/// Close the raw socket transport.
+pub fn RawSocketTransport.close(move t: RawSocketTransport) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(t.fd)
+}

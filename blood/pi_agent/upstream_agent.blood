@@ -1,0 +1,1474 @@
+namespace pi_agent
+
+// ============================================================================
+// packages/agent/src/* canonical closeout (agent-loop, agent, proxy, stream-fn, types)
+// ============================================================================
+
+/// `DEFAULT_AGENT_IDENTITY` from packages/agent/src/agent-loop.ts:41.
+pub fn default_agent_identity() -> str {
+    "{\"attribution\":{\"name\":\"pi\",\"url\":\"https://pi.dev\",\"categories\":[\"cli-agent\"]},\"client\":\"pi-agent-core\"}"
+}
+
+/// Type descriptor tokens for packages/agent/src/types.ts and agent-loop.ts.
+pub const AGENT_TYPE_SURFACE: [str; 25] = [
+    "tool_execution_mode", "queue_mode", "agent_tool_call", "before_tool_call_result",
+    "after_tool_call_result", "before_tool_call_context", "after_tool_call_context",
+    "agent_turn_context", "agent_turn_decision", "finish_turn", "agent_loop_turn_update",
+    "prepare_request_context", "agent_request_update", "prepare_request",
+    "prepare_next_turn_context", "agent_loop_config", "custom_agent_messages",
+    "agent_state", "agent_tool_result", "agent_tool_call_outcome",
+    "agent_tool_update_callback", "agent_tool_params", "agent_context", "agent_event",
+    "agent_event_sink",
+]
+
+/// `QueueMode` values and validation (packages/agent/src/types.ts:55).
+pub fn queue_mode() -> [str; 2] { ["all", "one-at-a-time"] }
+
+pub fn agent_options(action: str, state_json: str) -> str {
+    // Normalize `AgentOptions` (packages/agent/src/agent.ts:115) with upstream defaults.
+    let opts = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    if !opts.is_object() { return "{\"error\":\"AgentOptions must be an object\"}" }
+    let steering_mode = j_get_str(opts.clone(), "steeringMode", "one-at-a-time")
+    let follow_mode = j_get_str(opts.clone(), "followUpMode", "one-at-a-time")
+    let tool_exec = j_get_str(opts.clone(), "toolExecution", "parallel")
+    let transport = j_get_str(opts.clone(), "transport", "auto")
+    let b = std.json.object()
+    if opts is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    b.push("steeringMode", j_str(steering_mode))
+    b.push("followUpMode", j_str(follow_mode))
+    b.push("toolExecution", j_str(tool_exec))
+    b.push("transport", j_str(transport))
+    let _ = action
+    b.finish().encode()
+}
+
+pub fn agent_pending_queue(op: str, mode: str, messages_json: str, message_json: str) -> str {
+    // PendingMessageQueue (packages/agent/src/agent.ts:161-189).
+    let parsed = parse_json_or_null(messages_json)
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if parsed is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    if op == "enqueue" {
+        let msg = parse_json_or_null(message_json)
+        messages.push(msg)
+    } else if op == "clear" {
+        messages = Vec.new<std.json.Value>()
+    } else if op == "drain" || op == "peek" {
+        let picked: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let n = if mode == "all" { messages.len() } else if messages.len() > 0 { 1 } else { 0 }
+        for i in 0..n { picked.push(messages[i].clone()) }
+        if op == "drain" {
+            let rest: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in n..messages.len() { rest.push(messages[i].clone()) }
+            messages = rest
+        }
+        let b = std.json.object()
+        b.push("messages", j_arr(picked))
+        b.push("queue", j_arr(messages))
+        b.push("hasItems", j_bool(false))
+        return b.finish().encode()
+    }
+    let b = std.json.object()
+    b.push("queue", j_arr(messages))
+    b.push("hasItems", j_bool(messages.len() > 0))
+    b.finish().encode()
+}
+
+pub fn agent_loop_continue(context_json: str) -> str {
+    // Validation of agentLoopContinue/runAgentLoopContinue (agent-loop.ts:68-112).
+    let ctx = parse_json_or_null(context_json)
+    let messages = j_get(ctx.clone(), "messages")
+    let n: u64 = 0
+    if messages is std.json.Value.List { items } { n = items.len() }
+    if n == 0 {
+        return "{\"ok\":false,\"error\":\"Cannot continue: no messages in context\"}"
+    }
+    let last = std.json.Value.Null
+    if messages is std.json.Value.List { items } { last = items[n - 1].clone() }
+    if j_get_str(last.clone(), "role", "") == "assistant" {
+        return "{\"ok\":false,\"error\":\"Cannot continue from message role: assistant\"}"
+    }
+    let b = std.json.object()
+    b.push("ok", j_bool(true))
+    b.push("context", ctx)
+    b.finish().encode()
+}
+
+pub fn run_agent_loop_continue(request_json: str) -> str needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let request = parse_json_or_null(request_json)
+    let check = agent_loop_continue(std.json.encode(j_get(request.clone(), "context")))
+    let cv = parse_json_or_null(check)
+    if !j_get_bool(cv.clone(), "ok", false) {
+        let eb = std.json.object()
+        eb.push("ok", j_bool(false))
+        eb.push("error", j_str(j_get_str(cv.clone(), "error", "continue failed")))
+        return eb.finish().encode()
+    }
+    // Continuation uses the existing transaction loop with no new prompt batch.
+    let req_obj = std.json.object()
+    if request is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "prompts" { continue }
+            req_obj.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    if request.get_view("context") is .Some(ctx) {
+        let ctx_msgs = j_get(ctx.to_owned(), "messages")
+        let msg_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if ctx_msgs is std.json.Value.List { items: mis } {
+            for i in 0..mis.len() { msg_vec.push(mis[i].clone()) }
+        }
+        req_obj.push("messages", j_arr(msg_vec))
+    }
+    req_obj.finish().encode()
+}
+
+pub fn run_tool_call_options() -> str {
+    "{\"tools\":[],\"assistantMessage\":null,\"context\":{\"messages\":[]}}"
+}
+
+pub fn tool_call_hooks() -> str { "{\"beforeToolCall\":null,\"afterToolCall\":null,\"missingToolError\":null}" }
+
+pub fn agent_event_sink() -> str { "AgentEventSink: (event: AgentEvent) => Promise<void> | void" }
+
+/// `proxy.ts` types and stream entry point.
+pub fn proxy_stream_options() -> str {
+    "{\"authToken\":\"\",\"proxyUrl\":\"\",\"signal\":null}"
+}
+
+pub fn proxy_assistant_message_event() -> str {
+    "start|text_start|text_delta|text_end|thinking_start|thinking_delta|thinking_end|toolcall_start|toolcall_delta|toolcall_end|done|error"
+}
+
+pub fn stream_proxy(model_json: str, context_json: str, options_json: str) -> str needs { std.sys.Host, http.Client } {
+    proxy_stream_json(model_json, context_json, options_json)
+}
+
+/// `stream-fn.ts` default stream function configuration carried in JSON state.
+pub fn set_default_stream_fn(state_json: str, stream_fn: str) -> str {
+    let state = if state_json == "" { "{}" } else { state_json }
+    let p = parse_json_or_null(state)
+    let b = std.json.object()
+    if p is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    let sv = parse_json_or_null(stream_fn)
+    if sv is std.json.Value.Null {
+        // No value; remove key by building without streamFn.
+        let c = std.json.object()
+        if p is std.json.Value.Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "streamFn" { continue }
+                c.push(keys[i].clone(), values[i].clone())
+            }
+        }
+        return c.finish().encode()
+    }
+    b.push("streamFn", sv)
+    b.finish().encode()
+}
+
+pub fn get_default_stream_fn(state_json: str) -> str {
+    let p = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    if p.get_view("streamFn") is .Some(v) {
+        if v is std.json.Value.Null {
+            return "{\"ok\":false,\"error\":\"No default stream function configured. Pass streamFn explicitly or call setDefaultStreamFn().\"}"
+        }
+        let b = std.json.object()
+        b.push("ok", j_bool(true))
+        b.push("streamFn", v.to_owned())
+        return b.finish().encode()
+    }
+    "{\"ok\":false,\"error\":\"No default stream function configured. Pass streamFn explicitly or call setDefaultStreamFn().\"}"
+}
+
+// ============================================================================
+// core/messages.ts
+// ============================================================================
+
+pub const COMPACTION_SUMMARY_PREFIX: str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+pub const COMPACTION_SUMMARY_SUFFIX: str = "\n</summary>"
+pub const BRANCH_SUMMARY_PREFIX: str = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+pub const BRANCH_SUMMARY_SUFFIX: str = "</summary>"
+
+pub fn bash_truncation_note(msg_json: str) -> str {
+    let msg = parse_json_or_null(msg_json)
+    let p = j_get_str(msg.clone(), "fullOutputPath", "")
+    if p.len() > 0 { return "Output truncated. Full output: ${p}" }
+    let e = j_get_str(msg.clone(), "fullOutputError", "")
+    if e.len() > 0 { return "Output truncated. Could not save the full output: ${e}" }
+    "Output truncated"
+}
+
+pub fn bash_execution_to_text(msg_json: str) -> str {
+    let msg = parse_json_or_null(msg_json)
+    let command = j_get_str(msg.clone(), "command", "")
+    let output = j_get_str(msg.clone(), "output", "")
+    let mut_text = "Ran `"
+    mut_text.push(command)
+    mut_text.push("`\n")
+    if output.len() > 0 {
+        mut_text.push("```\n")
+        mut_text.push(output)
+        mut_text.push("\n```")
+    } else {
+        mut_text.push("(no output)")
+    }
+    if j_get_bool(msg.clone(), "cancelled", false) {
+        mut_text.push("\n\n(command cancelled)")
+    } else if msg.get_view("exitCode") is .Some(ec) {
+        if ec.as_i64() is .Some(code) {
+            if code != 0 {
+                mut_text.push("\n\nCommand exited with code ")
+                mut_text.push_i64(code)
+            }
+        }
+    }
+    if j_get_bool(msg.clone(), "truncated", false) {
+        mut_text.push("\n\n[")
+        mut_text.push(bash_truncation_note(std.json.encode(msg)))
+        mut_text.push("]")
+    }
+    mut_text
+}
+
+priv fn timestamp_ms(ts: str) -> u64 {
+    if ts == "" { return 0 }
+    try {
+        let parsed = std.time.parse_rfc3339(ts)?
+        let ns = parsed.ns
+        if ns < 0 { 0 } else { (ns / 1000000).to_u64() }
+    } catch { _ => 0 }
+}
+
+pub fn create_branch_summary_message(summary: str, from_id: str, timestamp: str) -> str {
+    let b = std.json.object()
+    b.push("role", j_str("branchSummary"))
+    b.push("summary", j_str(summary))
+    if from_id == "" || from_id == "null" { b.push("fromId", std.json.Value.Null) }
+    else { b.push("fromId", j_str(from_id)) }
+    b.push("timestamp", j_u64(timestamp_ms(timestamp)))
+    b.finish().encode()
+}
+
+pub fn create_compaction_summary_message(summary: str, tokens_before: u64, timestamp: str) -> str {
+    let b = std.json.object()
+    b.push("role", j_str("compactionSummary"))
+    b.push("summary", j_str(summary))
+    b.push("tokensBefore", j_u64(tokens_before))
+    b.push("timestamp", j_u64(timestamp_ms(timestamp)))
+    b.finish().encode()
+}
+
+pub fn create_custom_message(custom_type: str, content_json: str, display: bool, details_json: str, timestamp: str) -> str {
+    let b = std.json.object()
+    b.push("role", j_str("custom"))
+    b.push("customType", j_str(custom_type))
+    b.push("content", parse_json_or_null(content_json))
+    b.push("display", j_bool(display))
+    let d = parse_json_or_null(details_json)
+    if !(d is std.json.Value.Null) { b.push("details", d) }
+    b.push("timestamp", j_u64(timestamp_ms(timestamp)))
+    b.finish().encode()
+}
+
+pub fn convert_to_llm(messages_json: str) -> str {
+    let parsed = parse_json_or_null(messages_json)
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if parsed is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let m = items[i].clone()
+            let role = j_get_str(m.clone(), "role", "")
+            if role == "bashExecution" {
+                if j_get_bool(m.clone(), "excludeFromContext", false) { continue }
+                let cb = std.json.object()
+                cb.push("type", j_str("text"))
+                cb.push("text", j_str(bash_execution_to_text(std.json.encode(m.clone()))))
+                let t: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                t.push(cb.finish())
+                let ub = std.json.object()
+                ub.push("role", j_str("user"))
+                ub.push("content", j_arr(t))
+                ub.push("timestamp", j_u64(j_get_u64(m.clone(), "timestamp", 0)))
+                out.push(ub.finish())
+            } else if role == "custom" {
+                let content = j_get(m.clone(), "content")
+                let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                if content.as_str() is .Some(s) {
+                    let cb = std.json.object()
+                    cb.push("type", j_str("text"))
+                    cb.push("text", j_str(s))
+                    blocks.push(cb.finish())
+                } else if content is std.json.Value.List { items: content_items } {
+                    for k in 0..content_items.len() { blocks.push(content_items[k].clone()) }
+                }
+                let ub = std.json.object()
+                ub.push("role", j_str("user"))
+                ub.push("content", j_arr(blocks))
+                ub.push("timestamp", j_u64(j_get_u64(m.clone(), "timestamp", 0)))
+                out.push(ub.finish())
+            } else if role == "branchSummary" {
+                let sum = j_get_str(m.clone(), "summary", "")
+                let txt = "${BRANCH_SUMMARY_PREFIX}${sum}${BRANCH_SUMMARY_SUFFIX}"
+                let ub = std.json.object()
+                let t: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let cb = std.json.object()
+                cb.push("type", j_str("text"))
+                cb.push("text", j_str(txt))
+                t.push(cb.finish())
+                ub.push("role", j_str("user"))
+                ub.push("content", j_arr(t))
+                ub.push("timestamp", j_u64(j_get_u64(m.clone(), "timestamp", 0)))
+                out.push(ub.finish())
+            } else if role == "compactionSummary" {
+                let sum = j_get_str(m.clone(), "summary", "")
+                let txt = "${COMPACTION_SUMMARY_PREFIX}${sum}${COMPACTION_SUMMARY_SUFFIX}"
+                let ub = std.json.object()
+                let t: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let cb = std.json.object()
+                cb.push("type", j_str("text"))
+                cb.push("text", j_str(txt))
+                t.push(cb.finish())
+                ub.push("role", j_str("user"))
+                ub.push("content", j_arr(t))
+                ub.push("timestamp", j_u64(j_get_u64(m.clone(), "timestamp", 0)))
+                out.push(ub.finish())
+            } else if role == "system" || role == "user" || role == "assistant" || role == "toolResult" {
+                out.push(m.clone())
+            }
+        }
+    }
+    j_arr(out).encode()
+}
+
+// ============================================================================
+// core/output-guard.ts
+// ============================================================================
+
+pub fn take_over_stdout(state_json: str) -> str {
+    let st = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    if j_get_bool(st.clone(), "takenOver", false) { return st.encode() }
+    let b = std.json.object()
+    b.push("takenOver", j_bool(true))
+    b.push("rawStdoutWrite", j_str("raw"))
+    b.push("rawStderrWrite", j_str("raw"))
+    b.push("originalStdoutWrite", j_str("original"))
+    b.finish().encode()
+}
+
+pub fn is_stdout_taken_over(state_json: str) -> bool {
+    let st = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    j_get_bool(st, "takenOver", false)
+}
+
+pub fn write_raw_stdout(text: str) -> str needs { std.sys.Stdio } {
+    if text.len() == 0 { return "{\"written\":0}" }
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () }
+    let b = std.json.object()
+    b.push("written", j_u64(text.len()))
+    b.finish().encode()
+}
+
+pub fn wait_for_raw_stdout_backpressure(state_json: str) -> str {
+    let st = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    let b = std.json.object()
+    if st is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    b.push("pendingWrites", j_u64(0))
+    b.finish().encode()
+}
+
+pub fn flush_raw_stdout(state_json: str) -> str needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("")) catch { _ => () }
+    wait_for_raw_stdout_backpressure(state_json)
+}
+
+// ============================================================================
+// core/tools/render-utils.ts extras
+// ============================================================================
+
+pub fn link_path(styled_text: str, raw_path: str, cwd: str, hyperlinks: bool) -> str {
+    if !hyperlinks { return styled_text.clone() }
+    let abs = if raw_path.starts_with("/") { raw_path }
+        else if cwd.len() > 0 { "${cwd}/${raw_path}" } else { raw_path }
+    let url = "file://"
+    url.push(abs)
+    "\x1b]8;;${url}\x1b\\${styled_text}\x1b]8;;\x1b\\"
+}
+
+pub fn format_tool_call_with_args(title: str, args_json: str, expanded: bool) -> str {
+    let args = parse_json_or_null(args_json)
+    if args is std.json.Value.Null { return title.clone() }
+    if args is std.json.Value.Object { keys, values } {
+        if keys.len() == 0 { return title.clone() }
+        if expanded {
+            let lines: Vec<str> = Vec.new<str>()
+            for i in 0..keys.len() {
+                let value = values[i]
+                let text = if value.as_str() is .Some(s) { s } else { std.json.encode(value.clone()) }
+                let clean = replace_tabs(text).replace("\r", "")
+                lines.push("  ${keys[i].clone()}: ${clean}")
+            }
+            return "${title}\n${std.text.join(lines, "\n")}"
+        }
+        let pairs: Vec<str> = Vec.new<str>()
+        for i in 0..keys.len() {
+            let value = std.json.encode(values[i].clone())
+            pairs.push("${keys[i].clone()}=${value}")
+        }
+        let all = std.text.join(pairs, " ")
+        if utf16_len(all) > 100 {
+            return "${title} ${slice_head_utf16(all, 97)}..."
+        }
+        return "${title} ${all}"
+    }
+    "${title} args=${std.json.encode(args)}"
+}
+
+pub fn start_tool_timer(state_json: str, execution_started: bool, now_ms: u64) -> str {
+    let st = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    let b = std.json.object()
+    if st is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    if execution_started && !j_get_bool(st.clone(), "__started", false) {
+        if st.get_view("startedAt") is .None {
+            b.push("startedAt", j_u64(now_ms))
+            b.push("__started", j_bool(true))
+        }
+    }
+    b.finish().encode()
+}
+
+pub fn tool_timer_text(state_json: str, is_partial: bool, is_error: bool, duration_ms_json: str, now_ms: u64) -> str {
+    let st = parse_json_or_null(if state_json == "" { "{}" } else { state_json })
+    let started = j_opt_u64(st.clone(), "startedAt")
+    let has_duration = duration_ms_json != "" && duration_ms_json != "null" && duration_ms_json != "undefined"
+    if !is_partial && has_duration {
+        let dur = parse_json_or_null(duration_ms_json)
+        let ms = j_opt_u64(dur, "ms") ?? 0
+        return std.json.encode("Took ${format_tool_duration(ms)}")
+    }
+    if started is .None { return "null" }
+    let ended = if !is_partial || is_error { now_ms } else { j_opt_u64(st.clone(), "endedAt") ?? now_ms }
+    let start = started ?? 0
+    let elapsed = if ended >= start { ended - start } else { 0 }
+    let word = if is_partial { "Elapsed" } else { "Took" }
+    std.json.encode("${word} ${format_tool_duration(elapsed)}")
+}
+
+pub fn invalid_arg_text() -> str { "[invalid arg]" }
+
+pub fn render_tool_path(raw_present: bool, raw_path: str, cwd: str, empty_fallback: str, hyperlinks: bool) -> str {
+    if !raw_present { return invalid_arg_text() }
+    let value = if raw_path.len() > 0 { raw_path } else { empty_fallback }
+    if value.len() == 0 { return "..." }
+    link_path(short_path_display(value.clone()), value, cwd, hyperlinks)
+}
+
+pub fn tool_render_result_like() -> str { "{\"content\":[],\"details\":null}" }
+
+// ============================================================================
+// core/slash-commands.ts type surface
+// ============================================================================
+
+pub const SLASH_COMMAND_TYPES: [str; 3] = ["slash_command_source", "slash_command_info", "builtin_slash_command"]
+
+pub fn slash_command_info(source: str, name: str, description: str, path: str) -> str {
+    let b = std.json.object()
+    b.push("name", j_str(name))
+    if description.len() > 0 { b.push("description", j_str(description)) }
+    b.push("source", j_str(source))
+    let si = std.json.object()
+    si.push("path", j_str(path))
+    si.push("source", j_str(source))
+    si.push("scope", j_str("temporary"))
+    si.push("origin", j_str("top-level"))
+    b.push("sourceInfo", si.finish())
+    b.finish().encode()
+}
+
+// ============================================================================
+// core/system-prompt.ts extras
+// ============================================================================
+
+pub fn normalize_build_system_prompt_options(options_json: str) -> str {
+    let input = parse_json_or_null(options_json)
+    if !input.is_object() { return "{}" }
+    let b = std.json.object()
+    if input is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    // Defaults (system-prompt.ts:72-101).
+    if input.get_view("selectedTools") is .None {
+        let tools: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        tools.push(j_str("read")); tools.push(j_str("bash"))
+        tools.push(j_str("edit")); tools.push(j_str("write"))
+        b.push("selectedTools", j_arr(tools))
+    }
+    if input.get_view("hiddenTools") is .None { b.push("hiddenTools", j_arr(Vec.new<std.json.Value>())) }
+    if input.get_view("toolSnippets") is .None { b.push("toolSnippets", std.json.object().finish()) }
+    if input.get_view("toolGuidelines") is .None { b.push("toolGuidelines", std.json.object().finish()) }
+    if input.get_view("promptGuidelines") is .None { b.push("promptGuidelines", j_arr(Vec.new<std.json.Value>())) }
+    if input.get_view("appendSystemPrompt") is .None { b.push("appendSystemPrompt", j_str("")) }
+    if input.get_view("sections") is .None { b.push("sections", std.json.object().finish()) }
+    if input.get_view("contextFiles") is .None { b.push("contextFiles", j_arr(Vec.new<std.json.Value>())) }
+    if input.get_view("skills") is .None { b.push("skills", j_arr(Vec.new<std.json.Value>())) }
+    b.finish().encode()
+}
+
+pub fn build_system_prompt_state(options_json: str) -> str needs { std.sys.Host } {
+    let options = parse_json_or_null(options_json)
+    if options.get_view("forceSystemPrompt") is .Some(fp) {
+        if fp.as_str() is .Some(fs) {
+            let b = std.json.object()
+            b.push("content", j_str(fs))
+            return b.finish().encode()
+        }
+    }
+    let sections_res = parse_json_or_null(build_system_prompt_sections_json(options_json))
+    let b = std.json.object()
+    b.push("content", j_str(j_get_str(sections_res.clone(), "content", "")))
+    if sections_res.get_view("sections") is .Some(sv) { b.push("sections", sv.to_owned()) }
+    else { b.push("sections", std.json.Value.Null) }
+    b.finish().encode()
+}
+
+pub fn diff_system_prompt_sections(previous_json: str, current_json: str) -> str {
+    let prev = parse_json_or_null(previous_json)
+    let cur = parse_json_or_null(current_json)
+    let patch = std.json.object()
+    let count: u64 = 0
+    if cur is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let text = values[i].clone()
+            let old = j_get(prev.clone(), name.clone())
+            let same = old.as_str() is .Some(s) && text.as_str() is .Some(t) && s == t
+            if !same { patch.push(name, text); count += 1 }
+        }
+    }
+    if prev is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            if cur.get_view(name.clone()) is .None {
+                patch.push(name, std.json.Value.Null)
+                count += 1
+            }
+        }
+    }
+    if count == 0 { return "null" }
+    patch.finish().encode()
+}
+
+pub const SYSTEM_PROMPT_TYPES: [str; 3] = ["build_system_prompt_options", "system_prompt_model", "normalized_build_system_prompt_options"]
+
+// ============================================================================
+// core/compaction/compaction.ts extras
+// ============================================================================
+
+pub const COMPACTION_TYPE_SURFACE: [str; 9] = [
+    "compaction_details", "compaction_result", "compaction_settings",
+    "context_usage_estimate", "cut_point_result", "compaction_preparation",
+    "compaction_progress", "compaction_entry", "compaction_entry_draft",
+]
+
+pub fn default_compaction_settings() -> str {
+    "{\"enabled\":true,\"reserveTokens\":16384,\"keepRecentTokens\":20000}"
+}
+
+priv fn assistant_usage_of(msg: std.json.Value) -> std.json.Value {
+    if j_get_str(msg.clone(), "role", "") != "assistant" { return std.json.Value.Null }
+    let sr = j_get_str(msg.clone(), "stopReason", "")
+    if sr == "aborted" || sr == "error" { return std.json.Value.Null }
+    let u = j_get(msg.clone(), "usage")
+    if calculate_context_tokens(u.clone()) == 0 { return std.json.Value.Null }
+    u
+}
+
+pub fn get_last_assistant_usage(entries_json: str) -> str {
+    let entries = parse_json_or_null(entries_json)
+    let list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries is std.json.Value.List { items } {
+        for i in 0..items.len() { list.push(items[i].clone()) }
+    }
+    let i: u64 = list.len()
+    while i > 0 {
+        i = i - 1
+        let e = list[i].clone()
+        if j_get_str(e.clone(), "type", "") == "message" {
+            let u = assistant_usage_of(j_get(e.clone(), "message"))
+            if !(u is std.json.Value.Null) { return std.json.encode(u) }
+        }
+    }
+    "null"
+}
+
+pub fn estimate_projected_context_tokens(projection_json: str, branch_entries_json: str) -> str {
+    let projection = parse_json_or_null(projection_json)
+    let branch = parse_json_or_null(branch_entries_json)
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if j_get(projection.clone(), "messages") is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    // estimateContextTokens over projection.messages
+    let last_idx: i64 = -1
+    let last_usage: u64 = 0
+    for i in 0..messages.len() {
+        let u = assistant_usage_of(messages[i].clone())
+        if !(u is std.json.Value.Null) {
+            last_idx = i.to_i64()
+            last_usage = calculate_context_tokens(u)
+        }
+    }
+    let usage_tokens: u64 = last_usage
+    let trailing: u64 = 0
+    let idx: u64 = if last_idx >= 0 { last_idx.to_u64() } else { 0 }
+    if last_idx >= 0 {
+        for i in (idx + 1)..messages.len() { trailing += estimate_message_tokens(messages[i].clone()) }
+    }
+    let tokens_with_usage = usage_tokens + trailing
+    let mut_tokens = tokens_with_usage
+    let mut_usage_tokens = usage_tokens
+    let mut_trailing = trailing
+    let mut_last_index: i64 = last_idx
+    if last_idx >= 0 {
+        // Find source entry id owning the last usage message index.
+        let proj_index: u64 = 0
+        let usage_entry_id = ""
+        let projected_entries = j_get(projection.clone(), "entries")
+        if projected_entries is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                let entry_messages = j_get(items[i].clone(), "messages")
+                let n: u64 = 0
+                if entry_messages is std.json.Value.List { items: mi } { n = mi.len() }
+                let next_idx = proj_index + n
+                if idx < next_idx {
+                    usage_entry_id = j_get_str(j_get(items[i].clone(), "sourceEntry"), "id", "")
+                    break
+                }
+                proj_index = next_idx
+            }
+        }
+        let branch_list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if branch is std.json.Value.List { items } {
+            for i in 0..items.len() { branch_list.push(items[i].clone()) }
+        }
+        let usage_entry_index: i64 = -1
+        for i in 0..branch_list.len() {
+            if j_get_str(branch_list[i].clone(), "id", "") == usage_entry_id { usage_entry_index = i.to_i64(); break }
+        }
+        let latest_invalidating: i64 = -1
+        let i: u64 = branch_list.len()
+        while i > 0 {
+            i = i - 1
+            let t = j_get_str(branch_list[i].clone(), "type", "")
+            if t == "context_edit" || t == "compaction" { latest_invalidating = i.to_i64(); break }
+        }
+        if usage_entry_index > latest_invalidating {
+            let b = std.json.object()
+            b.push("tokens", j_u64(mut_tokens))
+            b.push("usageTokens", j_u64(usage_tokens))
+            b.push("trailingTokens", j_u64(trailing))
+            if last_idx >= 0 { b.push("lastUsageIndex", j_u64(last_idx.to_u64())) }
+            else { b.push("lastUsageIndex", std.json.Value.Null) }
+            return b.finish().encode()
+        }
+    }
+    // Recompute without usage after invalidation/compaction.
+    mut_usage_tokens = 0
+    mut_trailing = 0
+    mut_last_index = -1
+    mut_tokens = 0
+    let cur_sys = current_system_message_json(std.json.encode(j_arr(messages.clone())))
+    if cur_sys != "null" { mut_tokens += estimate_message_tokens(parse_json_or_null(cur_sys)) }
+    for i in 0..messages.len() {
+        if j_get_str(messages[i].clone(), "role", "") != "system" {
+            mut_tokens += estimate_message_tokens(messages[i].clone())
+        }
+    }
+    mut_trailing = mut_tokens
+    let b = std.json.object()
+    b.push("tokens", j_u64(mut_tokens))
+    b.push("usageTokens", j_u64(0))
+    b.push("trailingTokens", j_u64(mut_trailing))
+    b.push("lastUsageIndex", std.json.Value.Null)
+    b.finish().encode()
+}
+
+priv fn entry_context_messages(entry: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let t = j_get_str(entry.clone(), "type", "")
+    if t == "message" {
+        out.push(j_get(entry.clone(), "message"))
+    } else if t == "custom_message" {
+        let b = std.json.object()
+        b.push("role", j_str("custom"))
+        b.push("customType", j_get(entry.clone(), "customType"))
+        b.push("content", j_get(entry.clone(), "content"))
+        b.push("display", j_bool(j_get_bool(entry.clone(), "display", false)))
+        if entry.clone().get_view("details") is .Some(d) { b.push("details", d.to_owned()) }
+        b.push("timestamp", j_u64(j_get_u64(entry.clone(), "timestamp_ms", 0)))
+        out.push(b.finish())
+    } else if t == "branch_summary" {
+        let b = std.json.object()
+        b.push("role", j_str("branchSummary"))
+        b.push("summary", j_get(entry.clone(), "summary"))
+        b.push("fromId", j_get(entry.clone(), "fromId"))
+        b.push("timestamp", j_u64(j_get_u64(entry.clone(), "timestamp_ms", 0)))
+        out.push(b.finish())
+    } else if t == "compaction" {
+        let b = std.json.object()
+        b.push("role", j_str("compactionSummary"))
+        b.push("summary", j_get(entry.clone(), "summary"))
+        b.push("tokensBefore", j_get(entry.clone(), "tokensBefore"))
+        b.push("timestamp", j_u64(j_get_u64(entry.clone(), "timestamp_ms", 0)))
+        out.push(b.finish())
+    }
+    out
+}
+
+priv fn is_cut_point_role(role: str) -> bool {
+    role == "user" || role == "assistant" || role == "bashExecution" || role == "custom" || role == "branchSummary" || role == "compactionSummary"
+}
+
+priv fn is_turn_start_role(role: str) -> bool {
+    role == "user" || role == "bashExecution" || role == "custom" || role == "branchSummary" || role == "compactionSummary"
+}
+
+priv fn entry_is_turn_start(entry: std.json.Value) -> bool {
+    if j_get_str(entry.clone(), "type", "") == "compaction" { return false }
+    let msgs = entry_context_messages(entry)
+    for i in 0..msgs.len() {
+        if is_turn_start_role(j_get_str(msgs[i].clone(), "role", "")) { return true }
+    }
+    false
+}
+
+pub fn find_turn_start_index(entries_json: str, entry_index: i64, start_index: u64) -> i64 {
+    let entries = parse_json_or_null(entries_json)
+    let list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries is std.json.Value.List { items } {
+        for i in 0..items.len() { list.push(items[i].clone()) }
+    }
+    if entry_index < 0 { return -1 }
+    let mut_i = entry_index
+    while mut_i >= start_index.to_i64() {
+        let e = list[mut_i.to_u64()].clone()
+        if entry_is_turn_start(e) { return mut_i }
+        mut_i -= 1
+    }
+    -1
+}
+
+pub fn find_cut_point(entries_json: str, start_index: u64, end_index: u64, keep_recent_tokens: u64) -> str {
+    let entries = parse_json_or_null(entries_json)
+    let list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries is std.json.Value.List { items } {
+        for i in 0..items.len() { list.push(items[i].clone()) }
+    }
+    let cut_points: Vec<u64> = Vec.new<u64>()
+    let mut_i = start_index
+    while mut_i < end_index && mut_i < list.len() {
+        let e = list[mut_i].clone()
+        if j_get_str(e.clone(), "type", "") != "compaction" {
+            let msgs = entry_context_messages(e)
+            let any = false
+            for k in 0..msgs.len() {
+                if is_cut_point_role(j_get_str(msgs[k].clone(), "role", "")) { any = true }
+            }
+            if any { cut_points.push(mut_i) }
+        }
+        mut_i += 1
+    }
+    if cut_points.len() == 0 {
+        let b = std.json.object()
+        b.push("firstKeptEntryIndex", j_u64(start_index))
+        b.push("turnStartIndex", j_i64(-1))
+        b.push("isSplitTurn", j_bool(false))
+        return b.finish().encode()
+    }
+    let mut_acc: u64 = 0
+    let mut_cut = cut_points[0]
+    let mut_i2 = end_index
+    if mut_i2 > list.len() { mut_i2 = list.len() }
+    while mut_i2 > start_index {
+        mut_i2 -= 1
+        let e = list[mut_i2].clone()
+        let msgs = entry_context_messages(e)
+        let mt: u64 = 0
+        for k in 0..msgs.len() { mt += estimate_message_tokens(msgs[k].clone()) }
+        if mt == 0 { continue }
+        mut_acc += mt
+        if mut_acc >= keep_recent_tokens {
+            let found = false
+            for k in 0..cut_points.len() {
+                if cut_points[k] >= mut_i2 { mut_cut = cut_points[k]; found = true; break }
+            }
+            if !found { mut_cut = cut_points[cut_points.len() - 1] }
+            break
+        }
+    }
+    while mut_cut > start_index {
+        let prev = list[mut_cut - 1].clone()
+        let msgs = entry_context_messages(prev.clone())
+        if j_get_str(prev.clone(), "type", "") == "compaction" || msgs.len() > 0 { break }
+        mut_cut -= 1
+    }
+    let cut_entry = list[mut_cut].clone()
+    let starts_turn = entry_is_turn_start(cut_entry)
+    let mut_turn: i64 = -1
+    if !starts_turn { mut_turn = find_turn_start_index(entries_json, mut_cut.to_i64(), start_index) }
+    let b = std.json.object()
+    b.push("firstKeptEntryIndex", j_u64(mut_cut))
+    b.push("turnStartIndex", j_i64(mut_turn))
+    b.push("isSplitTurn", j_bool(!starts_turn && mut_turn != -1))
+    b.finish().encode()
+}
+
+pub fn get_summarization_failure(response_json: str, label: str) -> str {
+    let response = parse_json_or_null(response_json)
+    let sr = j_get_str(response.clone(), "stopReason", "")
+    if sr == "error" {
+        let em = j_get_str(response.clone(), "errorMessage", "")
+        let msg = if em.len() > 0 { em } else { "Unknown error".clone() }
+        return std.json.encode("${label} failed: ${msg}")
+    }
+    if sr == "length" {
+        return std.json.encode("${label} failed: generation hit the token cap and the summary is incomplete")
+    }
+    "null"
+}
+
+pub fn complete_summarization(options_json: str) -> str needs { std.sys.Clock } {
+    // Request normalization and retry policy carrier (compaction.ts:620-644).
+    let options = parse_json_or_null(options_json)
+    let b = std.json.object()
+    if options is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    b.push("cacheRetention", j_str("none"))
+    if options.get_view("sessionId") is .None {
+        let id = ""
+        id.push("018")
+        id.push_u64(now_ms_comp() * 1000)
+        b.push("sessionId", j_str(id))
+    }
+    b.finish().encode()
+}
+
+pub fn generate_summary_with_usage(request_json: str) -> str needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let req = parse_json_or_null(request_json)
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if j_get(req.clone(), "messages") is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    let prev_summary = j_get_str(req.clone(), "previousSummary", "")
+    let custom = j_get_str(req.clone(), "customInstructions", "")
+    let base_prompt = if prev_summary.len() > 0 {
+        update_summarization_prompt()
+    } else {
+        summarization_prompt_text()
+    }
+    if custom.len() > 0 {
+        base_prompt.push("\n\nAdditional focus: ")
+        base_prompt.push(custom)
+    }
+    let llm_json = convert_to_llm(std.json.encode(j_arr(messages.clone())))
+    let llm = parse_json_or_null(llm_json)
+    let llm_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if llm is std.json.Value.List { items } { for i in 0..items.len() { llm_vec.push(items[i].clone()) } }
+    let conversation = serialize_conversation(llm_vec)
+    let prompt = "<conversation>\n"
+    prompt.push(conversation)
+    prompt.push("\n</conversation>\n\n")
+    if prev_summary.len() > 0 {
+        prompt.push("<previous-summary>\n")
+        prompt.push(prev_summary)
+        prompt.push("\n</previous-summary>\n\n")
+    }
+    prompt.push(base_prompt)
+    let summarize_msgs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let sb = std.json.object()
+    sb.push("role", j_str("system"))
+    sb.push("content", j_str(summarization_system_prompt()))
+    sb.push("timestamp", j_u64(now_ms_comp()))
+    summarize_msgs.push(sb.finish())
+    let ub = std.json.object()
+    ub.push("role", j_str("user"))
+    let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let tb = std.json.object()
+    tb.push("type", j_str("text"))
+    tb.push("text", j_str(prompt))
+    blocks.push(tb.finish())
+    ub.push("content", j_arr(blocks))
+    ub.push("timestamp", j_u64(now_ms_comp()))
+    summarize_msgs.push(ub.finish())
+    let loop_req = std.json.object()
+    if req is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "messages" || k == "prompts" || k == "previousSummary" || k == "customInstructions" || k == "messagesJson" { continue }
+            loop_req.push(k, values[i].clone())
+        }
+    }
+    loop_req.push("messages", j_arr(summarize_msgs))
+    let res = run_agent_loop_json(loop_req.finish().encode())
+    let r = parse_json_or_null(res)
+    let msgs = j_get(r.clone(), "messages")
+    let response = std.json.Value.Null
+    if msgs is std.json.Value.List { items } {
+        let n = items.len()
+        if n > 0 { response = items[n - 1].clone() }
+    }
+    let fail_json = get_summarization_failure(std.json.encode(response.clone()), "Summarization")
+    if fail_json != "null" {
+        let b = std.json.object()
+        b.push("ok", j_bool(false))
+        b.push("error", parse_json_or_null(fail_json))
+        return b.finish().encode()
+    }
+    let content = j_get(response.clone(), "content")
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if j_get_str(items[i].clone(), "type", "") == "toolCall" {
+                let b = std.json.object()
+                b.push("ok", j_bool(false))
+                b.push("error", j_str("Summarization attempted to call a tool"))
+                return b.finish().encode()
+            }
+        }
+    }
+    let text = content_text(content)
+    let b = std.json.object()
+    b.push("ok", j_bool(true))
+    b.push("text", j_str(text))
+    b.push("usage", j_get(response.clone(), "usage"))
+    b.finish().encode()
+}
+
+pub fn generate_summary(request_json: str) -> str needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let res = generate_summary_with_usage(request_json)
+    let v = parse_json_or_null(res)
+    if j_get_bool(v.clone(), "ok", false) {
+        let b = std.json.object()
+        b.push("ok", j_bool(true))
+        b.push("text", j_get(v.clone(), "text"))
+        return b.finish().encode()
+    }
+    let b = std.json.object()
+    b.push("ok", j_bool(false))
+    b.push("error", j_get(v.clone(), "error"))
+    b.finish().encode()
+}
+
+pub fn prepare_compaction(path_entries_json: str, settings_json: str) -> str {
+    let entries_v = parse_json_or_null(path_entries_json)
+    let list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries_v is std.json.Value.List { items } {
+        for i in 0..items.len() { list.push(items[i].clone()) }
+    }
+    if list.len() > 0 && j_get_str(list[list.len() - 1].clone(), "type", "") == "compaction" {
+        return "null"
+    }
+    let settings = parse_json_or_null(settings_json)
+    let keep_recent = j_opt_u64(settings.clone(), "keepRecentTokens") ?? 20000
+    // Convert all entries to context messages.
+    let all_messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let prev_compaction_index: i64 = -1
+    let previous_summary = ""
+    for i in 0..list.len() {
+        let e = list[i].clone()
+        let et = j_get_str(e.clone(), "type", "")
+        if et == "compaction" {
+            let msgs = entry_context_messages(e.clone())
+            if msgs.len() > 0 {
+                prev_compaction_index = i.to_i64()
+                previous_summary = j_get_str(e.clone(), "summary", "")
+            }
+        }
+        let msgs = entry_context_messages(e)
+        for m in msgs { all_messages.push(m.clone()) }
+    }
+    let boundary_start: u64 = if prev_compaction_index >= 0 { prev_compaction_index.to_u64() + 1 } else { 0 }
+    let tokens_before = estimate_context_tokens(all_messages)
+    // Cut point over raw entries range boundary_start..end (index aligns because 1 entry may map >1 message;
+    // message conversion is one per entry for session entries except compaction which is excluded).
+    let cut_json = find_cut_point(path_entries_json, boundary_start, list.len(), keep_recent)
+    let cut = parse_json_or_null(cut_json)
+    let first_kept_idx = j_get_u64(cut.clone(), "firstKeptEntryIndex", boundary_start)
+    let is_split = j_get_bool(cut.clone(), "isSplitTurn", false)
+    let turn_start = j_get_u64(cut.clone(), "turnStartIndex", 0)
+    if first_kept_idx >= list.len() { return "null" }
+    let first_kept_id = j_get_str(list[first_kept_idx].clone(), "id", "")
+    if first_kept_id.len() == 0 { return "null" }
+    let history_end = if is_split { turn_start } else { first_kept_idx }
+    let msg_entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let prefix_entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in boundary_start..list.len() {
+        let e = list[i].clone()
+        if j_get_str(e.clone(), "type", "") == "compaction" { continue }
+        if i >= boundary_start && i < history_end {
+            let msgs = entry_context_messages(e)
+            for k in 0..msgs.len() {
+                if j_get_str(msgs[k].clone(), "role", "") != "system" { msg_entries.push(msgs[k].clone()) }
+            }
+        }
+        if is_split && i >= turn_start && i < first_kept_idx {
+            let msgs = entry_context_messages(e)
+            for k in 0..msgs.len() {
+                if j_get_str(msgs[k].clone(), "role", "") != "system" { prefix_entries.push(msgs[k].clone()) }
+            }
+        }
+    }
+    if msg_entries.len() == 0 && prefix_entries.len() == 0 { return "null" }
+    let (read_files, modified_files) = extract_file_ops(msg_entries.clone())
+    let rf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..read_files.len() { rf.push(j_str(read_files[i].clone())) }
+    for i in 0..modified_files.len() { mf.push(j_str(modified_files[i].clone())) }
+    let file_ops = std.json.object()
+    let read_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let written_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let edited_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..read_files.len() { read_arr.push(j_str(read_files[i].clone())) }
+    for i in 0..modified_files.len() { edited_arr.push(j_str(modified_files[i].clone())) }
+    file_ops.push("read", j_arr(read_arr))
+    file_ops.push("written", j_arr(written_arr))
+    file_ops.push("edited", j_arr(edited_arr))
+    let b = std.json.object()
+    b.push("firstKeptEntryId", j_str(first_kept_id))
+    b.push("messagesToSummarize", j_arr(msg_entries))
+    b.push("turnPrefixMessages", j_arr(prefix_entries))
+    b.push("isSplitTurn", j_bool(is_split))
+    b.push("tokensBefore", j_u64(tokens_before))
+    if previous_summary.len() > 0 { b.push("previousSummary", j_str(previous_summary)) }
+    b.push("fileOps", file_ops.finish())
+    b.push("settings", settings)
+    b.finish().encode()
+}
+
+fn summarization_prompt_text() -> str {
+    "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+}
+
+fn update_summarization_prompt() -> str {
+    "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+}
+
+// ============================================================================
+// core/compaction/branch-summarization.ts extras
+// ============================================================================
+
+pub const BRANCH_TYPE_SURFACE: [str; 6] = [
+    "file_operations", "branch_summary_result", "branch_summary_details",
+    "branch_preparation", "collect_entries_result", "generate_branch_summary_options",
+]
+
+pub fn collect_entries_for_branch_summary(session_json: str, old_leaf_id: str, new_leaf_id: str) -> str {
+    let session = parse_json_or_null(session_json)
+    let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if session is std.json.Value.List { items } {
+        for i in 0..items.len() { entries.push(items[i].clone()) }
+    } else if j_get(session.clone(), "entries") is std.json.Value.List { items } {
+        for i in 0..items.len() { entries.push(items[i].clone()) }
+    }
+    let empty = std.json.object()
+    empty.push("entries", j_arr(Vec.new<std.json.Value>()))
+    empty.push("commonAncestorId", std.json.Value.Null)
+    if old_leaf_id.len() == 0 || old_leaf_id == "null" { return empty.finish().encode() }
+    // Build parent lookup and branch path from a leaf (root-first).
+    let parent_of: Map<str, str> = Map.new()
+    let entry_of: Map<str, std.json.Value> = Map.new()
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let id = j_get_str(e.clone(), "id", "")
+        let pid = j_get_str(e.clone(), "parentId", "")
+        parent_of.insert(id.clone(), pid)
+        entry_of.insert(id, e)
+    }
+    let old_path: Vec<str> = Vec.new<str>()
+    let mut_cur = old_leaf_id.clone()
+    let guard: u64 = 0
+    while mut_cur.len() > 0 && mut_cur != "null" {
+        if old_path.len() > entries.len() { break }
+        if entry_of.lookup(mut_cur.clone()) is .None { break }
+        old_path.push(mut_cur.clone())
+        let p = parent_of.lookup(mut_cur.clone()) ?? ""
+        mut_cur = p
+        if guard > 1 { let _ = guard }
+    }
+    // reverse old_path to root-first
+    old_path.reverse()
+    let new_path: Vec<str> = Vec.new<str>()
+    if new_leaf_id.len() > 0 && new_leaf_id != "null" {
+        let mut_cur2 = new_leaf_id.clone()
+        while mut_cur2.len() > 0 && mut_cur2 != "null" {
+            if new_path.len() > entries.len() { break }
+            if entry_of.lookup(mut_cur2.clone()) is .None { break }
+            new_path.push(mut_cur2.clone())
+            let p = parent_of.lookup(mut_cur2.clone()) ?? ""
+            mut_cur2 = p
+        }
+        new_path.reverse()
+    }
+    let common = ""
+    for i in 0..new_path.len() {
+        let found = false
+        for k in 0..old_path.len() {
+            if old_path[k] == new_path[i] { found = true }
+        }
+        if !found { break }
+    }
+    // deepest common ancestor: iterate new_path from end
+    let i: u64 = new_path.len()
+    let idx: u64 = 0
+    while idx < i {
+        let candidate = new_path[i - 1 - idx].clone()
+        let in_old = false
+        for k in 0..old_path.len() {
+            if old_path[k] == candidate { in_old = true }
+        }
+        if in_old { common = candidate; break }
+        idx += 1
+    }
+    // collect from old leaf back to common ancestor
+    let collected: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_walk = old_leaf_id.clone()
+    let steps: u64 = 0
+    while mut_walk.len() > 0 && mut_walk != "null" && mut_walk != common && steps <= entries.len() {
+        if entry_of.lookup(mut_walk.clone()) is .Some(e) {
+            collected.push(e.clone())
+            mut_walk = parent_of.lookup(mut_walk.clone()) ?? ""
+        } else { break }
+        steps += 1
+    }
+    collected.reverse()
+    let b = std.json.object()
+    b.push("entries", j_arr(collected))
+    if common.len() > 0 { b.push("commonAncestorId", j_str(common)) }
+    else { b.push("commonAncestorId", std.json.Value.Null) }
+    b.finish().encode()
+}
+
+pub fn generate_branch_summary(entries_json: str, options_json: str) -> str needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let entries_v = parse_json_or_null(entries_json)
+    let entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if entries_v is std.json.Value.List { items } {
+        for i in 0..items.len() { entries.push(items[i].clone()) }
+    }
+    let options = parse_json_or_null(options_json)
+    let reserve = j_opt_u64(options.clone(), "reserveTokens") ?? 16384
+    let context_window = j_opt_u64(j_get(options.clone(), "model"), "contextWindow") ?? 128000
+    let budget = if context_window > reserve { context_window - reserve } else { 0 }
+    let prep_json = prepare_branch_entries_json(entries_json, budget)
+    let prep = parse_json_or_null(prep_json)
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if j_get(prep.clone(), "messages") is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    if messages.len() == 0 {
+        let b = std.json.object()
+        b.push("summary", j_str("No content to summarize"))
+        return b.finish().encode()
+    }
+    let llm_json = convert_to_llm(std.json.encode(j_arr(messages.clone())))
+    let llm = parse_json_or_null(llm_json)
+    let llm_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if llm is std.json.Value.List { items } { for i in 0..items.len() { llm_vec.push(items[i].clone()) } }
+    let conversation = serialize_conversation(llm_vec)
+    let custom = j_get_str(options.clone(), "customInstructions", "")
+    let replace = j_get_bool(options.clone(), "replaceInstructions", false)
+    let instructions = ""
+    if replace && custom.len() > 0 { instructions = custom.clone() }
+    else if custom.len() > 0 {
+        instructions = branch_summary_prompt()
+        instructions.push("\n\nAdditional focus: ")
+        instructions.push(custom)
+    } else { instructions = branch_summary_prompt() }
+    let prompt = "<conversation>\n"
+    prompt.push(conversation)
+    prompt.push("\n</conversation>\n\n")
+    prompt.push(instructions)
+    let summarize_msgs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let sb = std.json.object()
+    sb.push("role", j_str("system"))
+    sb.push("content", j_str(summarization_system_prompt()))
+    sb.push("timestamp", j_u64(now_ms_comp()))
+    summarize_msgs.push(sb.finish())
+    let ub = std.json.object()
+    ub.push("role", j_str("user"))
+    let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let tb = std.json.object()
+    tb.push("type", j_str("text"))
+    tb.push("text", j_str(prompt))
+    blocks.push(tb.finish())
+    ub.push("content", j_arr(blocks))
+    ub.push("timestamp", j_u64(now_ms_comp()))
+    summarize_msgs.push(ub.finish())
+    let loop_req = std.json.object()
+    // model may be nested object: flatten provider/model ids when needed
+    if options is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "model" || k == "messages" || k == "prompts" || k == "customInstructions" || k == "replaceInstructions" || k == "reserveTokens" || k == "thinkingLevel" { continue }
+            loop_req.push(k, values[i].clone())
+        }
+    }
+    if j_get(options.clone(), "model") is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "id" { loop_req.push("model", values[i].clone()) }
+            else if k == "provider" { loop_req.push("provider", values[i].clone()) }
+            else if k == "api" { loop_req.push("api", values[i].clone()) }
+            else if k == "baseUrl" { loop_req.push("baseUrl", values[i].clone()) }
+        }
+    }
+    loop_req.push("messages", j_arr(summarize_msgs))
+    let res = run_agent_loop_json(loop_req.finish().encode())
+    let r = parse_json_or_null(res)
+    let msgs = j_get(r.clone(), "messages")
+    let response = std.json.Value.Null
+    if msgs is std.json.Value.List { items } {
+        let n = items.len()
+        if n > 0 { response = items[n - 1].clone() }
+    }
+    if j_get_str(response.clone(), "stopReason", "") == "aborted" {
+        return "{\"aborted\":true}"
+    }
+    let fail_json = get_summarization_failure(std.json.encode(response.clone()), "Branch summarization")
+    if fail_json != "null" {
+        let b = std.json.object()
+        b.push("error", parse_json_or_null(fail_json))
+        return b.finish().encode()
+    }
+    let content = j_get(response.clone(), "content")
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if j_get_str(items[i].clone(), "type", "") == "toolCall" {
+                let b = std.json.object()
+                b.push("error", j_str("Branch summarization attempted to call a tool"))
+                return b.finish().encode()
+            }
+        }
+    }
+    let summary = branch_summary_preamble()
+    summary.push(content_text(content))
+    let read_files = j_str_list(j_get(prep.clone(), "readFiles"))
+    let modified_files = j_str_list(j_get(prep.clone(), "modifiedFiles"))
+    let mut_summary = summary
+    mut_summary.push(format_file_ops(read_files.clone(), modified_files.clone()))
+    let b = std.json.object()
+    b.push("summary", j_str(if mut_summary.len() > 0 { mut_summary } else { "No summary generated".clone() }))
+    b.push("usage", j_get(response.clone(), "usage"))
+    let rf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mf: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..read_files.len() { rf.push(j_str(read_files[i].clone())) }
+    for i in 0..modified_files.len() { mf.push(j_str(modified_files[i].clone())) }
+    b.push("readFiles", j_arr(rf))
+    b.push("modifiedFiles", j_arr(mf))
+    b.finish().encode()
+}
+
+// ============================================================================
+// core/agent-session-runtime.ts + agent-session-services.ts + core/index extras
+// ============================================================================
+
+pub const AGENT_SESSION_TYPE_SURFACE: [str; 13] = [
+    "session_import_file_not_found_error", "agent_session_runtime", "create_agent_session_runtime",
+    "create_agent_session_from_services", "create_agent_session_services",
+    "create_agent_session_runtime_result", "create_agent_session_runtime_factory",
+    "agent_session_runtime_diagnostic", "create_agent_session_services_options",
+    "create_agent_session_from_services_options", "agent_session_services",
+    "create_agent_session_options", "create_agent_session_result",
+]
+
+pub struct SessionImportFileNotFoundError {
+    pub file_path: str,
+    pub message: str,
+}
+
+pub fn session_import_file_not_found_error(file_path: str) -> SessionImportFileNotFoundError {
+    SessionImportFileNotFoundError { file_path: file_path.clone(), message: "File not found: ${file_path}" }
+}
+
+pub struct AgentSessionRuntime {
+    pub state_json: str,
+}
+
+pub fn create_agent_session_services(options_json: str) -> str needs { std.sys.Env } {
+    let options = parse_json_or_null(options_json)
+    let cwd_in = j_get_str(options.clone(), "cwd", ".")
+    let cwd = if cwd_in.starts_with("/") { cwd_in } else if cwd_in == "." { std.sys.Env.var("PWD") ?? "." } else { cwd_in }
+    let agent_dir_in = j_get_str(options.clone(), "agentDir", "")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let agent_dir = if agent_dir_in.len() > 0 { agent_dir_in } else { "${home}/.pi/agent" }
+    let diags: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    // applyExtensionFlagValues: validate unknown flags against extension flag declarations.
+    let flags = j_get(options.clone(), "extensionFlagValues")
+    if flags is std.json.Value.Object { keys, values } {
+        let registered = j_get(options.clone(), "registeredFlags")
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let spec = j_get(registered.clone(), name.clone())
+            if !spec.is_object() {
+                let d = std.json.object()
+                d.push("type", j_str("error"))
+                d.push("message", j_str("Unknown option: --${name}"))
+                diags.push(d.finish())
+            } else if j_get_str(spec.clone(), "type", "") == "string" && !(values[i] is std.json.Value.Str) {
+                let d = std.json.object()
+                d.push("type", j_str("error"))
+                d.push("message", j_str("Extension flag \"--${name}\" requires a value"))
+                diags.push(d.finish())
+            }
+        }
+    }
+    let b = std.json.object()
+    b.push("cwd", j_str(cwd))
+    b.push("agentDir", j_str(agent_dir))
+    b.push("modelRuntime", j_get(options.clone(), "modelRuntime"))
+    b.push("settingsManager", j_get(options.clone(), "settingsManager"))
+    b.push("resourceLoader", j_get(options.clone(), "resourceLoader"))
+    b.push("diagnostics", j_arr(diags))
+    b.finish().encode()
+}
+
+pub fn create_agent_session_from_services(options_json: str) -> str {
+    let options = parse_json_or_null(options_json)
+    let services = j_get(options.clone(), "services")
+    let b = std.json.object()
+    b.push("cwd", j_get(services.clone(), "cwd"))
+    b.push("agentDir", j_get(services.clone(), "agentDir"))
+    b.push("modelRuntime", j_get(services.clone(), "modelRuntime"))
+    b.push("settingsManager", j_get(services.clone(), "settingsManager"))
+    b.push("resourceLoader", j_get(services.clone(), "resourceLoader"))
+    b.push("sessionManager", j_get(options.clone(), "sessionManager"))
+    b.push("model", j_get(options.clone(), "model"))
+    b.push("thinkingLevel", j_get(options.clone(), "thinkingLevel"))
+    b.push("tools", j_get(options.clone(), "tools"))
+    b.push("excludeTools", j_get(options.clone(), "excludeTools"))
+    b.push("noTools", j_get(options.clone(), "noTools"))
+    b.push("customTools", j_get(options.clone(), "customTools"))
+    b.push("sessionStartEvent", j_get(options.clone(), "sessionStartEvent"))
+    b.finish().encode()
+}
+
+pub fn create_agent_session_runtime(options_json: str) -> str {
+    let options = parse_json_or_null(options_json)
+    // Accept either factory result directly or an options object with nested result.
+    let result = if options.get_view("services") is .Some(_) && options.get_view("session") is .Some(_) {
+        options.clone()
+    } else {
+        j_get(options.clone(), "result")
+    }
+    let b = std.json.object()
+    b.push("session", j_get(result.clone(), "session"))
+    b.push("services", j_get(result.clone(), "services"))
+    b.push("diagnostics", j_get(result.clone(), "diagnostics"))
+    b.push("modelFallbackMessage", j_get(result.clone(), "modelFallbackMessage"))
+    b.push("reportedDiagnosticKeys", j_arr(Vec.new<std.json.Value>()))
+    b.push("cwd", j_get(j_get(result.clone(), "services"), "cwd"))
+    b.finish().encode()
+}
+
+pub fn agent_session_runtime_take_unreported_diagnostics(state_json: str) -> str {
+    let st = parse_json_or_null(state_json)
+    let reported = j_get(st.clone(), "reportedDiagnosticKeys")
+    let reported_list = j_str_list(reported.clone())
+    let diags = j_get(st.clone(), "diagnostics")
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let keys: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for r in reported_list { keys.push(j_str(r)) }
+    if diags is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let d = items[i].clone()
+            let key = j_get_str(d.clone(), "type", "")
+            let k = key.clone()
+            k.push("\u{0000}")
+            k.push(j_get_str(d.clone(), "message", ""))
+            let seen = false
+            for r in reported_list { if r == k { seen = true } }
+            if !seen {
+                out.push(d)
+                reported_list.push(k.clone())
+                keys.push(j_str(k))
+            }
+        }
+    }
+    let updated = std.json.object()
+    if st is std.json.Value.Object { keys: obj_keys, values: obj_values } {
+        for i in 0..obj_keys.len() {
+            if obj_keys[i] == "reportedDiagnosticKeys" { continue }
+            updated.push(obj_keys[i].clone(), obj_values[i].clone())
+        }
+    }
+    updated.push("reportedDiagnosticKeys", j_arr(keys))
+    let result = std.json.object()
+    result.push("diagnostics", j_arr(out))
+    result.push("state", updated.finish())
+    result.finish().encode()
+}
+
+pub fn agent_session_runtime_reset_for_session(state_json: str, new_session_json: str, new_services_json: str, diagnostics_json: str) -> str {
+    let st = parse_json_or_null(state_json)
+    let b = std.json.object()
+    if st is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "session" || keys[i] == "services" || keys[i] == "diagnostics" || keys[i] == "cwd" { continue }
+            b.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    b.push("session", parse_json_or_null(new_session_json))
+    let services = parse_json_or_null(new_services_json)
+    b.push("cwd", j_get(services.clone(), "cwd"))
+    b.push("services", services)
+    b.push("diagnostics", parse_json_or_null(diagnostics_json))
+    b.finish().encode()
+}
+
+/// `createEventBus` from core/event-bus.ts (stateful JSON bus).
+pub fn create_event_bus() -> str {
+    "{\"channels\":{},\"nextSubscription\":1}"
+}
+
+pub fn event_bus_on(state_json: str, channel: str, subscription_id: str) -> str {
+    let st = parse_json_or_null(state_json)
+    let channels = j_get(st.clone(), "channels")
+    let b = std.json.object()
+    if channels is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    }
+    let key = "${channel}\u{0000}${subscription_id}"
+    b.push(key, j_bool(true))
+    let out = std.json.object()
+    out.push("channels", b.finish())
+    out.push("nextSubscription", j_get(st.clone(), "nextSubscription"))
+    out.finish().encode()
+}
+
+pub fn event_bus_emit_json(state_json: str, channel: str, data_json: str) -> str {
+    let st = parse_json_or_null(state_json)
+    let channels = j_get(st.clone(), "channels")
+    let delivered: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let prefix = "${channel}\u{0000}"
+    if channels is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i].starts_with(prefix) {
+                delivered.push(j_str(keys[i][prefix.len()..].clone()))
+            }
+        }
+    }
+    let b = std.json.object()
+    b.push("delivered", j_arr(delivered))
+    b.push("data", parse_json_or_null(data_json))
+    b.finish().encode()
+}
+
+pub fn execute_bash_with_operations(command: str, cwd: str, options_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    execute_bash_json(command, cwd, options_json)
+}

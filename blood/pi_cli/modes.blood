@@ -1,0 +1,586 @@
+/// Print mode, JSON event stream, diagnostics stderr and @file processing.
+/// Mirrors modes/{print-mode,json-event,diagnostics-stderr}.ts and cli/file-processor.ts.
+namespace pi_cli.modes
+
+pub const TRUNCATION_MESSAGE: str = "Response was truncated: the model reached its output token limit."
+
+pub struct JsonEventError {
+    pub message: str
+}
+
+pub fn json_escape(s: str) -> str {
+    pi_cli.args.json_escape(s)
+}
+
+priv fn u64_text(n: u64) -> str {
+    let s = ""
+    s.push_u64(n)
+    s
+}
+
+priv fn bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn elem_of(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    let r = try { std.json.Value.at(v, index)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if field_of(v, key) is .Some(x) {
+        return x.as_u64()
+    }
+    .None
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if field_of(v, key) is .Some(x) {
+        return x.as_bool()
+    }
+    .None
+}
+
+priv fn array_len(v: std.json.Value) -> u64 {
+    if v.is_array() { v.len() } else { 0 }
+}
+
+priv fn encode_json(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+/// Format runtime diagnostics to stderr text, mirroring writeDiagnosticsToStderr.
+/// Input: JSON array of {type, message}; type error|warning|info. Output: plain text.
+pub fn diagnostics_stderr_json(diagnostics_json: str) -> str {
+    let v = try { std.json.Value.parse(diagnostics_json)? } catch { std.json.Bad { .. } => return "" }
+    let b = std.bytes.Bytes.with_capacity(128)
+    if v.is_array() {
+        let n = v.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(v, i) is .Some(d) {
+                let kind = str_field(d, "type") ?? ""
+                let message = str_field(d, "message") ?? ""
+                if kind == "error" {
+                    b.push_str("Error: ")
+                } else if kind == "warning" {
+                    b.push_str("Warning: ")
+                }
+                b.push_str(message)
+                b.push_byte('\n')
+            }
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Transform one AgentSessionEvent to the JSON stdout event shape of
+/// modes/json-event.ts: message_update drops cumulative snapshots and carries
+/// usage + assistantMessageEvent; toolcall_start adds id/toolName.
+pub fn to_json_event(event: std.json.Value) -> Result<str, JsonEventError> {
+    let kind = str_field(event, "type") ?? ""
+    if kind != "message_update" {
+        return .Ok(encode_json(event))
+    }
+    if field_of(event, "message") is .None {
+        return .Err(JsonEventError { message: "message_update message is missing" })
+    }
+    let message = match field_of(event, "message") { .Some(m) => m, .None => return .Err(JsonEventError { message: "message_update message is missing" }) }
+    let role = str_field(message, "role") ?? ""
+    if role != "assistant" {
+        return .Err(JsonEventError { message: "message_update message is not an assistant message" })
+    }
+    let mut_has_usage = false
+    let usage = if field_of(message, "usage") is .Some(u) {
+        mut_has_usage = true
+        encode_json(u)
+    } else {
+        ""
+    }
+    let assistant_event = match field_of(event, "assistantMessageEvent") {
+        .Some(a) => a,
+        .None => return .Err(JsonEventError { message: "message_update assistantMessageEvent is missing" }),
+    }
+    let transformed = match transform_assistant_event(assistant_event) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let out = std.bytes.Bytes.with_capacity(transformed.len() + usage.len() + 64)
+    out.push_str("{\"type\":\"message_update\"")
+    if mut_has_usage {
+        out.push_str(",\"usage\":")
+        out.push_str(usage)
+    }
+    out.push_str(",\"assistantMessageEvent\":")
+    out.push_str(transformed)
+    out.push_byte('}')
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn transform_assistant_event(av: std.json.Value) -> Result<str, JsonEventError> {
+    let kind = str_field(av, "type") ?? ""
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_byte('{')
+    let mut_first = true
+    let is_toolcall = kind == "toolcall_start"
+    let mut_has_id = false
+    if av is .Object {
+        let keys = match av { .Object { keys, .. } => keys, _ => return .Err(JsonEventError { message: "assistantMessageEvent is not an object" }) }
+        let values = match av { .Object { values, .. } => values, _ => return .Err(JsonEventError { message: "assistantMessageEvent is not an object" }) }
+        let i: u64 = 0
+        while i < keys.len() {
+            let key = keys[i]
+            if key != "partial" {
+                if !mut_first { b.push_byte(',') }
+                mut_first = false
+                b.push_str(json_escape(key))
+                b.push_byte(':')
+                b.push_str(encode_json(values[i]))
+            }
+            i += 1
+        }
+    } else {
+        return .Err(JsonEventError { message: "assistantMessageEvent is not an object" })
+    }
+    if is_toolcall {
+        // Locate partial.content[contentIndex] and require it to be a toolCall.
+        let partial = match field_of(av, "partial") {
+            .Some(p) => p,
+            .None => return .Err(JsonEventError { message: "toolcall_start partial is missing" }),
+        }
+        let idx = u64_field(av, "contentIndex") ?? 0
+        let content = match field_of(partial, "content") {
+            .Some(c) => c,
+            .None => return .Err(JsonEventError { message: "toolcall_start partial content is missing" }),
+        }
+        let tool_call = match elem_of(content, idx) {
+            .Some(t) => t,
+            .None => return .Err(JsonEventError { message: "toolcall_start content at index $idx is not a tool call" }),
+        }
+        let tkind = str_field(tool_call, "type") ?? ""
+        if tkind != "toolCall" {
+            return .Err(JsonEventError { message: "toolcall_start content at index $idx is not a tool call" })
+        }
+        let id = str_field(tool_call, "id") ?? ""
+        let name = str_field(tool_call, "name") ?? ""
+        if !mut_first { b.push_byte(',') }
+        b.push_str("\"id\":")
+        b.push_str(json_escape(id))
+        b.push_byte(',')
+        b.push_str("\"toolName\":")
+        b.push_str(json_escape(name))
+        mut_has_id = true
+    }
+    let _ = mut_has_id
+    b.push_byte('}')
+    .Ok(b.to_str() ?? "")
+}
+
+priv fn mode_result(ok: bool, output: str, stderr: str, exit_code: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(output.len() + stderr.len() + 96)
+    b.push_str("{\"ok\":")
+    b.push_str(bool_text(ok))
+    b.push_str(",\"output\":")
+    b.push_str(json_escape(output))
+    b.push_str(",\"ndjson\":")
+    b.push_str(json_escape(output))
+    b.push_str(",\"stderr\":")
+    b.push_str(json_escape(stderr))
+    b.push_str(",\"exitCode\":")
+    b.push_str(u64_text(exit_code))
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+pub fn mode_result_ok(output: str, stderr: str, exit_code: u64) -> str {
+    mode_result(exit_code == 0, output, stderr, exit_code)
+}
+
+/// Extract the final assistant message from input JSON's assistant / session /
+/// events fields (first available wins in that order).
+priv fn last_assistant(root: std.json.Value) -> Option<std.json.Value> {
+    if field_of(root, "assistant") is .Some(a) { return .Some(a) }
+    if field_of(root, "session") is .Some(s) {
+        if field_of(s, "messages") is .Some(msgs) {
+            let n = array_len(msgs)
+            if n > 0 {
+                if elem_of(msgs, n - 1) is .Some(m) {
+                    let role = str_field(m, "role") ?? ""
+                    if role == "assistant" { return .Some(m) }
+                    return .None
+                }
+            }
+        }
+    }
+    if field_of(root, "events") is .Some(evs) {
+        let n = array_len(evs)
+        let mut_i: u64 = 0
+        // Walk backwards looking for a message_end / message_update / message field.
+        while mut_i < n {
+            let idx = n - 1 - mut_i
+            if elem_of(evs, idx) is .Some(ev) {
+                let kind = str_field(ev, "type") ?? ""
+                if kind == "message_end" || kind == "message_update" {
+                    if field_of(ev, "message") is .Some(m) {
+                        let role = str_field(m, "role") ?? ""
+                        if role == "assistant" { return .Some(m) }
+                    }
+                }
+            }
+            mut_i += 1
+        }
+    }
+    .None
+}
+
+/// Print mode (`-p` / `--mode text`): formats the final assistant message of
+/// the supplied transcript. Input JSON: {session?, events?, assistant?, messages?}.
+/// Returns {ok, output, ndjson, stderr, exitCode}; exitCode mirrors upstream
+/// print-mode error/truncation handling.
+pub fn mode_text_json(input_json: str) -> str {
+    let root = try { std.json.Value.parse(input_json)? } catch {
+        std.json.Bad { .. } => return mode_result(false, "", "Invalid mode input JSON\n", 1)
+    }
+    let assistant = last_assistant(root)
+    if assistant is .None {
+        if field_of(root, "error") is .Some(e) {
+            let msg = e.as_str() ?? "Request failed"
+            return mode_result(false, "", "$msg\n", 1)
+        }
+        return mode_result(true, "", "", 0)
+    }
+    let msg = match assistant { .Some(m) => m, .None => return mode_result(true, "", "", 0) }
+    let stop_reason = str_field(msg, "stopReason") ?? ""
+    if stop_reason == "error" || stop_reason == "aborted" {
+        let err_msg = str_field(msg, "errorMessage") ?? ""
+        let line = if err_msg.len() > 0 { err_msg } else { "Request $stop_reason" }
+        return mode_result(false, "", "$line\n", 1)
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    if field_of(msg, "content") is .Some(content) {
+        let n = array_len(content)
+        let i: u64 = 0
+        while i < n {
+            if elem_of(content, i) is .Some(part) {
+                let ptype = str_field(part, "type") ?? ""
+                if ptype == "text" {
+                    let text = str_field(part, "text") ?? ""
+                    out.push_str(text)
+                    out.push_byte('\n')
+                }
+            }
+            i += 1
+        }
+    }
+    let mut_stderr = ""
+    let mut_ok = true
+    let mut_exit: u64 = 0
+    if stop_reason == "length" {
+        mut_stderr = "${TRUNCATION_MESSAGE}\n"
+        mut_ok = false
+        mut_exit = 1
+    }
+    mode_result(mut_ok, out.to_str() ?? "", mut_stderr, mut_exit)
+}
+
+/// JSON mode (`--mode json`): NDJSON event stream matching modes/json-event.ts.
+/// Input JSON: {header?: object, events?: [event], event?: event}.
+/// Returns {ok, output (=ndjson), ndjson, stderr, exitCode}.
+pub fn mode_json_event_json(input_json: str) -> str {
+    let root = try { std.json.Value.parse(input_json)? } catch {
+        std.json.Bad { .. } => return mode_result(false, "", "Invalid mode input JSON\n", 1)
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    if field_of(root, "header") is .Some(header) {
+        if !header.is_null() {
+            out.push_str(encode_json(header))
+            out.push_byte('\n')
+        }
+    }
+    // Single event object form (root itself has type and no events array).
+    if field_of(root, "events") is .None && field_of(root, "event") is .None && field_of(root, "header") is .None {
+        let kind = str_field(root, "type") ?? ""
+        if kind.len() > 0 {
+            match to_json_event(root) {
+                .Ok(line) => {
+                    out.push_str(line)
+                    out.push_byte('\n')
+                    return mode_result(true, out.to_str() ?? "", "", 0)
+                }
+                .Err(e) => {
+                    let stderr = "${e.message}\n"
+                    return mode_result(false, out.to_str() ?? "", stderr, 1)
+                }
+            }
+        }
+    }
+    if field_of(root, "event") is .Some(ev) {
+        match to_json_event(ev) {
+            .Ok(line) => {
+                out.push_str(line)
+                out.push_byte('\n')
+            }
+            .Err(e) => return mode_result(false, out.to_str() ?? "", "${e.message}\n", 1)
+        }
+    }
+    if field_of(root, "events") is .Some(evs) {
+        let n = array_len(evs)
+        let i: u64 = 0
+        while i < n {
+            if elem_of(evs, i) is .Some(ev) {
+                match to_json_event(ev) {
+                    .Ok(line) => {
+                        out.push_str(line)
+                        out.push_byte('\n')
+                    }
+                    .Err(e) => return mode_result(false, out.to_str() ?? "", "${e.message}\n", 1)
+                }
+            }
+            i += 1
+        }
+    }
+    let text = out.to_str() ?? ""
+    mode_result(true, text, "", 0)
+}
+
+/// BuildInitialMessage semantics: stdinContent + fileText + first message form
+/// the initial prompt; remaining messages stay in order. Input JSON has fields
+/// stdinContent?, fileText?, messages?: [str]. Returns {initialMessage?, messages}.
+pub fn build_initial_message_json(input_json: str) -> str {
+    let root = try { std.json.Value.parse(input_json)? } catch {
+        std.json.Bad { .. } => return "{\"messages\":[]}"
+    }
+    let b = std.bytes.Bytes.with_capacity(64)
+    let mut_parts: u64 = 0
+    if field_of(root, "stdinContent") is .Some(sc) {
+        if sc.as_str() is .Some(s) {
+            b.push_str(s)
+            mut_parts += 1
+        }
+    }
+    if field_of(root, "fileText") is .Some(ft) {
+        if ft.as_str() is .Some(s) {
+            if s.len() > 0 {
+                b.push_str(s)
+                mut_parts += 1
+            }
+        }
+    }
+    let rest = Vec.new()
+    let mut_have_msg = false
+    if field_of(root, "messages") is .Some(msgs) {
+        let n = array_len(msgs)
+        let i: u64 = 0
+        while i < n {
+            if elem_of(msgs, i) is .Some(m) {
+                if m.as_str() is .Some(s) {
+                    if i == 0 && !mut_have_msg {
+                        b.push_str(s)
+                        mut_parts += 1
+                        mut_have_msg = true
+                    } else {
+                        rest.push(s)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    let mut_first = true
+    if mut_parts > 0 {
+        out.push_str("\"initialMessage\":")
+        out.push_str(json_escape(b.to_str() ?? ""))
+        mut_first = false
+    }
+    if field_of(root, "fileImages") is .Some(imgs) {
+        if imgs.is_array() && imgs.len() > 0 {
+            if !mut_first { out.push_byte(',') }
+            out.push_str("\"initialImages\":")
+            out.push_str(encode_json(imgs))
+            mut_first = false
+        }
+    }
+    if !mut_first { out.push_byte(',') }
+    out.push_str("\"messages\":")
+    out.push_str(pi_cli.args.json_string_array(rest))
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+priv fn bytes_at(bytes: [u8], i: u64) -> u8 {
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+priv fn starts_bytes(bytes: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > bytes.len() { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if bytes_at(bytes, off + i) != pat[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn starts_ascii_at(bytes: [u8], off: u64, s: str) -> bool {
+    if off + s.len() > bytes.len() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if bytes_at(bytes, off + i) != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn read_u32_be(bytes: [u8], off: u64) -> u64 {
+    bytes_at(bytes, off).to_u64() * 0x1000000 + bytes_at(bytes, off + 1).to_u64() * 0x10000 + bytes_at(bytes, off + 2).to_u64() * 0x100 + bytes_at(bytes, off + 3).to_u64()
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u64 {
+    bytes_at(bytes, off).to_u64() + bytes_at(bytes, off + 1).to_u64() * 0x100 + bytes_at(bytes, off + 2).to_u64() * 0x10000 + bytes_at(bytes, off + 3).to_u64() * 0x1000000
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u64 {
+    bytes_at(bytes, off).to_u64() + bytes_at(bytes, off + 1).to_u64() * 0x100
+}
+
+priv fn png_is_animated(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n > 4100 { return false }
+    let mut_off: u64 = 8
+    while mut_off + 8 <= n {
+        let chunk_len = read_u32_be(bytes, mut_off)
+        if starts_ascii_at(bytes, mut_off + 4, "acTL") { return true }
+        if starts_ascii_at(bytes, mut_off + 4, "IDAT") { return false }
+        let next = mut_off + 8 + chunk_len + 4
+        if next <= mut_off || next > n { return false }
+        mut_off = next
+    }
+    false
+}
+
+priv fn bmp_valid(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 26 { return false }
+    let declared = read_u32_le(bytes, 2)
+    let pixel_off = read_u32_le(bytes, 10)
+    let dib = read_u32_le(bytes, 14)
+    if declared != 0 && declared < 26 { return false }
+    if pixel_off < 14 + dib { return false }
+    if declared != 0 && pixel_off >= declared { return false }
+    let planes: u64 = if dib == 12 { read_u16_le(bytes, 22) } else if dib >= 40 && dib <= 124 { if n < 30 { return false }; read_u16_le(bytes, 26) } else { return false }
+    let bpp: u64 = if dib == 12 { read_u16_le(bytes, 24) } else { read_u16_le(bytes, 28) }
+    if planes != 1 { return false }
+    bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32
+}
+
+/// Mirrors utils/mime.ts detectSupportedImageMimeType over the first 4100 bytes.
+priv fn detect_image_mime_bytes(bytes: [u8]) -> Option<str> {
+    let n = if bytes.len() > 4100 { 4100 } else { bytes.len() }
+    let view = bytes[0..n]
+    if n >= 3 && bytes_at(view, 0) == 0xff && bytes_at(view, 1) == 0xd8 && bytes_at(view, 2) == 0xff {
+        if bytes_at(view, 3) == 0xf7 { return .None }
+        return .Some("image/jpeg")
+    }
+    let png_sig: [u8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    if starts_bytes(view, 0, png_sig) {
+        let is_png = view.len() >= 16 && read_u32_be(view, 8) == 13 && starts_ascii_at(view, 12, "IHDR")
+        if is_png && !png_is_animated(view) { return .Some("image/png") }
+        return .None
+    }
+    if starts_ascii_at(view, 0, "GIF87a") || starts_ascii_at(view, 0, "GIF89a") { return .Some("image/gif") }
+    if starts_ascii_at(view, 0, "RIFF") && starts_ascii_at(view, 8, "WEBP") { return .Some("image/webp") }
+    if starts_ascii_at(view, 0, "BM") && bmp_valid(view) { return .Some("image/bmp") }
+    .None
+}
+
+/// processFileArguments: expands @file paths into <file name="...">text</file>
+/// blocks and image attachments (base64). Input is a JSON array of paths.
+/// Returns {ok, text, images: [{type:"image",mimeType,data}], stderr, exitCode}.
+pub fn process_file_args_json(file_args_json: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    returns_process_file_args(file_args_json)
+}
+
+fn returns_process_file_args(file_args_json: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let xs = match (try { std.json.decode<Vec<str>>(file_args_json)? } catch { std.json.Bad { .. } => return process_file_error("Invalid file argument list") }) {
+        xs => xs,
+    }
+    let text = std.bytes.Bytes.with_capacity(128)
+    let images = std.bytes.Bytes.with_capacity(64)
+    images.push_byte('[')
+    let mut_img_count: u64 = 0
+    for raw in xs {
+        let path = pi_base.types.resolve_path(raw.clone())
+        let exists = match (try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }) {
+            true => true,
+            false => false,
+        }
+        if !exists {
+            return process_file_error("Error: File not found: $path")
+        }
+        let bytes = match (try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { kind, .. } => {
+            let detail = match kind {
+                .NotFound => "ENOENT: no such file or directory, open $path",
+                .Denied => "EACCES: permission denied, open $path",
+                _ => "EISDIR: illegal operation on a directory, read",
+            }
+            return process_file_error("Error: Could not read file $path: $detail")
+        } }) {
+            v => v,
+        }
+        if bytes.len() == 0 { continue }
+        if detect_image_mime_bytes(bytes) is .Some(mime) {
+            let data = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+            if mut_img_count > 0 { images.push_byte(',') }
+            mut_img_count += 1
+            images.push_str("{\"type\":\"image\",\"mimeType\":")
+            images.push_str(json_escape(mime))
+            images.push_str(",\"data\":")
+            images.push_str(json_escape(data))
+            images.push_byte('}')
+            text.push_str("<file name=\"")
+            text.push_str(path)
+            text.push_str("\"></file>\n")
+        } else {
+            let mut_content = std.text.from_utf8_lossy(bytes)
+            if mut_content.len() >= 3 && mut_content.byte(0) == 0xEF && mut_content.byte(1) == 0xBB && mut_content.byte(2) == 0xBF {
+                mut_content = mut_content[3..].clone()
+            }
+            text.push_str("<file name=\"")
+            text.push_str(path)
+            text.push_str("\">\n")
+            text.push_str(mut_content)
+            text.push_str("\n</file>\n")
+        }
+    }
+    images.push_byte(']')
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"text\":")
+    out.push_str(json_escape(text.to_str() ?? ""))
+    out.push_str(",\"images\":")
+    out.push_str(images.to_str() ?? "[]")
+    out.push_str(",\"stderr\":\"\",\"exitCode\":0}")
+    out.to_str() ?? ""
+}
+
+priv fn process_file_error(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"ok\":false,\"text\":\"\",\"images\":[],\"stderr\":")
+    out.push_str(json_escape(message))
+    out.push_str(",\"exitCode\":1}")
+    out.to_str() ?? ""
+}

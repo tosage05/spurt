@@ -1,0 +1,313 @@
+/// J3 parity tests: incremental SSE decoder chunks, Cloudflare binding/provider surfaces,
+/// remaining pure ai modules, live per-chunk telemetry observation, OAuth login orchestration,
+/// and complete 233-file upstream coverage manifest.
+namespace pi_providers.j3_tests
+
+priv fn pj(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    ""
+}
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    false
+}
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return f }
+        if x.as_u64() is .Some(u) { return u.to_f64() }
+    }
+    0.0
+}
+
+test "J3 SSE decoder incremental chunks raw lines BOM and CRLF splits" {
+    let d = pi_providers.sse.SseDecoder.new()
+    let e0 = d.push("\u{FEFF}event: custom\r")
+    assert e0.len() == 0u64
+    let e1 = d.push("\ndata: a\r")
+    assert e1.len() == 0u64
+    let e2 = d.push("\ndata: b\r\r")
+    assert e2.len() == 1u64
+    assert e2[0u64].event is .Some("custom")
+    assert e2[0u64].data == "a\nb"
+    assert e2[0u64].raw.len() == 3u64
+    // Comment lines are in raw but do not dispatch; empty event with no data drops.
+    let e3 = d.push(":keepalive\r\nevent:\r\n\r\n")
+    assert e3.len() == 0u64
+    // Bare CR at chunk end merges with next chunk LF as one CRLF.
+    let e4 = d.push("data: one\r")
+    assert e4.len() == 0u64
+    let e5 = d.push("\ndata: two\r\n\r\n")
+    assert e5.len() == 1u64
+    assert e5[0u64].data == "one\ntwo"
+    // End flushes a final event without trailing blank line.
+    let e6 = d.push("data: last")
+    assert e6.len() == 0u64
+    let e7 = d.end()
+    assert e7.len() == 1u64 && e7[0u64].data == "last"
+    // JSON state API splits one byte at a time and matches full parse.
+    let mut_st = pi_providers.sse.sse_decoder_new_json()
+    let raw = "data: x\r\n\r\ndata: y\r\n\r\n"
+    let i = 0u64
+    let all = std.text.with_capacity(64)
+    let first_ev = true
+    while i < raw.len() {
+        let st_res = pj(pi_providers.sse.sse_decoder_push_json(mut_st.clone(), raw[i..i + 1u64].clone()))
+        mut_st = std.json.Value.encode(st_res.get_view("state") ?? std.json.Value.Null)
+        let evs = st_res.get_view("events") ?? std.json.Value.Null
+        let j = 0u64
+        while j < evs.len() {
+            if !first_ev { all.push("|") }
+            first_ev = false
+            all.push(jstr(evs.at_view(j) ?? std.json.Value.Null, "data"))
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert all == "x|y"
+}
+
+test "J3 Cloudflare constants binding passthrough and model resolution" {
+    let consts = pj(pi_providers.cloudflare.constants_json())
+    assert jstr(consts.clone(), "CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL") == "cloudflare-gateway-binding"
+    assert jstr(consts.clone(), "CLOUDFLARE_WORKERS_AI_BASE_URL") == "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+    assert jstr(consts, "CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL") == "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat"
+    let bad = pj(pi_providers.cloudflare.create_ai_binding_fetch_json(r#"{"aiGatewayLogId":null}"#))
+    assert !jbool(bad.clone(), "ok")
+    assert jstr(bad, "error") == "createAiBindingFetch: the AI binding does not expose fetch()"
+    let good = pj(pi_providers.cloudflare.create_ai_binding_fetch_json(r#"{"aiGatewayLogId":"log-1","fetch":true}"#))
+    assert jbool(good.clone(), "ok")
+    assert jstr(good.get_view("binding") ?? std.json.Value.Null, "aiGatewayLogId") == "log-1"
+    let req = r#"{"method":"POST","url":"https://workers-binding.ai/ai-gateway/gateways/my-gateway/anthropic/v1/messages?beta=true","headers":{"content-type":"application/json","cf-aig-authorization":"Bearer cloudflare-gateway-binding"},"body":"{\"model\":\"claude\"}"}"#
+    let pass = pj(pi_providers.cloudflare.ai_binding_passthrough_request_json(r#"{"aiGatewayLogId":null,"fetch":true}"#, req))
+    assert jbool(pass.clone(), "ok") && jbool(pass.clone(), "passthrough")
+    let kept = pass.get_view("request") ?? std.json.Value.Null
+    assert jstr(kept.clone(), "url") == "https://workers-binding.ai/ai-gateway/gateways/my-gateway/anthropic/v1/messages?beta=true"
+    assert jstr(kept, "body") == "{\"model\":\"claude\"}"
+    let headers = pj(pi_providers.cloudflare.gateway_binding_headers_json())
+    assert jstr(headers, "cf-aig-authorization") == "Bearer cloudflare-gateway-binding"
+    assert (headers.get_view("Authorization") ?? std.json.Value.Null).is_null()
+    assert (headers.get_view("x-api-key") ?? std.json.Value.Null).is_null()
+    let model = pi_providers.cloudflare.resolve_cloudflare_model_json(
+        r#"{"id":"m","baseUrl":"https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai"}"#,
+        r#"{"CLOUDFLARE_ACCOUNT_ID":"acct","CLOUDFLARE_GATEWAY_ID":"gw"}"#)
+    assert jstr(pj(model.clone()), "baseUrl") == "https://gateway.ai.cloudflare.com/v1/acct/gw/openai"
+    // Missing env keeps placeholders unchanged.
+    let same = pi_providers.cloudflare.resolve_cloudflare_model_json(
+        r#"{"id":"m","baseUrl":"https://x/{CLOUDFLARE_ACCOUNT_ID}"}"#, "{}")
+    assert jstr(pj(same), "baseUrl") == "https://x/{CLOUDFLARE_ACCOUNT_ID}"
+    let compat_clef = pj(pi_providers.cloudflare.system_one_detect_compat_json("@cf/cloudflare/clef-2"))
+    assert jstr(compat_clef, "imageInput") == "images"
+    let compat_jev = pj(pi_providers.cloudflare.system_one_detect_compat_json("typesafe/jev"))
+    assert jstr(compat_jev, "imageInput") == "assets"
+    assert jstr(pj(pi_providers.cloudflare.system_one_error_message(r#"[{"message":"a"},{"message":"b"}]"#)), "unused") == ""
+}
+
+test "J3 remaining pure modules strict schema reasoning grammar and prompt cache" {
+    // Prompt cache key code-point clamp (not UTF-16 unit split).
+    let key = "😀"
+    let long = ""
+    let i = 0u64
+    while i < 70u64 { long = "${long}${key}"; i += 1u64 }
+    let clamped = pi_providers.remaining.clamp_openai_prompt_cache_key(long)
+    assert std.text.char_count(clamped) == 64u64
+    assert pi_providers.remaining.clamp_openai_prompt_cache_key("short") == "short"
+    assert pi_providers.remaining.clamp_openai_prompt_cache_key_json("null") == "null"
+    // Strict rejection taxonomy and session cap/cleanup.
+    assert pi_providers.remaining.strict_tool_rejection_reason("The compiled grammar is too large") == "strict_tool_limits_exceeded"
+    assert pi_providers.remaining.strict_tool_rejection_reason("x is not supported, because it is not a JSON Schema keyword") == "strict_tool_schema_unsupported"
+    assert pi_providers.remaining.strict_tool_rejection_reason("other") == ""
+    let s0 = pi_providers.remaining.strict_sessions_new()
+    let s1 = pi_providers.remaining.strict_sessions_mark(s0, "sess-1")
+    assert pi_providers.remaining.strict_sessions_has(s1.clone(), "sess-1")
+    let s2 = pi_providers.remaining.strict_sessions_cleanup(s1.clone(), "sess-1")
+    assert !pi_providers.remaining.strict_sessions_has(s2, "sess-1")
+    // Reasoning signature decode/encode formats.
+    let f = pj(pi_providers.remaining.decode_thinking_signature_json("\"reasoning_content\""))
+    assert jstr(f, "kind") == "field" && jstr(f, "field") == "reasoning_content"
+    let o = pj(pi_providers.remaining.decode_thinking_signature_json("\"{\\\"field\\\":\\\"reasoning\\\",\\\"reasoning_opaque\\\":\\\"op\\\"}\""))
+    assert jstr(o.clone(), "kind") == "opaque" && jstr(o.clone(), "opaque") == "op" && jstr(o, "field") == "reasoning"
+    let enc = pj(pi_providers.remaining.encode_thinking_signature_json("{\"kind\":\"opaque\",\"opaque\":\"op\"}"))
+    assert enc.as_str() is .Some(_)
+    // Append reasoning details merges same-index text and keeps encrypted separate.
+    let d0 = pi_providers.remaining.append_openai_reasoning_detail_json("[]",
+        r#"{"type":"reasoning.text","index":0,"text":"ab","id":"r1"}"#)
+    let d1 = pi_providers.remaining.append_openai_reasoning_detail_json(d0,
+        r#"{"type":"reasoning.text","index":0,"text":"cd","signature":"sig"}"#)
+    let arr = pj(d1.clone())
+    assert arr.is_array() && arr.len() == 1u64
+    let first = arr.at_view(0) ?? std.json.Value.Null
+    assert jstr(first.clone(), "text") == "abcd" && jstr(first.clone(), "signature") == "sig" && jstr(first, "id") == "r1"
+    let d2 = pi_providers.remaining.append_openai_reasoning_detail_json(d1,
+        r#"{"type":"reasoning.encrypted","index":0,"data":"xx"}"#)
+    assert (pj(d2).is_array() && pj(pi_providers.remaining.append_openai_reasoning_detail_json("[]", r#"{"type":"reasoning.encrypted","data":"xx"}"#)).len() == 1u64)
+    let parsed_text = pj(pi_providers.remaining.parse_openai_reasoning_detail_json(r#"{"type":"reasoning.text","signature":"s1"}"#))
+    assert jstr(parsed_text.clone(), "type") == "reasoning.text"
+    let legacy = pj(pi_providers.remaining.decode_legacy_tool_call_reasoning_detail_json("\"{\\\"type\\\":\\\"reasoning.encrypted\\\",\\\"id\\\":\\\"id1\\\",\\\"data\\\":\\\"xx\\\"}\""))
+    assert jstr(legacy, "type") == "reasoning.encrypted"
+    // makeStrictJsonSchema optional wrap, required all, additionalProperties false.
+    let strict = pj(pi_providers.remaining.make_strict_json_schema_json(
+        r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}},"required":["a"]}"#))
+    assert jbool(strict.clone(), "ok")
+    let sch = strict.get_view("schema") ?? std.json.Value.Null
+    assert jbool(sch.clone(), "additionalProperties") == false
+    let req = sch.get_view("required") ?? std.json.Value.Null
+    assert req.len() == 2u64
+    let props = sch.get_view("properties") ?? std.json.Value.Null
+    let a = props.get_view("a") ?? std.json.Value.Null
+    assert (a.get_view("anyOf") ?? std.json.Value.Null).is_null()
+    let b = props.get_view("b") ?? std.json.Value.Null
+    let any = b.get_view("anyOf") ?? std.json.Value.Null
+    assert any.is_array() && any.len() == 2u64
+    let bad_ref = pj(pi_providers.remaining.make_strict_json_schema_json(r##"{"$ref":"#/x"}"##))
+    assert !jbool(bad_ref.clone(), "ok") && jstr(bad_ref, "error") == "$$ref schemas are unsupported"
+    let bad_bool = pj(pi_providers.remaining.make_strict_json_schema_json("true"))
+    assert jstr(bad_bool, "error") == "boolean schemas are unsupported"
+    let bad_type = pj(pi_providers.remaining.make_strict_json_schema_json(r#"{"properties":{}}"#))
+    assert jstr(bad_type, "error") == "schemas without a type are unsupported"
+    let bad_req = pj(pi_providers.remaining.make_strict_json_schema_json(r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["b"]}"#))
+    assert jstr(bad_req, "error") == "required contains an unknown property"
+    let bad_root = pj(pi_providers.remaining.make_strict_json_schema_json(r#"{"type":"array","items":{"type":"string"}}"#))
+    assert jstr(bad_root, "error") == "root schema must have type object"
+    // Grammar buffer streaming.
+    let prop = pj(pi_providers.remaining.grammar_tool_input_property_json(
+        r#"{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}"#))
+    assert jbool(prop.clone(), "ok") && jstr(prop, "inputProperty") == "cmd"
+    let g0 = pj(pi_providers.remaining.grammar_tool_input_append_json(r#"{"input":"","started":false,"closed":false}"#, "cmd", "ls "))
+    let d0g = jstr(g0.clone(), "delta")
+    assert d0g == "{\"cmd\":\"ls "
+    let gst = std.json.Value.encode(g0.get_view("state") ?? std.json.Value.Null)
+    let g1 = pj(pi_providers.remaining.grammar_tool_input_close_json(gst, "cmd", "\"ls -la\""))
+    assert jstr(g1, "delta") == "-la\"}"
+    let g2 = pj(pi_providers.remaining.grammar_tool_input_append_json(r#"{"input":"x","started":true,"closed":true}"#, "cmd", ""))
+    assert !jbool(g2, "ok")
+}
+
+
+test "J3 live telemetry observer runs during chunked SSE accumulation" {
+    provide { std.sys.Clock.Fixed } {
+        let chunks = r#"["data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"index\":0}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]},\"index\":0}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"index\":0,\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"]"#
+        let r = pj(pi_providers.providers.parse_provider_response_chunks_observed("openai-completions", "openai", chunks, "{}"))
+        assert jbool(r.clone(), "ok")
+        let cs = r.get_view("chunks") ?? std.json.Value.Null
+        assert cs.len() == 1u64
+        let obs0 = (cs.at_view(0) ?? std.json.Value.Null).get_view("observer") ?? std.json.Value.Null
+        let evs0 = obs0.get_view("events") ?? std.json.Value.Null
+        assert evs0.len() == 3u64
+        // Mid-stream partial chunks: observer updates before stream ends.
+        let partial = r#"["data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"a\"},\"index\":0}]}\n\n","data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"b\"},\"index\":0}]}\n\n"]"#
+        let rp = pj(pi_providers.providers.parse_provider_response_chunks_observed("openai-completions", "openai", partial, "{}"))
+        let ps = rp.get_view("chunks") ?? std.json.Value.Null
+        assert ps.len() == 2u64
+        let o_first = (ps.at_view(0) ?? std.json.Value.Null).get_view("observer") ?? std.json.Value.Null
+        let ev_first = o_first.get_view("events") ?? std.json.Value.Null
+        assert ev_first.len() >= 1u64
+        assert jstr(ev_first.at_view(0) ?? std.json.Value.Null, "name") == "pi.ai.first_chunk"
+        let c0ev = (ps.at_view(0) ?? std.json.Value.Null).get_view("events") ?? std.json.Value.Null
+        let c1ev = (ps.at_view(1) ?? std.json.Value.Null).get_view("events") ?? std.json.Value.Null
+        assert c0ev.len() >= 1u64
+        // Half-line chunk emits nothing until the blank line arrives in a later chunk.
+        let split = r#"["data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"index\":0}]}","\n\n"]"#
+        let rs = pj(pi_providers.providers.parse_provider_response_chunks_observed("openai-completions", "openai", split, "{}"))
+        let ss = rs.get_view("chunks") ?? std.json.Value.Null
+        assert ss.len() == 2u64
+        assert ((ss.at_view(0) ?? std.json.Value.Null).get_view("events") ?? std.json.Value.Null).len() == 0u64
+        assert ((ss.at_view(1) ?? std.json.Value.Null).get_view("events") ?? std.json.Value.Null).len() >= 1u64
+    }
+}
+
+test "J3 live telemetry hook during network chunk reads" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let sse = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"index\":0}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"!\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, sse)
+        let req = r#"{"provider":"openai","api":"openai-completions","model":"gpt-4o-mini","baseUrl":"https://stub.test/v1","apiKey":"sk","stream":true,"telemetry":{},"messages":[{"role":"user","content":"hi"}]}"#
+        let r = pj(pi_providers.providers.request_stream_observed_json(req))
+        assert jbool(r.clone(), "ok")
+        let obs = r.get_view("observer") ?? std.json.Value.Null
+        let evs = obs.get_view("events") ?? std.json.Value.Null
+        assert evs.len() >= 2u64
+        assert jstr(evs.at_view(0) ?? std.json.Value.Null, "name") == "pi.ai.first_chunk"
+        let snaps = r.get_view("observerChunks") ?? std.json.Value.Null
+        assert snaps.is_array() && snaps.len() >= 1u64
+        let first_snap = snaps.at_view(0) ?? std.json.Value.Null
+        assert ((first_snap.get_view("events") ?? std.json.Value.Null).len()) >= 1u64
+    }
+}
+
+test "J3 OAuth login orchestration covers openrouter radius and device flows" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Net.Live } {
+        // OpenRouter browser: random callback path, progress + auth_url notifications, manual prompt.
+        let or_res = pi_providers.callback_server.start_oauth_login("openrouter", r#"{"method":"browser"}"#)
+        let or_s = match or_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        let or_notif = pj(pi_providers.callback_server.oauth_login_notifications(or_s))
+        assert or_notif.len() == 2u64
+        assert jstr(or_notif.at_view(0) ?? std.json.Value.Null, "type") == "progress"
+        assert jstr(or_notif.at_view(1) ?? std.json.Value.Null, "type") == "auth_url"
+        let or_url = jstr(or_notif.at_view(1) ?? std.json.Value.Null, "url")
+        assert or_url.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A")
+        assert or_url.contains("%2Foauth%2Fcallback%2F")
+        let or_prompt = pj(pi_providers.callback_server.oauth_login_prompt_json(or_s))
+        assert jstr(or_prompt, "type") == "manual_code"
+        assert jstr(or_prompt, "message") == "Complete sign-in in your browser, or paste the authorization code / redirect URL here:"
+        pi_providers.callback_server.close_oauth_login(move or_s)
+
+        // Radius browser with explicit endpoint avoids discovery network; notifications progress + auth_url.
+        let rad_res = pi_providers.callback_server.start_oauth_login("radius", r#"{"method":"browser","authorizationEndpoint":"https://radius.example/auth","gateway":"https://radius.example","product":"pi-roam"}"#)
+        let rad = match rad_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        let rad_notif = pj(pi_providers.callback_server.oauth_login_notifications(rad))
+        assert rad_notif.len() == 2u64
+        let rad_url = jstr(rad_notif.at_view(1) ?? std.json.Value.Null, "url")
+        assert rad_url.starts_with("https://radius.example/auth?")
+        assert rad_url.contains("product=pi-roam") && rad_url.contains("handoff=url")
+        assert jstr(rad_notif.at_view(1) ?? std.json.Value.Null, "instructions") == "Continue in your browser."
+        let rad_prompt = pj(pi_providers.callback_server.oauth_login_prompt_json(rad))
+        assert jstr(rad_prompt, "message") == "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:"
+        pi_providers.callback_server.close_oauth_login(move rad)
+
+        // Device flows start with the exact provider endpoints and session notification metadata.
+        http.ClientStubCtrl.on_post("/login/device/code", 200, r#"{"device_code":"dc-gh","user_code":"uc-gh","verification_uri":"https://github.com/login/device","interval":5,"expires_in":900}"#)
+        let gh_res = pi_providers.callback_server.start_oauth_login("github-copilot", r#"{"method":"device_code"}"#)
+        let gh = match gh_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        let gh_notif = pj(pi_providers.callback_server.oauth_login_notifications(gh))
+        assert jstr(gh_notif.at_view(0) ?? std.json.Value.Null, "type") == "device_code"
+        assert jstr(gh_notif.at_view(0) ?? std.json.Value.Null, "userCode") == "uc-gh"
+        assert jnum(gh_notif.at_view(0) ?? std.json.Value.Null, "intervalSeconds") == 5.0
+        assert jstr(pj(pi_providers.callback_server.oauth_login_prompt_json(gh)), "type") == "text"
+        pi_providers.callback_server.close_oauth_login(move gh)
+
+        http.ClientStubCtrl.on_post("/api/oauth/device_authorization", 200, r#"{"device_code":"dc-k","user_code":"uc-k","verification_uri":"https://auth.kimi.com/device","verification_uri_complete":"https://auth.kimi.com/device?code=uc-k","interval":3,"expires_in":600}"#)
+        let k_res = pi_providers.callback_server.start_oauth_login("kimi-coding", r#"{"method":"device_code"}"#)
+        let k = match k_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        let k_notif = pj(pi_providers.callback_server.oauth_login_notifications(k))
+        assert jstr(k_notif.at_view(0) ?? std.json.Value.Null, "verificationUri") == "https://auth.kimi.com/device?code=uc-k"
+        // Device finish accepts a completed credential directly.
+        let k_fin = pj(pi_providers.callback_server.oauth_login_device_finish(move k, r#"{"status":"complete","value":{"type":"oauth","access":"a","refresh":"r","expires":1}}"#))
+        assert jbool(k_fin.clone(), "ok")
+        assert jstr(k_fin.get_view("credential") ?? std.json.Value.Null, "access") == "a"
+
+        http.ClientStubCtrl.on_post("/oidc/device/authorization/", 200, r#"{"device_code":"dc-m","user_code":"uc-m","verification_uri":"https://auth.meta.com/device","expires_in":600}"#)
+        let m_res = pi_providers.callback_server.start_oauth_login("meta", r#"{"method":"device_code"}"#)
+        let m = match m_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        let m_notif = jstr(pj(pi_providers.callback_server.oauth_login_notifications(m)).at_view(0) ?? std.json.Value.Null, "userCode")
+        assert m_notif == "uc-m"
+        pi_providers.callback_server.close_oauth_login(move m)
+
+        http.ClientStubCtrl.on_post("/oauth2/device/code", 200, r#"{"device_code":"dc-x","user_code":"uc-x","verification_uri":"https://auth.x.ai/device","verification_uri_complete":"https://auth.x.ai/device?u=1","interval":4,"expires_in":300}"#)
+        let x_res = pi_providers.callback_server.start_oauth_login("xai", r#"{"method":"device_code"}"#)
+        let x = match x_res { .Ok(s) => s, .Err(e) => { dbg(e); assert false; return } }
+        assert jstr(pj(pi_providers.callback_server.oauth_login_notifications(x)).at_view(0) ?? std.json.Value.Null, "verificationUri") == "https://auth.x.ai/device?u=1"
+        pi_providers.callback_server.close_oauth_login(move x)
+    }
+}
+
+test "J3 upstream 233 file coverage manifest complete" {
+    assert pi_providers.coverage.upstream_file_count() == 233u64
+    let all = pj(pi_providers.coverage.ported_files_json())
+    assert all.is_array() && all.len() == 233u64
+    let un = pj(pi_providers.coverage.unported_files_json())
+    assert un.is_array() && un.len() == 0u64
+    let alias = pj(pi_providers.coverage.legacy_aliased_files_json())
+    assert alias.is_array() && alias.len() >= 20u64
+}

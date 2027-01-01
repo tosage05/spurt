@@ -1,0 +1,1007 @@
+/// Exact port of `@earendil-works/pi-telemetry` (memory.ts, metrics.ts, noop.ts, render.ts) as a
+/// serializable JSON state machine. The JavaScript API is async callback-based; Blood has no async
+/// runtime, so spans/measurements are recorded through explicit start/add/end commands over the same
+/// stored state and queried/rendered with the exact upstream semantics.
+namespace pi_base.telemetry
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn num_str(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n.is_nan() || n.is_infinite() { return "null" }
+    if n == std.f64.floor(n) && n > -9_000_000_000_000_000.0 && n < 9_000_000_000_000_000.0 {
+        let out = std.text.with_capacity(24)
+        std.text.push_i64(mut out, n.to_i64())
+        return out
+    }
+    let out = std.text.with_capacity(32)
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+pub fn microseconds(ms: f64) -> f64 {
+    std.f64.round(ms * 1000.0) / 1000.0
+}
+
+/// Wall clock in milliseconds at microsecond resolution (upstream `telemetryNow()` rounds to µs).
+pub fn telemetry_now() -> f64 needs { std.sys.Clock } {
+    microseconds(std.time.wall_ns().to_f64() / 1_000_000.0)
+}
+
+fn get(v: std.json.Value, key: str) -> std.json.Value {
+    pi_base.types.obj_get(v, key) ?? .Null
+}
+
+fn vstr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+fn vnum(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => std.num.parse_f64(value.text) catch { _ => 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn copy_attrs(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if values[i] is .Null { continue }
+                let val = match values[i].clone() {
+                    .List { items } => {
+                        let b = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+                        pi_base.types.jlist(b)
+                    },
+                    other => other,
+                }
+                out.push(keys[i].clone(), val)
+            }
+            out.finish()
+        },
+        _ => pi_base.types.empty_object(),
+    }
+}
+
+/// Upstream `escaped(text)` in render.ts: C0/C1 controls and DEL as lowercase `\uXXXX`.
+pub fn escape_control(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i < bs.len {
+        let d = std.text.decode_char(text, i)
+        let cp = d.c.to_u64()
+        if cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) {
+            out.push("\\u")
+            let nibs = "0123456789abcdef"
+            let a = (cp >> 12) & 15
+            let b = (cp >> 8) & 15
+            let c = (cp >> 4) & 15
+            let d = cp & 15
+            out.push(nibs[a..a + 1].clone())
+            out.push(nibs[b..b + 1].clone())
+            out.push(nibs[c..c + 1].clone())
+            out.push(nibs[d..d + 1].clone())
+        } else {
+            out.push(text[i..i + d.len].clone())
+        }
+        i += d.len
+    }
+    out
+}
+
+fn json_compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(json_compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() {
+                parts.push("${jstr(keys[i].clone())}:${json_compact(values[i].clone())}")
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn format_attrs(attrs: std.json.Value) -> str {
+    if !(attrs is .Object { .. }) { return "" }
+    let out = ""
+    match attrs {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push(" ${escape_control(keys[i].clone())}=${json_compact(values[i].clone())}")
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn fmt_num(n: f64) -> str {
+    num_str(n)
+}
+
+fn span_id_of(s: std.json.Value) -> str {
+    vstr(get(s, "id"))
+}
+
+fn span_started(s: std.json.Value) -> f64 {
+    vnum(get(s, "startedMs"))
+}
+
+fn span_parent(s: std.json.Value) -> Option<str> {
+    match get(s, "parentId") {
+        .Str { value } => .Some(value),
+        .Null => .None,
+        _ => .None,
+    }
+}
+
+/// Upstream `renderTrace(spans)` with exact ordering, dedupe by id, iterative depth walk.
+pub fn render_trace(spans_json: str) -> str {
+    let parsed = pi_base.types.parse_or_null(spans_json)
+    let input: Vec<std.json.Value> = Vec.new()
+    if parsed is .List { items } {
+        for i in 0..items.len() { input.push(items[i].clone()) }
+    }
+    // byId map: first or last? JS new Map(spans.map(span => [span.id, span])) keeps last occurrence.
+    let ids: Vec<str> = Vec.new()
+    let by_id: Vec<std.json.Value> = Vec.new()
+    for i in 0..input.len() {
+        let id = span_id_of(input[i].clone())
+        let found = false
+        for j in 0..ids.len() {
+            if ids[j] == id {
+                by_id[j] = input[i].clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            ids.push(id)
+            by_id.push(input[i].clone())
+        }
+    }
+    // Stable sort by startedMs ascending (equal keeps map insertion order).
+    for i in 1..by_id.len() {
+        let cur_s = by_id[i].clone()
+        let cur_t = span_started(cur_s.clone())
+        let mj = i
+        while mj > 0 && span_started(by_id[mj - 1].clone()) > cur_t {
+            by_id[mj] = by_id[mj - 1].clone()
+            mj -= 1
+        }
+        by_id[mj] = cur_s.clone()
+    }
+    // roots and children
+    let roots: Vec<std.json.Value> = Vec.new()
+    let child_parent: Vec<str> = Vec.new()
+    let children: Vec<Vec<std.json.Value>> = Vec.new()
+    for span in by_id {
+        let pid = span_parent(span.clone())
+        let is_root = true
+        if pid is .Some(p) {
+            for j in 0..ids.len() {
+                if ids[j] == p { is_root = false; break }
+            }
+            if !is_root {
+                let found_group = false
+                for g in 0..child_parent.len() {
+                    if child_parent[g] == p {
+                        children[g].push(span.clone())
+                        found_group = true
+                        break
+                    }
+                }
+                if !found_group {
+                    child_parent.push(p)
+                    let vec: Vec<std.json.Value> = Vec.new()
+                    vec.push(span.clone())
+                    children.push(vec)
+                }
+            }
+        }
+        if is_root { roots.push(span.clone()) }
+    }
+    let lines: Vec<str> = Vec.new()
+    // pending stack: roots reversed to pop in order; each stack entry has span, depth
+    let stack_span: Vec<std.json.Value> = Vec.new()
+    let stack_depth: Vec<u64> = Vec.new()
+    let r = roots.len()
+    let ri = r
+    while ri > 0 {
+        ri -= 1
+        stack_span.push(roots[ri].clone())
+        stack_depth.push(0)
+    }
+    while stack_span.len() > 0 {
+        let idx = stack_span.len() - 1
+        let span = stack_span[idx].clone()
+        let depth = stack_depth[idx]
+        stack_span.truncate(stack_span.len() - 1)
+        stack_depth.truncate(stack_depth.len() - 1)
+        let indent = std.text.repeat("  ", depth)
+        let merr = ""
+        let st = get(span.clone(), "status")
+        if vstr(get(st.clone(), "status")) == "error" {
+            merr = " error"
+            let e = get(st.clone(), "error")
+            if e is .Object { .. } {
+                merr.push(" ${escape_control(vstr(get(e.clone(), "name")))}: ${escape_control(vstr(get(e, "message")))}")
+            }
+        }
+        let dur = microseconds(vnum(get(span.clone(), "endedMs")) - vnum(get(span.clone(), "startedMs")))
+        let name = vstr(get(span.clone(), "name"))
+        let attrs = format_attrs(get(span.clone(), "attributes"))
+        lines.push("${indent}${escape_control(name)}${attrs} (${fmt_num(dur)}ms)${merr}")
+        let events = get(span.clone(), "events")
+        if events is .List { items } {
+            for _idx_ev in 0..items.len() {
+                let ev = items[_idx_ev].clone()
+                let ev_attrs = format_attrs(get(ev.clone(), "attributes"))
+                let ev_name = escape_control(vstr(get(ev.clone(), "name")))
+                let ev_time = fmt_num(microseconds(vnum(get(ev.clone(), "timeMs"))))
+                lines.push("${indent}  · ${ev_name}${ev_attrs} (+${ev_time}ms)")
+            }
+        }
+        let links = get(span.clone(), "links")
+        if links is .List { items } {
+            for _idx_lk in 0..items.len() {
+                let lk = items[_idx_lk].clone()
+                let lk_attrs = format_attrs(get(lk.clone(), "attributes"))
+                let trace_id = escape_control(vstr(get(lk.clone(), "traceId")))
+                let span_id = escape_control(vstr(get(lk.clone(), "spanId")))
+                lines.push("${indent}  → link trace ${trace_id} span ${span_id}${lk_attrs}")
+            }
+        }
+        let sid = span_id_of(span.clone())
+        for g in 0..child_parent.len() {
+            if child_parent[g] == sid {
+                let ch = children[g]
+                let ci = ch.len()
+                while ci > 0 {
+                    ci -= 1
+                    stack_span.push(ch[ci].clone())
+                    stack_depth.push(depth + 1)
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// In-memory recorder state machine
+// ---------------------------------------------------------------------------
+
+/// New recorder state: `{scope, nextSpanId:1, nextEndSequence:1, spans:[], measurements:[]}`.
+pub fn state_new(scope: str) -> str {
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("scope", pi_base.types.jstr(scope)),
+        ("nextSpanId", pi_base.types.ju64(1)),
+        ("nextEndSequence", pi_base.types.ju64(1)),
+        ("spans", pi_base.types.jlist(std.buf.new<std.json.Value>())),
+        ("measurements", pi_base.types.jlist(std.buf.new<std.json.Value>())),
+    ]))
+}
+
+fn span_field(context: std.json.Value, key: str) -> str {
+    match get(context, key) {
+        .Str { value } => value,
+        _ => "",
+    }
+}
+
+fn carrier_id(context: std.json.Value) -> str {
+    "${span_field(context.clone(), "pi-memory-scope")}:${span_field(context, "pi-memory-span")}"
+}
+
+fn copy_status(st: std.json.Value) -> std.json.Value {
+    if vstr(get(st.clone(), "status")) == "error" {
+        let e = get(st.clone(), "error")
+        if e is .Object { .. } {
+            return pi_base.types.obj_of([
+                ("status", pi_base.types.jstr("error")),
+                ("error", pi_base.types.obj_of([
+                    ("name", pi_base.types.jstr(vstr(get(e.clone(), "name")))),
+                    ("message", pi_base.types.jstr(vstr(get(e, "message")))),
+                ])),
+            ])
+        }
+        return pi_base.types.obj_of([("status", pi_base.types.jstr("error"))])
+    }
+    pi_base.types.obj_of([("status", pi_base.types.jstr("ok"))])
+}
+
+fn find_span_idx(spans: std.json.Value, id: u64) -> Option<u64> {
+    if spans is .List { items } {
+        for i in 0..items.len() {
+            if get(items[i].clone(), "id") is .Number { value } {
+                let n = std.num.parse_u64(value.text) catch { _ => u64.MAX }
+                if n == id { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+fn replace_span(state_in: std.json.Value, idx: u64, span: std.json.Value) -> std.json.Value {
+    let state = state_in.clone()
+    let spans = get(state.clone(), "spans")
+    if spans is .List { items } {
+        let b = std.buf.new<std.json.Value>()
+        for i in 0..items.len() {
+            if i == idx { std.buf.push(mut b, span.clone()) } else { std.buf.push(mut b, items[i].clone()) }
+        }
+        return pi_base.types.obj_set(state, "spans", pi_base.types.jlist(b))
+    }
+    state
+}
+
+fn now_span_id(state: std.json.Value) -> u64 {
+    match get(state, "nextSpanId") {
+        .Number { value } => std.num.parse_u64(value.text) catch { _ => 1 },
+        _ => 1,
+    }
+}
+
+/// Start a span. `opts_json`: `{name, attributes, links?, parentContext?, startedMs?}`.
+/// Returns `{state, spanId, context}`; parentContext recognized uses its trace and (same scope) local parent.
+pub fn start_span(state_json: str, opts_json: str) -> str needs { std.sys.Clock } {
+    let state = pi_base.types.parse_or_null(state_json)
+    let opts = pi_base.types.parse_or_null(opts_json)
+    let scope = vstr(get(state.clone(), "scope"))
+    let id = now_span_id(state.clone())
+    let name = vstr(get(opts.clone(), "name"))
+    let attrs = copy_attrs(get(opts.clone(), "attributes"))
+    let started = match get(opts.clone(), "startedMs") {
+        .Number { value } => std.num.parse_f64(value.text) catch { _ => telemetry_now() },
+        _ => telemetry_now(),
+    }
+    let parent_id_val: std.json.Value = .Null
+    let parent_ctx_val: std.json.Value = .Null
+    let trace_val = "${scope}:${id}"
+    let pc = get(opts.clone(), "parentContext")
+    if pc is .Object { .. } {
+        let pscope = span_field(pc.clone(), "pi-memory-scope")
+        let pspan = span_field(pc.clone(), "pi-memory-span")
+        let ptrace = span_field(pc.clone(), "pi-memory-trace")
+        if pscope.len() > 0 && pspan.len() > 0 && ptrace.len() > 0 {
+            parent_ctx_val = pc.clone()
+            trace_val = ptrace
+            if pscope == scope {
+                let lid = std.num.parse_u64(pspan) catch { _ => 0 }
+                if lid > 0 { parent_id_val = pi_base.types.ju64(lid) }
+                // localId is set even when li is no longer present? upstream localId = Number(span); parentId returned.
+                if lid > 0 { parent_id_val = pi_base.types.ju64(lid) } else { parent_id_val = .Null }
+            }
+        }
+    }
+    // Links copied from options
+    let links_b = std.buf.new<std.json.Value>()
+    let links_in = get(opts.clone(), "links")
+    if links_in is .List { items } {
+        for _idx_lk in 0..items.len() {
+            let lk = items[_idx_lk].clone()
+            let ctx = get(lk.clone(), "context")
+            if ctx is .Object { .. } {
+                let lscope = span_field(ctx.clone(), "pi-memory-scope")
+                let lspan = span_field(ctx.clone(), "pi-memory-span")
+                let ltrace = span_field(ctx.clone(), "pi-memory-trace")
+                if lscope.len() > 0 && lspan.len() > 0 && ltrace.len() > 0 {
+                    std.buf.push(mut links_b, pi_base.types.obj_of([
+                        ("context", pi_base.types.obj_of([
+                            ("pi-memory-scope", pi_base.types.jstr(lscope)),
+                            ("pi-memory-span", pi_base.types.jstr(lspan)),
+                            ("pi-memory-trace", pi_base.types.jstr(ltrace)),
+                        ])),
+                        ("attributes", copy_attrs(get(lk.clone(), "attributes"))),
+                    ]))
+                }
+            }
+        }
+    }
+    let context = pi_base.types.obj_of([
+        ("pi-memory-scope", pi_base.types.jstr(scope)),
+        ("pi-memory-span", pi_base.types.jstr("${id}")),
+        ("pi-memory-trace", pi_base.types.jstr(trace_val)),
+    ])
+    let span = pi_base.types.obj_of([
+        ("id", pi_base.types.ju64(id)),
+        ("parentId", parent_id_val),
+        ("context", context.clone()),
+        ("parentContext", parent_ctx_val),
+        ("links", pi_base.types.jlist(links_b)),
+        ("name", pi_base.types.jstr(name)),
+        ("startedMs", pi_base.types.jf64(started)),
+        ("endedMs", .Null),
+        ("attributes", attrs),
+        ("events", pi_base.types.jlist(std.buf.new<std.json.Value>())),
+        ("status", pi_base.types.obj_of([("status", pi_base.types.jstr("ok"))])),
+        ("explicitStatus", pi_base.types.jbool(false)),
+        ("settled", pi_base.types.jbool(false)),
+    ])
+    let spans = get(state.clone(), "spans")
+    let sb = std.buf.new<std.json.Value>()
+    if spans is .List { items } { for i in 0..items.len() { std.buf.push(mut sb, items[i].clone()) } }
+    std.buf.push(mut sb, span)
+    let new_state = pi_base.types.obj_set(
+        pi_base.types.obj_set(state, "spans", pi_base.types.jlist(sb)),
+        "nextSpanId", pi_base.types.ju64(id + 1))
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("state", pi_base.types.jstr(pi_base.types.encode(new_state))),
+        ("spanId", pi_base.types.ju64(id)),
+        ("context", pi_base.types.jstr(pi_base.types.encode(context))),
+    ]))
+}
+
+pub fn add_event(state_json: str, span_id: u64, name: str, attrs_json: str, time_ms: f64) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    if find_span_idx(get(state.clone(), "spans"), span_id) is .Some(idx) {
+        let items = match get(state.clone(), "spans") { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let span = items[idx].clone()
+        if !pi_base.types.value_as_bool(get(span.clone(), "settled"), false) {
+            let events = get(span.clone(), "events")
+            let eb = std.buf.new<std.json.Value>()
+            if events is .List { items } { for i in 0..items.len() { std.buf.push(mut eb, items[i].clone()) } }
+            std.buf.push(mut eb, pi_base.types.obj_of([
+                ("name", pi_base.types.jstr(name)),
+                ("timeMs", pi_base.types.jf64(microseconds(time_ms))),
+                ("attributes", copy_attrs(pi_base.types.parse_or_null(attrs_json))),
+            ]))
+            let updated = pi_base.types.obj_set(span, "events", pi_base.types.jlist(eb))
+            return pi_base.types.encode(replace_span(state, idx, updated))
+        }
+    }
+    pi_base.types.encode(state)
+}
+
+pub fn add_link(state_json: str, span_id: u64, link_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    if find_span_idx(get(state.clone(), "spans"), span_id) is .Some(idx) {
+        let items = match get(state.clone(), "spans") { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let span = items[idx].clone()
+        if !pi_base.types.value_as_bool(get(span.clone(), "settled"), false) {
+            let lk = pi_base.types.parse_or_null(link_json)
+            let ctx = get(lk.clone(), "context")
+            if ctx is .Object { .. } {
+                let ls = span_field(ctx.clone(), "pi-memory-scope")
+                let lp = span_field(ctx.clone(), "pi-memory-span")
+                let lt = span_field(ctx.clone(), "pi-memory-trace")
+                if ls.len() > 0 && lp.len() > 0 && lt.len() > 0 {
+                    let links = get(span.clone(), "links")
+                    let lb = std.buf.new<std.json.Value>()
+                    if links is .List { items } { for i in 0..items.len() { std.buf.push(mut lb, items[i].clone()) } }
+                    std.buf.push(mut lb, pi_base.types.obj_of([
+                        ("context", pi_base.types.obj_of([
+                            ("pi-memory-scope", pi_base.types.jstr(ls)),
+                            ("pi-memory-span", pi_base.types.jstr(lp)),
+                            ("pi-memory-trace", pi_base.types.jstr(lt)),
+                        ])),
+                        ("attributes", copy_attrs(get(lk, "attributes"))),
+                    ]))
+                    let updated = pi_base.types.obj_set(span, "links", pi_base.types.jlist(lb))
+                    return pi_base.types.encode(replace_span(state, idx, updated))
+                }
+            }
+        }
+    }
+    pi_base.types.encode(state)
+}
+
+pub fn set_attributes(state_json: str, span_id: u64, attrs_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    if find_span_idx(get(state.clone(), "spans"), span_id) is .Some(idx) {
+        let items = match get(state.clone(), "spans") { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let span = items[idx].clone()
+        if !pi_base.types.value_as_bool(get(span.clone(), "settled"), false) {
+            let cur = get(span.clone(), "attributes")
+            let add = copy_attrs(pi_base.types.parse_or_null(attrs_json))
+            let merged = cur.clone()
+            if add is .Object { keys, values } {
+                for i in 0..keys.len() { merged = pi_base.types.obj_set(merged, keys[i].clone(), values[i].clone()) }
+            }
+            let updated = pi_base.types.obj_set(span, "attributes", merged)
+            return pi_base.types.encode(replace_span(state, idx, updated))
+        }
+    }
+    pi_base.types.encode(state)
+}
+
+pub fn set_status(state_json: str, span_id: u64, status_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    if find_span_idx(get(state.clone(), "spans"), span_id) is .Some(idx) {
+        let items = match get(state.clone(), "spans") { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let span = items[idx].clone()
+        if !pi_base.types.value_as_bool(get(span.clone(), "settled"), false) {
+            let st = copy_status(pi_base.types.parse_or_null(status_json))
+            let updated = pi_base.types.obj_set(
+                pi_base.types.obj_set(span, "status", st),
+                "explicitStatus", pi_base.types.jbool(true))
+            return pi_base.types.encode(replace_span(state, idx, updated))
+        }
+    }
+    pi_base.types.encode(state)
+}
+
+/// End a span at `ended_ms` (or `null` -> current telemetryNow+clock elapsed not modeled; caller passes absolute end).
+pub fn end_span(state_json: str, span_id: u64, ended_ms: f64, error_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    if find_span_idx(get(state.clone(), "spans"), span_id) is .Some(idx) {
+        let items = match get(state.clone(), "spans") { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let span = items[idx].clone()
+        let explicit = pi_base.types.value_as_bool(get(span.clone(), "explicitStatus"), false)
+        let updated = pi_base.types.obj_set(
+            pi_base.types.obj_set(span.clone(), "settled", pi_base.types.jbool(true)),
+            "endedMs", pi_base.types.jf64(microseconds(ended_ms)))
+        let seq = match get(state.clone(), "nextEndSequence") {
+            .Number { value } => std.num.parse_u64(value.text) catch { _ => 1 },
+            _ => 1,
+        }
+        updated = pi_base.types.obj_set(updated, "endSequence", pi_base.types.ju64(seq))
+        if !explicit {
+            let err = pi_base.types.parse_or_null(error_json)
+            if err is .Object { .. } {
+                let ename = vstr(get(err.clone(), "name"))
+                let emsg = vstr(get(err, "message"))
+                if ename.len() > 0 || emsg.len() > 0 {
+                    updated = pi_base.types.obj_set(updated, "status", pi_base.types.obj_of([
+                        ("status", pi_base.types.jstr("error")),
+                        ("error", pi_base.types.obj_of([
+                            ("name", pi_base.types.jstr(ename)),
+                            ("message", pi_base.types.jstr(emsg)),
+                        ])),
+                    ]))
+                } else {
+                    updated = pi_base.types.obj_set(updated, "status", pi_base.types.obj_of([("status", pi_base.types.jstr("error"))]))
+                }
+            }
+        }
+        let st2 = pi_base.types.obj_set(state, "nextEndSequence", pi_base.types.ju64(seq + 1))
+        return pi_base.types.encode(replace_span(st2, idx, updated))
+    }
+    pi_base.types.encode(state)
+}
+
+/// Record a metric measurement (`kind`: counter/upDownCounter/histogram). `opts_json` supports
+/// description, unit, boundaries; `attrs_json`; `context_json` (span context or null).
+pub fn record_metric(state_json: str, kind: str, name: str, value: f64, attrs_json: str, opts_json: str, context_json: str) -> str needs { std.sys.Clock } {
+    let state = pi_base.types.parse_or_null(state_json)
+    let opts = pi_base.types.parse_or_null(opts_json)
+    let m = pi_base.types.obj_of([
+        ("kind", pi_base.types.jstr(kind)),
+        ("name", pi_base.types.jstr(name)),
+        ("value", pi_base.types.jf64(value)),
+        ("attributes", copy_attrs(pi_base.types.parse_or_null(attrs_json))),
+        ("context", .Null),
+    ])
+    let desc = get(opts.clone(), "description")
+    if desc is .Str { value } { m = pi_base.types.obj_set(m, "description", pi_base.types.jstr(value)) }
+    let unit = get(opts.clone(), "unit")
+    if unit is .Str { value } { m = pi_base.types.obj_set(m, "unit", pi_base.types.jstr(value)) }
+    let bounds = get(opts.clone(), "boundaries")
+    if bounds is .List { .. } {
+        let bb = std.buf.new<std.json.Value>()
+        if bounds is .List { items } { for i in 0..items.len() { std.buf.push(mut bb, items[i].clone()) } }
+        m = pi_base.types.obj_set(m, "boundaries", pi_base.types.jlist(bb))
+    }
+    let ctx = pi_base.types.parse_or_null(context_json)
+    if ctx is .Object { .. } {
+        let cs = span_field(ctx.clone(), "pi-memory-scope")
+        let cp = span_field(ctx.clone(), "pi-memory-span")
+        let ct = span_field(ctx.clone(), "pi-memory-trace")
+        if cs.len() > 0 && cp.len() > 0 && ct.len() > 0 {
+            m = pi_base.types.obj_set(m, "context", pi_base.types.obj_of([
+                ("pi-memory-scope", pi_base.types.jstr(cs)),
+                ("pi-memory-span", pi_base.types.jstr(cp)),
+                ("pi-memory-trace", pi_base.types.jstr(ct)),
+            ]))
+        }
+    }
+    let interval = (std.time.wall_ns().to_f64() / 1_000_000_000.0 / 10.0).to_u64() * 10_000
+    let entry = pi_base.types.obj_of([
+        ("intervalMs", pi_base.types.ju64(interval)),
+        ("measurement", m),
+    ])
+    let ms = get(state.clone(), "measurements")
+    let mb = std.buf.new<std.json.Value>()
+    if ms is .List { items } { for i in 0..items.len() { std.buf.push(mut mb, items[i].clone()) } }
+    std.buf.push(mut mb, entry)
+    pi_base.types.encode(pi_base.types.obj_set(state, "measurements", pi_base.types.jlist(mb)))
+}
+
+/// `getSpans()` detached snapshot list.
+pub fn get_spans(state_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    let out = std.buf.new<std.json.Value>()
+    if get(state.clone(), "spans") is .List { items } {
+        for _idx_span in 0..items.len() {
+            let span = items[_idx_span].clone()
+            let ev_b = std.buf.new<std.json.Value>()
+            if get(span.clone(), "events") is .List { items } {
+                for _i_ev in 0..items.len() {
+                    let ev = items[_i_ev].clone()
+                    std.buf.push(mut ev_b, pi_base.types.obj_of([
+                        ("name", pi_base.types.jstr(vstr(get(ev.clone(), "name")))),
+                        ("attributes", copy_attrs(get(ev, "attributes"))),
+                    ]))
+                }
+            }
+            let links_b = std.buf.new<std.json.Value>()
+            if get(span.clone(), "links") is .List { items } {
+                for _i_lk in 0..items.len() {
+                    let lk = items[_i_lk].clone()
+                    std.buf.push(mut links_b, pi_base.types.obj_of([
+                        ("context", get(lk.clone(), "context")),
+                        ("attributes", copy_attrs(get(lk, "attributes"))),
+                    ]))
+                }
+            }
+            let o = pi_base.types.obj_of([
+                ("id", get(span.clone(), "id")),
+                ("parentId", get(span.clone(), "parentId")),
+                ("context", get(span.clone(), "context")),
+                ("parentContext", get(span.clone(), "parentContext")),
+                ("links", pi_base.types.jlist(links_b)),
+                ("name", get(span.clone(), "name")),
+                ("attributes", copy_attrs(get(span.clone(), "attributes"))),
+                ("events", pi_base.types.jlist(ev_b)),
+                ("status", copy_status(get(span.clone(), "status"))),
+                ("settled", get(span.clone(), "settled")),
+            ])
+            let o2 = if get(span.clone(), "endSequence") is .Null { o } else {
+                pi_base.types.obj_set(o, "endSequence", get(span, "endSequence"))
+            }
+            std.buf.push(mut out, o2)
+        }
+    }
+    pi_base.types.encode(pi_base.types.jlist(out))
+}
+
+/// `getMetrics()` detached measurements in recording order.
+pub fn get_metrics(state_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    let out = std.buf.new<std.json.Value>()
+    if get(state, "measurements") is .List { items } {
+        for _idx_row in 0..items.len() {
+            let row = items[_idx_row].clone()
+            let m = get(row, "measurement")
+            std.buf.push(mut out, pi_base.types.obj_of([
+                ("kind", get(m.clone(), "kind")),
+                ("name", get(m.clone(), "name")),
+                ("description", get(m.clone(), "description")),
+                ("unit", get(m.clone(), "unit")),
+                ("boundaries", get(m.clone(), "boundaries")),
+                ("value", get(m.clone(), "value")),
+                ("attributes", copy_attrs(get(m.clone(), "attributes"))),
+                ("context", get(m, "context")),
+            ]))
+        }
+    }
+    pi_base.types.encode(pi_base.types.jlist(out))
+}
+
+fn stored_spans(state: std.json.Value) -> Vec<std.json.Value> {
+    let spans: Vec<std.json.Value> = Vec.new()
+    if get(state.clone(), "spans") is .List { items } {
+        for _idx_sp in 0..items.len() {
+            let sp = items[_idx_sp].clone()
+            if !pi_base.types.value_as_bool(get(sp.clone(), "settled"), false) { continue }
+            let ev_b = std.buf.new<std.json.Value>()
+            if get(sp.clone(), "events") is .List { items } {
+                for _i_ev in 0..items.len() {
+                    let ev = items[_i_ev].clone()
+                    std.buf.push(mut ev_b, pi_base.types.obj_of([
+                        ("name", get(ev.clone(), "name")),
+                        ("timeMs", get(ev.clone(), "timeMs")),
+                        ("attributes", copy_attrs(get(ev, "attributes"))),
+                    ]))
+                }
+            }
+            let lk_b = std.buf.new<std.json.Value>()
+            if get(sp.clone(), "links") is .List { items } {
+                for _i_lk in 0..items.len() {
+                    let lk = items[_i_lk].clone()
+                    let lctx = get(lk.clone(), "context")
+                    std.buf.push(mut lk_b, pi_base.types.obj_of([
+                        ("traceId", pi_base.types.jstr(span_field(lctx.clone(), "pi-memory-trace"))),
+                        ("spanId", pi_base.types.jstr(carrier_id(lctx))),
+                        ("attributes", copy_attrs(get(lk, "attributes"))),
+                    ]))
+                }
+            }
+            let ctx = get(sp.clone(), "context")
+            let o = pi_base.types.obj_of([
+                ("id", pi_base.types.jstr(carrier_id(ctx.clone()))),
+                ("traceId", pi_base.types.jstr(span_field(ctx.clone(), "pi-memory-trace"))),
+                ("name", get(sp.clone(), "name")),
+                ("startedMs", get(sp.clone(), "startedMs")),
+                ("endedMs", get(sp.clone(), "endedMs")),
+                ("attributes", copy_attrs(get(sp.clone(), "attributes"))),
+                ("events", pi_base.types.jlist(ev_b)),
+                ("links", pi_base.types.jlist(lk_b)),
+                ("status", copy_status(get(sp.clone(), "status"))),
+            ])
+            let pctx = get(sp.clone(), "parentContext")
+            if pctx is .Object { .. } {
+                o = pi_base.types.obj_set(o, "parentId", pi_base.types.jstr(carrier_id(pctx)))
+            }
+            spans.push(o)
+        }
+    }
+    // sort by startedMs asc, then id string ascending
+    for i in 1..spans.len() {
+        let cur = spans[i].clone()
+        let j = i
+        while j > 0 {
+            let a = spans[j - 1].clone()
+            let sa = vnum(get(a.clone(), "startedMs"))
+            let sc = vnum(get(cur.clone(), "startedMs"))
+            let ai = vstr(get(a.clone(), "id"))
+            let ci = vstr(get(cur.clone(), "id"))
+            if sa > sc || (sa == sc && ai > ci) {
+                spans[j] = a
+                j -= 1
+            } else { break }
+        }
+        spans[j] = cur
+    }
+    spans
+}
+
+pub fn get_trace(state_json: str, trace_id: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    let spans = stored_spans(state)
+    let matched = std.buf.new<std.json.Value>()
+    for sp in spans {
+        if vstr(get(sp.clone(), "traceId")) == trace_id { std.buf.push(mut matched, sp.clone()) }
+    }
+    if matched.len() == 0 { return "null" }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("traceId", pi_base.types.jstr(trace_id)),
+        ("spans", pi_base.types.jlist(matched)),
+    ]))
+}
+
+fn attrs_match(attrs: std.json.Value, filter: std.json.Value) -> bool {
+    if !(filter is .Object { .. }) { return true }
+    match filter {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let expected = values[i].clone()
+                match pi_base.types.obj_get(attrs.clone(), keys[i].clone()) {
+                    .Some(actual) => {
+                        if json_compact(actual) != json_compact(expected) { return false }
+                    },
+                    .None => return false,
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// `findTraces(query)` with exact filters, pagination cursor `[startedMs,traceId]`, limit default 20.
+pub fn find_traces(state_json: str, query_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    let q = pi_base.types.parse_or_null(query_json)
+    let limit = match get(q.clone(), "limit") {
+        .Number { value } => std.num.parse_u64(value.text) catch { _ => 20 },
+        _ => 20,
+    }
+    let spans = stored_spans(state)
+    // group by traceId preserving first sorted encounter order
+    let trace_ids: Vec<str> = Vec.new()
+    let groups: Vec<Vec<std.json.Value>> = Vec.new()
+    for sp in spans {
+        let tid = vstr(get(sp.clone(), "traceId"))
+        let found = false
+        for g in 0..trace_ids.len() {
+            if trace_ids[g] == tid {
+                groups[g].push(sp.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            trace_ids.push(tid)
+            let gv: Vec<std.json.Value> = Vec.new()
+            gv.push(sp.clone())
+            groups.push(gv)
+        }
+    }
+    let after_present = !(get(q.clone(), "cursor") is .Null) && get(q.clone(), "cursor") is .Str { .. }
+    let after_ms = if after_present {
+        let cur = vstr(get(q.clone(), "cursor"))
+        let cv = pi_base.types.parse_or_null(cur)
+        if cv is .List { items } && items.len() >= 2 {
+            vnum(items[0].clone())
+        } else { -1.0 }
+    } else { 0.0 }
+    let after_id = if after_present {
+        let cur = vstr(get(q.clone(), "cursor"))
+        let cv = pi_base.types.parse_or_null(cur)
+        if cv is .List { items } && items.len() >= 2 { vstr(items[1].clone()) } else { "" }
+    } else { "" }
+    let q_name = get(q.clone(), "name")
+    let q_errors = pi_base.types.value_as_bool(get(q.clone(), "errors"), false)
+    let q_attrs = get(q.clone(), "attributes")
+    let q_start_min = get(q.clone(), "startMin")
+    let q_start_max = get(q.clone(), "startMax")
+    // matches with trace object
+    let m_ids: Vec<str> = Vec.new()
+    let m_first_ms: Vec<f64> = Vec.new()
+    let m_spans: Vec<Vec<std.json.Value>> = Vec.new()
+    for g in 0..trace_ids.len() {
+        let first = groups[g][0].clone()
+        let name = vstr(get(first.clone(), "name"))
+        let started = vnum(get(first.clone(), "startedMs"))
+        let tid = trace_ids[g].clone()
+        let ok = true
+        if q_name is .Str { value } && name != value { ok = false }
+        if q_start_min is .Number { value } {
+            let n = std.num.parse_f64(value.text) catch { _ => 0.0 }
+            if started < n { ok = false }
+        }
+        if q_start_max is .Number { value } {
+            let n = std.num.parse_f64(value.text) catch { _ => 0.0 }
+            if started > n { ok = false }
+        }
+        if after_present {
+            if !(started < after_ms || (started == after_ms && tid > after_id)) { ok = false }
+        }
+        if ok && q_errors {
+            let any_err = false
+            for sp in groups[g] {
+                if vstr(get(get(sp.clone(), "status"), "status")) == "error" { any_err = true; break }
+            }
+            if !any_err { ok = false }
+        }
+        if ok && q_attrs is .Object { .. } {
+            let any_attr = false
+            for sp in groups[g] {
+                if attrs_match(get(sp.clone(), "attributes"), q_attrs.clone()) { any_attr = true; break }
+            }
+            if !any_attr { ok = false }
+        }
+        if ok {
+            m_ids.push(tid)
+            m_first_ms.push(started)
+            let gv: Vec<std.json.Value> = Vec.new()
+            for sp in groups[g] { gv.push(sp.clone()) }
+            m_spans.push(gv)
+        }
+    }
+    // sort descending startedMs, ascending traceId
+    for i in 1..m_ids.len() {
+        let id = m_ids[i].clone()
+        let ms = m_first_ms[i]
+        let sp = m_spans[i].clone()
+        let j = i
+        while j > 0 {
+            let pa = m_first_ms[j - 1]
+            let pi = m_ids[j - 1].clone()
+            if pa < ms || (pa == ms && pi > id.clone()) {
+                m_ids[j] = pi
+                m_first_ms[j] = pa
+                m_spans[j] = m_spans[j - 1].clone()
+                let _ = sp
+                j -= 1
+            } else { break }
+        }
+        m_ids[j] = id
+        m_first_ms[j] = ms
+        m_spans[j] = sp
+    }
+    let out_b = std.buf.new<std.json.Value>()
+    let n = 0
+    for i in 0..m_ids.len() {
+        if n >= limit { break }
+        let sb = std.buf.new<std.json.Value>()
+        for sp in m_spans[i] { std.buf.push(mut sb, sp.clone()) }
+        std.buf.push(mut out_b, pi_base.types.obj_of([
+            ("traceId", pi_base.types.jstr(m_ids[i].clone())),
+            ("spans", pi_base.types.jlist(sb)),
+        ]))
+        n += 1
+    }
+    let out = pi_base.types.obj_of([("traces", pi_base.types.jlist(out_b))])
+    if m_ids.len() > limit && limit > 0 {
+        let last_idx = limit - 1
+        let cursor = "[${num_str(m_first_ms[last_idx])},${jstr(m_ids[last_idx].clone())}]"
+        return pi_base.types.encode(pi_base.types.obj_set(out, "cursor", pi_base.types.jstr(cursor)))
+    }
+    pi_base.types.encode(out)
+}
+
+/// `findMetrics(query)`: raw counts one per recording, attribute equality, inclusive start bounds.
+pub fn find_metrics(state_json: str, query_json: str) -> str {
+    let state = pi_base.types.parse_or_null(state_json)
+    let q = pi_base.types.parse_or_null(query_json)
+    let qname = vstr(get(q.clone(), "name"))
+    let q_attrs = get(q.clone(), "attributes")
+    let out = std.buf.new<std.json.Value>()
+    if get(state, "measurements") is .List { items } {
+        for idx in 0..items.len() {
+            let row = items[idx].clone()
+            let m = get(row.clone(), "measurement")
+            if vstr(get(m.clone(), "name")) != qname { continue }
+            let interval = match get(row.clone(), "intervalMs") { .Number { value } => std.num.parse_f64(value.text) catch { _ => 0.0 }, _ => 0.0 }
+            let smin = get(q.clone(), "startMin")
+            if smin is .Number { value } {
+                if interval < (std.num.parse_f64(value.text) catch { _ => 0.0 }) { continue }
+            }
+            let smax = get(q.clone(), "startMax")
+            if smax is .Number { value } {
+                if interval > (std.num.parse_f64(value.text) catch { _ => 0.0 }) { continue }
+            }
+            if q_attrs is .Object { .. } && !attrs_match(get(m.clone(), "attributes"), q_attrs.clone()) { continue }
+            let val = vnum(get(m.clone(), "value"))
+            let o = pi_base.types.obj_of([
+                ("intervalMs", get(row.clone(), "intervalMs")),
+                ("name", get(m.clone(), "name")),
+                ("kind", get(m.clone(), "kind")),
+                ("attributes", copy_attrs(get(m.clone(), "attributes"))),
+                ("count", pi_base.types.ju64(1)),
+                ("sum", pi_base.types.jf64(val)),
+                ("min", pi_base.types.jf64(val)),
+                ("max", pi_base.types.jf64(val)),
+            ])
+            let unit = get(m.clone(), "unit")
+            if unit is .Str { .. } { o = pi_base.types.obj_set(o, "unit", unit) }
+            std.buf.push(mut out, o)
+        }
+    }
+    pi_base.types.encode(pi_base.types.jlist(out))
+}
+
+pub fn inject(span_or_context_json: str) -> str {
+    let ctx = pi_base.types.parse_or_null(span_or_context_json)
+    let c = if get(ctx.clone(), "context") is .Object { .. } { get(ctx, "context") } else { ctx.clone() }
+    let s = span_field(c.clone(), "pi-memory-scope")
+    let p = span_field(c.clone(), "pi-memory-span")
+    let t = span_field(c.clone(), "pi-memory-trace")
+    if s.len() == 0 || p.len() == 0 || t.len() == 0 { return "null" }
+    pi_base.types.encode(pi_base.types.obj_of([
+        ("pi-memory-scope", pi_base.types.jstr(s)),
+        ("pi-memory-span", pi_base.types.jstr(p)),
+        ("pi-memory-trace", pi_base.types.jstr(t)),
+    ]))
+}
+
+/// Extract a parent context from carrier JSON: recognized strings continue; missing/malformed
+/// returns `{"root":true}` so the caller starts at root.
+pub fn extract(carrier_json: str) -> str {
+    let c = pi_base.types.parse_or_null(carrier_json)
+    if c is .Object { .. } {
+        let s = span_field(c.clone(), "pi-memory-scope")
+        let p = span_field(c.clone(), "pi-memory-span")
+        let t = span_field(c.clone(), "pi-memory-trace")
+        if s.len() > 0 && p.len() > 0 && t.len() > 0 {
+            return pi_base.types.encode(pi_base.types.obj_of([
+                ("pi-memory-scope", pi_base.types.jstr(s)),
+                ("pi-memory-span", pi_base.types.jstr(p)),
+                ("pi-memory-trace", pi_base.types.jstr(t)),
+            ]))
+        }
+    }
+    "null"
+}

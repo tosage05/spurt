@@ -1,0 +1,276 @@
+namespace pi_agent
+
+// Staged failing regression tests exposing verified defects in pi_agent (D3).
+// Each test asserts the exact upstream pi 1.12.0 / Blood 0.0.28 contract behavior.
+
+priv layer D3PMemHost = {
+    std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+    std.sys.Stdio.Null, std.sys.Process.Test, std.sys.Signals.Test,
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Unix.Live,
+    std.sys.Tty.Live, std.sys.TlsRoots.Live
+}
+
+priv fn d3p_parse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn d3p_text(res: std.json.Value) -> str { content_text(j_get(res, "content")) }
+
+priv fn d3p_edit_one(path: str, old: str, new: str) -> std.json.Value {
+    let ep = d3p_parse("{}")
+    let eb = std.json.object()
+    eb.push("oldText", j_str(old))
+    eb.push("newText", j_str(new))
+    let b = std.json.object()
+    b.push("path", j_str(path))
+    b.push("edits", j_arr([eb.finish()]))
+    b.finish()
+}
+
+test "pending output_guard_check traps on UTF-8 boundary cut" {
+    // "éé" is 4 bytes; cutting at 1 byte splits the first code point (upstream byte-cut helper slices safely).
+    let out = output_guard_check("éé", 1)
+    assert out.len() > 0
+}
+
+test "pending tool_render_json traps on UTF-8 boundary at 120 bytes" {
+    let text = ""
+    for i in 0..119 { text.push("a") }
+    text.push("é") // 121 bytes; byte 120 splits é
+    let enc = std.json.encode(text)
+    let rj = "{\"content\":[{\"type\":\"text\",\"text\":${enc}}],\"isError\":false}"
+    let r = d3p_parse(tool_render_json("read", "{\"path\":\"a.txt\"}", rj))
+    assert j_get_str(r, "result", "").len() > 0
+}
+
+test "pending edit mixed line endings corrupts untouched lines" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/mixed.txt", std.bytes.of_str("a\r\nb\nc"))?
+        let r = d3p_parse(run_edit(d3p_edit_one("mixed.txt", "b", "B"), "/work"))
+        assert !j_get_bool(r, "isError", true)
+        let txt = std.text.from_utf8_lossy(std.sys.Fs.read("/work/mixed.txt")?)
+        // upstream applyReplacementsToOriginal keeps line 3's lone LF: "a\r\nB\nc"
+        assert txt == "a\r\nB\nc"
+    }
+}
+
+test "pending edit fuzzy match rewrites untouched lines" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive } {
+        std.sys.Fs.make_dir_all("/work")?
+        let original = "first line   \nhello\u{2019}s world\nthird line  "
+        std.sys.Fs.write("/work/fuzz.txt", std.bytes.of_str(original))?
+        let r = d3p_parse(run_edit(d3p_edit_one("fuzz.txt", "hello's", "HELLO"), "/work"))
+        assert !j_get_bool(r, "isError", true)
+        let txt = std.text.from_utf8_lossy(std.sys.Fs.read("/work/fuzz.txt")?)
+        // upstream preserves untouched lines byte-for-byte: "first line   \nHELLO world\nthird line  "
+        assert txt == "first line   \nHELLO world\nthird line  "
+    }
+}
+
+test "pending edit fuzzy matching lacks NFKC normalization" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/cafe.txt", std.bytes.of_str("caf\u{00E9}\n"))?
+        let r = d3p_parse(run_edit(d3p_edit_one("cafe.txt", "cafe\u{0301}", "CAFE"), "/work"))
+        // upstream normalizeForFuzzyMatch applies NFKC, so decomposed oldText matches NFC file
+        assert !j_get_bool(r, "isError", true)
+        let txt = std.text.from_utf8_lossy(std.sys.Fs.read("/work/cafe.txt")?)
+        assert txt == "CAFE\n"
+    }
+}
+
+test "pending estimate_tokens system toolsAdded counts entire message" {
+    // upstream: chars = len("abcd") 4 + len('[{"name":"read"}]') 17 = 21 -> ceil(21/4) = 6
+    let v = estimate_tokens_json("{\"role\":\"system\",\"content\":\"abcd\",\"toolsAdded\":[{\"name\":\"read\"}]}")
+    assert v == 6u64
+}
+
+test "pending estimate_tokens non-ASCII uses bytes instead of UTF-16 units" {
+    // JS "éééé".length == 4 -> ceil(4/4) = 1; Blood s.len() is 8 bytes -> 2
+    let v = estimate_tokens_json("{\"role\":\"user\",\"content\":\"éééé\"}")
+    assert v == 1u64
+}
+
+test "pending truncate_for_summary count uses bytes instead of characters" {
+    let msg = std.json.object()
+    msg.push("role", j_str("toolResult"))
+    let text = ""
+    for i in 0..3000 { text.push("é") }
+    msg.push("content", j_arr([text_content(text)]))
+    let ser = serialize_conversation([msg.finish()])
+    // upstream: 3000 UTF-16 units -> keeps 2000, reports 1000 more characters truncated
+    assert ser.contains("[... 1000 more characters truncated]")
+}
+
+test "pending should_compact equality boundary" {
+    // upstream: contextTokens > contextWindow - reserveTokens -> 0 > 0 is false
+    assert should_compact_json(0u64, 100u64, 100u64, true) == false
+}
+
+test "pending find does not respect gitignore" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3_find")?
+        defer std.test.TempDir.close_quiet(move td)
+        std.sys.Fs.write(std.path.join(td.path(), ".gitignore"), std.bytes.of_str("ignored.txt\n"))?
+        std.sys.Fs.write(std.path.join(td.path(), "ignored.txt"), std.bytes.of_str("foo\n"))?
+        std.sys.Fs.write(std.path.join(td.path(), "kept.txt"), std.bytes.of_str("foo\n"))?
+        let b = std.json.object()
+        b.push("pattern", j_str("*.txt"))
+        b.push("path", j_str("."))
+        let r = d3p_parse(run_find(b.finish(), td.path()))
+        assert !j_get_bool(r.clone(), "isError", true)
+        let txt = d3p_text(r)
+        assert txt == "kept.txt"
+    }
+}
+
+test "pending bash tool strips ANSI and CR from model output" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_bash")?
+        defer std.test.TempDir.close_quiet(move td)
+        let b = std.json.object()
+        b.push("command", j_str("printf '\\033[31mred\\033[0m\\r\\nline'"))
+        let r = d3p_parse(run_bash(b.finish(), td.path()))
+        assert !j_get_bool(r, "isError", true)
+        // upstream bash returns raw process output to the model (no ANSI/CR stripping)
+        assert d3p_text(r) == "\u{1b}[31mred\u{1b}[0m\r\nline"
+    }
+}
+
+test "pending bash timeout message truncates fractional seconds" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_timeout")?
+        defer std.test.TempDir.close_quiet(move td)
+        let r = d3p_parse(run_bash(d3p_parse("{\"command\":\"sleep 2\",\"timeout\":0.2}"), td.path()))
+        assert j_get_bool(r, "isError", false)
+        assert d3p_text(r) == "Command timed out after 0.2 seconds"
+    }
+}
+
+test "pending bash full output temp path is rooted at filesystem root" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let res = save_full_output("abc")
+        let ok = match res {
+            .Ok(p) => read_text_or_empty(p) == "abc",
+            .Err(_) => false,
+        }
+        assert ok
+    }
+}
+
+test "pending exec_command_json ignores timeout option" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_exec")?
+        defer std.test.TempDir.close_quiet(move td)
+        let r = d3p_parse(exec_command_json("sh", "[\"-c\",\"sleep 0.4; echo done\"]", td.path(), "{\"timeout\":50}"))
+        assert j_get_bool(r, "killed", false)
+        assert d3p_text_stdout(r) != ""
+    }
+}
+
+priv fn d3p_text_stdout(r: std.json.Value) -> str { j_get_str(r, "stdout", "") }
+
+test "pending exec_command_json maxBuffer truncation reports success code 0" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_buf")?
+        defer std.test.TempDir.close_quiet(move td)
+        let r = d3p_parse(exec_command_json("sh", "[\"-c\",\"printf abcdef; printf uvwxyz >&2\"]", td.path(), "{\"maxBuffer\":3}"))
+        assert j_get_bool(r, "truncated", false)
+        assert j_get_str(r, "stdout", "") == "abc"
+        assert j_get_str(r, "stderr", "") == "uvw"
+        // upstream forces code 1 for a truncated result that would otherwise report success
+        let code = match r.get_view("code") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+        assert code == 1i64
+    }
+}
+
+test "pending exec_command_json maxBuffer truncation traps when other stream is shorter" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_buf_short")?
+        defer std.test.TempDir.close_quiet(move td)
+        // stdout 6 bytes exceeds maxBuffer 3; empty stderr is then sliced [0..3] -> bounds_check trap
+        let r = d3p_parse(exec_command_json("sh", "[\"-c\",\"printf abcdef\"]", td.path(), "{\"maxBuffer\":3}"))
+        assert j_get_bool(r, "truncated", false)
+    }
+}
+
+test "pending exec_command_json maxBuffer traps on UTF-8 boundary" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("d3p_bufu")?
+        defer std.test.TempDir.close_quiet(move td)
+        let r = d3p_parse(exec_command_json("sh", "[\"-c\",\"printf 'é'\"]", td.path(), "{\"maxBuffer\":1}"))
+        assert j_get_bool(r, "truncated", false)
+    }
+}
+
+test "pending truncate_line counts UTF-16 code units" {
+    let t = truncate_line("😀😀😀", 3)
+    assert t.was_truncated
+    assert t.text == "😀... [truncated]"
+}
+
+test "pending percent_decode breaks multibyte UTF-8 percent sequences" {
+    assert percent_decode("%C3%A9") == "é"
+    assert decode_file_url("file:///tmp/%C3%A9") == "/tmp/é"
+    assert percent_decode("caf%C3%A9") == "café"
+}
+
+test "pending agent loop maxTurns omits terminal agent_end event" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let req = "{\"provider\":\"mock\",\"model\":\"m\",\"workspace\":\"/work\",\"messages\":[],\"maxTurns\":1,\"includeEvents\":true,\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"m1\",\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"x\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"never\"}]}]}"
+        let r = d3p_parse(run_agent_loop_json(req))
+        let ev = j_get(r, "events")
+        if ev is std.json.Value.List { items } {
+            let last = d3p_parse(items[items.len() - 1].as_str() ?? "{}")
+            assert j_get_str(last, "type", "") == "agent_end"
+        } else { assert false }
+    }
+}
+
+test "pending agent loop agent_end event omits messages payload" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req = "{\"provider\":\"mock\",\"model\":\"m\",\"messages\":[],\"includeEvents\":true,\"mockResponses\":[\"hello\"]}"
+        let r = d3p_parse(run_agent_loop_json(req))
+        let ev = j_get(r, "events")
+        if ev is std.json.Value.List { items } {
+            let last = d3p_parse(items[items.len() - 1].as_str() ?? "{}")
+            let data = j_get(last, "data")
+            // upstream emits agent_end with { messages: newMessages }
+            assert data.get_view("messages") is .Some(_)
+        } else { assert false }
+    }
+}
+
+test "pending agent loop final turn_end omits message and toolResults" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req = "{\"provider\":\"mock\",\"model\":\"m\",\"messages\":[],\"includeEvents\":true,\"mockResponses\":[\"hello\"]}"
+        let r = d3p_parse(run_agent_loop_json(req))
+        let ev = j_get(r, "events")
+        if ev is std.json.Value.List { items } {
+            let found = false
+            for i in 0..items.len() {
+                let x = d3p_parse(items[i].as_str() ?? "{}")
+                if j_get_str(x, "type", "") == "turn_end" {
+                    let data = j_get(x, "data")
+                    assert data.get_view("message") is .Some(_)
+                    assert data.get_view("toolResults") is .Some(_)
+                    found = true
+                }
+            }
+            assert found
+        } else { assert false }
+    }
+}
+
+test "pending write tool accepts missing required content" {
+    provide { D3PMemHost, pi_agent.ToolEnvLive } {
+        std.sys.Fs.make_dir_all("/work")?
+        let r = d3p_parse(execute_tool("write", "{\"path\":\"empty.txt\"}", "/work"))
+        // upstream validateToolArguments rejects missing required "content" and does not write
+        assert j_get_bool(r, "isError", false)
+        let exists = try { std.sys.Fs.exists("/work/empty.txt")? } catch { _ => false }
+        assert exists == false
+    }
+}

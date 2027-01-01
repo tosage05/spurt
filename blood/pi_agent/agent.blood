@@ -1,0 +1,2100 @@
+namespace pi_agent
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+pub fn escape_xml(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out = out.replace("'", "&apos;")
+    out
+}
+
+// ============================================================================
+// Tool API surface
+// ============================================================================
+
+pub fn tool_definitions_json() -> str {
+    j_arr(tool_definitions_value()).encode()
+}
+
+pub fn execute_tool(name: str, args_json: str, workspace: str) -> str needs { std.sys.Host } {
+    let env_json = tool_env_capture_json()
+    provide { ToolEnvSnapshot(env_json) } {
+        execute_tool_env(name, args_json, workspace)
+    }
+}
+
+priv fn execute_tool_env(name: str, args_json: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let args = try { std.json.Value.parse(args_json)? } catch { _ => std.json.Value.Null }
+    if !args.is_object() { return json_result_err("invalid tool arguments") }
+    if builtin_schema(name.clone()) is .None { return json_result_err("Tool $name not found") }
+    let prepared = prepare_tool_arguments(name.clone(), args)
+    let validated = match validate_tool_arguments_json(name.clone(), prepared) {
+        .Ok(v) => v,
+        .Err(msg) => return json_result_err(msg),
+    }
+    if name == "read" { return run_read(validated, workspace) }
+    if name == "bash" { return run_bash(validated, workspace) }
+    if name == "powershell" { return run_powershell(validated, workspace) }
+    if name == "edit" { return run_edit(validated, workspace) }
+    if name == "write" { return run_write(validated, workspace) }
+    if name == "ls" { return run_ls(validated, workspace) }
+    if name == "find" { return run_find(validated, workspace) }
+    if name == "grep" { return run_grep(validated, workspace) }
+    if name == "tool_search" { return run_tool_search(validated, "[]") }
+    json_result_err("Tool $name not found")
+}
+
+// ============================================================================
+// System prompt (system-prompt.ts + skills.ts formatSkillsForPrompt)
+// ============================================================================
+
+pub fn pi_package_dir() -> str needs { std.sys.Host } {
+    if std.sys.Env.var("PI_CODING_AGENT_PACKAGE_DIR") is .Some(p) { return p }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let p = home.clone()
+    p.push("/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent")
+    p
+}
+
+pub fn format_skills_for_prompt(skills: Vec<std.json.Value>) -> str {
+    let visible: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..skills.len() {
+        if !j_get_bool(skills[i], "disableModelInvocation", false) { visible.push(skills[i].clone()) }
+    }
+    if visible.len() == 0 { return "" }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("\n\nThe following skills provide specialized instructions for specific tasks.")
+    lines.push("Use the read tool to load a skill's file when the task matches its description.")
+    lines.push("Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.")
+    lines.push("")
+    lines.push("<available_skills>")
+    for i in 0..visible.len() {
+        let sk = visible[i]
+        let name = j_get_str(sk, "name", "")
+        let desc = j_get_str(sk, "description", "")
+        let loc = j_get_str(sk, "filePath", j_get_str(sk, "path", ""))
+        lines.push("  <skill>")
+        lines.push("    <name>${escape_xml(name)}</name>")
+        lines.push("    <description>${escape_xml(desc)}</description>")
+        lines.push("    <location>${escape_xml(loc)}</location>")
+        lines.push("  </skill>")
+    }
+    lines.push("</available_skills>")
+    std.text.join(lines, "\n")
+}
+
+pub fn render_project_context(context_files: Vec<std.json.Value>) -> str {
+    let out = "Project-specific instructions and guidelines:"
+    for i in 0..context_files.len() {
+        let cf = context_files[i]
+        let path = j_get_str(cf, "path", "")
+        let content = j_get_str(cf, "content", "")
+        out.push("\n\n<project_instructions path=\"$path\">\n")
+        out.push(content)
+        out.push("\n</project_instructions>")
+    }
+    out
+}
+
+pub fn system_prompt_sections_json(workspace: str, skills_json: str, context_files_json: str) -> str needs { std.sys.Host } {
+    let skills = try { std.json.Value.parse(skills_json)? } catch { _ => std.json.Value.Null }
+    let context_files = try { std.json.Value.parse(context_files_json)? } catch { _ => std.json.Value.Null }
+    let skill_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if skills is std.json.Value.List { items } {
+        for i in 0..items.len() { skill_vec.push(items[i].clone()) }
+    }
+    let cf_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if context_files is std.json.Value.List { items } {
+        for i in 0..items.len() { cf_vec.push(items[i].clone()) }
+    }
+    let selected = ["read", "bash", "edit", "write"]
+    // tools section
+    let tool_lines: Vec<str> = Vec.new<str>()
+    for i in 0..4 {
+        let n = selected[i]
+        let sn = if n == "read" { "Read file contents" }
+            else if n == "bash" { "Execute bash commands (ls, grep, find, etc.)" }
+            else if n == "edit" { "Make precise file edits with exact text replacement, including multiple disjoint edits in one call" }
+            else { "Create or overwrite files" }
+        let l = "- $n: $sn"
+        tool_lines.push(l)
+    }
+    let tools_body = std.text.join(tool_lines, "\n")
+    tools_body.push("\n\nAdditional tools may be available.")
+
+    // rules
+    let rules: Vec<str> = Vec.new<str>()
+    rules.push("Use bash for file operations like ls, rg, find")
+    rules.push("Use read to examine files instead of cat or sed.")
+    rules.push("You can inspect PI_* environment variables for current model and session details.")
+    rules.push("Use edit for targeted changes. Batch changes to one file in a single call.")
+    rules.push("Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.")
+    rules.push("Use write only for new files or complete rewrites.")
+    rules.push("Be concise in your responses")
+    rules.push("Show file paths clearly when working with files")
+    let rules_body = ""
+    for i in 0..rules.len() {
+        if i > 0 { rules_body.push("\n") }
+        rules_body.push("- ")
+        rules_body.push(rules[i].clone())
+    }
+
+    // docs
+    let pkg = pi_package_dir()
+    let docs_body = "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: $pkg/README.md\n- Additional docs: $pkg/docs\n- Examples: $pkg/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
+
+    let patch = std.json.object()
+    patch.push("preamble", j_str("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."))
+    patch.push("tools", j_str("<tools>\n$tools_body\n</tools>"))
+    patch.push("rules", j_str("<rules>\n$rules_body\n</rules>"))
+    patch.push("docs", j_str("<docs>\n$docs_body\n</docs>"))
+    if cf_vec.len() > 0 {
+        let pc = render_project_context(cf_vec)
+        patch.push("project_context", j_str("<project_context>\n$pc\n</project_context>"))
+    }
+    if skill_vec.len() > 0 {
+        let sp = format_skills_for_prompt(skill_vec)
+        if sp.trim().len() > 0 {
+            patch.push("skills", j_str("<skills>\n${sp.trim()}\n</skills>"))
+        }
+    }
+    let mut_cwd: str = workspace.replace("\\", "/")
+    patch.push("cwd", j_str("<cwd>\n$mut_cwd\n</cwd>"))
+    patch.finish().encode()
+}
+
+pub fn system_prompt_json(workspace: str, skills_json: str, context_files_json: str) -> str needs { std.sys.Host } {
+    let sections = system_prompt_sections_json(workspace, skills_json, context_files_json)
+    let sv = try { std.json.Value.parse(sections)? } catch { _ => std.json.Value.Null }
+    let full = ""
+    if sv is std.json.Value.Object { keys, values } {
+        for i in 0..values.len() {
+            if values[i].as_str() is .Some(t) {
+                if t.len() > 0 {
+                    if full.len() > 0 { full.push("\n\n") }
+                    full.push(t)
+                }
+            }
+        }
+    }
+    let b = std.json.object()
+    b.push("content", j_str(""))
+    b.push("prompt", j_str(full.clone()))
+    b.push("text", j_str(full))
+    b.push("sections", sv)
+    b.finish().encode()
+}
+
+// ============================================================================
+// Slash commands
+// ============================================================================
+
+pub fn slash_commands_json() -> str {
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let defs = [
+        ("settings", "Open settings menu", ""),
+        ("model", "Select model (opens selector UI)", "<provider/model>"),
+        ("tree", "Navigate session tree (switch branches)", ""),
+        ("thinking", "Set thinking level", "<level>"),
+        ("scoped-models", "Enable/disable models for Ctrl+P cycling", ""),
+        ("export", "Export session (HTML default, or specify path: .html/.jsonl)", ""),
+        ("import", "Import a JSONL session, preserving its ID and working directory", ""),
+        ("share", "Share session via a Radius artifact or a GitHub gist", ""),
+        ("bug", "Report a bug to the Pi developers", "<description>"),
+        ("copy", "Copy last agent message to clipboard", ""),
+        ("name", "Set session display name", ""),
+        ("session", "Show session info and stats", ""),
+        ("changelog", "Show changelog entries", ""),
+        ("hotkeys", "Show all keyboard shortcuts", ""),
+        ("fork", "Create a new fork from a previous user message", ""),
+        ("clone", "Duplicate the current session at the current position", ""),
+        ("trust", "Save project trust decision for future sessions", ""),
+        ("login", "Configure provider authentication", "<provider>"),
+        ("logout", "Remove provider authentication", ""),
+        ("new", "Start a new session", ""),
+        ("compact", "Manually compact the session context", ""),
+        ("resume", "Resume another session", ""),
+        ("reload", "Reload keybindings, extensions, skills, prompts, themes, and context files", ""),
+        ("quit", "Quit pi", ""),
+    ]
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let b = std.json.object()
+        b.push("name", j_str(d.0))
+        b.push("description", j_str(d.1))
+        if d.2 != "" { b.push("argumentHint", j_str(d.2)) }
+        arr.push(b.finish())
+    }
+    j_arr(arr).encode()
+}
+
+// ============================================================================
+// Tool rendering (compact TUI label)
+// ============================================================================
+
+pub fn format_read_range(offset: Option<u64>, limit: Option<u64>) -> str {
+    if offset is .None && limit is .None { return "" }
+    let start = offset ?? 1
+    if limit is .None { return ":$start" }
+    let count = limit ?? 0
+    let end = start + count - 1
+    if end == 0 { ":$start" } else { ":$start-$end" }
+}
+
+pub fn short_path_display(p: str) -> str {
+    if p == "" { return "..." }
+    p.clone()
+}
+
+pub fn tool_render_json(name: str, args_json: str, result_json: str) -> str {
+    let args = try { std.json.Value.parse(args_json)? } catch { _ => std.json.Value.Null }
+    let call = name.clone()
+    if name == "read" {
+        let p = j_get_str(args, "file_path", j_get_str(args, "path", ""))
+        call.push(" ")
+        call.push(short_path_display(p))
+        call.push(format_read_line_range_json(j_get(args.clone(), "offset"), j_get(args.clone(), "limit")))
+    } else if name == "bash" || name == "powershell" {
+        let cmd = j_get_str(args, "command", "")
+        if name == "powershell" { call.push(" PS> ") } else { call.push(" $ ") }
+        if cmd == "" { call.push("...") } else { call.push(cmd) }
+        if j_opt_u64(args.clone(), "timeout") is .Some(t) {
+            if t > 0 { call.push(" (timeout $t s)") }
+        }
+    } else if name == "tool_search" {
+        let q = j_get_str(args, "query", "")
+        call.push(" ")
+        if q == "" { call.push("...") } else { call.push(q) }
+    } else if name == "edit" {
+        let p = j_get_str(args, "file_path", j_get_str(args, "path", ""))
+        call.push(" ")
+        call.push(short_path_display(p))
+    } else if name == "write" {
+        let p = j_get_str(args, "file_path", j_get_str(args, "path", ""))
+        call.push(" ")
+        call.push(short_path_display(p))
+    } else if name == "ls" {
+        let p = j_get_str(args, "path", "")
+        call.push(" ")
+        if p == "" { call.push(".") } else { call.push(p) }
+        if j_opt_u64(args, "limit") is .Some(l) { call.push(" (limit $l)") }
+    } else if name == "find" {
+        let pattern = j_get_str(args, "pattern", "")
+        let p = j_get_str(args, "path", "")
+        call.push(" ")
+        call.push(pattern)
+        call.push(" in ")
+        if p == "" { call.push(".") } else { call.push(p) }
+        if j_opt_u64(args, "limit") is .Some(l) { call.push(" (limit $l)") }
+    } else if name == "grep" {
+        let pattern = j_get_str(args, "pattern", "")
+        let p = j_get_str(args, "path", "")
+        call.push(" /")
+        call.push(pattern)
+        call.push("/ in ")
+        if p == "" { call.push(".") } else { call.push(p) }
+        let glob = j_get_str(args, "glob", "")
+        if glob != "" {
+            call.push(" (")
+            call.push(glob)
+            call.push(")")
+        }
+        if j_opt_u64(args, "limit") is .Some(l) { call.push(" limit $l") }
+    }
+    // result summary: extract first text block, trim to 120 chars on one line
+    let result_summary = ""
+    let parsed = try { std.json.Value.parse(result_json)? } catch { _ => std.json.Value.Null }
+    if parsed.is_object() {
+        let content = j_get(parsed, "content")
+        let txt = content_text(content)
+        if txt.len() > 0 {
+            if j_get_bool(parsed, "isError", false) { result_summary.push("error: ") }
+            let one = txt.replace("\r", "").replace("\n", " ")
+            if utf16_len(one) > 120 { result_summary.push(slice_head_utf16(one, 120)); result_summary.push("...") }
+            else { result_summary.push(one) }
+        }
+    }
+    let b = std.json.object()
+    b.push("call", j_str(call))
+    b.push("result", j_str(result_summary))
+    b.push("label", j_str(if result_summary != "" { "${call} — ${result_summary}" } else { call }))
+    b.finish().encode()
+}
+
+// ============================================================================
+// HTTP helper for provider calls over the canonical `http.Client` layer
+// ============================================================================
+
+struct HttpResponse { pub status: u64, pub body: str }
+
+fn http_post(url: str, headers: Vec<(str, str)>, body: str) -> Result<HttpResponse, str> needs { http.Client } {
+    let attempt: u64 = 0
+    let last_err = ""
+    let last_status: u64 = 0
+    let last_body = ""
+    while attempt < 2 {
+        attempt = attempt + 1
+        let req = http.ClientRequest.post(url.clone())
+            .with_json_body(body.clone())
+            .with_timeout(http.ClientTimeout { total_ms: 180000 })
+            .with_max_response_bytes(16 * 1024 * 1024)
+        let bad_header = false
+        for i in 0..headers.len() {
+            let next: Option<http.ClientRequest> = try {
+                .Some(req.clone().with_header(headers[i].0.clone(), headers[i].1.clone())?)
+            } catch {
+                _ => .None
+            }
+            match next {
+                .Some(r) => { req = r },
+                .None => { bad_header = true },
+            }
+        }
+        if bad_header {
+            return .Err("invalid HTTP header")
+        }
+        let outcome: Result<http.ClientResponse, http.ClientError> = try {
+            .Ok(http.Client.execute(req)?)
+        } catch {
+            err => .Err(err)
+        }
+        match outcome {
+            .Ok(resp) => {
+                let st = resp.status.to_u64()
+                let resp_body = std.text.from_utf8_lossy(resp.bytes())
+                last_status = st
+                last_body = resp_body.clone()
+                if st == 429 || st == 500 || st == 502 || st == 503 || st == 504 {
+                    continue
+                }
+                return .Ok(HttpResponse { status: st, body: resp_body })
+            },
+            .Err(err) => {
+                last_err = err.describe()
+                continue
+            },
+        }
+    }
+    if last_status > 0 {
+        return .Ok(HttpResponse { status: last_status, body: last_body })
+    }
+    .Err(if last_err != "" { last_err } else { "request failed" })
+}
+
+pub fn empty_usage() -> std.json.Value {
+    let b = std.json.object()
+    b.push("input", j_u64(0))
+    b.push("output", j_u64(0))
+    b.push("cacheRead", j_u64(0))
+    b.push("cacheWrite", j_u64(0))
+    b.push("totalTokens", j_u64(0))
+    let cost = std.json.object()
+    cost.push("input", std.json.Value.from_f64(0.0))
+    cost.push("output", std.json.Value.from_f64(0.0))
+    cost.push("cacheRead", std.json.Value.from_f64(0.0))
+    cost.push("cacheWrite", std.json.Value.from_f64(0.0))
+    cost.push("total", std.json.Value.from_f64(0.0))
+    b.push("cost", cost.finish())
+    b.finish()
+}
+
+pub fn usage_value(input: u64, output: u64, cache_read: u64, cache_write: u64, total: u64) -> std.json.Value {
+    let b = std.json.object()
+    b.push("input", j_u64(input))
+    b.push("output", j_u64(output))
+    b.push("cacheRead", j_u64(cache_read))
+    b.push("cacheWrite", j_u64(cache_write))
+    b.push("totalTokens", j_u64(if total > 0 { total } else { input + output + cache_read + cache_write }))
+    let cost = std.json.object()
+    cost.push("input", std.json.Value.from_f64(0.0))
+    cost.push("output", std.json.Value.from_f64(0.0))
+    cost.push("cacheRead", std.json.Value.from_f64(0.0))
+    cost.push("cacheWrite", std.json.Value.from_f64(0.0))
+    cost.push("total", std.json.Value.from_f64(0.0))
+    b.push("cost", cost.finish())
+    b.finish()
+}
+
+pub fn make_assistant(content: Vec<std.json.Value>, stop_reason: str, api: str, provider: str, model: str, usage: std.json.Value, error: str) -> std.json.Value needs { std.sys.Clock } {
+    let b = std.json.object()
+    b.push("role", j_str("assistant"))
+    b.push("content", j_arr(content))
+    b.push("api", j_str(api))
+    b.push("provider", j_str(provider))
+    b.push("model", j_str(model))
+    b.push("usage", usage)
+    b.push("stopReason", j_str(stop_reason))
+    if error != "" { b.push("errorMessage", j_str(error)) }
+    b.push("timestamp", j_u64(now_ms()))
+    b.finish()
+}
+
+pub fn error_assistant(msg: str, api: str, provider: str, model: str, stop: str) -> std.json.Value needs { std.sys.Clock } {
+    let content: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let cb = std.json.object()
+    cb.push("type", j_str("text"))
+    cb.push("text", j_str(""))
+    content.push(cb.finish())
+    make_assistant(content, stop, api, provider, model, empty_usage(), msg)
+}
+
+pub fn text_content(t: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("type", j_str("text"))
+    b.push("text", j_str(t))
+    b.finish()
+}
+
+pub fn parse_json_or_null(s: str) -> std.json.Value {
+    if s == "" { return std.json.Value.Null }
+    try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null }
+}
+
+fn messages_for_openai(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let role = j_get_str(m, "role", "")
+        if role == "system" {
+            let b = std.json.object()
+            b.push("role", j_str("system"))
+            b.push("content", j_str(content_text(j_get(m, "content"))))
+            out.push(b.finish())
+        } else if role == "user" {
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            b.push("content", j_str(content_text(j_get(m, "content"))))
+            out.push(b.finish())
+        } else if role == "assistant" {
+            let b = std.json.object()
+            b.push("role", j_str("assistant"))
+            let text_out = ""
+            let calls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let content = j_get(m, "content")
+            if content is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let blk = items[k]
+                    let t = j_get_str(blk, "type", "")
+                    if t == "text" {
+                        let tx = j_get_str(blk, "text", "")
+                        if tx.len() > 0 {
+                            if text_out.len() > 0 { text_out.push("\n") }
+                            text_out.push(tx)
+                        }
+                    } else if t == "toolCall" {
+                        let cb = std.json.object()
+                        cb.push("id", j_str(j_get_str(blk, "id", "")))
+                        cb.push("type", j_str("function"))
+                        let fnb = std.json.object()
+                        fnb.push("name", j_str(j_get_str(blk, "name", "")))
+                        fnb.push("arguments", j_str(std.json.encode(j_get(blk, "arguments"))))
+                        cb.push("function", fnb.finish())
+                        calls.push(cb.finish())
+                    }
+                }
+            }
+            if text_out != "" || calls.len() == 0 {
+                b.push("content", j_str(text_out))
+            } else {
+                b.push("content", std.json.Value.Null)
+            }
+            if calls.len() > 0 { b.push("tool_calls", j_arr(calls)) }
+            out.push(b.finish())
+        } else if role == "toolResult" {
+            let b = std.json.object()
+            b.push("role", j_str("tool"))
+            b.push("tool_call_id", j_str(j_get_str(m, "toolCallId", "")))
+            b.push("content", j_str(content_text(j_get(m, "content"))))
+            out.push(b.finish())
+        } else if role == "compactionSummary" || role == "branchSummary" {
+            let sum = j_get_str(m, "summary", "")
+            let text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+            text.push(sum)
+            text.push("\n</summary>")
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            b.push("content", j_str(text))
+            out.push(b.finish())
+        }
+    }
+    out
+}
+
+fn tools_for_openai(request: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let defs = tool_definitions_value()
+    let allowed = allowed_tool_names(request)
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let n = j_get_str(d, "name", "")
+        if !allowed.contains(n.clone()) { continue }
+        let b = std.json.object()
+        b.push("type", j_str("function"))
+        let fb = std.json.object()
+        fb.push("name", j_str(n))
+        fb.push("description", j_str(j_get_str(d, "description", "")))
+        fb.push("parameters", j_get(d, "parameters"))
+        b.push("function", fb.finish())
+        out.push(b.finish())
+    }
+    if request.get_view("customToolDefinitions") is .Some(cv) {
+        if cv is std.json.Value.List { items: cust } {
+            for i in 0..cust.len() {
+                let d = cust[i].clone()
+                let n = j_get_str(d.clone(), "name", "")
+                if n == "" || !allowed.contains(n.clone()) { continue }
+                let b = std.json.object()
+                b.push("type", j_str("function"))
+                let fb = std.json.object()
+                fb.push("name", j_str(n))
+                fb.push("description", j_str(j_get_str(d.clone(), "description", "")))
+                fb.push("parameters", j_get(d, "parameters"))
+                b.push("function", fb.finish())
+                out.push(b.finish())
+            }
+        }
+    }
+    out
+}
+
+pub fn allowed_tool_names(request: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if request.get_view("tools") is .Some(tv) {
+        if tv is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) { out.push(s) }
+                else if items[i].is_object() {
+                    let n = j_get_str(items[i].clone(), "name", "")
+                    if n != "" { out.push(n) }
+                }
+            }
+            return out
+        }
+    }
+    out.push("read"); out.push("bash"); out.push("edit"); out.push("write")
+    out.push("ls"); out.push("find"); out.push("grep")
+    out.push("powershell"); out.push("tool_search")
+    out
+}
+
+fn call_openai(request: std.json.Value, messages: Vec<std.json.Value>, api_key: str, base: str, model: str, provider: str) -> std.json.Value needs { std.sys.Host, http.Client } {
+    let body_b = std.json.object()
+    body_b.push("model", j_str(model.clone()))
+    body_b.push("messages", j_arr(messages_for_openai(messages)))
+    let tools = tools_for_openai(request)
+    if tools.len() > 0 { body_b.push("tools", j_arr(tools)) }
+    body_b.push("stream", j_bool(false))
+    let body = body_b.finish().encode()
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    if api_key != "" {
+        let auth = "Bearer "
+        auth.push(api_key)
+        headers.push(("Authorization", auth))
+    }
+    let mut_url = if base.ends_with("/chat/completions") { base.clone() } else {
+        let u = trim_trailing_slash(base.clone())
+        u.push("/chat/completions")
+        u
+    }
+    let resp = match http_post(mut_url, headers, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_assistant("HTTP request failed: $e", "openai-completions", provider, model, "error"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = "HTTP ${resp.status}: "
+        msg.push(resp.body.clone())
+        return error_assistant(msg, "openai-completions", provider, model, "error")
+    }
+    let parsed = parse_json_or_null(resp.body)
+    let content_out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let finish = j_get_str(parsed, "stop_reason", "")
+    let mut_stop = "stop"
+    let mut_usage = empty_usage()
+    if parsed.get_view("choices") is .Some(cv) {
+        if cv.at_view(0) is .Some(ch0) {
+            let choice = ch0.to_owned()
+            let msg = j_get(choice, "message")
+            let text = j_get_str(msg, "content", "")
+            if text.len() > 0 { content_out.push(text_content(text)) }
+            let tc = j_get(msg, "tool_calls")
+            if tc is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    let call = items[i]
+                    let fnb = j_get(call, "function")
+                    let name = j_get_str(fnb, "name", "")
+                    let arg_raw = j_get_str(fnb, "arguments", "{}")
+                    let args = parse_json_or_null(arg_raw)
+                    let cb = std.json.object()
+                    cb.push("type", j_str("toolCall"))
+                    cb.push("id", j_str(j_get_str(call, "id", "call_$i")))
+                    cb.push("name", j_str(name))
+                    cb.push("arguments", if args.is_object() { args } else { std.json.object().finish() })
+                    content_out.push(cb.finish())
+                }
+            }
+            let fr = j_get_str(choice, "finish_reason", "")
+            if fr == "tool_calls" || fr == "function_call" { mut_stop = "toolUse" }
+            else if fr == "length" { mut_stop = "length" }
+            else if fr == "content_filter" { mut_stop = "error" }
+            else { mut_stop = "stop" }
+        }
+    }
+    let usage = parsed.get_view("usage")
+    if usage is .Some(uv) {
+        let u = uv.to_owned()
+        let inp = j_get_u64(u, "prompt_tokens", 0)
+        let outp = j_get_u64(u, "completion_tokens", 0)
+        let total = j_get_u64(u, "total_tokens", inp + outp)
+        mut_usage = usage_value(inp, outp, 0, 0, total)
+    }
+    let has_calls = content_out.len() > 0 && content_out[content_out.len() - 1].is_object() && j_get_str(content_out[content_out.len() - 1], "type", "") == "toolCall"
+    if has_calls && mut_stop == "stop" { mut_stop = "toolUse" }
+    if mut_stop == "error" { return error_assistant("content filtered", "openai-completions", provider, model, "error") }
+    make_assistant(content_out, mut_stop, "openai-completions", provider, model, mut_usage, "")
+}
+
+pub fn trim_trailing_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+fn messages_for_anthropic(messages: Vec<std.json.Value>) -> (str, Vec<std.json.Value>) {
+    let system = ""
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let role = j_get_str(m, "role", "")
+        if role == "system" {
+            let t = content_text(j_get(m, "content"))
+            if t.len() > 0 {
+                if system.len() > 0 { system.push("\n\n") }
+                system.push(t)
+            }
+        } else if role == "user" {
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let txt = content_text(j_get(m, "content"))
+            if txt.len() > 0 { blocks.push(text_content(txt)) }
+            b.push("content", j_arr(blocks))
+            out.push(b.finish())
+        } else if role == "assistant" {
+            let b = std.json.object()
+            b.push("role", j_str("assistant"))
+            let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let content = j_get(m, "content")
+            if content is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let blk = items[k]
+                    let t = j_get_str(blk, "type", "")
+                    if t == "text" {
+                        let tx = j_get_str(blk, "text", "")
+                        if tx.len() > 0 { blocks.push(text_content(tx)) }
+                    } else if t == "toolCall" {
+                        let cb = std.json.object()
+                        cb.push("type", j_str("tool_use"))
+                        cb.push("id", j_str(j_get_str(blk, "id", "")))
+                        cb.push("name", j_str(j_get_str(blk, "name", "")))
+                        let args = j_get(blk, "arguments")
+                        cb.push("input", if args.is_object() { args } else { std.json.object().finish() })
+                        blocks.push(cb.finish())
+                    }
+                }
+            }
+            b.push("content", j_arr(blocks))
+            out.push(b.finish())
+        } else if role == "toolResult" {
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let rb = std.json.object()
+            rb.push("type", j_str("tool_result"))
+            rb.push("tool_use_id", j_str(j_get_str(m, "toolCallId", "")))
+            rb.push("content", j_str(content_text(j_get(m, "content"))))
+            if j_get_bool(m, "isError", false) { rb.push("is_error", j_bool(true)) }
+            blocks.push(rb.finish())
+            b.push("content", j_arr(blocks))
+            out.push(b.finish())
+        } else if role == "compactionSummary" || role == "branchSummary" {
+            let sum = j_get_str(m, "summary", "")
+            let text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+            text.push(sum)
+            text.push("\n</summary>")
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            let blocks: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            blocks.push(text_content(text))
+            b.push("content", j_arr(blocks))
+            out.push(b.finish())
+        }
+    }
+    (system, out)
+}
+
+fn call_anthropic(request: std.json.Value, messages: Vec<std.json.Value>, api_key: str, base: str, model: str, provider: str) -> std.json.Value needs { std.sys.Host, http.Client } {
+    let (system, anth_msgs) = messages_for_anthropic(messages)
+    let body_b = std.json.object()
+    body_b.push("model", j_str(model.clone()))
+    body_b.push("max_tokens", j_u64(j_opt_u64(request, "maxTokens") ?? 4096))
+    if system.len() > 0 { body_b.push("system", j_str(system)) }
+    body_b.push("messages", j_arr(anth_msgs))
+    let allowed = allowed_tool_names(request)
+    let defs = tool_definitions_value()
+    let tools: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let n = j_get_str(d, "name", "")
+        if !allowed.contains(n.clone()) { continue }
+        let tb = std.json.object()
+        tb.push("name", j_str(n))
+        tb.push("description", j_str(j_get_str(d, "description", "")))
+        tb.push("input_schema", j_get(d, "parameters"))
+        tools.push(tb.finish())
+    }
+    if request.get_view("customToolDefinitions") is .Some(cv) {
+        if cv is std.json.Value.List { items: cust } {
+            for i in 0..cust.len() {
+                let d = cust[i].clone()
+                let n = j_get_str(d.clone(), "name", "")
+                if n == "" || !allowed.contains(n.clone()) { continue }
+                let tb = std.json.object()
+                tb.push("name", j_str(n))
+                tb.push("description", j_str(j_get_str(d.clone(), "description", "")))
+                tb.push("input_schema", j_get(d, "parameters"))
+                tools.push(tb.finish())
+            }
+        }
+    }
+    if tools.len() > 0 { body_b.push("tools", j_arr(tools)) }
+    let body = body_b.finish().encode()
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    headers.push(("anthropic-version", "2023-06-01"))
+    if api_key != "" { headers.push(("x-api-key", api_key.clone())) }
+    let mut_url = if base.ends_with("/v1/messages") || base.ends_with("/messages") { base.clone() } else {
+        let u = trim_trailing_slash(base.clone())
+        u.push("/v1/messages")
+        u
+    }
+    let resp = match http_post(mut_url, headers, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_assistant("HTTP request failed: $e", "anthropic-messages", provider, model, "error"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = "HTTP ${resp.status}: "
+        msg.push(resp.body.clone())
+        return error_assistant(msg, "anthropic-messages", provider, model, "error")
+    }
+    let parsed = parse_json_or_null(resp.body)
+    let content_out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_stop = "stop"
+    if j_get(parsed, "content") is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let blk = items[i]
+            let t = j_get_str(blk, "type", "")
+            if t == "text" {
+                let tx = j_get_str(blk, "text", "")
+                if tx.len() > 0 { content_out.push(text_content(tx)) }
+            } else if t == "thinking" {
+                let th = j_get_str(blk, "thinking", "")
+                let tb = std.json.object()
+                tb.push("type", j_str("thinking"))
+                tb.push("thinking", j_str(th))
+                content_out.push(tb.finish())
+            } else if t == "tool_use" {
+                let cb = std.json.object()
+                cb.push("type", j_str("toolCall"))
+                cb.push("id", j_str(j_get_str(blk, "id", "")))
+                cb.push("name", j_str(j_get_str(blk, "name", "")))
+                let args = j_get(blk, "input")
+                cb.push("arguments", if args.is_object() { args } else { std.json.object().finish() })
+                content_out.push(cb.finish())
+            }
+        }
+    }
+    let sr = j_get_str(parsed, "stop_reason", "")
+    if sr == "tool_use" { mut_stop = "toolUse" }
+    else if sr == "max_tokens" { mut_stop = "length" }
+    else if sr == "refusal" { mut_stop = "error" }
+    else { mut_stop = "stop" }
+    let mut_usage = empty_usage()
+    let usage = parsed.get_view("usage")
+    if usage is .Some(uv) {
+        let u = uv.to_owned()
+        let inp = j_get_u64(u, "input_tokens", 0)
+        let outp = j_get_u64(u, "output_tokens", 0)
+        let cr = j_get_u64(u, "cache_read_input_tokens", 0)
+        let cw = j_get_u64(u, "cache_creation_input_tokens", 0)
+        mut_usage = usage_value(inp, outp, cr, cw, inp + outp)
+    }
+    if mut_stop == "error" { return error_assistant("refusal", "anthropic-messages", provider, model, "error") }
+    make_assistant(content_out, mut_stop, "anthropic-messages", provider, model, mut_usage, "")
+}
+
+// Mock provider responses for offline tests
+struct MockOutcome { pub used: bool, pub msg: std.json.Value, pub next_index: u64 }
+
+fn mock_response(request: std.json.Value, index: u64, model: str, provider: str) -> MockOutcome needs { std.sys.Clock } {
+    let raw = j_get(request, "mockResponses")
+    if raw is std.json.Value.List { items } {
+        if index < items.len() {
+            let it = items[index]
+            let next = index + 1
+            if it.as_str() is .Some(s) {
+                let content: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                content.push(text_content(s))
+                return MockOutcome { used: true, msg: make_assistant(content, "stop", "mock", provider, model, empty_usage(), ""), next_index: next }
+            }
+            if it.is_object() {
+                let obj = it.clone()
+                if j_get_str(obj, "role", "") == "assistant" {
+                    // fill missing provider/model/usage/timestamp
+                    let b = std.json.object()
+                    if obj is std.json.Value.Object { keys, values } {
+                        for k in 0..keys.len() { b.push(keys[k].clone(), values[k].clone()) }
+                    }
+                    if obj.get_view("api") is .None { b.push("api", j_str("mock")) }
+                    if obj.get_view("provider") is .None { b.push("provider", j_str(provider)) }
+                    if obj.get_view("model") is .None { b.push("model", j_str(model)) }
+                    if obj.get_view("usage") is .None { b.push("usage", empty_usage()) }
+                    if obj.get_view("stopReason") is .None { b.push("stopReason", j_str("stop")) }
+                    if obj.get_view("timestamp") is .None { b.push("timestamp", j_u64(now_ms())) }
+                    return MockOutcome { used: true, msg: b.finish(), next_index: next }
+                }
+                // object with text or content
+                let txt = j_get_str(obj, "text", "")
+                let content: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                if txt != "" { content.push(text_content(txt)) }
+                let sr = j_get_str(obj, "stopReason", "stop")
+                return MockOutcome { used: true, msg: make_assistant(content, sr, "mock", provider, model, empty_usage(), j_get_str(obj, "errorMessage", "")), next_index: next }
+            }
+        }
+    }
+    MockOutcome { used: false, msg: std.json.Value.Null, next_index: index }
+}
+
+// ============================================================================
+// Agent loop (agent-loop.ts + agent.ts)
+// ============================================================================
+
+pub fn make_event(kind: str, data_json: str) -> str needs { std.sys.Clock } {
+    let out = "{\"type\":"
+    out.push(std.json.encode(kind))
+    out.push(",\"timestamp\":")
+    let ts = ""
+    ts.push_u64(now_ms())
+    out.push(ts)
+    out.push(",\"data\":")
+    out.push(if data_json == "" { "{}" } else { data_json.clone() })
+    out.push("}")
+    out
+}
+
+fn event_data_with_message(msg: std.json.Value) -> str {
+    let b = std.json.object()
+    b.push("message", msg)
+    b.finish().encode()
+}
+
+fn event_data_with_messages(msgs: Vec<std.json.Value>) -> str {
+    let b = std.json.object()
+    b.push("messages", j_arr(msgs))
+    b.finish().encode()
+}
+
+pub fn tool_call_from_block(blk: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push("id", j_str(j_get_str(blk, "id", "")))
+    b.push("name", j_str(j_get_str(blk, "name", "")))
+    let args = j_get(blk, "arguments")
+    b.push("arguments", if args.is_object() { args } else { std.json.object().finish() })
+    b.finish()
+}
+
+pub fn result_json_to_tool_message(call_id: str, tool_name: str, result_json: str) -> std.json.Value needs { std.sys.Clock } {
+    let parsed = parse_json_or_null(result_json)
+    let content = j_get(parsed, "content")
+    let content_list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() { content_list.push(items[i].clone()) }
+    } else {
+        content_list.push(text_content(content_text(content)))
+    }
+    let is_err = j_get_bool(parsed, "isError", false)
+    let b = std.json.object()
+    b.push("role", j_str("toolResult"))
+    b.push("toolCallId", j_str(call_id))
+    b.push("toolName", j_str(tool_name))
+    b.push("content", j_arr(content_list))
+    if parsed.get_view("details") is .Some(dv) { b.push("details", dv.to_owned()) }
+    b.push("isError", j_bool(is_err))
+    b.push("timestamp", j_u64(now_ms()))
+    b.finish()
+}
+
+pub fn sum_usage(total: std.json.Value, next: std.json.Value) -> std.json.Value {
+    let inp = j_get_u64(total, "input", 0) + j_get_u64(next, "input", 0)
+    let outp = j_get_u64(total, "output", 0) + j_get_u64(next, "output", 0)
+    let cr = j_get_u64(total, "cacheRead", 0) + j_get_u64(next, "cacheRead", 0)
+    let cw = j_get_u64(total, "cacheWrite", 0) + j_get_u64(next, "cacheWrite", 0)
+    let tt = j_get_u64(total, "totalTokens", 0) + j_get_u64(next, "totalTokens", 0)
+    usage_value(inp, outp, cr, cw, tt)
+}
+
+pub fn result_json_to_tool_message_ex(call_id: str, tool_name: str, result_json: str, duration_ms: Option<u64>) -> std.json.Value needs { std.sys.Clock } {
+    let parsed = parse_json_or_null(result_json)
+    let content = j_get(parsed.clone(), "content")
+    let content_list: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() { content_list.push(items[i].clone()) }
+    } else {
+        content_list.push(text_content(content_text(content)))
+    }
+    let is_err = j_get_bool(parsed.clone(), "isError", false)
+    let b = std.json.object()
+    b.push("role", j_str("toolResult"))
+    b.push("toolCallId", j_str(call_id))
+    b.push("toolName", j_str(tool_name))
+    b.push("content", j_arr(content_list))
+    if parsed.get_view("details") is .Some(dv) { b.push("details", dv.to_owned()) }
+    if parsed.get_view("usage") is .Some(uv) { b.push("usage", uv.to_owned()) }
+    b.push("isError", j_bool(is_err))
+    if duration_ms is .Some(d) { b.push("durationMs", j_u64(d)) }
+    b.push("timestamp", j_u64(now_ms()))
+    b.finish()
+}
+
+priv fn event_msg(msg: std.json.Value) -> str {
+    event_data_with_message(msg)
+}
+
+priv fn j_list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if v.get_view(key) is .Some(x) {
+        if x is std.json.Value.List { items } {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn drain_queue(queue: Vec<std.json.Value>, idx: u64, mode: str) -> (Vec<std.json.Value>, u64) {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if idx >= queue.len() { return (out, idx) }
+    if mode == "all" {
+        for i in idx..queue.len() { out.push(queue[i].clone()) }
+        return (out, queue.len())
+    }
+    out.push(queue[idx].clone())
+    (out, idx + 1)
+}
+
+priv fn check_tool_call(name: str, args: std.json.Value, allowed: Vec<str>) -> Result<std.json.Value, str> {
+    if !allowed.contains(name.clone()) {
+        return .Err("Tool $name not found")
+    }
+    let prepared = prepare_tool_arguments(name.clone(), args)
+    validate_tool_arguments_json(name, prepared)
+}
+
+priv fn check_tool_call_ext(name: str, args: std.json.Value, allowed: Vec<str>, request: std.json.Value) -> Result<std.json.Value, str> {
+    let checked = check_tool_call(name.clone(), args, allowed)
+    let ok_val = match checked {
+        .Err(e) => { let msg = e.clone(); return .Err(msg) },
+        .Ok(v) => v,
+    }
+    if request.clone().get_view("beforeToolCall") is .Some(bh) {
+        if bh.is_object() {
+            let target = j_get_str(bh.to_owned(), "tool", "")
+            let applies = target == "" || target == name
+            if applies && j_get_bool(bh.to_owned(), "block", false) {
+                let reason = j_get_str(bh.to_owned(), "reason", "")
+                let msg = if reason.len() > 0 { reason } else { "Tool execution was blocked".clone() }
+                return .Err(msg)
+            }
+        }
+    }
+    .Ok(ok_val)
+}
+
+fn tool_has_sequential_mode(catalog: Vec<std.json.Value>, name: str, request: std.json.Value) -> bool {
+    if tool_catalog_find(catalog, name.clone()) is .Some(e) {
+        if j_get_str(e.clone(), "executionMode", "") == "sequential" { return true }
+        if j_get_str(e, "execution_mode", "") == "sequential" { return true }
+    }
+    false
+}
+
+fn before_hook_terminates(request: std.json.Value, name: str) -> bool {
+    if request.clone().get_view("beforeToolCall") is .Some(bh) {
+        if bh.is_object() {
+            let target = j_get_str(bh.to_owned(), "tool", "")
+            let applies = target == "" || target == name
+            if applies && j_get_bool(bh.to_owned(), "block", false) {
+                return j_get_bool(bh.to_owned(), "terminate", false)
+            }
+        }
+    }
+    false
+}
+
+fn apply_after_tool_call_hook(request: std.json.Value, result_json: str) -> str {
+    let hook = request.get_view("afterToolCall")
+    if hook is .None { return result_json.clone() }
+    let h = hook ?? std.json.Value.Null
+    if !h.is_object() { return result_json.clone() }
+    let parsed = parse_json_or_null(result_json.clone())
+    let b = std.json.object()
+    if parsed.is_object() {
+        if parsed is std.json.Value.Object { keys, values } {
+            for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+        }
+    } else {
+        b.push("content", j_get(parsed.clone(), "content"))
+        b.push("isError", j_bool(j_get_bool(parsed, "isError", false)))
+    }
+    if h.get_view("content") is .Some(cv) {
+        let c = cv.to_owned()
+        if c.as_str() is .Some(sv) {
+            b.push("content", j_arr([text_content(sv)]))
+        } else {
+            b.push("content", c)
+        }
+    }
+    if h.get_view("details") is .Some(dv) { b.push("details", dv.to_owned()) }
+    if h.get_view("usage") is .Some(uv) { b.push("usage", uv.to_owned()) }
+    if h.get_view("structuredContent") is .Some(sv) { b.push("structuredContent", sv.to_owned()) }
+    if h.get_view("isError") is .Some(ev) {
+        if ev.as_bool() is .Some(bv) { b.push("isError", j_bool(bv)) }
+    }
+    if h.get_view("terminate") is .Some(tv) {
+        if tv.as_bool() is .Some(bv) { b.push("terminate", j_bool(bv)) }
+    }
+    b.finish().encode()
+}
+
+fn result_terminates(result_json: str) -> bool {
+    j_get_bool(parse_json_or_null(result_json.clone()), "terminate", false)
+}
+
+priv fn tool_catalog_upsert(mut catalog: Vec<std.json.Value>, entry: std.json.Value) {
+    let name = j_get_str(entry.clone(), "name", "")
+    if name == "" { return }
+    for i in 0..catalog.len() {
+        if j_get_str(catalog[i].clone(), "name", "") == name {
+            catalog[i] = entry.clone()
+            return
+        }
+    }
+    catalog.push(entry.clone())
+}
+
+priv fn tool_catalog_find(catalog: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for i in 0..catalog.len() {
+        if j_get_str(catalog[i].clone(), "name", "") == name { return .Some(catalog[i].clone()) }
+    }
+    .None
+}
+
+priv fn is_searchable_exposure(exposure: str) -> bool {
+    exposure == "codemode" || exposure == "deferred" || exposure == "codemode-deferred"
+}
+
+priv fn collect_tool_catalog(request: std.json.Value) -> (Vec<std.json.Value>, Vec<str>) {
+    let catalog: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let active: Vec<str> = Vec.new<str>()
+    for source_key in ["registeredTools", "allTools", "availableTools", "toolRegistry"] {
+        if request.get_view(source_key) is .Some(rv) {
+            if rv is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(s) {
+                        let b = std.json.object(); b.push("name", j_str(s)); tool_catalog_upsert(mut catalog, b.finish())
+                    } else if items[i].is_object() {
+                        tool_catalog_upsert(mut catalog, items[i].clone())
+                    }
+                }
+            }
+        }
+    }
+    let has_tools = request.get_view("tools") is .Some(_)
+    if has_tools {
+        if request.get_view("tools") is .Some(tv) {
+            if tv is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    let it = items[i].clone()
+                    if it.as_str() is .Some(s) {
+                        let b = std.json.object(); b.push("name", j_str(s))
+                        tool_catalog_upsert(mut catalog, b.finish())
+                        if !active.contains(s.clone()) { active.push(s) }
+                    } else if it.is_object() {
+                        let nm = j_get_str(it.clone(), "name", "")
+                        if nm == "" { continue }
+                        tool_catalog_upsert(mut catalog, it.clone())
+                        let exp = j_get_str(it.clone(), "exposure", "direct")
+                        let mut_is_active = !is_searchable_exposure(exp) && exp != "hidden"
+                        if it.get_view("active") is .Some(av) {
+                            if av.as_bool() is .Some(bv) { mut_is_active = bv }
+                        }
+                        if it.get_view("defaultActive") is .Some(dv) {
+                            if dv.as_bool() is .Some(false) && it.get_view("active") is .None { mut_is_active = false }
+                        }
+                        if mut_is_active && !active.contains(nm.clone()) { active.push(nm) }
+                    }
+                }
+            }
+        }
+    } else {
+        let has_registered = catalog.len() > 0
+        if has_registered {
+            for i in 0..catalog.len() {
+                let entry = catalog[i].clone()
+                let nm = j_get_str(entry.clone(), "name", "")
+                if nm == "" { continue }
+                let exp = j_get_str(entry.clone(), "exposure", "direct")
+                let mut_is_active = !is_searchable_exposure(exp) && exp != "hidden"
+                if entry.get_view("active") is .Some(av) {
+                    if av.as_bool() is .Some(bv) { mut_is_active = bv }
+                }
+                if entry.get_view("defaultActive") is .Some(dv) {
+                    if dv.as_bool() is .Some(false) && entry.get_view("active") is .None { mut_is_active = false }
+                }
+                if mut_is_active { active.push(nm) }
+            }
+        } else {
+            let defaults = ["read", "bash", "edit", "write", "ls", "find", "grep", "powershell", "tool_search"]
+            for d in defaults {
+                active.push(d.clone())
+                let b = std.json.object(); b.push("name", j_str(d))
+                tool_catalog_upsert(mut catalog, b.finish())
+            }
+        }
+    }
+    (catalog, active)
+}
+
+priv fn request_with_active_tools(request: std.json.Value, active: Vec<str>) -> std.json.Value {
+    let b = std.json.object()
+    if request is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "tools" { continue }
+            b.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..active.len() { arr.push(j_str(active[i].clone())) }
+    b.push("tools", j_arr(arr))
+    b.finish()
+}
+
+priv fn request_with_active_defs(request: std.json.Value, catalog: Vec<std.json.Value>, active: Vec<str>) -> std.json.Value {
+    let base = request_with_active_tools(request, active.clone())
+    let defs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..catalog.len() {
+        let e = catalog[i].clone()
+        let nm = j_get_str(e.clone(), "name", "")
+        if nm == "" || !active.contains(nm.clone()) { continue }
+        if builtin_schema(nm.clone()) is .Some(_) { continue }
+        let b = std.json.object()
+        b.push("name", j_str(nm))
+        b.push("description", j_str(j_get_str(e.clone(), "description", "")))
+        b.push("parameters", j_get(e.clone(), "parameters"))
+        defs.push(b.finish())
+    }
+    let out = std.json.object()
+    if base is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "customToolDefinitions" { continue }
+            out.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    out.push("customToolDefinitions", j_arr(defs))
+    out.finish()
+}
+
+priv fn searchable_catalog_json(catalog: Vec<std.json.Value>, active: Vec<str>) -> str {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..catalog.len() {
+        let e = catalog[i].clone()
+        let nm = j_get_str(e.clone(), "name", "")
+        if nm == "" || active.contains(nm.clone()) { continue }
+        if !is_searchable_exposure(j_get_str(e.clone(), "exposure", "")) { continue }
+        let b = std.json.object()
+        b.push("name", j_str(nm))
+        b.push("description", j_str(j_get_str(e.clone(), "description", "")))
+        b.push("parameters", j_get(e.clone(), "parameters"))
+        if e.get_view("namespace") is .Some(ns) { b.push("namespace", ns.to_owned()) }
+        out.push(b.finish())
+    }
+    j_arr(out).encode()
+}
+
+priv fn tool_result_from_mock(request: std.json.Value, catalog: Vec<std.json.Value>, name: str) -> Option<str> {
+    for key in ["mockToolResults", "toolResults"] {
+        if request.get_view(key) is .Some(rs) {
+            if rs.is_object() {
+                if rs.get_view(name.clone()) is .Some(v) {
+                    if v.as_str() is .Some(s) { return .Some(json_result_ok(s, "")) }
+                    if v.is_object() {
+                        if v.get_view("content") is .Some(_) { return .Some(v.to_owned().encode()) }
+                        let txt = j_get_str(v.to_owned(), "text", "")
+                        let det = j_get(v.to_owned(), "details")
+                        let dj = if det is std.json.Value.Null { "" } else { std.json.encode(det) }
+                        return .Some(json_result_ok(txt, dj))
+                    }
+                }
+            }
+        }
+    }
+    if tool_catalog_find(catalog, name.clone()) is .Some(entry) {
+        for key in ["mockResult", "result"] {
+            if entry.get_view(key) is .Some(v) {
+                if v.as_str() is .Some(s) { return .Some(json_result_ok(s, "")) }
+                if v.is_object() { return .Some(v.to_owned().encode()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn execute_loop_tool(name: str, validated: std.json.Value, workspace: str, request: std.json.Value, catalog: Vec<std.json.Value>, active: Vec<str>) -> (str, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let new_active = active.clone()
+    let loaded_out: Vec<str> = Vec.new<str>()
+    if name == "tool_search" {
+        let candidates = searchable_catalog_json(catalog.clone(), active.clone())
+        let rj = run_tool_search(validated, candidates)
+        let parsed = parse_json_or_null(rj.clone())
+        if j_get(parsed.clone(), "details") is std.json.Value.Object { keys, values } {
+            if j_get(parsed.clone(), "details").get_view("loaded") is .Some(lv) {
+                if lv is std.json.Value.List { items } {
+                    for i in 0..items.len() {
+                        if items[i].as_str() is .Some(nm) {
+                            if !new_active.contains(nm.clone()) {
+                                new_active.push(nm.clone())
+                                loaded_out.push(nm.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (rj, new_active, loaded_out)
+    }
+    if builtin_schema(name.clone()) is .Some(_) {
+        let rj = execute_tool_env(name, std.json.encode(validated), workspace)
+        return (rj, new_active, loaded_out)
+    }
+    if tool_result_from_mock(request, catalog, name.clone()) is .Some(rj) {
+        return (rj, new_active, loaded_out)
+    }
+    let rj = execute_tool_env(name, std.json.encode(validated), workspace)
+    (rj, new_active, loaded_out)
+}
+
+priv fn declared_names_from_messages(messages: Vec<std.json.Value>) -> (Vec<str>, bool) {
+    let names: Vec<str> = Vec.new<str>()
+    let found = false
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        if j_get_str(m.clone(), "role", "") != "system" { continue }
+        if m.get_view("toolsRemoved") is .Some(rv) {
+            if rv is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let nm = j_get_str(items[k].clone(), "name", "")
+                    let out: Vec<str> = Vec.new<str>()
+                    for x in names { if x != nm { out.push(x.clone()) } }
+                    names = out
+                    found = true
+                }
+            }
+        }
+        if m.get_view("toolsAdded") is .Some(av) {
+            if av is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let nm = j_get_str(items[k].clone(), "name", "")
+                    if nm != "" && !names.contains(nm.clone()) { names.push(nm) }
+                    found = true
+                }
+            }
+        }
+    }
+    (names, found)
+}
+
+priv fn tool_declaration_for(catalog: Vec<std.json.Value>, name: str) -> std.json.Value {
+    if tool_catalog_find(catalog.clone(), name.clone()) is .Some(e) {
+        let has_params = e.get_view("parameters").is_some()
+        if has_params { return to_tool_declaration(e) }
+        let b = std.json.object()
+        b.push("name", j_str(name))
+        b.push("description", j_str(j_get_str(e, "description", "")))
+        b.push("parameters", std.json.object().finish())
+        return b.finish()
+    }
+    let b = std.json.object()
+    b.push("name", j_str(name))
+    b.push("description", j_str(""))
+    b.push("parameters", std.json.object().finish())
+    b.finish()
+}
+
+pub fn run_agent_loop_json(request_str: str) -> str needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let request = try { std.json.Value.parse(request_str)? } catch { _ => return "{\"messages\":[],\"stopReason\":\"error\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0},\"error\":\"invalid request JSON\"}" }
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if j_get(request.clone(), "messages") is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    let model = j_get_str(request.clone(), "model", "unknown")
+    let provider = j_get_str(request.clone(), "provider", "openai")
+    let api_key = j_get_str(request.clone(), "apiKey", "")
+    let mut_base = j_get_str(request.clone(), "baseUrl", "")
+    let api_name = j_get_str(request.clone(), "api", "")
+    let mut_api = if api_name != "" { api_name }
+        else if provider.contains("anthropic") { "anthropic-messages".clone() }
+        else if provider.contains("google") || provider.contains("gemini") { "google-generative-ai".clone() }
+        else { "openai-completions".clone() }
+    let base = if mut_base != "" { mut_base } else if mut_api == "anthropic-messages" { "https://api.anthropic.com".clone() }
+        else if mut_api == "google-generative-ai" { "https://generativelanguage.googleapis.com".clone() }
+        else { "https://api.openai.com/v1".clone() }
+    let workspace = j_get_str(request.clone(), "workspace", ".")
+    let tool_env_json = tool_env_capture_json()
+    let (tool_catalog, mut_active_names) = collect_tool_catalog(request.clone())
+    let mut_active_tools = mut_active_names
+    let (mut_declared, had_declared) = declared_names_from_messages(messages.clone())
+    let mut_declared_names = mut_declared
+    if !had_declared { mut_declared_names = mut_active_tools.clone() }
+    let pending_tool_decl_names: Vec<str> = Vec.new<str>()
+    let mut_pending_decl = pending_tool_decl_names
+    let max_turns_raw = j_opt_u64(request.clone(), "maxTurns") ?? 0
+    let limit_turns = if max_turns_raw == 0 { 10000 } else { max_turns_raw }
+    let events: Vec<str> = Vec.new<str>()
+    let new_messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+
+    // Optional explicit prompt batch (runAgentLoop semantics): append and emit their lifecycle events.
+    let prompt_messages = j_list_of(request.clone(), "prompts")
+    let has_prompts = prompt_messages.len() > 0
+
+    // Optional steering / follow-up message queues supplied by the request.
+    let steering_queue = if j_list_of(request.clone(), "steeringMessages").len() > 0 {
+        j_list_of(request.clone(), "steeringMessages")
+    } else if j_list_of(request.clone(), "steering").len() > 0 {
+        j_list_of(request.clone(), "steering")
+    } else {
+        j_list_of(request.clone(), "steer")
+    }
+    let follow_queue = if j_list_of(request.clone(), "followUpMessages").len() > 0 {
+        j_list_of(request.clone(), "followUpMessages")
+    } else if j_list_of(request.clone(), "followUp").len() > 0 {
+        j_list_of(request.clone(), "followUp")
+    } else {
+        j_list_of(request.clone(), "followUpQueue")
+    }
+    let steering_mode = j_get_str(request.clone(), "steeringMode", "one-at-a-time")
+    let follow_mode = j_get_str(request.clone(), "followUpMode", "one-at-a-time")
+    let steering_idx: u64 = 0
+    let follow_idx: u64 = 0
+
+    let stop_reason = "stop"
+    let final_error = ""
+    let total_usage = empty_usage()
+    let mock_index: u64 = 0
+    let turns: u64 = 0
+    let abort_flag = j_get_bool(request.clone(), "abort", false)
+    let abort_after_tools = j_get_bool(request.clone(), "abortAfterTools", false)
+    let tool_exec_mode = j_get_str(request.clone(), "toolExecution", "parallel")
+
+    events.push(make_event("agent_start", "{}"))
+    events.push(make_event("turn_start", "{}"))
+    let first_turn_emitted = true
+    if has_prompts {
+        for pi in 0..prompt_messages.len() {
+            let pm = prompt_messages[pi].clone()
+            messages.push(pm.clone())
+            new_messages.push(pm.clone())
+            events.push(make_event("message_start", event_msg(pm.clone())))
+            events.push(make_event("message_end", event_msg(pm.clone())))
+        }
+    }
+
+    let (initial_pending, sidx) = drain_queue(steering_queue.clone(), steering_idx, steering_mode.clone())
+    steering_idx = sidx
+    let pending = initial_pending
+
+    let running = true
+    let ended = false
+    while running && turns < limit_turns {
+        // Start a turn for every provider request after the initial one.
+        if first_turn_emitted {
+            first_turn_emitted = false
+        } else {
+            events.push(make_event("turn_start", "{}"))
+        }
+        // Declare tool loadout changes before the next provider request.
+        if mut_pending_decl.len() > 0 {
+            let added_decls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let added_names: Vec<str> = Vec.new<str>()
+            for pi in 0..mut_pending_decl.len() {
+                let nm = mut_pending_decl[pi].clone()
+                if !mut_declared_names.contains(nm.clone()) {
+                    mut_declared_names.push(nm.clone())
+                    added_names.push(nm.clone())
+                    added_decls.push(tool_declaration_for(tool_catalog.clone(), nm))
+                }
+            }
+            mut_pending_decl = Vec.new<str>()
+            if added_decls.len() > 0 {
+                let sb = std.json.object()
+                sb.push("role", j_str("system"))
+                sb.push("content", j_str(""))
+                sb.push("toolsAdded", j_arr(added_decls))
+                sb.push("timestamp", j_u64(now_ms()))
+                let sm = sb.finish()
+                messages.push(sm.clone())
+                new_messages.push(sm.clone())
+                events.push(make_event("message_start", event_msg(sm.clone())))
+                events.push(make_event("message_end", event_msg(sm.clone())))
+            }
+        }
+        // Inject pending steering/follow-up messages before the request.
+        if pending.len() > 0 {
+            for pi in 0..pending.len() {
+                let pm = pending[pi].clone()
+                events.push(make_event("message_start", event_msg(pm.clone())))
+                events.push(make_event("message_end", event_msg(pm.clone())))
+                messages.push(pm.clone())
+                new_messages.push(pm.clone())
+            }
+            pending = Vec.new<std.json.Value>()
+        }
+
+        if abort_flag {
+            let aborted = error_assistant("Operation aborted", mut_api.clone(), provider.clone(), model.clone(), "aborted")
+            messages.push(aborted.clone())
+            new_messages.push(aborted.clone())
+            events.push(make_event("message_start", event_msg(aborted.clone())))
+            events.push(make_event("message_end", event_msg(aborted.clone())))
+            stop_reason = "aborted"
+            final_error = "Operation aborted"
+            let te = std.json.object()
+            te.push("message", aborted.clone())
+            te.push("toolResults", j_arr(Vec.new<std.json.Value>()))
+            events.push(make_event("turn_end", te.finish().encode()))
+            ended = true
+            break
+        }
+
+        let assistant = std.json.Value.Null
+        let cur_request = request_with_active_defs(request.clone(), tool_catalog.clone(), mut_active_tools.clone())
+        let mock = mock_response(request.clone(), mock_index, model.clone(), provider.clone())
+        if mock.used {
+            mock_index = mock.next_index
+            assistant = mock.msg
+        } else if mut_api == "anthropic-messages" {
+            assistant = call_anthropic(cur_request.clone(), messages.clone(), api_key.clone(), base.clone(), model.clone(), provider.clone())
+        } else if mut_api == "google-generative-ai" {
+            assistant = call_google(cur_request.clone(), messages.clone(), api_key.clone(), base.clone(), model.clone(), provider.clone())
+        } else {
+            assistant = call_openai(cur_request.clone(), messages.clone(), api_key.clone(), base.clone(), model.clone(), provider.clone())
+        }
+        messages.push(assistant.clone())
+        new_messages.push(assistant.clone())
+        events.push(make_event("message_start", event_msg(assistant.clone())))
+        events.push(make_event("message_end", event_msg(assistant.clone())))
+        total_usage = sum_usage(total_usage, j_get(assistant.clone(), "usage"))
+        let sr = j_get_str(assistant.clone(), "stopReason", "stop")
+        stop_reason = sr
+        if sr == "error" || sr == "aborted" {
+            final_error = j_get_str(assistant.clone(), "errorMessage", "")
+            let te = std.json.object()
+            te.push("message", assistant.clone())
+            te.push("toolResults", j_arr(Vec.new<std.json.Value>()))
+            events.push(make_event("turn_end", te.finish().encode()))
+            ended = true
+            break
+        }
+
+        let calls: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if j_get(assistant.clone(), "content") is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if j_get_str(items[i].clone(), "type", "") == "toolCall" {
+                    calls.push(tool_call_from_block(items[i].clone()))
+                }
+            }
+        }
+        let tool_results: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let mut_terminate_batch = false
+        if calls.len() > 0 {
+            let fail_truncated = sr == "length"
+            let has_sequential = false
+            if !fail_truncated {
+                for ci in 0..calls.len() {
+                    let cn = j_get_str(calls[ci].clone(), "name", "")
+                    if cn == "read" || cn == "edit" || cn == "write" || cn == "bash" || cn == "powershell" || cn == "ls" || cn == "find" || cn == "grep" || cn == "tool_search" {
+                        // builtins default parallel unless request sets sequential
+                        let _ = cn
+                    }
+                }
+            }
+            let sequential = tool_exec_mode == "sequential"
+            if !sequential {
+                for ci in 0..calls.len() {
+                    let cn = j_get_str(calls[ci].clone(), "name", "")
+                    if tool_has_sequential_mode(tool_catalog.clone(), cn, request.clone()) { sequential = true }
+                }
+            }
+            if fail_truncated {
+                for ci in 0..calls.len() {
+                    let call = calls[ci].clone()
+                    let cid = j_get_str(call.clone(), "id", "")
+                    let cname = j_get_str(call.clone(), "name", "")
+                    let cargs = j_get(call.clone(), "arguments")
+                    let start_b = std.json.object()
+                    start_b.push("toolCallId", j_str(cid.clone()))
+                    start_b.push("toolName", j_str(cname.clone()))
+                    start_b.push("args", cargs)
+                    events.push(make_event("tool_execution_start", start_b.finish().encode()))
+                    let err_msg = "Tool call \"$cname\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+                    let rj = json_result_err(err_msg)
+                    let end_b = std.json.object()
+                    end_b.push("toolCallId", j_str(cid.clone()))
+                    end_b.push("toolName", j_str(cname.clone()))
+                    end_b.push("result", parse_json_or_null(rj.clone()))
+                    end_b.push("isError", j_bool(true))
+                    events.push(make_event("tool_execution_end", end_b.finish().encode()))
+                    let tm = result_json_to_tool_message_ex(cid, cname, rj, .None)
+                    events.push(make_event("message_start", event_msg(tm.clone())))
+                    events.push(make_event("message_end", event_msg(tm.clone())))
+                    tool_results.push(tm)
+                }
+            } else if sequential {
+                let seq_all_terminate = true
+                let seq_any = false
+                for ci in 0..calls.len() {
+                    let call = calls[ci].clone()
+                    let cid = j_get_str(call.clone(), "id", "")
+                    let cname = j_get_str(call.clone(), "name", "")
+                    let cargs = j_get(call.clone(), "arguments")
+                    let start_b = std.json.object()
+                    start_b.push("toolCallId", j_str(cid.clone()))
+                    start_b.push("toolName", j_str(cname.clone()))
+                    start_b.push("args", cargs.clone())
+                    events.push(make_event("tool_execution_start", start_b.finish().encode()))
+                    let check = check_tool_call_ext(cname.clone(), cargs.clone(), mut_active_tools.clone(), request.clone())
+                    let result_json = ""
+                    let duration: Option<u64> = .None
+                    match check {
+                        .Err(msg) => { result_json = json_result_err(msg) },
+                        .Ok(validated) => {
+                            let t0 = now_ms()
+                            let (rj_raw, new_act, loaded) = provide { ToolEnvSnapshot(tool_env_json.clone()) } {
+                                execute_loop_tool(cname.clone(), validated, workspace.clone(), request.clone(), tool_catalog.clone(), mut_active_tools.clone())
+                            }
+                            result_json = apply_after_tool_call_hook(request.clone(), rj_raw)
+                            mut_active_tools = new_act
+                            for li in 0..loaded.len() { mut_pending_decl.push(loaded[li].clone()) }
+                            let t1 = now_ms()
+                            duration = .Some(if t1 >= t0 { t1 - t0 } else { 0 })
+                        },
+                    }
+                    let is_err = j_get_bool(parse_json_or_null(result_json.clone()), "isError", false)
+                    let end_b = std.json.object()
+                    end_b.push("toolCallId", j_str(cid.clone()))
+                    end_b.push("toolName", j_str(cname.clone()))
+                    end_b.push("result", parse_json_or_null(result_json.clone()))
+                    end_b.push("isError", j_bool(is_err))
+                    if duration is .Some(d) { end_b.push("durationMs", j_u64(d)) }
+                    events.push(make_event("tool_execution_end", end_b.finish().encode()))
+                    let tm = result_json_to_tool_message_ex(cid.clone(), cname.clone(), result_json.clone(), duration)
+                    events.push(make_event("message_start", event_msg(tm.clone())))
+                    events.push(make_event("message_end", event_msg(tm.clone())))
+                    tool_results.push(tm)
+                    seq_any = true
+                    if !result_terminates(result_json.clone()) { seq_all_terminate = false }
+                }
+                mut_terminate_batch = seq_any && seq_all_terminate
+            } else {
+                // Parallel: preflight sequentially (starts/immediate failures), then execute every
+                // prepared call concurrently on standard Blood tasks, emitting each end as it
+                // completes, then emit tool-result messages in assistant source order.
+                let slots: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let prepared_indices: Vec<u64> = Vec.new<u64>()
+                for ci in 0..calls.len() {
+                    let call = calls[ci].clone()
+                    let cid = j_get_str(call.clone(), "id", "")
+                    let cname = j_get_str(call.clone(), "name", "")
+                    let cargs = j_get(call.clone(), "arguments")
+                    let start_b = std.json.object()
+                    start_b.push("toolCallId", j_str(cid.clone()))
+                    start_b.push("toolName", j_str(cname.clone()))
+                    start_b.push("args", cargs.clone())
+                    events.push(make_event("tool_execution_start", start_b.finish().encode()))
+                    let check = check_tool_call_ext(cname.clone(), cargs.clone(), mut_active_tools.clone(), request.clone())
+                    match check {
+                        .Err(msg) => {
+                            let rj = json_result_err(msg)
+                            let end_b = std.json.object()
+                            end_b.push("toolCallId", j_str(cid.clone()))
+                            end_b.push("toolName", j_str(cname.clone()))
+                            end_b.push("result", parse_json_or_null(rj.clone()))
+                            end_b.push("isError", j_bool(true))
+                            events.push(make_event("tool_execution_end", end_b.finish().encode()))
+                            let slot = std.json.object()
+                            slot.push("done", j_bool(true))
+                            slot.push("cid", j_str(cid))
+                            slot.push("cname", j_str(cname))
+                            slot.push("rj", j_str(rj))
+                            slot.push("isError", j_bool(true))
+                            let pre_term = before_hook_terminates(request.clone(), cname.clone())
+                            slot.push("terminate", j_bool(pre_term))
+                            slots.push(slot.finish())
+                        },
+                        .Ok(validated) => {
+                            let slot = std.json.object()
+                            slot.push("done", j_bool(false))
+                            slot.push("cid", j_str(cid))
+                            slot.push("cname", j_str(cname))
+                            slot.push("argsJson", j_str(std.json.encode(validated)))
+                            let slot_idx = slots.len()
+                            slots.push(slot.finish())
+                            prepared_indices.push(slot_idx)
+                        },
+                    }
+                }
+                let prepared_count = prepared_indices.len()
+                let exec_results: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                for si in 0..slots.len() { exec_results.push(std.json.Value.Null) }
+                if prepared_count > 0 {
+                    let prepared_entries: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                    for pi in 0..prepared_count {
+                        let si = prepared_indices[pi]
+                        let slot = slots[si].clone()
+                        let entry = std.json.object()
+                        entry.push("idx", j_u64(si))
+                        entry.push("cid", j_str(j_get_str(slot.clone(), "cid", "")))
+                        entry.push("cname", j_str(j_get_str(slot.clone(), "cname", "")))
+                        entry.push("argsJson", j_str(j_get_str(slot.clone(), "argsJson", "{}")))
+                        prepared_entries.push(entry.finish())
+                    }
+                    let prepared_json = std.json.encode(j_arr(prepared_entries))
+                    let request_json = std.json.encode(request.clone())
+                    let catalog_json = std.json.encode(j_arr(tool_catalog.clone()))
+                    let active_vals: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                    for ai in 0..mut_active_tools.len() { active_vals.push(j_str(mut_active_tools[ai].clone())) }
+                    let active_json = std.json.encode(j_arr(active_vals))
+                    let workspace_json = std.json.encode(workspace.clone())
+                    let (completion_ch, sink_handle): (std.sync.Channel<str>, std.sync.Sink<str>) = {
+                        let c = std.sync.Channel.unbounded<str>()
+                        let s = c.sink()
+                        (c, s)
+                    }
+                    let max_conc = if prepared_count > 64 { 64 } else { prepared_count }
+                    scope {
+                        let producer: std.tasks.Task<str, std.tasks.NoError> = fork {
+                            let _vals = std.tasks.for_n_bounded<str>(prepared_count, max_conc, { j =>
+                                let entries = parse_json_or_null(prepared_json.clone())
+                                let entry = std.json.Value.Null
+                                if entries is std.json.Value.List { items } {
+                                    if j < items.len() { entry = items[j].clone() }
+                                }
+                                let idx = j_get_u64(entry.clone(), "idx", 0)
+                                let cname = j_get_str(entry.clone(), "cname", "")
+                                let args_json = j_get_str(entry.clone(), "argsJson", "{}")
+                                let vargs = parse_json_or_null(args_json)
+                                let req = parse_json_or_null(request_json.clone())
+                                let cat_parsed = parse_json_or_null(catalog_json.clone())
+                                let cat: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                                if cat_parsed is std.json.Value.List { items: cat_items } {
+                                    for ci in 0..cat_items.len() { cat.push(cat_items[ci].clone()) }
+                                }
+                                let ws = parse_json_or_null(workspace_json.clone())
+                                let workspace_val = ws.as_str() ?? "."
+                                let active: Vec<str> = Vec.new<str>()
+                                let act_parsed = parse_json_or_null(active_json.clone())
+                                if act_parsed is std.json.Value.List { items: act_items } {
+                                    for ai in 0..act_items.len() {
+                                        if act_items[ai].as_str() is .Some(s) { active.push(s) }
+                                    }
+                                }
+                                let t0 = now_ms()
+                                let (rj_raw, _new_act, loaded) = provide { ToolEnvSnapshot(tool_env_json.clone()) } {
+                                    execute_loop_tool(cname.clone(), vargs, workspace_val.clone(), req.clone(), cat, active)
+                                }
+                                let rj = apply_after_tool_call_hook(req.clone(), rj_raw)
+                                let t1 = now_ms()
+                                let d = if t1 >= t0 { t1 - t0 } else { 0 }
+                                let loaded_vals: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                                for li in 0..loaded.len() { loaded_vals.push(j_str(loaded[li].clone())) }
+                                let mb = std.json.object()
+                                mb.push("idx", j_u64(idx))
+                                mb.push("rj", j_str(rj))
+                                mb.push("d", j_u64(d))
+                                mb.push("loaded", j_arr(loaded_vals))
+                                let msg = mb.finish().encode()
+                                let sk = std.sync.Sink.share(sink_handle)
+                                let _ = std.sync.Sink.send(sk, msg)
+                                std.sync.Sink.release(move sk)
+                                ""
+                            })
+                            ""
+                        }
+                        let recv_n: u64 = 0
+                        while recv_n < prepared_count {
+                            let msg = completion_ch.recv() ?? ""
+                            recv_n = recv_n + 1
+                            if msg == "" { continue }
+                            let mv = parse_json_or_null(msg)
+                            let si = j_get_u64(mv.clone(), "idx", 0)
+                            let rj = j_get_str(mv.clone(), "rj", "")
+                            let d = j_get_u64(mv.clone(), "d", 0)
+                            let cid = j_get_str(slots[si].clone(), "cid", "")
+                            let cname = j_get_str(slots[si].clone(), "cname", "")
+                            let is_err = j_get_bool(parse_json_or_null(rj.clone()), "isError", false)
+                            let end_b = std.json.object()
+                            end_b.push("toolCallId", j_str(cid))
+                            end_b.push("toolName", j_str(cname))
+                            end_b.push("result", parse_json_or_null(rj.clone()))
+                            end_b.push("isError", j_bool(is_err))
+                            end_b.push("durationMs", j_u64(d))
+                            events.push(make_event("tool_execution_end", end_b.finish().encode()))
+                            if si < exec_results.len() { exec_results[si] = mv }
+                        }
+                        std.tasks.Task.join_ok<str>(move producer)
+                    }
+                    std.sync.Sink.release(move sink_handle)
+                    std.sync.Channel.release(move completion_ch)
+                }
+                let final_slots: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                for si in 0..slots.len() {
+                    let slot = slots[si].clone()
+                    let cid = j_get_str(slot.clone(), "cid", "")
+                    let cname = j_get_str(slot.clone(), "cname", "")
+                    if j_get_bool(slot.clone(), "done", false) {
+                        let rj = j_get_str(slot.clone(), "rj", "")
+                        let tm = result_json_to_tool_message_ex(cid, cname, rj.clone(), .None)
+                        let fs = std.json.object()
+                        fs.push("msg", tm)
+                        fs.push("terminate", j_bool(j_get_bool(slot.clone(), "terminate", false) || result_terminates(rj)))
+                        final_slots.push(fs.finish())
+                        continue
+                    }
+                    let m = exec_results[si].clone()
+                    let rj = j_get_str(m.clone(), "rj", "")
+                    let d = j_get_u64(m.clone(), "d", 0)
+                    let loaded = j_get(m, "loaded")
+                    if loaded is std.json.Value.List { items } {
+                        for li in 0..items.len() {
+                            if items[li].as_str() is .Some(nm) {
+                                if !mut_active_tools.contains(nm.clone()) {
+                                    mut_active_tools.push(nm.clone())
+                                    mut_pending_decl.push(nm.clone())
+                                }
+                            }
+                        }
+                    }
+                    let tm = result_json_to_tool_message_ex(cid, cname, rj.clone(), .Some(d))
+                    let fs = std.json.object()
+                    fs.push("msg", tm)
+                    fs.push("terminate", j_bool(result_terminates(rj)))
+                    final_slots.push(fs.finish())
+                }
+                if final_slots.len() > 0 {
+                    let all_term = true
+                    for si in 0..final_slots.len() {
+                        if !j_get_bool(final_slots[si].clone(), "terminate", false) { all_term = false }
+                    }
+                    mut_terminate_batch = all_term
+                }
+                for si in 0..final_slots.len() {
+                    let tm = j_get(final_slots[si].clone(), "msg")
+                    events.push(make_event("message_start", event_msg(tm.clone())))
+                    events.push(make_event("message_end", event_msg(tm.clone())))
+                    tool_results.push(tm)
+                }
+            }
+        }
+        for ti in 0..tool_results.len() {
+            let tm = tool_results[ti].clone()
+            messages.push(tm.clone())
+            new_messages.push(tm.clone())
+        }
+        turns = turns + 1
+        let te_b = std.json.object()
+        te_b.push("message", assistant.clone())
+        te_b.push("toolResults", j_arr(tool_results.clone()))
+        events.push(make_event("turn_end", te_b.finish().encode()))
+
+        if abort_after_tools {
+            stop_reason = "aborted"
+            ended = true
+            break
+        }
+        if !mut_terminate_batch {
+            let (st, nsidx) = drain_queue(steering_queue.clone(), steering_idx, steering_mode.clone())
+            steering_idx = nsidx
+            if calls.len() > 0 && (st.len() > 0 || true) {
+                // hasMoreToolCalls is true when tool calls were produced and batch not terminated
+                if st.len() > 0 {
+                    for si in 0..st.len() { pending.push(st[si].clone()) }
+                    continue
+                }
+                continue
+            }
+            if st.len() > 0 {
+                for si in 0..st.len() { pending.push(st[si].clone()) }
+                continue
+            }
+            let (fu, nfidx) = drain_queue(follow_queue.clone(), follow_idx, follow_mode.clone())
+            follow_idx = nfidx
+            if fu.len() > 0 {
+                for fi in 0..fu.len() { pending.push(fu[fi].clone()) }
+                continue
+            }
+        }
+        break
+    }
+    if !ended {
+        events.push(make_event("agent_end", event_data_with_messages(new_messages.clone())))
+    } else {
+        events.push(make_event("agent_end", event_data_with_messages(new_messages.clone())))
+    }
+    if request.get_view("onEvent") is .Some(ev) {
+        if ev.as_str() is .Some(path) {
+            if path != "" {
+                let content = std.text.join(events.clone(), "\n")
+                content.push("\n")
+                try { std.sys.Fs.write(path, std.bytes.of_str(content))? } catch { _ => {} }
+            }
+        }
+    }
+    let rb = std.json.object()
+    rb.push("messages", j_arr(messages))
+    rb.push("stopReason", j_str(stop_reason))
+    rb.push("usage", total_usage)
+    rb.push("error", j_str(final_error))
+    if j_get_bool(request.clone(), "includeEvents", false) {
+        let ev_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..events.len() { ev_arr.push(j_str(events[i].clone())) }
+        rb.push("events", j_arr(ev_arr))
+    }
+    rb.finish().encode()
+}
+
+fn call_google(request: std.json.Value, messages: Vec<std.json.Value>, api_key: str, base: str, model: str, provider: str) -> std.json.Value needs { std.sys.Host, http.Client } {
+    let sys = ""
+    let contents: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let role = j_get_str(m, "role", "")
+        if role == "system" {
+            let t = content_text(j_get(m, "content"))
+            if sys.len() > 0 { sys.push("\n\n") }
+            sys.push(t)
+        } else if role == "user" {
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            let parts: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let pb = std.json.object()
+            pb.push("text", j_str(content_text(j_get(m, "content"))))
+            parts.push(pb.finish())
+            b.push("parts", j_arr(parts))
+            contents.push(b.finish())
+        } else if role == "assistant" {
+            let b = std.json.object()
+            b.push("role", j_str("model"))
+            let parts: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let content = j_get(m, "content")
+            if content is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let blk = items[k]
+                    let t = j_get_str(blk, "type", "")
+                    if t == "text" {
+                        let tx = j_get_str(blk, "text", "")
+                        if tx.len() > 0 {
+                            let pb = std.json.object()
+                            pb.push("text", j_str(tx))
+                            parts.push(pb.finish())
+                        }
+                    } else if t == "toolCall" {
+                        let pb = std.json.object()
+                        let fb = std.json.object()
+                        fb.push("name", j_str(j_get_str(blk, "name", "")))
+                        fb.push("args", j_get(blk, "arguments"))
+                        pb.push("functionCall", fb.finish())
+                        parts.push(pb.finish())
+                    }
+                }
+            }
+            b.push("parts", j_arr(parts))
+            contents.push(b.finish())
+        } else if role == "toolResult" {
+            let b = std.json.object()
+            b.push("role", j_str("user"))
+            let parts: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let pb = std.json.object()
+            let fb = std.json.object()
+            fb.push("name", j_str(j_get_str(m, "toolName", "")))
+            let rb = std.json.object()
+            rb.push("result", j_str(content_text(j_get(m, "content"))))
+            fb.push("response", rb.finish())
+            pb.push("functionResponse", fb.finish())
+            parts.push(pb.finish())
+            b.push("parts", j_arr(parts))
+            contents.push(b.finish())
+        }
+    }
+    let body_b = std.json.object()
+    body_b.push("contents", j_arr(contents))
+    if sys.len() > 0 {
+        let si = std.json.object()
+        let sp: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let pb = std.json.object()
+        pb.push("text", j_str(sys))
+        sp.push(pb.finish())
+        si.push("parts", j_arr(sp))
+        body_b.push("systemInstruction", si.finish())
+    }
+    let allowed = allowed_tool_names(request)
+    let defs = tool_definitions_value()
+    let fdecl: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let n = j_get_str(d, "name", "")
+        if !allowed.contains(n.clone()) { continue }
+        let fb = std.json.object()
+        fb.push("name", j_str(n))
+        fb.push("description", j_str(j_get_str(d, "description", "")))
+        fb.push("parameters", j_get(d, "parameters"))
+        fdecl.push(fb.finish())
+    }
+    if request.get_view("customToolDefinitions") is .Some(cv) {
+        if cv is std.json.Value.List { items: cust } {
+            for i in 0..cust.len() {
+                let d = cust[i].clone()
+                let n = j_get_str(d.clone(), "name", "")
+                if n == "" || !allowed.contains(n.clone()) { continue }
+                let fb = std.json.object()
+                fb.push("name", j_str(n))
+                fb.push("description", j_str(j_get_str(d.clone(), "description", "")))
+                fb.push("parameters", j_get(d, "parameters"))
+                fdecl.push(fb.finish())
+            }
+        }
+    }
+    if fdecl.len() > 0 {
+        let tb = std.json.object()
+        tb.push("functionDeclarations", j_arr(fdecl))
+        let ta: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        ta.push(tb.finish())
+        body_b.push("tools", j_arr(ta))
+    }
+    let body = body_b.finish().encode()
+    let mut_url = trim_trailing_slash(base.clone())
+    mut_url.push("/v1beta/models/")
+    mut_url.push(model.clone())
+    mut_url.push(":generateContent?key=")
+    mut_url.push(api_key.clone())
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    headers.push(("Content-Type", "application/json"))
+    let resp = match http_post(mut_url, headers, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_assistant("HTTP request failed: $e", "google-generative-ai", provider, model, "error"),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = "HTTP ${resp.status}: "
+        msg.push(resp.body.clone())
+        return error_assistant(msg, "google-generative-ai", provider, model, "error")
+    }
+    let parsed = parse_json_or_null(resp.body)
+    let content_out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_stop = "stop"
+    let mut_usage = empty_usage()
+    if parsed.get_view("candidates") is .Some(cv) {
+        if cv.at_view(0) is .Some(c0) {
+            let cand = c0.to_owned()
+            let content = j_get(cand, "content")
+            if j_get(content, "parts") is std.json.Value.List { items } {
+                let call_i: u64 = 0
+                for i in 0..items.len() {
+                    let p = items[i]
+                    if p.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(t) { content_out.push(text_content(t)) }
+                    } else if p.get_view("functionCall") is .Some(fv) {
+                        let fc = fv.to_owned()
+                        let cb = std.json.object()
+                        cb.push("type", j_str("toolCall"))
+                        let cid = "call_$call_i"
+                        call_i = call_i + 1
+                        cb.push("id", j_str(cid))
+                        cb.push("name", j_str(j_get_str(fc, "name", "")))
+                        let args = j_get(fc, "args")
+                        cb.push("arguments", if args.is_object() { args } else { std.json.object().finish() })
+                        content_out.push(cb.finish())
+                    }
+                }
+            }
+            let fr = j_get_str(cand, "finishReason", "")
+            if fr == "MAX_TOKENS" { mut_stop = "length" }
+            else if fr == "SAFETY" { mut_stop = "error" }
+            else { mut_stop = "stop" }
+        }
+    }
+    let usage = parsed.get_view("usageMetadata")
+    if usage is .Some(uv) {
+        let u = uv.to_owned()
+        let inp = j_get_u64(u, "promptTokenCount", 0)
+        let outp = j_get_u64(u, "candidatesTokenCount", 0)
+        let total = j_get_u64(u, "totalTokenCount", inp + outp)
+        mut_usage = usage_value(inp, outp, 0, 0, total)
+    }
+    if mut_stop != "error" {
+        let has_call = content_out.len() > 0 && j_get_str(content_out[content_out.len() - 1], "type", "") == "toolCall"
+        if has_call { mut_stop = "toolUse" }
+    } else {
+        return error_assistant("blocked", "google-generative-ai", provider, model, "error")
+    }
+    make_assistant(content_out, mut_stop, "google-generative-ai", provider, model, mut_usage, "")
+}
+
+// ============================================================================
+// Agent session runtime / bash executor / output guard helpers
+// ============================================================================
+
+pub fn output_guard_check(text: str, max_bytes: u64) -> str {
+    let out = ""
+    if text.len() <= max_bytes {
+        out = text.clone()
+    } else {
+        let cut = max_bytes
+        while cut > 0 && !text.is_char_boundary(cut) { cut -= 1 }
+        out = text[0..cut].clone()
+        let marker = "\n\n[Output truncated: ${text.len() - max_bytes} bytes omitted]"
+        out.push(marker)
+    }
+    out
+}
+
+pub fn nested_calls_limits_json() -> str {
+    let b = std.json.object()
+    b.push("maxCalls", j_u64(256))
+    b.push("maxArgumentBytesPerCall", j_u64(8192))
+    b.push("maxArgumentBytesTotal", j_u64(32768))
+    b.push("maxErrorChars", j_u64(500))
+    b.finish().encode()
+}
+
+pub fn agent_session_state_json(session_id: str, cwd: str, model: str, thinking_level: str) -> str {
+    let b = std.json.object()
+    b.push("sessionId", j_str(session_id))
+    b.push("cwd", j_str(cwd))
+    b.push("model", j_str(model))
+    b.push("thinkingLevel", j_str(thinking_level))
+    b.push("isStreaming", j_bool(false))
+    b.push("pendingToolCalls", j_arr(Vec.new<std.json.Value>()))
+    b.finish().encode()
+}

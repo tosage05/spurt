@@ -1,0 +1,157 @@
+/// Runtime integration tests for the pi_cli dispatch seam across all workspace members.
+namespace pi_cli.pi_integration_tests
+
+priv fn parse(s: str) -> std.json.Value {
+    std.json.Value.parse(s) ?? std.json.Value.Null
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    std.json.Value.get(v, key) ?? std.json.Value.Null
+}
+
+priv fn q(s: str) -> str {
+    pi_cli.args.json_escape(s)
+}
+
+test "dispatch list_models reaches pi_providers catalog" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let res = parse(pi_cli.dispatch_json("{\"kind\":\"list_models\",\"pattern\":\"gpt-4o\"}"))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(0)
+        let out = field(res, "stdout").as_str() ?? ""
+        assert out.contains("provider")
+        assert out.contains("gpt-4o")
+    }
+}
+
+test "dispatch export reaches pi_sessions export_html" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("piw8_export")?
+        defer std.test.TempDir.close_quiet(move td)
+        let session_file = td.join("session.jsonl")?
+        let out_file = td.join("out.html")?
+        let session = "{\"type\":\"session\",\"version\":3,\"id\":\"s-w8\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello from pi_sessions\"}]}}\n"
+        std.sys.Fs.write_atomic(session_file, session)?
+        let req = "{\"kind\":\"export\",\"session\":${q(session_file)},\"output\":${q(out_file)}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(0)
+        assert (field(res, "stdout").as_str() ?? "").contains("Exported to:")
+        let html = std.sys.Fs.read_text(out_file)?
+        assert html.starts_with("<!DOCTYPE html>")
+        let marker = "<script id=\"session-data\" type=\"application/json\">"
+        let start_pos: u64 = html.find(marker) catch { std.NotFound {} => u64.MAX }
+        assert start_pos != u64.MAX
+        let b64_start = start_pos + marker.len()
+        let b64_end: u64 = html.find_from("</script>", b64_start) catch { std.NotFound {} => u64.MAX }
+        assert b64_end != u64.MAX
+        let b64 = html[b64_start..b64_end].clone()
+        let decoded_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard) catch { std.Malformed { .. } => return }
+        let decoded = std.text.from_utf8_lossy(decoded_bytes.view_of())
+        assert decoded == "{\"header\":{\"type\":\"session\",\"version\":3,\"id\":\"s-w8\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"},\"entries\":[{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello from pi_sessions\"}]}}],\"leafId\":\"e1\"}"
+        let expected_header = "{\"type\":\"session\",\"version\":3,\"id\":\"s-w8\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}"
+        let expected_entries = "[{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello from pi_sessions\"}]}}]"
+        // Upstream --export runs before initTheme(), so it emits the generated system theme.
+        assert html == pi_sessions.export.generate_html(expected_header, expected_entries, "\"e1\"", "system")
+        assert html.len() == 285562
+        let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(html).view_of())
+        assert std.enc.hex_str(digest) == "66c87c199e9f83a03979eda6456e6ee78b6e3d79f865a45a69099694d0611747"
+    }
+}
+
+test "dispatch print reaches pi_base pi_agent pi_sessions and pi_providers" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("piw8_print")?
+        defer std.test.TempDir.close_quiet(move td)
+        let wd = td.join("wd")?
+        let req = "{\"kind\":\"print\",\"cwd\":${q(wd)},\"stdin\":\"\",\"args\":{\"noSession\":true,\"print\":true,\"messages\":[\"hello\"],\"model\":\"definitely-missing-w8-model\"}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(1)
+        let err = field(res, "stderr").as_str() ?? ""
+        assert err.contains("Error: Model \"definitely-missing-w8-model\" not found. Use --list-models to see available models.")
+    }
+}
+
+test "dispatch print resolves no-tools and @file through modes seam" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("piw8_file")?
+        defer std.test.TempDir.close_quiet(move td)
+        let wd = td.join("wd")?
+        let note = td.join("note.txt")?
+        std.sys.Fs.write_atomic(note, "file body for pi_cli modes")?
+        let req = "{\"kind\":\"print\",\"cwd\":${q(wd)},\"stdin\":\"\",\"args\":{\"noSession\":true,\"print\":true,\"noTools\":true,\"messages\":[\"hello\"],\"fileArgs\":[${q(note)}],\"model\":\"definitely-missing-w8-model\"}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(1)
+        let err = field(res, "stderr").as_str() ?? ""
+        assert err.contains("Error: Model \"definitely-missing-w8-model\" not found. Use --list-models to see available models.")
+    }
+}
+
+test "dispatch rpc reaches pi_mcp rpc_handle_json get_state" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("piw8_rpc")?
+        defer std.test.TempDir.close_quiet(move td)
+        let wd = td.join("wd")?
+        let line = "{\"id\":\"w8\",\"type\":\"get_state\"}"
+        let req = "{\"kind\":\"rpc\",\"cwd\":${q(wd)},\"stdin\":${q(line)},\"args\":{\"noSession\":true}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(0)
+        let out = field(res, "stdout").as_str() ?? ""
+        assert out.contains("\"id\":\"w8\"")
+        assert out.contains("\"success\":true")
+        assert out.contains("\"sessionId\"")
+    }
+}
+
+test "dispatch interactive reaches pi_tui interactive_loop_json" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("piw8_tui")?
+        defer std.test.TempDir.close_quiet(move td)
+        let wd = td.join("wd")?
+        let req = "{\"kind\":\"interactive\",\"cwd\":${q(wd)},\"args\":{\"noSession\":true},\"transport\":{\"keys\":[],\"events\":[],\"messages\":[]}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(0)
+        let out = field(res, "stdout").as_str() ?? ""
+        assert out.contains("\"state\"")
+        assert out.contains("\"frame\"")
+        assert out.contains("\"actions\"")
+    }
+}
+
+test "dispatch print sends exact provider headers and JSON body through canonical http.Client" {
+    provide { std.os.Libc, std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/chat/completions", 200, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n")
+        let req = "{\"kind\":\"print\",\"cwd\":\"/tmp\",\"stdin\":\"\",\"args\":{\"noSession\":true,\"print\":true,\"noTools\":true,\"systemPrompt\":\"S\",\"messages\":[\"hi\"],\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiKey\":\"sk-test\"}}"
+        let res = parse(pi_cli.dispatch_json(req))
+        assert field(res, "handled").as_bool() == .Some(true)
+        assert field(res, "exitCode").as_u64() == .Some(0)
+        assert (field(res, "stdout").as_str() ?? "").contains("ok")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let r0 = reqs[0]
+        assert r0.method == http.Method.Post
+        assert r0.url == "https://api.deepseek.com/chat/completions"
+        let h0 = r0.headers.entries()
+        assert h0.len() == 15
+        assert h0[0].name == "content-type" && std.text.from_utf8_lossy(h0[0].value.view_of()) == "application/json"
+        assert h0[1].name == "accept-encoding" && std.text.from_utf8_lossy(h0[1].value.view_of()) == "gzip, deflate"
+        assert h0[2].name == "accept-language" && std.text.from_utf8_lossy(h0[2].value.view_of()) == "*"
+        assert h0[3].name == "sec-fetch-mode" && std.text.from_utf8_lossy(h0[3].value.view_of()) == "cors"
+        assert h0[4].name == "accept" && std.text.from_utf8_lossy(h0[4].value.view_of()) == "application/json"
+        assert h0[5].name == "authorization" && std.text.from_utf8_lossy(h0[5].value.view_of()) == "Bearer sk-test"
+        assert h0[6].name == "x-stainless-arch" && std.text.from_utf8_lossy(h0[6].value.view_of()) == "x64"
+        assert h0[7].name == "x-stainless-lang" && std.text.from_utf8_lossy(h0[7].value.view_of()) == "js"
+        assert h0[8].name == "x-stainless-os" && std.text.from_utf8_lossy(h0[8].value.view_of()) == "Linux"
+        assert h0[9].name == "x-stainless-package-version" && std.text.from_utf8_lossy(h0[9].value.view_of()) == "7.59.0"
+        assert h0[10].name == "x-stainless-retry-count" && std.text.from_utf8_lossy(h0[10].value.view_of()) == "0"
+        assert h0[11].name == "x-stainless-runtime" && std.text.from_utf8_lossy(h0[11].value.view_of()) == "node"
+        assert h0[12].name == "x-stainless-runtime-version" && std.text.from_utf8_lossy(h0[12].value.view_of()) == "v26.7.0"
+        assert h0[13].name == "User-Agent" && std.text.from_utf8_lossy(h0[13].value.view_of()) == "pi/1.12.0 (linux; node/v26.7.0; x64)"
+        assert h0[14].name == "x-stainless-timeout" && std.text.from_utf8_lossy(h0[14].value.view_of()) == "300"
+        assert r0.body == http.ClientBody.Json { data: "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":384000,\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"high\"}" }
+    }
+}

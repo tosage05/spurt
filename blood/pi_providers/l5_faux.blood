@@ -1,0 +1,1348 @@
+/// Wave-L L5 completion: providers/faux.ts ported 1:1 —
+/// faux helpers, core simulation provider (queueing, usage/cache estimation, streaming deltas,
+/// deferred fetch/cancel, abort semantics) and fauxProvider handle.
+namespace pi_providers.l5_faux
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn v_str(v: std.json.Value, key: str) -> str { pi_providers.media.val_str(v, key) }
+fn v_bool(v: std.json.Value, key: str, fb: bool) -> bool { pi_providers.media.val_bool(v, key, fb) }
+fn v_f64(v: std.json.Value, key: str, fb: f64) -> f64 { pi_providers.media.val_f64(v, key, fb) }
+fn v_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(u) { return u }
+        if x.as_i64() is .Some(i) && i >= 0 { return i.to_u64() }
+        if x.as_f64() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    fb
+}
+
+fn json_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+
+fn json_has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+fn json_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = keys.clone()
+        let nv = values.clone()
+        let found = false
+        let i: u64 = 0
+        while i < nk.len() {
+            if nk[i] == key {
+                std.buf.set(mut nv, i, value.clone())
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            std.buf.push(mut nk, key.clone())
+            std.buf.push(mut nv, value.clone())
+        }
+        return std.json.Value.Object { keys: nk, values: nv }
+    }
+    v.clone()
+}
+
+fn json_remove(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != key {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i += 1
+        }
+        return std.json.Value.Object { keys: nk, values: nv }
+    }
+    v.clone()
+}
+
+fn json_obj_empty() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+fn json_arr_empty() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+fn json_arr_push(arr: std.json.Value, value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    if arr.is_array() {
+        if arr is .List { items: it } {
+            let i: u64 = 0
+            while i < it.len() {
+                std.buf.push(mut items, it[i].clone())
+                i += 1
+            }
+        }
+    }
+    std.buf.push(mut items, value.clone())
+    std.json.Value.List { items: items }
+}
+
+fn json_arr_set(arr: std.json.Value, index: u64, value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    if arr.is_array() {
+        if arr is .List { items: it } {
+            let i: u64 = 0
+            while i < it.len() {
+                if i == index { std.buf.push(mut items, value.clone()) } else { std.buf.push(mut items, it[i].clone()) }
+                i += 1
+            }
+        }
+    }
+    std.json.Value.List { items: items }
+}
+
+fn json_arr_tail(arr: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    if arr.is_array() {
+        if arr is .List { items: it } {
+            let i: u64 = 1
+            while i < it.len() {
+                std.buf.push(mut items, it[i].clone())
+                i += 1
+            }
+        }
+    }
+    std.json.Value.List { items: items }
+}
+
+fn json_len_u64(v: std.json.Value) -> u64 {
+    if v.is_array() { return v.len() }
+    if v.is_object() { return v.len() }
+    0u64
+}
+
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s.clone(), i)
+        if d.c.to_u64() > 0xFFFFu64 { n += 2u64 } else { n += 1u64 }
+        i += d.len
+    }
+    n
+}
+
+fn base36(mut_v: u64) -> str {
+    if mut_v == 0 { return "0".clone() }
+    let buf: Vec<u8> = Vec.new()
+    let mut_n = mut_v
+    while mut_n > 0 {
+        let digit = mut_n % 36u64
+        mut_n = mut_n / 36u64
+        buf.push(digit.to_u8())
+    }
+    let out = std.text.with_capacity(buf.len() + 2)
+    let i = buf.len()
+    let mut_i = i
+    while mut_i > 0 {
+        mut_i -= 1
+        let d = buf[mut_i].to_u64()
+        if d < 10u64 { out.push_byte((48u64 + d).to_u8()) } else { out.push_byte((87u64 + d).to_u8()) }
+    }
+    out
+}
+
+fn random_fraction() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4u64) ?? []
+    if bytes.len() < 4 { return 0.0 }
+    let mut_n: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        mut_n = (mut_n << 8) | bytes[i].to_u64()
+        i += 1
+    }
+    mut_n.to_f64() / 4294967296.0
+}
+
+fn random_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let bytes = std.sys.Random.bytes(8u64) ?? []
+    let mut_n: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() && i < 8 {
+        mut_n = (mut_n << 8) | bytes[i].to_u64()
+        i += 1
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    "${prefix}:${now_ms}:${base36(mut_n)}"
+}
+
+// ---------- helper block builders ----------
+
+pub fn faux_text(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 32)
+    out.push("{\"type\":\"text\",\"text\":")
+    out.push(std.json.encode(text))
+    out.push("}")
+    out
+}
+
+pub fn faux_thinking(thinking: str) -> str {
+    let out = std.text.with_capacity(thinking.len() + 36)
+    out.push("{\"type\":\"thinking\",\"thinking\":")
+    out.push(std.json.encode(thinking))
+    out.push("}")
+    out
+}
+
+pub fn faux_tool_call(name: str, arguments_json: str, options_json: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let opts = jparse(options_json)
+    let mut_id = ""
+    if opts.is_object() && opts.get_view("id") is .Some(iv) {
+        if iv.as_str() is .Some(s) { mut_id = s }
+    }
+    if mut_id.len() == 0 { mut_id = random_id("tool") }
+    let args = jparse(arguments_json)
+    let out = std.text.with_capacity(name.len() + mut_id.len() + arguments_json.len() + 64)
+    out.push("{\"type\":\"toolCall\",\"id\":")
+    out.push(std.json.encode(mut_id))
+    out.push(",\"name\":")
+    out.push(std.json.encode(name))
+    out.push(",\"arguments\":")
+    out.push(std.json.Value.encode(args))
+    out.push("}")
+    out
+}
+
+pub const DEFAULT_USAGE_JSON: str = "{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+
+pub fn faux_assistant_message(content_json: str, options_json: str) -> str needs { std.sys.Clock } {
+    let content = jparse(content_json)
+    let opts = jparse(options_json)
+    let blocks = std.text.with_capacity(content_json.len() + 64)
+    blocks.push("[")
+    if content.as_str() is .Some(s) {
+        blocks.push(faux_text(s))
+    } else if content.is_array() {
+        let items = content
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { blocks.push(",") }
+            if items.at_view(i) is .Some(b) { blocks.push(std.json.Value.encode(b.to_owned())) }
+            i += 1
+        }
+    } else {
+        blocks.push(std.json.Value.encode(content))
+    }
+    blocks.push("]")
+    let stop_reason = if opts.is_object() && opts.get_view("stopReason") is .Some(sv) {
+        if sv.as_str() is .Some(s) { s } else { "stop".clone() }
+    } else { "stop".clone() }
+    let timestamp = if opts.is_object() && opts.get_view("timestamp") is .Some(tv) {
+        if tv.as_u64() is .Some(u) { u } else if tv.as_f64() is .Some(f) { f.to_u64() } else { std.sys.Clock.now() / 1_000_000u64 }
+    } else { std.sys.Clock.now() / 1_000_000u64 }
+    let out = std.text.with_capacity(blocks.len() + 384)
+    out.push("{\"role\":\"assistant\",\"content\":")
+    out.push(blocks)
+    out.push(",\"api\":\"faux\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":")
+    out.push(DEFAULT_USAGE_JSON.clone())
+    out.push(",\"stopReason\":")
+    out.push(std.json.encode(stop_reason))
+    if opts.is_object() && opts.get_view("deferred") is .Some(dv) {
+        out.push(",\"deferred\":")
+        out.push(std.json.Value.encode(dv.to_owned()))
+    }
+    if opts.is_object() && opts.get_view("errorMessage") is .Some(ev) {
+        out.push(",\"errorMessage\":")
+        out.push(std.json.Value.encode(ev.to_owned()))
+    }
+    if opts.is_object() && opts.get_view("responseId") is .Some(rv) {
+        out.push(",\"responseId\":")
+        out.push(std.json.Value.encode(rv.to_owned()))
+    }
+    out.push(",\"timestamp\":")
+    out.push_u64(timestamp)
+    out.push("}")
+    out
+}
+
+// ---------- text/usage estimation ----------
+
+fn content_to_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s }
+    let out = std.text.with_capacity(64)
+    if content.is_array() {
+        let first = true
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                if !first { out.push("\n") }
+                first = false
+                if v_str(block.to_owned(), "type") == "text" {
+                    out.push(v_str(block.to_owned(), "text"))
+                } else {
+                    let mime = v_str(block.to_owned(), "mimeType")
+                    let data = v_str(block.to_owned(), "data")
+                    out.push("[image:${mime}:${utf16_len(data)}]")
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn assistant_content_to_text(content: std.json.Value) -> str {
+    let out = std.text.with_capacity(64)
+    if content.is_array() {
+        let first = true
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                if !first { out.push("\n") }
+                first = false
+                let bt = v_str(block.to_owned(), "type")
+                if bt == "text" {
+                    out.push(v_str(block.to_owned(), "text"))
+                } else if bt == "thinking" {
+                    out.push(v_str(block.to_owned(), "thinking"))
+                } else {
+                    out.push(v_str(block.to_owned(), "name"))
+                    out.push(":")
+                    out.push(std.json.Value.encode(json_get(block.to_owned(), "arguments")))
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn tool_result_to_text(message: std.json.Value) -> str {
+    let out = std.text.with_capacity(64)
+    out.push(v_str(message.clone(), "toolName"))
+    let content = json_get(message, "content")
+    if content.is_array() {
+        let i: u64 = 0
+        while i < content.len() {
+            out.push("\n")
+            if content.at_view(i) is .Some(b) {
+                let single = json_arr_push(json_arr_empty(), b.to_owned())
+                out.push(content_to_text(single))
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn message_to_text(message: std.json.Value) -> str {
+    let role = v_str(message.clone(), "role")
+    if role == "system" {
+        let out = std.text.with_capacity(128)
+        let st = pi_providers.utils.get_system_message_text(message.clone())
+        let mut_first = true
+        if st.len() > 0 {
+            out.push(st)
+            mut_first = false
+        }
+        let removed = json_get(message.clone(), "toolsRemoved")
+        if removed.is_array() {
+            let i: u64 = 0
+            while i < removed.len() {
+                if removed.at_view(i) is .Some(t) {
+                    if !mut_first { out.push("\n") }
+                    mut_first = false
+                    out.push("tool-:")
+                    out.push(std.json.Value.encode(t.to_owned()))
+                }
+                i += 1
+            }
+        }
+        let added = json_get(message.clone(), "toolsAdded")
+        if added.is_array() {
+            let i: u64 = 0
+            while i < added.len() {
+                if added.at_view(i) is .Some(t) {
+                    if !mut_first { out.push("\n") }
+                    mut_first = false
+                    out.push("tool+:")
+                    out.push(std.json.Value.encode(t.to_owned()))
+                }
+                i += 1
+            }
+        }
+        return out
+    }
+    if role == "user" { return content_to_text(json_get(message, "content")) }
+    if role == "assistant" { return assistant_content_to_text(json_get(message, "content")) }
+    tool_result_to_text(message)
+}
+
+fn joined_length(messages: std.json.Value, count: u64) -> u64 {
+    let mut_len: u64 = if count > 0 { (count - 1u64) * 2u64 } else { 0u64 }
+    let i: u64 = 0
+    while i < count {
+        if messages.at_view(i) is .Some(v) {
+            if v.as_str() is .Some(s) { mut_len += utf16_len(s) }
+        }
+        i += 1
+    }
+    mut_len
+}
+
+fn rest_joined(messages: std.json.Value, start: u64) -> str {
+    let out = std.text.with_capacity(64)
+    if start >= messages.len() { return out }
+    if start > 0 { out.push("\n\n") }
+    let i = start
+    let mut_first = true
+    while i < messages.len() {
+        if !mut_first { out.push("\n\n") }
+        mut_first = false
+        if messages.at_view(i) is .Some(v) {
+            if v.as_str() is .Some(s) { out.push(s) }
+        }
+        i += 1
+    }
+    out
+}
+
+fn common_prefix_length(a: str, b: str) -> u64 {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    let mut_i: u64 = 0
+    while mut_i < limit {
+        if a.byte(mut_i) != b.byte(mut_i) { break }
+        mut_i += 1
+    }
+    mut_i
+}
+
+fn common_prompt_prefix_length(prev: std.json.Value, cur: std.json.Value) -> u64 {
+    let prev_len = json_len_u64(prev.clone())
+    let cur_len = json_len_u64(cur.clone())
+    let mut_idx: u64 = 0
+    while mut_idx < prev_len && mut_idx < cur_len {
+        let peq = prev.at_view(mut_idx) ?? std.json.Value.Null
+        let ceq = cur.at_view(mut_idx) ?? std.json.Value.Null
+        if peq.as_str().unwrap_or("") != ceq.as_str().unwrap_or("") { break }
+        mut_idx += 1
+    }
+    let rest_prev = rest_joined(prev, mut_idx)
+    let rest_cur = rest_joined(cur, mut_idx)
+    joined_length(prev, mut_idx) + common_prefix_length(rest_prev, rest_cur)
+}
+
+fn estimate_tokens(text: str) -> u64 {
+    (utf16_len(text) + 3u64) / 4u64
+}
+
+fn prompt_messages(context_json: str) -> (std.json.Value, std.json.Value) {
+    // normalizeContext folds systemPrompt/tools into a leading system message.
+    let normalized = jparse(pi_providers.utils.normalize_context(context_json))
+    let msgs = json_get(normalized, "messages")
+    let prompts = std.text.with_capacity(64)
+    prompts.push("[")
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if i > 0 { prompts.push(",") }
+            if msgs.at_view(i) is .Some(m) {
+                let text = "${v_str(m.to_owned(), "role")}:${message_to_text(m.to_owned())}"
+                prompts.push(std.json.encode(text))
+            }
+            i += 1
+        }
+    }
+    prompts.push("]")
+    (msgs, jparse(prompts))
+}
+
+fn with_usage_estimate(
+    message_json: str,
+    context_json: str,
+    options_json: str,
+    prompt_cache_json: str,
+) -> (str, str) {
+    let mut_msg = jparse(message_json)
+    let (msgs, prompt) = prompt_messages(context_json)
+    let _ = msgs
+    let prompt_length = joined_length(prompt.clone(), json_len_u64(prompt.clone()))
+    let prompt_tokens = (prompt_length + 3u64) / 4u64
+    let output_tokens = estimate_tokens(assistant_content_to_text(json_get(mut_msg.clone(), "content")))
+    let options = jparse(options_json)
+    let mut_input = prompt_tokens
+    let mut_cache_read: u64 = 0
+    let mut_cache_write: u64 = 0
+    let mut_cache = jparse(prompt_cache_json)
+    let session_id = v_str(options.clone(), "sessionId")
+    let cache_retention = if options.is_object() && options.get_view("cacheRetention") is .Some(_) {
+        let rv = json_get(options.clone(), "cacheRetention")
+        if rv.as_str() is .Some(s) { s } else { "__null__".clone() }
+    } else { "__undefined__".clone() }
+    if session_id.len() > 0 && cache_retention != "none" {
+        if mut_cache.is_object() && mut_cache.get_view(session_id.clone()) is .Some(prev) {
+            let cached_chars = common_prompt_prefix_length(prev.to_owned(), prompt.clone())
+            mut_cache_read = (cached_chars + 3u64) / 4u64
+            mut_cache_write = if prompt_tokens >= mut_cache_read { prompt_tokens - mut_cache_read } else { 0u64 }
+        } else {
+            mut_cache_write = prompt_tokens
+        }
+        mut_input = 0
+        mut_cache = json_set(mut_cache, session_id, prompt)
+    }
+    let usage = std.text.with_capacity(256)
+    usage.push("{\"input\":")
+    usage.push_u64(mut_input)
+    usage.push(",\"output\":")
+    usage.push_u64(output_tokens)
+    usage.push(",\"cacheRead\":")
+    usage.push_u64(mut_cache_read)
+    usage.push(",\"cacheWrite\":")
+    usage.push_u64(mut_cache_write)
+    usage.push(",\"totalTokens\":")
+    usage.push_u64(mut_input + output_tokens + mut_cache_read + mut_cache_write)
+    usage.push(",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}")
+    mut_msg = json_set(mut_msg, "usage", jparse(usage))
+    (std.json.Value.encode(mut_msg), std.json.Value.encode(mut_cache))
+}
+
+fn clone_message(message_json: str, api: str, provider: str, model_id: str, now_ms: u64) -> str {
+    let mut_msg = jparse(message_json)
+    mut_msg = json_set(mut_msg, "api", std.json.Value.Str { value: api.clone() })
+    mut_msg = json_set(mut_msg, "provider", std.json.Value.Str { value: provider.clone() })
+    mut_msg = json_set(mut_msg, "model", std.json.Value.Str { value: model_id.clone() })
+    let ts = json_get(mut_msg.clone(), "timestamp")
+    if ts.is_null() {
+        mut_msg = json_set(mut_msg, "timestamp", std.json.Value.Number { value: std.json.Number { text: "${now_ms}" } })
+    }
+    let usage = json_get(mut_msg.clone(), "usage")
+    if usage.is_null() {
+        mut_msg = json_set(mut_msg, "usage", jparse(DEFAULT_USAGE_JSON.clone()))
+    }
+    std.json.Value.encode(mut_msg)
+}
+
+fn default_usage() -> std.json.Value { jparse(DEFAULT_USAGE_JSON.clone()) }
+
+fn create_error_message(error_message: str, api: str, provider: str, model_id: str, now_ms: u64) -> str {
+    let out = std.text.with_capacity(256 + error_message.len())
+    out.push("{\"role\":\"assistant\",\"content\":[],\"api\":")
+    out.push(std.json.encode(api))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"model\":")
+    out.push(std.json.encode(model_id))
+    out.push(",\"usage\":")
+    out.push(DEFAULT_USAGE_JSON.clone())
+    out.push(",\"stopReason\":\"error\",\"errorMessage\":")
+    out.push(std.json.encode(error_message))
+    out.push(",\"timestamp\":")
+    out.push_u64(now_ms)
+    out.push("}")
+    out
+}
+
+fn create_aborted_message(partial_json: str, now_ms: u64) -> str {
+    let mut_msg = json_set(jparse(partial_json), "stopReason", std.json.Value.Str { value: "aborted".clone() })
+    mut_msg = json_set(mut_msg, "errorMessage", std.json.Value.Str { value: "Request was aborted".clone() })
+    mut_msg = json_set(mut_msg, "timestamp", std.json.Value.Number { value: std.json.Number { text: "${now_ms}" } })
+    std.json.Value.encode(mut_msg)
+}
+
+fn create_deferred_message(model: std.json.Value, handle_json: str, now_ms: u64) -> str {
+    let out = std.text.with_capacity(256 + handle_json.len())
+    out.push("{\"role\":\"assistant\",\"content\":[],\"api\":")
+    out.push(std.json.encode(v_str(model.clone(), "api")))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(v_str(model.clone(), "provider")))
+    out.push(",\"model\":")
+    out.push(std.json.encode(v_str(model, "id")))
+    out.push(",\"usage\":")
+    out.push(DEFAULT_USAGE_JSON.clone())
+    out.push(",\"stopReason\":\"deferred\",\"deferred\":")
+    out.push(handle_json)
+    out.push(",\"timestamp\":")
+    out.push_u64(now_ms)
+    out.push("}")
+    out
+}
+
+// ---------- model/state init ----------
+
+fn build_model(def: std.json.Value, api: str, provider: str, idx: u64) -> str {
+    let id = if v_str(def.clone(), "id").len() > 0 { v_str(def.clone(), "id") } else { "faux-${idx + 1}" }
+    let name = if def.is_object() && def.get_view("name") is .Some(nv) && nv.as_str() is .Some(s) { s } else { id.clone() }
+    let reasoning = if def.is_object() && def.get_view("reasoning") is .Some(rv) && rv.as_bool() is .Some(b) { b } else { false }
+    let input = if def.is_object() && def.get_view("input") is .Some(iv) && iv.is_array() { json_get(def.clone(), "input") } else { jparse("[\"text\",\"image\"]") }
+    let cost = if def.is_object() && def.get_view("cost") is .Some(cv) && cv.is_object() { json_get(def.clone(), "cost") } else { jparse("{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}") }
+    let context_window = if def.is_object() && def.get_view("contextWindow") is .Some(cw) && !cw.is_null() {
+        v_f64(def.clone(), "contextWindow", 128000.0)
+    } else { 128000.0 }
+    let max_tokens = if def.is_object() && def.get_view("maxTokens") is .Some(mt) && !mt.is_null() {
+        v_f64(def.clone(), "maxTokens", 16384.0)
+    } else { 16384.0 }
+    let out = std.text.with_capacity(512)
+    out.push("{\"id\":")
+    out.push(std.json.encode(id))
+    out.push(",\"name\":")
+    out.push(std.json.encode(name))
+    out.push(",\"api\":")
+    out.push(std.json.encode(api))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"baseUrl\":\"http://localhost:0\",\"reasoning\":")
+    out.push(if reasoning { "true" } else { "false" })
+    out.push(",\"input\":")
+    out.push(std.json.Value.encode(input))
+    if def.is_object() && def.get_view("inputLimits") is .Some(il) {
+        out.push(",\"inputLimits\":")
+        out.push(std.json.Value.encode(il.to_owned()))
+    }
+    out.push(",\"cost\":")
+    out.push(std.json.Value.encode(cost))
+    out.push(",\"contextWindow\":")
+    std.text.push_f64_shortest_compact(mut out, context_window)
+    out.push(",\"maxTokens\":")
+    std.text.push_f64_shortest_compact(mut out, max_tokens)
+    if def.is_object() && def.get_view("rank") is .Some(rv) {
+        out.push(",\"rank\":")
+        out.push(std.json.Value.encode(rv.to_owned()))
+    }
+    if def.is_object() && def.get_view("label") is .Some(lv) {
+        out.push(",\"label\":")
+        out.push(std.json.Value.encode(lv.to_owned()))
+    }
+    out.push("}")
+    out
+}
+
+pub fn create_faux_core(options_json: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let options = jparse(options_json)
+    let mut_api = ""
+    if options.is_object() && options.get_view("api") is .Some(av) && av.as_str() is .Some(s) { mut_api = s }
+    if mut_api.len() == 0 { mut_api = random_id("faux") }
+    let provider = if options.is_object() && options.get_view("provider") is .Some(pv) && pv.as_str() is .Some(s) { s } else { "faux".clone() }
+    let mut_min: f64 = 3.0
+    let mut_max: f64 = 5.0
+    if options.is_object() && options.get_view("tokenSize") is .Some(ts) && ts.is_object() {
+        if ts.get_view("min") is .Some(mv) && !mv.is_null() { mut_min = v_f64(ts.to_owned(), "min", 3.0) }
+        if ts.get_view("max") is .Some(xv) && !xv.is_null() { mut_max = v_f64(ts.to_owned(), "max", 5.0) }
+    }
+    let min_token = if mut_min < mut_max { mut_min } else { mut_max }
+    let min_token_size: f64 = if min_token < 1.0 { 1.0 } else { min_token }
+    let max_token_size: f64 = if mut_max > min_token_size { mut_max } else { min_token_size }
+    // models
+    let mut_models = json_arr_empty()
+    let opts_models = if options.is_object() { json_get(options.clone(), "models") } else { std.json.Value.Null }
+    if opts_models.is_array() && opts_models.len() > 0 {
+        let i: u64 = 0
+        while i < opts_models.len() {
+            if opts_models.at_view(i) is .Some(d) {
+                mut_models = json_arr_push(mut_models, jparse(build_model(d.to_owned(), mut_api.clone(), provider.clone(), i)))
+            }
+            i += 1
+        }
+    } else {
+        mut_models = json_arr_push(mut_models, jparse(build_model(jparse("{\"id\":\"faux-1\",\"name\":\"Faux Model\"}"), mut_api.clone(), provider.clone(), 0)))
+    }
+    let mut_tps = "null".clone()
+    if options.is_object() && options.get_view("tokensPerSecond") is .Some(tv) && !tv.is_null() {
+        mut_tps = std.json.Value.encode(tv.to_owned())
+    }
+    let deferred_cfg = if options.is_object() && options.get_view("deferred") is .Some(dv) && dv.is_object() {
+        std.json.Value.encode(dv.to_owned())
+    } else { "null".clone() }
+    let out = std.text.with_capacity(2048)
+    out.push("{\"api\":")
+    out.push(std.json.encode(mut_api))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"models\":")
+    out.push(std.json.Value.encode(mut_models))
+    out.push(",\"pending\":[],\"state\":{\"callCount\":0,\"deferredFetchCount\":0,\"cancelledDeferred\":[]},\"promptCache\":{},\"deferredResponses\":{},\"minTokenSize\":")
+    std.text.push_f64_shortest_compact(mut out, min_token_size)
+    out.push(",\"maxTokenSize\":")
+    std.text.push_f64_shortest_compact(mut out, max_token_size)
+    out.push(",\"tokensPerSecond\":")
+    out.push(mut_tps)
+    out.push(",\"deferredConfig\":")
+    out.push(deferred_cfg)
+    out.push("}")
+    out
+}
+
+pub fn faux_core_get_model(state_json: str, model_id: str) -> str {
+    let state = jparse(state_json)
+    let models = json_get(state, "models")
+    if models.is_array() && models.len() > 0 {
+        if model_id.len() == 0 {
+            return std.json.Value.encode((models.at_view(0) ?? std.json.Value.Null).to_owned())
+        }
+        let i: u64 = 0
+        while i < models.len() {
+            if models.at_view(i) is .Some(m) {
+                if v_str(m.to_owned(), "id") == model_id {
+                    return std.json.Value.encode(m.to_owned())
+                }
+            }
+            i += 1
+        }
+    }
+    "null".clone()
+}
+
+pub fn faux_core_set_responses(state_json: str, responses_json: str) -> str {
+    let mut_state = jparse(state_json)
+    let responses = jparse(responses_json)
+    if responses.is_array() { mut_state = json_set(mut_state, "pending", responses) }
+    else { mut_state = json_set(mut_state, "pending", json_arr_empty()) }
+    std.json.Value.encode(mut_state)
+}
+
+pub fn faux_core_append_responses(state_json: str, responses_json: str) -> str {
+    let mut_state = jparse(state_json)
+    let pending = json_get(mut_state.clone(), "pending")
+    let responses = jparse(responses_json)
+    let mut_arr = if pending.is_array() { pending } else { json_arr_empty() }
+    if responses.is_array() {
+        let i: u64 = 0
+        while i < responses.len() {
+            if responses.at_view(i) is .Some(r) {
+                mut_arr = json_arr_push(mut_arr, r.to_owned())
+            }
+            i += 1
+        }
+    }
+    mut_state = json_set(mut_state, "pending", mut_arr)
+    std.json.Value.encode(mut_state)
+}
+
+pub fn faux_core_pending_count(state_json: str) -> u64 {
+    let state = jparse(state_json)
+    json_len_u64(json_get(state, "pending"))
+}
+
+pub fn faux_core_state(state_json: str) -> str {
+    let state = jparse(state_json)
+    std.json.Value.encode(json_get(state, "state"))
+}
+
+pub fn faux_core_models_json(state_json: str) -> str {
+    let state = jparse(state_json)
+    std.json.Value.encode(json_get(state, "models"))
+}
+
+// ---------- streaming ----------
+
+fn split_string_by_token_size(text: str, min_token: u64, max_token: u64) -> Vec<str> needs { std.sys.Random } {
+    let chunks: Vec<str> = Vec.new()
+    if text.len() == 0 {
+        chunks.push("".clone())
+        return chunks
+    }
+    let mut_index: u64 = 0;
+    let total_units = utf16_len(text)
+    while mut_index < total_units {
+        let token_size = if max_token > min_token {
+            min_token + ((random_fraction() * (max_token - min_token + 1u64).to_f64()).floor().to_u64())
+        } else { min_token }
+        let char_size = if token_size * 4u64 > 1u64 { token_size * 4u64 } else { 1u64 }
+        let end_unit = if mut_index + char_size < total_units { mut_index + char_size } else { total_units }
+        let piece = std.text.with_capacity(char_size + 4)
+        let mut_units: u64 = 0
+        let mut_i: u64 = 0
+        while mut_i < text.len() {
+            let d = std.text.decode_char(text.clone(), mut_i)
+            let scalar_start = mut_units
+            let u = if d.c.to_u64() > 0xFFFFu64 { 2u64 } else { 1u64 }
+            if scalar_start >= mut_index && scalar_start < end_unit {
+                piece.push(text[mut_i..mut_i + d.len].clone())
+            }
+            mut_units += u
+            mut_i += d.len
+        }
+        chunks.push(piece)
+        // Advance past any scalar that crossed end_unit so no code point repeats.
+        if end_unit < total_units {
+            let mut_next = end_unit
+            let mut_scan_units: u64 = 0
+            let mut_scan_i: u64 = 0
+            while mut_scan_i < text.len() {
+                let d = std.text.decode_char(text.clone(), mut_scan_i)
+                let u = if d.c.to_u64() > 0xFFFFu64 { 2u64 } else { 1u64 }
+                if mut_scan_units >= end_unit { break }
+                if mut_scan_units < end_unit && mut_scan_units + u > end_unit { mut_next = mut_scan_units + u; break }
+                mut_scan_units += u
+                mut_scan_i += d.len
+            }
+            mut_index = mut_next
+        } else {
+            mut_index = total_units
+        }
+    }
+    if chunks.len() == 0 { chunks.push("".clone()) }
+    chunks
+}
+struct StreamOutcome {
+    events_json: str = "[]"
+    result_json: str = "null"
+}
+
+fn json_escape_str(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { s } else { "" }
+}
+
+fn stream_with_deltas(
+    message_json: str,
+    api: str,
+    provider: str,
+    model_id: str,
+    min_token: u64,
+    max_token: u64,
+    signal_aborted_in: bool,
+    abort_after_chunk: u64,
+    now_ms: u64,
+) -> StreamOutcome needs { std.sys.Random } {
+    let message = jparse(message_json)
+    let events = std.text.with_capacity(1024)
+    events.push("[")
+    let mut_first_event = true
+    let mut_partial = json_set(message.clone(), "content", json_arr_empty())
+    mut_partial = json_set(mut_partial, "stopReason", std.json.Value.Str { value: "pending".clone() })
+    let mut_aborted = signal_aborted_in
+    let mut_delta_count: u64 = 0
+    if mut_aborted {
+        let aborted = create_aborted_message(std.json.Value.encode(mut_partial.clone()), now_ms)
+        events.push("{\"type\":\"error\",\"reason\":\"aborted\",\"error\":")
+        events.push(aborted.clone())
+        events.push("}")
+        events.push("]")
+        return StreamOutcome { events_json: events, result_json: aborted }
+    }
+    let start_event = std.text.with_capacity(mut_partial.len() + 32)
+    start_event.push("{\"type\":\"start\",\"partial\":")
+    start_event.push(std.json.Value.encode(mut_partial.clone()))
+    start_event.push("}")
+    events.push(start_event)
+    mut_first_event = false
+    let content = json_get(message.clone(), "content")
+    let block_count = json_len_u64(content.clone())
+    let mut_bi: u64 = 0
+    let mut_early_abort = false
+    let mut_aborted_result = "null".clone()
+    while mut_bi < block_count && !mut_early_abort {
+        let block = (content.at_view(mut_bi) ?? std.json.Value.Null).to_owned()
+        let bt = v_str(block.clone(), "type")
+        if mut_aborted {
+            mut_early_abort = true
+            let aborted = create_aborted_message(std.json.Value.encode(mut_partial.clone()), now_ms)
+            events.push(",{\"type\":\"error\",\"reason\":\"aborted\",\"error\":")
+            events.push(aborted.clone())
+            events.push("}")
+            mut_aborted_result = aborted
+            break
+        }
+        if bt == "thinking" {
+            let empty_block = jparse("{\"type\":\"thinking\",\"thinking\":\"\"}")
+            let arr = json_arr_push(json_get(mut_partial.clone(), "content"), empty_block)
+            mut_partial = json_set(mut_partial, "content", arr)
+            // start event
+            events.push(",{\"type\":\"thinking_start\",\"contentIndex\":")
+            events.push_u64(mut_bi)
+            events.push(",\"partial\":")
+            events.push(std.json.Value.encode(mut_partial.clone()))
+            events.push("}")
+            let text = v_str(block.clone(), "thinking")
+            let chunks = split_string_by_token_size(text, min_token, max_token)
+            let mut_aborted_here = false
+            for chunk in chunks {
+                if mut_aborted {
+                    mut_aborted_here = true
+                    let aborted = create_aborted_message(std.json.Value.encode(mut_partial.clone()), now_ms)
+                    events.push(",{\"type\":\"error\",\"reason\":\"aborted\",\"error\":")
+                    events.push(aborted.clone())
+                    events.push("}")
+                    mut_aborted_result = aborted
+                    mut_early_abort = true
+                    break
+                }
+                let cur_content = json_get(mut_partial.clone(), "content")
+                let cur_block = (cur_content.at_view(mut_bi) ?? std.json.Value.Null).to_owned()
+                let new_text = "${v_str(cur_block.clone(), "thinking")}${chunk}"
+                let updated_block = json_set(cur_block, "thinking", std.json.Value.Str { value: new_text })
+                mut_partial = json_set(mut_partial, "content", json_arr_set(cur_content, mut_bi, updated_block))
+                events.push(",{\"type\":\"thinking_delta\",\"contentIndex\":")
+                events.push_u64(mut_bi)
+                events.push(",\"delta\":")
+                events.push(std.json.encode(chunk.clone()))
+                events.push(",\"partial\":")
+                events.push(std.json.Value.encode(mut_partial.clone()))
+                events.push("}")
+                mut_delta_count += 1
+                if abort_after_chunk > 0 && mut_delta_count == abort_after_chunk { mut_aborted = true }
+            }
+            if !mut_aborted_here && !mut_early_abort {
+                events.push(",{\"type\":\"thinking_end\",\"contentIndex\":")
+                events.push_u64(mut_bi)
+                events.push(",\"content\":")
+                events.push(std.json.encode(text))
+                events.push(",\"partial\":")
+                events.push(std.json.Value.encode(mut_partial.clone()))
+                events.push("}")
+            }
+            mut_bi += 1
+            continue
+        }
+        if bt == "text" {
+            let empty_block = jparse("{\"type\":\"text\",\"text\":\"\"}")
+            let arr = json_arr_push(json_get(mut_partial.clone(), "content"), empty_block)
+            mut_partial = json_set(mut_partial, "content", arr)
+            events.push(",{\"type\":\"text_start\",\"contentIndex\":")
+            events.push_u64(mut_bi)
+            events.push(",\"partial\":")
+            events.push(std.json.Value.encode(mut_partial.clone()))
+            events.push("}")
+            let text = v_str(block.clone(), "text")
+            let chunks = split_string_by_token_size(text, min_token, max_token)
+            let mut_aborted_here = false
+            for chunk in chunks {
+                if mut_aborted {
+                    mut_aborted_here = true
+                    let aborted = create_aborted_message(std.json.Value.encode(mut_partial.clone()), now_ms)
+                    events.push(",{\"type\":\"error\",\"reason\":\"aborted\",\"error\":")
+                    events.push(aborted.clone())
+                    events.push("}")
+                    mut_aborted_result = aborted
+                    mut_early_abort = true
+                    break
+                }
+                let cur_content = json_get(mut_partial.clone(), "content")
+                let cur_block = (cur_content.at_view(mut_bi) ?? std.json.Value.Null).to_owned()
+                let new_text = "${v_str(cur_block.clone(), "text")}${chunk}"
+                let updated_block = json_set(cur_block, "text", std.json.Value.Str { value: new_text })
+                mut_partial = json_set(mut_partial, "content", json_arr_set(cur_content, mut_bi, updated_block))
+                events.push(",{\"type\":\"text_delta\",\"contentIndex\":")
+                events.push_u64(mut_bi)
+                events.push(",\"delta\":")
+                events.push(std.json.encode(chunk.clone()))
+                events.push(",\"partial\":")
+                events.push(std.json.Value.encode(mut_partial.clone()))
+                events.push("}")
+                mut_delta_count += 1
+                if abort_after_chunk > 0 && mut_delta_count == abort_after_chunk { mut_aborted = true }
+            }
+            if !mut_aborted_here && !mut_early_abort {
+                events.push(",{\"type\":\"text_end\",\"contentIndex\":")
+                events.push_u64(mut_bi)
+                events.push(",\"content\":")
+                events.push(std.json.encode(text))
+                events.push(",\"partial\":")
+                events.push(std.json.Value.encode(mut_partial.clone()))
+                events.push("}")
+            }
+            mut_bi += 1
+            continue
+        }
+        // toolCall
+        let empty_block = std.text.with_capacity(128)
+        empty_block.push("{\"type\":\"toolCall\",\"id\":")
+        empty_block.push(std.json.encode(v_str(block.clone(), "id")))
+        empty_block.push(",\"name\":")
+        empty_block.push(std.json.encode(v_str(block.clone(), "name")))
+        empty_block.push(",\"arguments\":{}}")
+        let arr = json_arr_push(json_get(mut_partial.clone(), "content"), jparse(empty_block))
+        mut_partial = json_set(mut_partial, "content", arr)
+        events.push(",{\"type\":\"toolcall_start\",\"contentIndex\":")
+        events.push_u64(mut_bi)
+        events.push(",\"partial\":")
+        events.push(std.json.Value.encode(mut_partial.clone()))
+        events.push("}")
+        let args_json = std.json.Value.encode(json_get(block.clone(), "arguments"))
+        let chunks = split_string_by_token_size(args_json, min_token, max_token)
+        let mut_arg_stream = pi_providers.streaming_json.ToolCallArgumentsStream.new()
+        let mut_aborted_here = false
+        for chunk in chunks {
+            if mut_aborted {
+                mut_aborted_here = true
+                let aborted = create_aborted_message(std.json.Value.encode(mut_partial.clone()), now_ms)
+                events.push(",{\"type\":\"error\",\"reason\":\"aborted\",\"error\":")
+                events.push(aborted.clone())
+                events.push("}")
+                mut_aborted_result = aborted
+                mut_early_abort = true
+                break
+            }
+            let partial_args_json = pi_providers.streaming_json.ToolCallArgumentsStream.append(mut mut_arg_stream, chunk.clone())
+            let cur_content = json_get(mut_partial.clone(), "content")
+            let cur_block = (cur_content.at_view(mut_bi) ?? std.json.Value.Null).to_owned()
+            let updated_block = json_set(cur_block, "arguments", jparse(partial_args_json))
+            mut_partial = json_set(mut_partial, "content", json_arr_set(cur_content, mut_bi, updated_block))
+            events.push(",{\"type\":\"toolcall_delta\",\"contentIndex\":")
+            events.push_u64(mut_bi)
+            events.push(",\"delta\":")
+            events.push(std.json.encode(chunk.clone()))
+            events.push(",\"partial\":")
+            events.push(std.json.Value.encode(mut_partial.clone()))
+            events.push("}")
+            mut_delta_count += 1
+            if abort_after_chunk > 0 && mut_delta_count == abort_after_chunk { mut_aborted = true }
+        }
+        if !mut_aborted_here && !mut_early_abort {
+            let cur_content = json_get(mut_partial.clone(), "content")
+            let cur_block = (cur_content.at_view(mut_bi) ?? std.json.Value.Null).to_owned()
+            let updated_block = json_set(cur_block, "arguments", json_get(block.clone(), "arguments"))
+            mut_partial = json_set(mut_partial, "content", json_arr_set(cur_content, mut_bi, updated_block))
+            events.push(",{\"type\":\"toolcall_end\",\"contentIndex\":")
+            events.push_u64(mut_bi)
+            events.push(",\"toolCall\":")
+            events.push(std.json.Value.encode(block.clone()))
+            events.push(",\"partial\":")
+            events.push(std.json.Value.encode(mut_partial.clone()))
+            events.push("}")
+        }
+        mut_bi += 1
+    }
+    if mut_early_abort {
+        events.push("]")
+        return StreamOutcome { events_json: events, result_json: mut_aborted_result }
+    }
+    let stop = v_str(message.clone(), "stopReason")
+    if stop == "pending" {
+        let err = create_error_message("Faux response ended without a stop reason", api, provider, model_id, now_ms)
+        events.push(",{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        return StreamOutcome { events_json: events, result_json: err }
+    }
+    if stop == "error" || stop == "aborted" {
+        events.push(",{\"type\":\"error\",\"reason\":")
+        events.push(std.json.encode(stop.clone()))
+        events.push(",\"error\":")
+        events.push(message_json.clone())
+        events.push("}]")
+        return StreamOutcome { events_json: events, result_json: message_json.clone() }
+    }
+    events.push(",{\"type\":\"done\",\"reason\":")
+    events.push(std.json.encode(stop.clone()))
+    events.push(",\"message\":")
+    events.push(message_json.clone())
+    events.push("}]")
+    StreamOutcome { events_json: events, result_json: message_json.clone() }
+}
+
+/// faux core stream call: shifts one queued response, emits exact event stream, updates state.
+pub fn faux_core_stream(
+    state_json: str,
+    model_id: str,
+    context_json: str,
+    options_json: str,
+) -> str needs { std.sys.Random, std.sys.Clock } {
+    let mut_state = jparse(state_json.clone())
+    let api = v_str(mut_state.clone(), "api")
+    let provider = v_str(mut_state.clone(), "provider")
+    let model = jparse(faux_core_get_model(state_json.clone(), model_id.clone()))
+    let model_id_final = if model.is_object() { v_str(model.clone(), "id") } else { model_id }
+    let options = jparse(options_json)
+    let signal_aborted = if options.is_object() {
+        if options.get_view("signal") is .Some(sig) {
+            if sig.is_object() { v_bool(sig.to_owned(), "aborted", false) || v_bool(sig.to_owned(), "aborted", false) }
+            else if sig.as_bool() is .Some(b) { b } else { false }
+        } else { v_bool(options.clone(), "aborted", false) }
+    } else { false }
+    let abort_after_chunk = if options.is_object() {
+        v_u64(options.clone(), "abortAfterChunk", 0u64)
+    } else { 0u64 }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let min_token = v_f64(mut_state.clone(), "minTokenSize", 3.0).to_u64()
+    let max_token = v_f64(mut_state.clone(), "maxTokenSize", 5.0).to_u64()
+    // callCount++
+    let mut_st = json_get(mut_state.clone(), "state")
+    let call_count = v_u64(mut_st.clone(), "callCount", 0u64) + 1u64
+    mut_st = json_set(mut_st, "callCount", std.json.Value.Number { value: std.json.Number { text: "${call_count}" } })
+    mut_state = json_set(mut_state, "state", mut_st)
+    let pending = json_get(mut_state.clone(), "pending")
+    let has_step = pending.is_array() && pending.len() > 0
+    let mut_step = std.json.Value.Null
+    if has_step {
+        mut_step = (pending.at_view(0) ?? std.json.Value.Null).to_owned()
+        mut_state = json_set(mut_state, "pending", json_arr_tail(pending))
+    }
+    if !has_step {
+        let err0 = create_error_message("No more faux responses queued", api.clone(), provider.clone(), model_id_final.clone(), now_ms)
+        let (err, new_cache) = with_usage_estimate(err0, context_json, options_json, std.json.Value.encode(json_get(mut_state.clone(), "promptCache")))
+        mut_state = json_set(mut_state, "promptCache", jparse(new_cache))
+        let events = std.text.with_capacity(err.len() + 96)
+        events.push("[{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        let out = std.text.with_capacity(events.len() + err.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(events)
+        out.push(",\"result\":")
+        out.push(err)
+        out.push("}")
+        return out
+    }
+    // deferred mode
+    let deferred_v = json_get(options.clone(), "deferred")
+    let deferred_on = options.is_object() && !deferred_v.is_null() && !(deferred_v.as_bool() is .Some(false))
+    if deferred_on {
+        let deferred_cfg = json_get(mut_state.clone(), "deferredConfig")
+        let handle_id = random_id("deferred")
+        let handle = std.text.with_capacity(256)
+        handle.push("{\"provider\":")
+        handle.push(std.json.encode(v_str(model.clone(), "provider")))
+        handle.push(",\"modelId\":")
+        handle.push(std.json.encode(model_id_final.clone()))
+        handle.push(",\"api\":")
+        handle.push(std.json.encode(v_str(model.clone(), "api")))
+        handle.push(",\"id\":")
+        handle.push(std.json.encode(handle_id.clone()))
+        if deferred_cfg.is_object() && deferred_cfg.get_view("pollAfterMs") is .Some(pv) && !pv.is_null() {
+            handle.push(",\"pollAfterMs\":")
+            handle.push(std.json.Value.encode(pv.to_owned()))
+        }
+        handle.push("}")
+        let entry = std.text.with_capacity(512 + context_json.len() + options_json.len())
+        entry.push("{\"handle\":")
+        entry.push(handle)
+        entry.push(",\"step\":")
+        entry.push(std.json.Value.encode(mut_step.clone()))
+        entry.push(",\"context\":")
+        entry.push(context_json.clone())
+        entry.push(",\"options\":")
+        entry.push(options_json.clone())
+        entry.push(",\"model\":")
+        entry.push(std.json.Value.encode(model.clone()))
+        let pending_fetch = if deferred_cfg.is_object() { v_u64(deferred_cfg.clone(), "pendingFetches", 0u64) } else { 0u64 }
+        entry.push(",\"pendingFetches\":")
+        entry.push_u64(pending_fetch)
+        entry.push(",\"cancelled\":false}")
+        let deferred_map = json_get(mut_state.clone(), "deferredResponses")
+        let mut_map = if deferred_map.is_object() { deferred_map } else { json_obj_empty() }
+        mut_map = json_set(mut_map, handle_id, jparse(entry))
+        mut_state = json_set(mut_state, "deferredResponses", mut_map)
+        let deferred_msg = create_deferred_message(model.clone(), handle, now_ms)
+        let outcome = stream_with_deltas(deferred_msg.clone(), api, provider, model_id_final, min_token, max_token, signal_aborted, abort_after_chunk, now_ms)
+        let out = std.text.with_capacity(outcome.events_json.len() + outcome.result_json.len() + state_json.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(outcome.events_json)
+        out.push(",\"result\":")
+        out.push(outcome.result_json)
+        out.push("}")
+        return out
+    }
+    // resolve response step (error step or assistant message)
+    let step_is_throw = mut_step.is_object() && mut_step.get_view("$$throw") is .Some(_)
+    if step_is_throw {
+        let msg_text = if mut_step.get_view("$$throw") is .Some(tv) { json_escape_str(tv.to_owned()) } else { "".clone() }
+        let err = create_error_message(msg_text, api.clone(), provider.clone(), model_id_final.clone(), now_ms)
+        let events = std.text.with_capacity(err.len() + 96)
+        events.push("[{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        let out = std.text.with_capacity(events.len() + err.len() + state_json.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(events)
+        out.push(",\"result\":")
+        out.push(err)
+        out.push("}")
+        return out
+    }
+    let cloned = clone_message(std.json.Value.encode(mut_step), api.clone(), provider.clone(), model_id_final.clone(), now_ms)
+    let (resolved, new_cache) = with_usage_estimate(cloned, context_json, options_json, std.json.Value.encode(json_get(mut_state.clone(), "promptCache")))
+    mut_state = json_set(mut_state, "promptCache", jparse(new_cache))
+    let outcome = stream_with_deltas(resolved, api, provider, model_id_final, min_token, max_token, signal_aborted, abort_after_chunk, now_ms)
+    let out = std.text.with_capacity(outcome.events_json.len() + outcome.result_json.len() + state_json.len() + 128)
+    out.push("{\"state\":")
+    out.push(std.json.Value.encode(mut_state))
+    out.push(",\"events\":")
+    out.push(outcome.events_json)
+    out.push(",\"result\":")
+    out.push(outcome.result_json)
+    out.push("}")
+    out
+}
+
+/// faux_fetch_deferred: returns {state, events, result}.
+pub fn faux_fetch_deferred(
+    state_json: str,
+    model_id: str,
+    handle_json: str,
+    options_json: str,
+) -> str needs { std.sys.Random, std.sys.Clock } {
+    let mut_state = jparse(state_json.clone())
+    let api = v_str(mut_state.clone(), "api")
+    let provider = v_str(mut_state.clone(), "provider")
+    let handle = jparse(handle_json)
+    let handle_id = v_str(handle.clone(), "id")
+    let model_json = faux_core_get_model(state_json.clone(), model_id.clone());
+    let model = jparse(model_json)
+    let model_id_final = if model.is_object() { v_str(model.clone(), "id") } else { model_id }
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let min_token = v_f64(mut_state.clone(), "minTokenSize", 3.0).to_u64()
+    let max_token = v_f64(mut_state.clone(), "maxTokenSize", 5.0).to_u64()
+    let mut_st = json_get(mut_state.clone(), "state")
+    let fetch_count = v_u64(mut_st.clone(), "deferredFetchCount", 0u64) + 1u64
+    mut_st = json_set(mut_st, "deferredFetchCount", std.json.Value.Number { value: std.json.Number { text: "${fetch_count}" } })
+    mut_state = json_set(mut_state, "state", mut_st)
+    let options = jparse(options_json)
+    let signal_aborted = if options.is_object() && options.get_view("signal") is .Some(sig) {
+        if sig.is_object() { v_bool(sig.to_owned(), "aborted", false) } else if sig.as_bool() is .Some(b) { b } else { false }
+    } else { false }
+    let deferred_map = json_get(mut_state.clone(), "deferredResponses")
+    let entry = if deferred_map.is_object() { json_get(deferred_map.clone(), handle_id.clone()) } else { std.json.Value.Null }
+    if !entry.is_object() || !(entry.get_view("handle") is .Some(_)) {
+        let err = create_error_message("Unknown faux deferred response: ${handle_id}", api, provider, model_id_final, now_ms)
+        let events = std.text.with_capacity(err.len() + 96)
+        events.push("[{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        let out = std.text.with_capacity(events.len() + err.len() + state_json.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(events)
+        out.push(",\"result\":")
+        out.push(err)
+        out.push("}")
+        return out
+    }
+    let entry_handle = json_get(entry.clone(), "handle")
+    let handle_matches = v_str(entry_handle.clone(), "provider") == v_str(handle.clone(), "provider")
+        && v_str(entry_handle.clone(), "modelId") == v_str(handle.clone(), "modelId")
+        && v_str(entry_handle.clone(), "api") == v_str(handle.clone(), "api")
+    if !handle_matches {
+        let err = create_error_message("Unknown faux deferred response: ${handle_id}", api, provider, model_id_final, now_ms)
+        let events = std.text.with_capacity(err.len() + 96)
+        events.push("[{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        let out = std.text.with_capacity(events.len() + err.len() + state_json.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(events)
+        out.push(",\"result\":")
+        out.push(err)
+        out.push("}")
+        return out
+    }
+    if v_bool(entry.clone(), "cancelled", false) {
+        let err = create_error_message("Faux deferred response was cancelled: ${handle_id}", api, provider, model_id_final, now_ms)
+        let events = std.text.with_capacity(err.len() + 96)
+        events.push("[{\"type\":\"error\",\"reason\":\"error\",\"error\":")
+        events.push(err.clone())
+        events.push("}]")
+        let out = std.text.with_capacity(events.len() + err.len() + state_json.len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(events)
+        out.push(",\"result\":")
+        out.push(err)
+        out.push("}")
+        return out
+    }
+    let pending_fetches = v_u64(entry.clone(), "pendingFetches", 0u64)
+    if pending_fetches > 0 {
+        let mut_updated = json_set(entry.clone(), "pendingFetches", std.json.Value.Number { value: std.json.Number { text: "${pending_fetches - 1u64}" } })
+        mut_state = json_set(mut_state, "deferredResponses", json_set(deferred_map, handle_id, mut_updated))
+        let deferred_msg = create_deferred_message(model, handle_json, now_ms)
+        let outcome = stream_with_deltas(deferred_msg, api, provider, model_id_final, min_token, max_token, signal_aborted, 0u64, now_ms)
+        let out = std.text.with_capacity(outcome.events_json.len() + outcome.result_json.len() + std.json.Value.encode(mut_state.clone()).len() + 128)
+        out.push("{\"state\":")
+        out.push(std.json.Value.encode(mut_state))
+        out.push(",\"events\":")
+        out.push(outcome.events_json)
+        out.push(",\"result\":")
+        out.push(outcome.result_json)
+        out.push("}")
+        return out
+    }
+    let has_final = entry.get_view("final") is .Some(fv) && !fv.is_null()
+    let mut_final = json_get(entry.clone(), "final")
+    let mut_updated_entry = entry.clone()
+    if !has_final {
+        let step = json_get(entry.clone(), "step")
+        if step.is_object() && step.get_view("$$throw") is .Some(tv) {
+            let msg_text = json_escape_str(tv.to_owned())
+            mut_final = jparse(create_error_message(msg_text, api.clone(), provider.clone(), v_str(json_get(entry.clone(), "model"), "id"), now_ms))
+        } else {
+            let sub_options = json_remove(json_remove(json_remove(json_get(entry.clone(), "options"), "deferred"), "signal"), "onResponse")
+            let entry_model = json_get(entry.clone(), "model")
+            let entry_model_id = v_str(entry_model.clone(), "id")
+            let cloned = clone_message(std.json.Value.encode(step), api.clone(), provider.clone(), entry_model_id, now_ms)
+            let (resolved, new_cache) = with_usage_estimate(cloned, std.json.Value.encode(json_get(entry.clone(), "context")), std.json.Value.encode(sub_options), std.json.Value.encode(json_get(mut_state.clone(), "promptCache")))
+            mut_state = json_set(mut_state, "promptCache", jparse(new_cache))
+            mut_final = jparse(resolved)
+        }
+        mut_updated_entry = json_set(mut_updated_entry, "final", mut_final.clone())
+        mut_state = json_set(mut_state, "deferredResponses", json_set(deferred_map, handle_id, mut_updated_entry))
+    }
+    let outcome = stream_with_deltas(std.json.Value.encode(mut_final.clone()), api, provider, model_id_final, min_token, max_token, signal_aborted, 0u64, now_ms)
+    let out = std.text.with_capacity(outcome.events_json.len() + outcome.result_json.len() + std.json.Value.encode(mut_state.clone()).len() + 128)
+    out.push("{\"state\":")
+    out.push(std.json.Value.encode(mut_state))
+    out.push(",\"events\":")
+    out.push(outcome.events_json)
+    out.push(",\"result\":")
+    out.push(outcome.result_json)
+    out.push("}")
+    out
+}
+
+pub fn faux_cancel_deferred(state_json: str, model_id: str, handle_json: str, options_json: str) -> str {
+    let _ = model_id; let _ = options_json
+    let mut_state = jparse(state_json.clone())
+    let handle = jparse(handle_json)
+    let handle_id = v_str(handle.clone(), "id")
+    let mut_st = json_get(mut_state.clone(), "state")
+    let cancelled = json_get(mut_st.clone(), "cancelledDeferred")
+    let mut_list = if cancelled.is_array() { cancelled } else { json_arr_empty() }
+    mut_list = json_arr_push(mut_list, handle.clone())
+    mut_st = json_set(mut_st, "cancelledDeferred", mut_list)
+    mut_state = json_set(mut_state, "state", mut_st)
+    let deferred_map = json_get(mut_state.clone(), "deferredResponses")
+    if deferred_map.is_object() && deferred_map.get_view(handle_id.clone()) is .Some(entry) {
+        let updated = json_set(entry.to_owned(), "cancelled", std.json.Value.Bool { value: true })
+        mut_state = json_set(mut_state, "deferredResponses", json_set(deferred_map, handle_id, updated))
+    }
+    std.json.Value.encode(mut_state)
+}
+
+/// fauxProvider(options): core state plus provider handle descriptor.
+pub fn faux_provider(options_json: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let core = create_faux_core(options_json)
+    let state = jparse(core)
+    let api = v_str(state.clone(), "api")
+    let provider = v_str(state.clone(), "provider")
+    let models = json_get(state.clone(), "models")
+    let out = std.text.with_capacity(core.len() + 640)
+    out.push("{\"provider\":{\"id\":")
+    out.push(std.json.encode(provider))
+    out.push(",\"auth\":{\"apiKey\":{\"name\":\"Faux\",\"resolve\":\"{\\\"auth\\\":{}}\"}},\"models\":")
+    out.push(std.json.Value.encode(models.clone()))
+    out.push(",\"api\":{\"stream\":\"faux.stream\",\"streamSimple\":\"faux.streamSimple\",\"fetchDeferred\":\"faux.fetchDeferred\",\"cancelDeferred\":\"faux.cancelDeferred\"}},\"api\":")
+    out.push(std.json.encode(api))
+    out.push(",\"models\":")
+    out.push(std.json.Value.encode(models.clone()))
+    out.push(",\"state\":")
+    out.push(std.json.Value.encode(json_get(state.clone(), "state")))
+    out.push(",\"core\":")
+    out.push(core)
+    out.push("}")
+    out
+}
+
+pub fn register_faux_provider(options_json: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    faux_provider(options_json)
+}

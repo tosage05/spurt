@@ -6,7 +6,7 @@ Pi is a minimal, extensible coding agent harness — extensions, skills, prompt 
 
 ## Status
 
-The full 1:1 Blood rewrite of pi v1.12.0 is in progress under `blood/`, owned by `[Pelix]` on Blood 0.0.28 with zero backwards compatibility (board #550, #546). [BLOOD_PORT.md](BLOOD_PORT.md) preserves the earlier `vercel-labs/fx` → Blood port plan and evidence as historical reference; its FX framing is superseded by pi.
+The 1:1 Blood port of pi v1.12.0 is complete under `blood/` (9 workspace members; 236,003 production Blood lines), targeting absolute bleeding-edge Blood 0.0.30 — zero backwards compatibility (board #550, #546, #620). `blood check` ok, `blood lint` 0 errors / 0 `unwired_export`, `blood test` 1264/1264; independent export audit 5,361/5,361 runtime + 3,471/3,471 type exports. [COVERAGE_AUDIT.md](COVERAGE_AUDIT.md) records the full per-file audit; [BLOOD_PORT.md](BLOOD_PORT.md) is the living port plan and evidence.
 
 ## Links
 

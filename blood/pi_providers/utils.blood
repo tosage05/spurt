@@ -1,0 +1,1981 @@
+/// pi-ai shared utilities (packages/ai/src/utils/*): text/transcript helpers, context estimation,
+/// overflow detection, shortHash, headers, identity, model operations, simple options, abort.
+namespace pi_providers.utils
+
+pub const PI_AI_VERSION: str = "1.12.0"
+pub const CONTEXT_SAFETY_TOKENS: u64 = 4096
+pub const CONTEXT_SAFETY_RATIO: f64 = 0.15
+pub const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32768
+pub const MIN_MAX_TOKENS: u64 = 1
+pub const MIN_ANSWER_TOKENS: u64 = 1024
+pub const DEFAULT_THINKING_BUDGETS: [u64; 4] = [1024, 2048, 8192, 16384]
+
+fn v_str(v: std.json.Value, key: str) -> str {
+    pi_providers.media.val_str(v, key)
+}
+
+fn v_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    pi_providers.media.val_bool(v, key, fallback)
+}
+
+fn v_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    pi_providers.media.val_f64(v, key, fallback)
+}
+
+fn v_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(u) { return u }
+        if x.as_f64() is .Some(f) && f >= 0.0 { return f.to_u64() }
+        if x.as_i64() is .Some(i) && i >= 0 { return i.to_u64() }
+    }
+    fallback
+}
+
+pub fn parse_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+pub fn encode(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+// ---------- text ----------
+
+pub fn content_text(content: std.json.Value, separator: str) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = std.text.with_capacity(64)
+    let first = true
+    if content.is_array() {
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                if v_str(block, "type") == "text" {
+                    if !first { out.push(separator) }
+                    first = false
+                    out.push(v_str(block, "text"))
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn get_system_message_text(message: std.json.Value) -> str {
+    let parts = std.text.with_capacity(128)
+    let first = true
+    let text = content_text(message.get_view("content") ?? std.json.Value.Null, "\n")
+    if text.len() > 0 {
+        parts.push(text)
+        first = false
+    }
+    if message.get_view("sections") is .Some(secs) {
+        if secs.is_object() {
+            if secs is .Object { keys, values } {
+                let i: u64 = 0
+                while i < keys.len() {
+                    if values[i].as_str() is .Some(t) {
+                        if !first { parts.push("\n\n") }
+                        first = false
+                        parts.push(t)
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    parts
+}
+
+pub fn render_system_message_update(message: std.json.Value) -> str {
+    let parts = std.text.with_capacity(128)
+    let first = true
+    let text = content_text(message.get_view("content") ?? std.json.Value.Null, "\n")
+    if text.len() > 0 {
+        parts.push(text)
+        first = false
+    }
+    if message.get_view("sections") is .Some(secs) {
+        if secs.is_object() {
+            if secs is .Object { keys, values } {
+                let i: u64 = 0
+                while i < keys.len() {
+                    if !first { parts.push("\n\n") }
+                    first = false
+                    if values[i].as_str() is .Some(val) {
+                        parts.push("Updated system prompt section \"${keys[i]}\":\n\n${val}")
+                    } else {
+                        parts.push("Removed system prompt section \"${keys[i]}\".")
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    parts
+}
+
+pub fn owned_slice(text: str, start: u64, end: u64) -> str {
+    let s = end
+    if s > text.len() { s = text.len() }
+    let st = if start > s { s } else { start }
+    if !text.is_char_boundary(st) { return "".clone() }
+    let e = if s < text.len() && !text.is_char_boundary(s) { text.floor_char_boundary(s) } else { s }
+    text[st..e].clone()
+}
+
+// ---------- context estimation ----------
+
+fn safe_json_stringify(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+fn estimate_text_tokens_impl(text: str) -> u64 {
+    if text.len() == 0 { return 0 }
+    let chars = std.text.char_count(text).to_f64()
+    (chars / 3.5).ceil().to_u64()
+}
+
+pub fn estimate_text_tokens(text: str) -> u64 {
+    estimate_text_tokens_impl(text)
+}
+
+fn content_chars(content: std.json.Value) -> u64 {
+    if content.as_str() is .Some(s) { return std.text.char_count(s) }
+    let chars: u64 = 0
+    if content.is_array() {
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                if v_str(block, "type") == "text" {
+                    chars += std.text.char_count(v_str(block, "text"))
+                } else {
+                    chars += 4800
+                }
+            }
+            i += 1
+        }
+    }
+    chars
+}
+
+pub fn estimate_text_and_image_content_tokens(content: std.json.Value) -> u64 {
+    (content_chars(content).to_f64() / 3.5).ceil().to_u64()
+}
+
+fn estimate_tools_tokens(tools: std.json.Value) -> u64 {
+    if !tools.is_array() || tools.len() == 0 { return 0 }
+    estimate_text_tokens_impl(safe_json_stringify(tools))
+}
+
+pub fn estimate_message_tokens(message: std.json.Value) -> u64 {
+    let role = v_str(message, "role")
+    if role == "system" {
+        let mut_total = estimate_text_tokens_impl(get_system_message_text(message))
+        mut_total += estimate_tools_tokens(message.get_view("toolsAdded") ?? std.json.Value.Null)
+        mut_total += estimate_tools_tokens(message.get_view("toolsRemoved") ?? std.json.Value.Null)
+        return mut_total
+    }
+    if role == "user" || role == "toolResult" {
+        return estimate_text_and_image_content_tokens(message.get_view("content") ?? std.json.Value.Null)
+    }
+    let mut_chars: u64 = 0
+    let content = message.get_view("content") ?? std.json.Value.Null
+    if content.is_array() {
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                let t = v_str(block, "type")
+                if t == "text" {
+                    mut_chars += std.text.char_count(v_str(block, "text"))
+                } else if t == "thinking" {
+                    mut_chars += std.text.char_count(v_str(block, "thinking"))
+                } else {
+                    mut_chars += std.text.char_count(v_str(block, "name"))
+                    mut_chars += std.text.char_count(safe_json_stringify(block.get_view("arguments") ?? std.json.Value.Null))
+                }
+            }
+            i += 1
+        }
+    } else if content.as_str() is .Some(s) {
+        mut_chars += std.text.char_count(s)
+    }
+    (mut_chars.to_f64() / 3.5).ceil().to_u64()
+}
+
+fn calc_usage_total(usage: std.json.Value) -> u64 {
+    let total = v_u64(usage, "totalTokens", 0)
+    if total > 0 { return total }
+    v_u64(usage, "input", 0) + v_u64(usage, "output", 0) + v_u64(usage, "cacheRead", 0) + v_u64(usage, "cacheWrite", 0)
+}
+
+fn messages_of(context_or_messages: std.json.Value) -> std.json.Value {
+    if context_or_messages.is_array() { return context_or_messages.clone() }
+    return context_or_messages.get("messages") ?? std.json.Value.Null
+}
+
+pub fn estimate_context_tokens(context_json: str) -> str {
+    let v = parse_json(context_json)
+    let messages = messages_of(v)
+    if !messages.is_array() {
+        return "{\"tokens\":0,\"usageTokens\":0,\"trailingTokens\":0,\"lastUsageIndex\":null}"
+    }
+    // Find last applicable assistant usage.
+    let mut_latest_prefix: f64 = -1.0e300
+    let mut_found_usage = false
+    let mut_usage_tokens: u64 = 0
+    let mut_usage_index: u64 = 0
+    let mut_i: u64 = 0
+    while mut_i < messages.len() {
+        if messages.at_view(mut_i) is .Some(msg) {
+            if v_str(msg, "role") == "assistant" {
+                let ts = v_f64(msg, "timestamp", 0.0)
+                let applies = ts >= mut_latest_prefix
+                let stop = v_str(msg, "stopReason")
+                let usage = msg.get_view("usage") ?? std.json.Value.Null
+                let tokens = calc_usage_total(usage)
+                if applies && stop != "aborted" && stop != "error" && tokens > 0 {
+                    mut_usage_tokens = tokens
+                    mut_usage_index = mut_i
+                    mut_found_usage = true
+                }
+            }
+            let mts = v_f64(msg, "timestamp", 0.0)
+            if mts > mut_latest_prefix { mut_latest_prefix = mts }
+        }
+        mut_i += 1
+    }
+    if mut_found_usage {
+        let mut_trailing: u64 = 0
+        let j = mut_usage_index + 1
+        while j < messages.len() {
+            if messages.at_view(j) is .Some(msg) {
+                mut_trailing += estimate_message_tokens(msg)
+            }
+            j += 1
+        }
+        let out = std.text.with_capacity(128)
+        out.push("{\"tokens\":")
+        out.push_u64(mut_usage_tokens + mut_trailing)
+        out.push(",\"usageTokens\":")
+        out.push_u64(mut_usage_tokens)
+        out.push(",\"trailingTokens\":")
+        out.push_u64(mut_trailing)
+        out.push(",\"lastUsageIndex\":")
+        out.push_u64(mut_usage_index)
+        out.push("}")
+        return out
+    }
+    let mut_tokens: u64 = 0
+    let i: u64 = 0
+    while i < messages.len() {
+        if messages.at_view(i) is .Some(msg) {
+            mut_tokens += estimate_message_tokens(msg)
+        }
+        i += 1
+    }
+    let out = std.text.with_capacity(128)
+    out.push("{\"tokens\":")
+    out.push_u64(mut_tokens)
+    out.push(",\"usageTokens\":0,\"trailingTokens\":")
+    out.push_u64(mut_tokens)
+    out.push(",\"lastUsageIndex\":null}")
+    out
+}
+
+// ---------- overflow detection ----------
+
+fn has_ci(hay_lower: str, needle_lower: str) -> bool {
+    hay_lower.contains(needle_lower)
+}
+
+fn word_boundary_at(s: str, idx: u64) -> bool {
+    if idx >= s.len() { return true }
+    let b = s.byte(idx)
+    !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')
+}
+
+fn contains_bounded_ci(lower: str, needle: str) -> bool {
+    let mut_from: u64 = 0
+    loop {
+        if mut_from >= lower.len() { break }
+        let idx = try { std.text.find_from(lower, needle, mut_from)? } catch { std.NotFound { .. } => break }
+        let before_ok = idx == 0 || word_boundary_char(lower.byte(idx - 1))
+        let after = idx + needle.len()
+        let after_ok = word_boundary_at(lower, after)
+        if before_ok && after_ok { return true }
+        mut_from = idx + 1
+    }
+    false
+}
+
+fn word_boundary_char(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')
+}
+
+fn has_413_status_prefix(lower: str) -> bool {
+    if lower.starts_with("413") {
+        if lower.len() == 3 { return true }
+        let b = lower.byte(3)
+        if b == ' ' || b == ':' || b == '\t' || b == '\n' || b == '\r' { return true }
+    }
+    // `^(?:[\w -]+ API error \(413\):)` case-insensitively: prefix before " api error (413):" contains only word chars, spaces, hyphens.
+    let marker = " api error (413):"
+    let idx = try { lower.find(marker)? } catch { std.NotFound { .. } => return false }
+    let i: u64 = 0
+    while i < idx {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == ' ' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+fn matches_overflow_patterns(lower: str) -> bool {
+    if has_413_status_prefix(lower) { return true }
+    if has_ci(lower.clone(), "prompt is too long") { return true }
+    if has_ci(lower.clone(), "prompt exceeds max length") { return true }
+    let patterns = [
+        "prompt too long",
+        "prompt exceeds max length",
+        "input is too long for requested model",
+        "exceeds the context window",
+        "context window exceeded",
+        "input token count",
+        "maximum prompt length is ",
+        "reduce the length of the messages",
+        "maximum context length is ",
+        "maximum allowed input length of ",
+        "is longer than the model's context length",
+        "exceeds the limit of ",
+        "exceeds the available context size",
+        "greater than the context length",
+        "context window exceeds limit",
+        "exceeded model token limit",
+        "too large for model with ",
+        "model_context_window_exceeded",
+        "prompt too long; exceeded max context length",
+        "prompt too long; exceeded context length",
+        "range of input length should be",
+        "context_length_exceeded",
+        "context length exceeded",
+        "too many tokens",
+        "token limit exceeded",
+        "decoded body exceeds ",
+    ]
+    for p in patterns {
+        if has_ci(lower, p) {
+            if p == "input token count" {
+                if has_ci(lower, "exceeds the maximum") { return true }
+                continue
+            }
+            if p == "decoded body exceeds " {
+                if lower.contains(" bytes") { return true }
+                continue
+            }
+            if p == "prompt too long" {
+                // Pattern also requires exact phrase; prompt too long matches /prompt (?:is )?too long/i.
+                return true
+            }
+            return true
+        }
+    }
+    if has_ci(lower, "input is too long for requested model") { return true }
+    if lower.contains("exceeds ") && lower.contains("maximum context length") { return true }
+    if lower.contains("exceeds ") && lower.contains("maximum allowed input length of") { return true }
+    if lower.contains("prompt has ") && lower.contains("tokens, but the configured context size is ") { return true }
+    if has_ci(lower, "prompt has") && has_ci(lower, "configured context size is") { return true }
+    if contains_bounded_ci(lower, "request_too_large") { return true }
+    if has_ci(lower, "exceeds the context window") { return true }
+    if has_ci(lower, "exceeds model's maximum context length") { return true }
+    false
+}
+
+fn non_overflow(lower: str) -> bool {
+    if lower.starts_with("throttling error:") || lower.starts_with("service unavailable:") { return true }
+    if lower.contains("rate limit") || lower.contains("too many requests") { return true }
+    false
+}
+
+pub fn is_context_overflow(message_json: str, context_window: u64) -> bool {
+    let msg = parse_json(message_json)
+    let stop = v_str(msg, "stopReason")
+    let error_message = v_str(msg, "errorMessage")
+    if stop == "error" && error_message.len() > 0 {
+        let lower = std.text.ascii_lower_str(error_message.clone())
+        if !non_overflow(lower.clone()) {
+            if matches_overflow_patterns(lower.clone()) { return true }
+            if v_str(msg, "provider") == "cerebras" {
+                if lower.starts_with("400 status code (no body)") || lower.starts_with("413 status code (no body)") || lower.starts_with("400 (no body)") || lower.starts_with("413 (no body)") { return true }
+            }
+        }
+    }
+    let usage = msg.get_view("usage") ?? std.json.Value.Null
+    let input_tokens = v_u64(usage, "input", 0) + v_u64(usage, "cacheRead", 0)
+    if context_window > 0 && stop == "stop" {
+        if input_tokens > context_window { return true }
+    }
+    if context_window > 0 && stop == "length" && v_u64(usage, "output", 0) == 0 {
+        let threshold = same_f64(context_window.to_f64() * 0.99)
+        if input_tokens.to_f64() >= context_window.to_f64() * 0.99 { return true }
+    }
+    false
+}
+
+fn same_f64(x: f64) -> f64 { x }
+
+pub fn is_recoverable_length(message_json: str, desired_max_output: u64) -> bool {
+    let msg = parse_json(message_json)
+    if v_str(msg, "stopReason") != "length" { return false }
+    if desired_max_output == 0 { return false }
+    let usage = msg.get_view("usage") ?? std.json.Value.Null
+    v_u64(usage, "output", 0) < desired_max_output
+}
+
+// ---------- model operations ----------
+
+pub fn get_model_type(model_json: str) -> str {
+    let m = parse_json(model_json)
+    let t = v_str(m, "type")
+    if t.len() > 0 { t } else { "chat".clone() }
+}
+
+pub fn is_model_type(model_json: str, target: str) -> bool {
+    get_model_type(model_json) == target
+}
+
+pub fn models_are_equal(a_json: str, b_json: str) -> bool {
+    if a_json.len() == 0 || b_json.len() == 0 { return false }
+    let a = parse_json(a_json)
+    let b = parse_json(b_json)
+    if !a.is_object() || !b.is_object() { return false }
+    get_model_type(a_json) == get_model_type(b_json) && v_str(a, "id") == v_str(b, "id") && v_str(a, "provider") == v_str(b, "provider")
+}
+
+pub fn has_api(model_json: str, api: str) -> bool {
+    if get_model_type(model_json) != "chat" { return false }
+    let m = parse_json(model_json)
+    v_str(m, "api") == api
+}
+
+pub fn get_supported_thinking_levels(model_json: str) -> str {
+    let m = parse_json(model_json)
+    let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let out = std.text.with_capacity(64)
+    out.push("[")
+    let first = true
+    if !v_bool(m, "reasoning", false) {
+        return "[\"off\"]".clone()
+    }
+    let tmap = m.get_view("thinkingLevelMap") ?? std.json.Value.Null
+    for level in levels {
+        let mut_ok = true
+        if tmap.is_object() {
+            if tmap.get_view(level) is .Some(mapped) {
+                if mapped.is_null() { mut_ok = false }
+                else if (level == "xhigh" || level == "max") && mapped.as_str() is .None { mut_ok = false }
+            } else if level == "xhigh" || level == "max" {
+                mut_ok = false
+            }
+        } else if level == "xhigh" || level == "max" {
+            mut_ok = false
+        }
+        if mut_ok {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(level))
+        }
+    }
+    out.push("]")
+    out
+}
+
+pub fn clamp_thinking_level(model_json: str, level: str) -> str {
+    let m = parse_json(model_json)
+    let available = get_supported_thinking_levels(model_json)
+    let av = parse_json(available)
+    // Search available array manually.
+    let mut_contains = false
+    let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let mut_idx: i64 = 0
+    while mut_idx < 7 {
+        if av.is_array() {
+            let mut_i: u64 = 0
+            while mut_i < av.len() {
+                if av.at_view(mut_i) is .Some(x) && x.as_str() is .Some(s) && s == levels[mut_idx.to_u64()] {
+                    if s == level { return level.clone() }
+                }
+                mut_i += 1
+            }
+        }
+        mut_idx += 1
+    }
+    // find requested index
+    let mut_req: i64 = -1
+    let mut_i2: u64 = 0
+    while mut_i2 < 7 {
+        if levels[mut_i2] == level { mut_req = mut_i2.to_i64() }
+        mut_i2 += 1
+    }
+    if mut_req == -1 {
+        // first available
+        let mut_i3: u64 = 0
+        while mut_i3 < 7 {
+            if av.is_array() {
+                let mut_j: u64 = 0
+                while mut_j < av.len() {
+                    if av.at_view(mut_j) is .Some(x) && x.as_str() is .Some(s) && s == levels[mut_i3] { return levels[mut_i3].clone() }
+                    mut_j += 1
+                }
+            }
+            mut_i3 += 1
+        }
+        return "off".clone()
+    }
+    // search upward then downward
+    let mut_u: i64 = mut_req
+    while mut_u < 7 {
+        let mut_j: u64 = 0
+        if av.is_array() {
+            while mut_j < av.len() {
+                if av.at_view(mut_j) is .Some(x) && x.as_str() is .Some(s) && s == levels[mut_u.to_u64()] { return levels[mut_u.to_u64()].clone() }
+                mut_j += 1
+            }
+        }
+        mut_u += 1
+    }
+    let mut_d: i64 = mut_req - 1
+    while mut_d >= 0 {
+        let mut_j2: u64 = 0
+        if av.is_array() {
+            while mut_j2 < av.len() {
+                if av.at_view(mut_j2) is .Some(x) && x.as_str() is .Some(s) && s == levels[mut_d.to_u64()] { return levels[mut_d.to_u64()].clone() }
+                mut_j2 += 1
+            }
+        }
+        mut_d -= 1
+    }
+    "off".clone()
+}
+
+// ---------- simple options ----------
+
+pub fn clamp_max_tokens_to_context(model_json: str, context_json: str, max_tokens: u64) -> u64 {
+    let model = parse_json(model_json)
+    let cw = v_u64(model, "contextWindow", 0)
+    if cw == 0 { return if max_tokens < 1 { 1 } else { max_tokens } }
+    let est = parse_json(estimate_context_tokens(context_json))
+    let input = v_u64(est, "tokens", 0)
+    let mut_margin: u64 = 4096
+    let pct = (input.to_f64() * 0.15).ceil().to_u64()
+    if pct > mut_margin { mut_margin = pct }
+    let mut_room: i64 = cw.to_i64() - input.to_i64() - mut_margin.to_i64()
+    if mut_room < 32768 {
+        let v = cw.to_i64() - input.to_i64() - 4096i64
+        mut_room = if v < 32768 { v } else { 32768i64 }
+    }
+    let mut_out = if mut_room < 1 { 1u64 } else { mut_room.to_u64() }
+    if max_tokens < mut_out { mut_out = max_tokens }
+    if mut_out < 1 { 1 } else { mut_out }
+}
+
+pub fn clamp_reasoning(effort: str) -> str {
+    if effort == "xhigh" || effort == "max" { "high".clone() } else { effort.clone() }
+}
+
+pub fn thinking_budget_for_level(reasoning_level: str, budgets_json: str) -> u64 {
+    let mut_level = clamp_reasoning(reasoning_level)
+    let mut_budget = match mut_level.clone() {
+        "minimal" => 1024u64,
+        "low" => 2048u64,
+        "medium" => 8192u64,
+        "high" => 16384u64,
+        _ => 8192u64,
+    }
+    let b = parse_json(budgets_json)
+    if b.is_object() {
+        if b.get_view(mut_level) is .Some(x) {
+            if x.as_u64() is .Some(u) { mut_budget = u }
+            else if x.as_f64() is .Some(f) && f >= 0.0 { mut_budget = f.to_u64() }
+        }
+    }
+    mut_budget
+}
+
+pub fn clamp_thinking_budget_to_answer_room(thinking_budget: u64, ceiling: u64) -> u64 {
+    let room = if ceiling > 1024 { ceiling - 1024 } else { 0 }
+    if thinking_budget < room { thinking_budget } else { room }
+}
+
+pub fn adjust_max_tokens_for_thinking(base_has: bool, base_max_tokens: u64, model_max_tokens: u64, reasoning_level: str, custom_budgets_json: str) -> str {
+    let mut_thinking = thinking_budget_for_level(reasoning_level, custom_budgets_json)
+    let mut_max = if !base_has { model_max_tokens } else {
+        let m = base_max_tokens + mut_thinking
+        if m < model_max_tokens { m } else { model_max_tokens }
+    }
+    if mut_max <= mut_thinking {
+        mut_thinking = clamp_thinking_budget_to_answer_room(mut_thinking, mut_max)
+    }
+    let out = std.text.with_capacity(64)
+    out.push("{\"maxTokens\":")
+    out.push_u64(mut_max)
+    out.push(",\"thinkingBudget\":")
+    out.push_u64(mut_thinking)
+    out.push("}")
+    out
+}
+
+// ---------- shortHash ----------
+
+fn imul32(a: u64, b: u64) -> u64 {
+    ( (a & 0xffffffffu64) * (b & 0xffffffffu64) ) & 0xffffffffu64
+}
+
+fn ushr32(x: u64, n: u64) -> u64 {
+    (x & 0xffffffffu64) >> n
+}
+
+fn xor32(a: u64, b: u64) -> u64 {
+    (a ^ b) & 0xffffffffu64
+}
+
+fn base36_u32(n: u64) -> str {
+    let m = n & 0xffffffffu64
+    if m == 0 { return "0".clone() }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = std.text.with_capacity(16)
+    let tmp = ""
+    let x = m
+    while x > 0 {
+        let d = x % 36u64
+        tmp.push_byte(digits.byte(d))
+        x /= 36u64
+    }
+    let i = tmp.len()
+    while i > 0 {
+        let mut_i = i - 1
+        out.push_byte(tmp.byte(mut_i))
+        i -= 1
+    }
+    out
+}
+
+fn hash_code_unit(h1_in: u64, h2_in: u64, ch: u64) -> (u64, u64) {
+    let h1a = imul32(h1_in ^ ch, 2654435761u64)
+    let h2a = imul32(h2_in ^ ch, 1597334677u64)
+    (h1a, h2a)
+}
+
+pub fn short_hash(s: str) -> str {
+    let mut_h1: u64 = 0xdeadbeefu64
+    let mut_h2: u64 = 0x41c6ce57u64
+    let i: u64 = 0
+    let mut_pos: u64 = 0
+    while mut_pos < s.len() {
+        let d = std.text.decode_char(s, mut_pos)
+        let cp = d.c.to_u64()
+        if cp > 0xFFFF {
+            let adj = cp - 0x10000
+            let hi = 0xD800 + (adj >> 10)
+            let lo = 0xDC00 + (adj & 0x3FF)
+            let r1 = hash_code_unit(mut_h1, mut_h2, hi)
+            mut_h1 = r1.0
+            mut_h2 = r1.1
+            let r2 = hash_code_unit(mut_h1, mut_h2, lo)
+            mut_h1 = r2.0
+            mut_h2 = r2.1
+        } else {
+            let r = hash_code_unit(mut_h1, mut_h2, cp)
+            mut_h1 = r.0
+            mut_h2 = r.1
+        }
+        mut_pos += d.len
+        i += 1
+    }
+    let mut_h1b = xor32(imul32(xor32(mut_h1, ushr32(mut_h1, 16)), 2246822507u64), imul32(xor32(mut_h2, ushr32(mut_h2, 13)), 3266489909u64))
+    let mut_h2b = xor32(imul32(xor32(mut_h2, ushr32(mut_h2, 16)), 2246822507u64), imul32(xor32(mut_h1, ushr32(mut_h1, 13)), 3266489909u64))
+    // Note: spec recomputes h2 using original h1? JS code:
+    // h1 = imul(h1 ^ (h1 >>> 16), 2246822507) ^ imul(h2 ^ (h2 >>> 13), 3266489909);
+    // h2 = imul(h2 ^ (h2 >>> 16), 2246822507) ^ imul(h1 ^ (h1 >>> 13), 3266489909);
+    // h1 used in h2 is the NEW h1 in JS! Actually assignments sequential; h2 line uses updated h1.
+    let mut_h2c = xor32(imul32(xor32(mut_h2, ushr32(mut_h2, 16)), 2246822507u64), imul32(xor32(mut_h1b, ushr32(mut_h1b, 13)), 3266489909u64))
+    "${base36_u32(mut_h2c)}${base36_u32(mut_h1b)}"
+}
+
+// ---------- headers ----------
+
+pub fn provider_headers_to_record(sources_json: str) -> str {
+    let sources = parse_json(sources_json)
+    if !sources.is_array() { return "null".clone() }
+    let m: std.Map<str, (str, str)> = std.Map.new()
+    let si: u64 = 0
+    while si < sources.len() {
+        if sources.at_view(si) is .Some(source) {
+            if source is .Object { keys, values } {
+                let i: u64 = 0
+                while i < keys.len() {
+                    let name = keys[i].clone()
+                    let lower = std.text.ascii_lower_str(name.clone())
+                    if values[i].as_str() is .Some(v) {
+                        m.remove(lower.clone())
+                        m.insert(lower, (name, v.clone()))
+                    } else {
+                        m.remove(lower)
+                    }
+                    i += 1
+                }
+            }
+        }
+        si += 1
+    }
+    if m.len() == 0 { return "null".clone() }
+    let out = std.text.with_capacity(128)
+    out.push("{")
+    let first = true
+    let keys = m.keys_view()
+    let i2: u64 = 0
+    while i2 < keys.len() {
+        if m.lookup(keys[i2]) is .Some(pair) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(pair.0.clone()))
+            out.push(":")
+            out.push(std.json.encode(pair.1.clone()))
+        }
+        i2 += 1
+    }
+    out.push("}")
+    out
+}
+
+// ---------- identity ----------
+
+pub const PI_ATTRIBUTION_JSON: str = "{\"name\":\"pi\",\"url\":\"https://pi.dev\",\"categories\":[\"cli-agent\"]}"
+
+fn identity_field(identity: std.json.Value, key: str) -> std.json.Value {
+    identity.get(key) ?? std.json.Value.Null
+}
+
+pub fn merge_client_identity(sources_json: str) -> str {
+    let sources = parse_json(sources_json)
+    let mut_has = false
+    let out = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    // Implement via manual object building string for compact merge semantics.
+    let mut_ua = "\"detailed\"".clone()
+    let mut_has_ua = false
+    let mut_attr = "null".clone()
+    let mut_has_attr = false
+    let mut_version = "null".clone()
+    let mut_has_version = false
+    let mut_client = "null".clone()
+    let mut_has_client = false
+    if sources.is_array() {
+        let si: u64 = 0
+        while si < sources.len() {
+            if sources.at_view(si) is .Some(s) {
+                if s.is_object() {
+                    if s.get_view("userAgent") is .Some(v) { mut_has_ua = true; mut_ua = std.json.Value.encode(v.clone()) }
+                    if s.get_view("attribution") is .Some(v) { mut_has_attr = true; mut_attr = std.json.Value.encode(v.clone()) }
+                    if s.get_view("version") is .Some(v) { mut_has_version = true; mut_version = std.json.Value.encode(v.clone()) }
+                    if s.get_view("client") is .Some(v) { mut_has_client = true; mut_client = std.json.Value.encode(v.clone()) }
+                }
+            }
+            si += 1
+        }
+    }
+    if !mut_has_ua && !mut_has_attr && !mut_has_version && !mut_has_client { return "null".clone() }
+    let res = std.text.with_capacity(256)
+    res.push("{")
+    let first = true
+    if mut_has_ua { res.push("\"userAgent\":"); res.push(mut_ua); first = false }
+    if mut_has_attr { if !first { res.push(",") }; res.push("\"attribution\":"); res.push(mut_attr); first = false }
+    if mut_has_version { if !first { res.push(",") }; res.push("\"version\":"); res.push(mut_version); first = false }
+    if mut_has_client { if !first { res.push(",") }; res.push("\"client\":"); res.push(mut_client) }
+    res.push("}")
+    res
+}
+
+fn url_host_of(raw: str) -> str {
+    let (scheme, _a, host, _p, _q) = pi_providers.oauth.parse_url_parts(raw)
+    if scheme.len() == 0 { return "".clone() }
+    // strip brackets? keep host for comparison; our parse returns lower host without port
+    host
+}
+
+pub fn format_user_agent(identity_json: str) -> str {
+    let id = parse_json(identity_json)
+    let mode = id.get_view("userAgent") ?? std.json.Value.Null
+    let client_val = if id.get_view("client") is .Some(cv) && cv.as_str() is .Some(s) { s.clone() } else { "pi-ai".clone() }
+    if mode.is_object() {
+        return v_str(mode, "custom")
+    }
+    let mode_s = if mode.as_str() is .Some(s) { s.clone() } else { "detailed".clone() }
+    let suffix = if client_val.len() == 0 { "".clone() } else { " ${client_val}" }
+    if mode_s == "short" { return "pi${suffix}" }
+    let version = if id.get_view("version") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { PI_AI_VERSION.clone() }
+    "pi/${version} (linux; node/v26.7.0; x64)${suffix}"
+}
+
+pub fn get_attribution_headers(target_json: str, identity_json: str) -> str {
+    let target = parse_json(target_json)
+    let id = parse_json(identity_json)
+    let attribution = id.get_view("attribution") ?? std.json.Value.Null
+    if !attribution.is_object() { return "{}".clone() }
+    let name = v_str(attribution, "name")
+    let url = v_str(attribution, "url")
+    let provider = v_str(target, "provider")
+    let base_url = v_str(target, "baseUrl")
+    let host = url_host_of(base_url.clone())
+    let is_openrouter = provider == "openrouter" || base_url.contains("openrouter.ai")
+    let is_nvidia = provider == "nvidia" || host == "integrate.api.nvidia.com"
+    let is_opencode = provider == "opencode" || provider == "opencode-go" || host == "opencode.ai"
+    if is_openrouter {
+        let out = std.text.with_capacity(256)
+        out.push("{\"HTTP-Referer\":")
+        out.push(std.json.encode(url))
+        out.push(",\"X-OpenRouter-Title\":")
+        out.push(std.json.encode(name))
+        if attribution.get_view("categories") is .Some(cats) && cats.is_array() && cats.len() > 0 {
+            let joined = std.text.with_capacity(64)
+            let i: u64 = 0
+            while i < cats.len() {
+                if i > 0 { joined.push(",") }
+                if cats.at_view(i) is .Some(c) && c.as_str() is .Some(s) { joined.push(s.clone()) }
+                i += 1
+            }
+            out.push(",\"X-OpenRouter-Categories\":")
+            out.push(std.json.encode(joined))
+        }
+        out.push("}")
+        return out
+    }
+    if is_nvidia {
+        let first_upper = if name.len() > 0 { std.text.ascii_upper_str(name[0..1].clone()) } else { "".clone() }
+        let rest = if name.len() > 1 { name[1..].clone() } else { "".clone() }
+        let out = std.text.with_capacity(64)
+        out.push("{\"X-BILLING-INVOKE-ORIGIN\":")
+        out.push(std.json.encode("${first_upper}${rest}"))
+        out.push("}")
+        return out
+    }
+    if is_opencode {
+        let out = std.text.with_capacity(64)
+        out.push("{\"x-opencode-client\":")
+        out.push(std.json.encode(name))
+        out.push("}")
+        return out
+    }
+    "{}".clone()
+}
+
+pub fn get_identity_headers(target_json: str, identity_json: str) -> str {
+    let target = parse_json(target_json)
+    let id = parse_json(identity_json)
+    let base_url = v_str(target, "baseUrl")
+    let host = url_host_of(base_url)
+    let is_first_party = host == "pi.dev" || host.ends_with(".pi.dev")
+    let mut_client = if id.get_view("client") is .Some(cv) && cv.as_str() is .Some(s) { s.clone() } else { "pi-ai".clone() }
+    let client = if is_first_party { mut_client } else { "".clone() }
+    let ua_identity = if id.is_object() { identity_json } else { "{}" }
+    // formatUserAgentWithClient: need client arg; build directly.
+    let ua = format_user_agent_with_client(id, client)
+    let attr = get_attribution_headers(target_json, identity_json)
+    if attr == "{}" {
+        let out = std.text.with_capacity(ua.len() + 32)
+        out.push("{\"User-Agent\":")
+        out.push(std.json.encode(ua))
+        out.push("}")
+        return out
+    }
+    let out2 = std.text.with_capacity(ua.len() + attr.len() + 48)
+    out2.push("{\"User-Agent\":")
+    out2.push(std.json.encode(ua))
+    out2.push(",")
+    out2.push(attr[1..].clone())
+    out2
+}
+
+fn format_user_agent_with_client(id: std.json.Value, client: str) -> str {
+    let mode = id.get_view("userAgent") ?? std.json.Value.Null
+    if mode.is_object() { return v_str(mode, "custom") }
+    let mode_s = if mode.as_str() is .Some(s) { s.clone() } else { "detailed".clone() }
+    let suffix = if client.len() == 0 { "".clone() } else { " ${client}" }
+    if mode_s == "short" { return "pi${suffix}" }
+    let version = if id.get_view("version") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { PI_AI_VERSION.clone() }
+    "pi/${version} (linux; node/v26.7.0; x64)${suffix}"
+}
+
+pub fn get_opencode_session_headers(target_json: str, session_id: str) -> str {
+    let target = parse_json(target_json)
+    let provider = v_str(target, "provider")
+    let host = url_host_of(v_str(target, "baseUrl"))
+    let is_opencode = provider == "opencode" || provider == "opencode-go" || host == "opencode.ai"
+    if session_id.len() == 0 || !is_opencode { return "null".clone() }
+    let out = std.text.with_capacity(64)
+    out.push("{\"x-opencode-session\":")
+    out.push(std.json.encode(session_id))
+    out.push("}")
+    out
+}
+
+pub fn format_pi_attribution() -> str {
+    PI_ATTRIBUTION_JSON.clone()
+}
+
+priv struct UuidState {
+    has_sequence: bool = false
+    sequence: u64 = 0
+    last_ordinary_timestamp: i64 = -1
+}
+
+priv fn uuid_state_handle() -> u64 {
+    // Process-wide typed hot box latched via std.sync (same pattern as chord/tui).
+    let mut_candidate = std.hot.box_new<UuidState>(UuidState {})
+    while mut_candidate % 2u64 == 0u64 {
+        std.hot.box_drop<UuidState>(mut_candidate)
+        mut_candidate = std.hot.box_new<UuidState>(UuidState {})
+    }
+    let latched = std.sync.latch_process_seed(mut_candidate)
+    if latched == mut_candidate { return mut_candidate }
+    std.hot.box_drop<UuidState>(mut_candidate)
+    latched
+}
+
+/// uuidv7 following packages/ai/src/utils/uuid.ts (lastOrdinaryTimestamp monotonicity,
+/// persistent 41-bit sequence, canonical 8-4-4-4-8 layout).
+pub fn uuidv7(timestamp_ms: i64, has_timestamp: bool) -> str needs { std.sys.Random, std.sys.Clock } {
+    let max_ts: i64 = 281474976710655
+    let wall_ns = std.sys.Clock.wall().ns
+    let now = if wall_ns < 0 { 0i64 } else { wall_ns / 1_000_000 }
+    let requested = if has_timestamp { timestamp_ms } else { now }
+    if requested < 0 || requested > max_ts {
+        return "RangeError: UUIDv7 timestamp must be an integer between 0 and ${max_ts}"
+    }
+    // Locate/create process-wide generator state via a typed hot box.
+    let mut_state_handle = uuid_state_handle()
+    let mut_st = match std.hot.try_box_take<UuidState>(mut_state_handle) {
+        .Some(v) => v,
+        .None => UuidState {},
+    }
+    let mut_effective = requested
+    if !has_timestamp && requested < mut_st.last_ordinary_timestamp {
+        mut_effective = mut_st.last_ordinary_timestamp
+    }
+    if !has_timestamp {
+        mut_st.last_ordinary_timestamp = mut_effective
+    }
+    let raw = std.sys.Random.bytes(16) ?? []
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 16 {
+        if i < raw.len() { bytes.push(raw[i]) } else { bytes.push(0) }
+        i += 1
+    }
+    if !mut_st.has_sequence {
+        let seq = (bytes[1].to_u64() << 32) | (bytes[2].to_u64() << 24) | (bytes[3].to_u64() << 16) | (bytes[4].to_u64() << 8) | bytes[5].to_u64()
+        mut_st.sequence = seq
+        mut_st.has_sequence = true
+    } else {
+        if mut_st.sequence == 0x1ffffffffffu64 {
+            std.hot.box_put<UuidState>(mut_state_handle, move mut_st)
+            return "RangeError: UUIDv7 generator sequence exhausted"
+        }
+        mut_st.sequence += 1u64
+    }
+    let seq = mut_st.sequence
+    let ts = mut_effective.to_u64()
+    bytes[0] = ((ts >> 40) & 0xff).to_u8()
+    bytes[1] = ((ts >> 32) & 0xff).to_u8()
+    bytes[2] = ((ts >> 24) & 0xff).to_u8()
+    bytes[3] = ((ts >> 16) & 0xff).to_u8()
+    bytes[4] = ((ts >> 8) & 0xff).to_u8()
+    bytes[5] = (ts & 0xff).to_u8()
+    bytes[6] = 0x70u8 | ((seq >> 37) & 0x0fu64).to_u8()
+    bytes[7] = ((seq >> 29) & 0xffu64).to_u8()
+    bytes[8] = 0x80u8 | ((seq >> 23) & 0x3fu64).to_u8()
+    bytes[9] = ((seq >> 15) & 0xffu64).to_u8()
+    bytes[10] = ((seq >> 7) & 0xffu64).to_u8()
+    bytes[11] = (((seq & 0x7fu64) << 1) | (bytes[11].to_u64() & 1u64)).to_u8()
+    let hex = std.enc.hex_str(bytes)
+    let out = std.text.with_capacity(36)
+    out.push(hex[0..8].clone())
+    out.push("-")
+    out.push(hex[8..12].clone())
+    out.push("-")
+    out.push(hex[12..16].clone())
+    out.push("-")
+    out.push(hex[16..20].clone())
+    out.push("-")
+    out.push(hex[20..32].clone())
+    std.hot.box_put<UuidState>(mut_state_handle, move mut_st)
+    out
+}
+
+// ---------- transcript ----------
+
+pub fn create_initial_system_message(system_prompt: str, tools_json: str) -> str {
+    let has_prompt = system_prompt.len() > 0
+    let tools = parse_json(tools_json)
+    let has_tools = tools.is_array() && tools.len() > 0
+    if !has_prompt && !has_tools { return "null".clone() }
+    let out = std.text.with_capacity(system_prompt.len() + 160)
+    out.push("{\"role\":\"system\",\"content\":")
+    out.push(std.json.encode(system_prompt))
+    if has_tools {
+        out.push(",\"toolsAdded\":")
+        out.push(std.json.Value.encode(tools))
+    }
+    out.push(",\"timestamp\":0}")
+    out
+}
+
+pub fn normalize_context(context_json: str) -> str {
+    let ctx = parse_json(context_json)
+    let sys_prompt = v_str(ctx, "systemPrompt")
+    let tools_json = std.json.Value.encode(ctx.get_view("tools") ?? std.json.Value.Null)
+    let initial = create_initial_system_message(sys_prompt, tools_json)
+    let messages = ctx.get_view("messages") ?? std.json.Value.Null
+    let out = std.text.with_capacity(context_json.len() + 128)
+    out.push("{\"messages\":[")
+    let first = true
+    if initial != "null" {
+        out.push(initial)
+        first = false
+    }
+    if messages.is_array() {
+        let i: u64 = 0
+        while i < messages.len() {
+            if messages.at_view(i) is .Some(m) {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.Value.encode(m.to_owned()))
+            }
+            i += 1
+        }
+    }
+    out.push("]}")
+    out
+}
+
+fn messages_view(context_json: str) -> std.json.Value {
+    let v = parse_json(context_json)
+    if v.is_array() { return v }
+    if v.is_object() { return v.get("messages") ?? std.json.Value.Null }
+    std.json.Value.Null
+}
+
+pub fn get_initial_system_message(messages_json: str) -> str {
+    let msgs = messages_view(messages_json)
+    if !msgs.is_array() || msgs.len() == 0 { return "null".clone() }
+    let first = msgs.at_view(0) ?? std.json.Value.Null
+    if v_str(first, "role") == "system" { std.json.Value.encode(first.to_owned()) } else { "null".clone() }
+}
+
+pub fn without_initial_system_message(messages_json: str) -> str {
+    let msgs = messages_view(messages_json)
+    if !msgs.is_array() { return "[]".clone() }
+    let has = msgs.len() > 0 && v_str(msgs.at_view(0) ?? std.json.Value.Null, "role") == "system"
+    let out = std.text.with_capacity(messages_json.len())
+    out.push("[")
+    let first = true
+    let i: u64 = if has { 1 } else { 0 }
+    while i < msgs.len() {
+        if msgs.at_view(i) is .Some(m) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.Value.encode(m.to_owned()))
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn json_compact(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+fn tool_decl_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    let da = std.text.with_capacity(256)
+    da.push("{\"name\":")
+    da.push(std.json.encode(v_str(a, "name")))
+    da.push(",\"description\":")
+    da.push(std.json.encode(v_str(a, "description")))
+    da.push(",\"parameters\":")
+    da.push(json_compact(a.get_view("parameters") ?? std.json.Value.Null))
+    if a.get_view("constrainedSampling") is .Some(cs) {
+        da.push(",\"constrainedSampling\":")
+        da.push(json_compact(cs.to_owned()))
+    }
+    da.push("}")
+    let db = std.text.with_capacity(256)
+    db.push("{\"name\":")
+    db.push(std.json.encode(v_str(b, "name")))
+    db.push(",\"description\":")
+    db.push(std.json.encode(v_str(b, "description")))
+    db.push(",\"parameters\":")
+    db.push(json_compact(b.get_view("parameters") ?? std.json.Value.Null))
+    if b.get_view("constrainedSampling") is .Some(cs) {
+        db.push(",\"constrainedSampling\":")
+        db.push(json_compact(cs.to_owned()))
+    }
+    db.push("}")
+    da == db
+}
+
+pub fn declarations_equal(a_json: str, b_json: str) -> bool {
+    tool_decl_equal(parse_json(a_json), parse_json(b_json))
+}
+
+pub fn get_current_tools(messages_json: str) -> str {
+    let msgs = messages_view(messages_json)
+    let names = std.buf.new<str>()
+    let tools = std.buf.new<std.json.Value>()
+    let m: std.Map<str, std.json.Value> = std.Map.new()
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if msg.get_view("toolsRemoved") is .Some(rem) && rem.is_array() {
+                        let ri: u64 = 0
+                        while ri < rem.len() {
+                            if rem.at_view(ri) is .Some(rt) {
+                                let name = v_str(rt, "name")
+                                if name.len() > 0 { m.remove(name) }
+                            }
+                            ri += 1
+                        }
+                    }
+                    if msg.get_view("toolsAdded") is .Some(add) && add.is_array() {
+                        let ai: u64 = 0
+                        while ai < add.len() {
+                            if add.at_view(ai) is .Some(t) {
+                                let name = v_str(t, "name")
+                                if name.len() > 0 {
+                                    m.insert(name, t.to_owned())
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let keys = m.keys_view()
+    let out = std.text.with_capacity(256)
+    out.push("[")
+    let i2: u64 = 0
+    while i2 < keys.len() {
+        if i2 > 0 { out.push(",") }
+        if m.lookup(keys[i2]) is .Some(t) { out.push(std.json.Value.encode(t)) }
+        i2 += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn get_current_system_message(messages_json: str) -> str {
+    let msgs = messages_view(messages_json)
+    if !msgs.is_array() { return "null".clone() }
+    let content = std.text.with_capacity(128)
+    let sections = std.buf.new<str>()
+    let svalues = std.buf.new<std.json.Value>()
+    let mut_has_timestamp = false
+    let mut_timestamp: f64 = 0.0
+    let i: u64 = 0
+    while i < msgs.len() {
+        if msgs.at_view(i) is .Some(msg) {
+            if v_str(msg, "role") == "system" {
+                if !mut_has_timestamp { mut_has_timestamp = true; mut_timestamp = v_f64(msg, "timestamp", 0.0) }
+                let text = content_text(msg.get_view("content") ?? std.json.Value.Null, "\n")
+                if text.len() > 0 {
+                    if content.len() > 0 { content.push("\n\n") }
+                    content.push(text)
+                }
+                if msg.get_view("sections") is .Some(secs) && secs.is_object() {
+                    if secs is .Object { keys, values } {
+                        let si: u64 = 0
+                        while si < keys.len() {
+                            let name = keys[si].clone()
+                            let val = values[si]
+                            // delete existing
+                            let ni = std.buf.new<str>()
+                            let nv = std.buf.new<std.json.Value>()
+                            let ei: u64 = 0
+                            while ei < sections.len() {
+                                if sections[ei] != name {
+                                    std.buf.push(mut ni, sections[ei].clone())
+                                    std.buf.push(mut nv, svalues[ei].clone())
+                                }
+                                ei += 1
+                            }
+                            sections = ni
+                            svalues = nv
+                            if val.as_str() is .Some(vs) {
+                                std.buf.push(mut sections, name)
+                                std.buf.push(mut svalues, std.json.Value.Str { value: vs.clone() })
+                            }
+                            si += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let tools_json = get_current_tools(messages_json)
+    let tools = parse_json(tools_json)
+    if !mut_has_timestamp && !(tools.is_array() && tools.len() > 0) { return "null".clone() }
+    let out = std.text.with_capacity(content.len() + 256)
+    out.push("{\"role\":\"system\",\"content\":")
+    out.push(std.json.encode(content))
+    if sections.len() > 0 {
+        out.push(",\"sections\":{")
+        let si2: u64 = 0
+        while si2 < sections.len() {
+            if si2 > 0 { out.push(",") }
+            out.push(std.json.encode(sections[si2].clone()))
+            out.push(":")
+            out.push(std.json.Value.encode(svalues[si2].clone()))
+            si2 += 1
+        }
+        out.push("}")
+    }
+    if tools.is_array() && tools.len() > 0 {
+        out.push(",\"toolsAdded\":")
+        out.push(tools_json)
+    }
+    out.push(",\"timestamp\":")
+    push_f64_num(mut out, mut_timestamp)
+    out.push("}")
+    out
+}
+
+fn push_f64_num(mut out: str, f: f64) {
+    if f == f.trunc() && f >= -9007199254740992.0 && f <= 9007199254740992.0 {
+        out.push_i64(f.to_i64())
+    } else {
+        pi_providers.media.push_num(mut out, f)
+    }
+}
+
+pub fn get_current_system_prompt(messages_json: str) -> str {
+    let msg_json = get_current_system_message(messages_json)
+    if msg_json == "null" { return "".clone() }
+    get_system_message_text(parse_json(msg_json))
+}
+
+pub fn collapse_system_messages(context_json: str) -> str {
+    let msgs = parse_json(context_json).get("messages") ?? std.json.Value.Null
+    let msgs_json = std.json.Value.encode(msgs)
+    let head = get_current_system_message(msgs_json)
+    let out = std.text.with_capacity(context_json.len() + 64)
+    out.push("{\"messages\":[")
+    let first = true
+    if head != "null" {
+        out.push(head)
+        first = false
+    }
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(m) {
+                if v_str(m, "role") != "system" {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push(std.json.Value.encode(m.to_owned()))
+                }
+            }
+            i += 1
+        }
+    }
+    out.push("]}")
+    out
+}
+
+pub fn resolve_transcript(context_json: str, supports_mid_convo: bool) -> str {
+    if supports_mid_convo { context_json.clone() } else { collapse_system_messages(context_json) }
+}
+
+pub fn get_tool_state_changes(previous_json: str, current_json: str) -> str {
+    let prev = parse_json(previous_json)
+    let cur = parse_json(current_json)
+    let prev_is = prev.is_array()
+    let cur_is = cur.is_array()
+    let added = std.text.with_capacity(256)
+    let removed = std.text.with_capacity(256)
+    let mut_first_add = true
+    let mut_first_rem = true
+    if cur_is {
+        let i: u64 = 0
+        while i < cur.len() {
+            if cur.at_view(i) is .Some(t) {
+                let name = v_str(t, "name")
+                let mut_found = false
+                let mut_same = false
+                if prev_is {
+                    let pi: u64 = 0
+                    while pi < prev.len() {
+                        if prev.at_view(pi) is .Some(pt) && v_str(pt, "name") == name {
+                            mut_found = true
+                            mut_same = tool_decl_equal(pt, t)
+                            break
+                        }
+                        pi += 1
+                    }
+                }
+                if !mut_found || !mut_same {
+                    if !mut_first_add { added.push(",") }
+                    mut_first_add = false
+                    // canonical declaration only fields name/description/parameters/constrainedSampling
+                    added.push("{\"name\":")
+                    added.push(std.json.encode(name))
+                    added.push(",\"description\":")
+                    added.push(std.json.encode(v_str(t, "description")))
+                    added.push(",\"parameters\":")
+                    added.push(json_compact(t.get_view("parameters") ?? std.json.Value.Null))
+                    if t.get_view("constrainedSampling") is .Some(cs) {
+                        added.push(",\"constrainedSampling\":")
+                        added.push(json_compact(cs.to_owned()))
+                    }
+                    added.push("}")
+                }
+            }
+            i += 1
+        }
+    }
+    if prev_is {
+        let i: u64 = 0
+        while i < prev.len() {
+            if prev.at_view(i) is .Some(pt) {
+                let name = v_str(pt, "name")
+                let mut_found = false
+                let mut_same = false
+                if cur_is {
+                    let ci: u64 = 0
+                    while ci < cur.len() {
+                        if cur.at_view(ci) is .Some(ct) && v_str(ct, "name") == name {
+                            mut_found = true
+                            mut_same = tool_decl_equal(pt, ct)
+                            break
+                        }
+                        ci += 1
+                    }
+                }
+                if !mut_found || !mut_same {
+                    if !mut_first_rem { removed.push(",") }
+                    mut_first_rem = false
+                    removed.push("{\"name\":")
+                    removed.push(std.json.encode(name))
+                    removed.push("}")
+                }
+            }
+            i += 1
+        }
+    }
+    let out = std.text.with_capacity(added.len() + removed.len() + 64)
+    out.push("{\"toolsAdded\":[")
+    out.push(added)
+    out.push("],\"toolsRemoved\":[")
+    out.push(removed)
+    out.push("]}")
+    out
+}
+
+pub fn get_declared_tools(messages_json: str) -> str {
+    let msgs = messages_view(messages_json)
+    let m: std.Map<str, std.json.Value> = std.Map.new()
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if msg.get_view("toolsAdded") is .Some(add) && add.is_array() {
+                        let ai: u64 = 0
+                        while ai < add.len() {
+                            if add.at_view(ai) is .Some(t) {
+                                let name = v_str(t, "name")
+                                if !m.contains(name.clone()) { m.insert(name, t.to_owned()) }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let out = std.text.with_capacity(256)
+    out.push("[")
+    let keys = m.keys_view()
+    let i2: u64 = 0
+    while i2 < keys.len() {
+        if i2 > 0 { out.push(",") }
+        if m.lookup(keys[i2]) is .Some(t) { out.push(std.json.Value.encode(t)) }
+        i2 += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn has_tool_redefinitions(messages_json: str) -> bool {
+    let msgs = messages_view(messages_json)
+    let m: std.Map<str, std.json.Value> = std.Map.new()
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if msg.get_view("toolsAdded") is .Some(add) && add.is_array() {
+                        let ai: u64 = 0
+                        while ai < add.len() {
+                            if add.at_view(ai) is .Some(t) {
+                                let name = v_str(t, "name")
+                                if m.lookup(name.clone()) is .Some(prev) {
+                                    if !tool_decl_equal(prev, t) { return true }
+                                }
+                                m.insert(name, t.to_owned())
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+pub fn has_non_additive_tool_changes(messages_json: str) -> bool {
+    let msgs = messages_view(messages_json)
+    let declared: std.Map<str, bool> = std.Map.new()
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if msg.get_view("toolsRemoved") is .Some(rem) && rem.is_array() && rem.len() > 0 { return true }
+                    if msg.get_view("toolsAdded") is .Some(add) && add.is_array() {
+                        let ai: u64 = 0
+                        while ai < add.len() {
+                            if add.at_view(ai) is .Some(t) {
+                                let name = v_str(t, "name")
+                                if declared.contains(name.clone()) { return true }
+                                declared.insert(name, true)
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+pub fn resolve_transcript_tools(messages_json: str, support: str) -> str {
+    let msgs = messages_view(messages_json)
+    if support == "none" {
+        let tools = get_current_tools(messages_json)
+        let out = std.text.with_capacity(tools.len() + 80)
+        out.push("{\"requestTools\":")
+        out.push(tools)
+        out.push(",\"foldedSystemMessages\":")
+        out.push_u64(count_system_messages(msgs))
+        out.push("}")
+        return out
+    }
+    if support == "changes" {
+        return "{\"requestTools\":[],\"foldedSystemMessages\":0}".clone()
+    }
+    // additions: folded = max(initialSystem?1:0, lastNonAdditive+1)
+    let mut_sys_idx = 0u64
+    let mut_last_non = -1i64
+    let declared: std.Map<str, bool> = std.Map.new()
+    let mut_sys_count = 0u64
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if msg.get_view("toolsRemoved") is .Some(rem) && rem.is_array() && rem.len() > 0 { mut_last_non = mut_sys_idx.to_i64() }
+                    if msg.get_view("toolsAdded") is .Some(add) && add.is_array() {
+                        let ai: u64 = 0
+                        while ai < add.len() {
+                            if add.at_view(ai) is .Some(t) {
+                                let name = v_str(t, "name")
+                                if declared.contains(name.clone()) { mut_last_non = mut_sys_idx.to_i64() }
+                                declared.insert(name, true)
+                            }
+                            ai += 1
+                        }
+                    }
+                    mut_sys_idx += 1
+                }
+            }
+            i += 1
+        }
+    }
+    let has_initial = msgs.is_array() && msgs.len() > 0 && v_str(msgs.at_view(0) ?? std.json.Value.Null, "role") == "system"
+    let mut_folded = if has_initial { 1u64 } else { 0u64 }
+    let from_last = (mut_last_non + 1).to_u64()
+    if from_last > mut_folded { mut_folded = from_last }
+    // tools from first folded system messages
+    let sys_msgs = std.text.with_capacity(messages_json.len())
+    sys_msgs.push("[")
+    let mut_first = true
+    let mut_sc = 0u64
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(msg) {
+                if v_str(msg, "role") == "system" {
+                    if mut_sc < mut_folded {
+                        if !mut_first { sys_msgs.push(",") }
+                        mut_first = false
+                        sys_msgs.push(std.json.Value.encode(msg.to_owned()))
+                    }
+                    mut_sc += 1
+                }
+            }
+            i += 1
+        }
+    }
+    sys_msgs.push("]")
+    let tools = get_current_tools(sys_msgs)
+    let out = std.text.with_capacity(tools.len() + 80)
+    out.push("{\"requestTools\":")
+    out.push(tools)
+    out.push(",\"foldedSystemMessages\":")
+    out.push_u64(mut_folded)
+    out.push("}")
+    out
+}
+
+fn count_system_messages(msgs: std.json.Value) -> u64 {
+    let c: u64 = 0
+    if msgs.is_array() {
+        let i: u64 = 0
+        while i < msgs.len() {
+            if msgs.at_view(i) is .Some(m) && v_str(m, "role") == "system" { c += 1 }
+            i += 1
+        }
+    }
+    c
+}
+
+// ---------- json-parse ----------
+
+fn is_control_char(ch: str) -> bool {
+    if ch.len() == 0 { return false }
+    let cp = ch.byte(0)
+    cp >= 0 && cp <= 0x1f
+}
+
+fn valid_escape_char(b: u8) -> bool {
+    b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't'
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn escape_control_char(ch: str) -> str {
+    let b = ch.byte(0)
+    if b == 8 { return "\\b".clone() }
+    if b == 12 { return "\\f".clone() }
+    if b == 10 { return "\\n".clone() }
+    if b == 13 { return "\\r".clone() }
+    if b == 9 { return "\\t".clone() }
+    let out = "\\u00"
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((b >> 4) & 0xf).to_u64()))
+    out.push_byte(digits.byte((b & 0xf).to_u64()))
+    out
+}
+
+pub fn repair_json(json: str) -> str {
+    let out = std.text.with_capacity(json.len() + 32)
+    let mut_in_string = false
+    let mut_pos: u64 = 0
+    while mut_pos < json.len() {
+        let d = std.text.decode_char(json, mut_pos)
+        let ch = json[mut_pos..mut_pos + d.len].clone()
+        if !mut_in_string {
+            out.push(ch.clone())
+            if ch == "\"" { mut_in_string = true }
+            mut_pos += d.len
+            continue
+        }
+        if ch == "\"" {
+            out.push(ch.clone())
+            mut_in_string = false
+            mut_pos += d.len
+            continue
+        }
+        if ch == "\\" {
+            let next_pos = mut_pos + d.len
+            if next_pos >= json.len() {
+                out.push("\\\\")
+                mut_pos = next_pos
+                continue
+            }
+            let nd = std.text.decode_char(json, next_pos)
+            let next_ch = json[next_pos..next_pos + nd.len].clone()
+            if next_ch == "u" {
+                if next_pos + nd.len + 4 <= json.len() {
+                    let d0 = json.byte(next_pos + 1)
+                    let d1 = json.byte(next_pos + 2)
+                    let d2 = json.byte(next_pos + 3)
+                    let d3 = json.byte(next_pos + 4)
+                    if is_hex_digit(d0) && is_hex_digit(d1) && is_hex_digit(d2) && is_hex_digit(d3) {
+                        out.push("\\u")
+                        out.push(json[next_pos + 1..next_pos + 5].clone())
+                        mut_pos = next_pos + 1 + 4
+                        continue
+                    }
+                }
+            }
+            if next_ch.len() == 1 && valid_escape_char(next_ch.byte(0)) {
+                out.push("\\")
+                out.push(next_ch)
+                mut_pos = next_pos + nd.len
+                continue
+            }
+            out.push("\\\\")
+            mut_pos = next_pos
+            continue
+        }
+        if is_control_char(ch.clone()) { out.push(escape_control_char(ch)) } else { out.push(ch) }
+        mut_pos += d.len
+    }
+    out
+}
+
+pub fn parse_json_with_repair(json: str) -> str {
+    let direct = parse_json(json)
+    if !direct.is_null() { return std.json.Value.encode(direct) }
+    // Handle explicit JSON null validly
+    if json.trim() == "null" { return "null".clone() }
+    let repaired = repair_json(json)
+    if repaired != json {
+        let v = parse_json(repaired)
+        if !v.is_null() { return std.json.Value.encode(v) }
+    }
+    ""
+}
+
+pub fn parse_tool_call_arguments(json: str) -> str {
+    if json.trim().len() == 0 { return "{\"arguments\":{}}".clone() }
+    let parsed_text = parse_json_with_repair(json)
+    if parsed_text.len() == 0 {
+        let out = std.text.with_capacity(json.len() + 160)
+        out.push("{\"arguments\":{},\"argumentsError\":")
+        out.push(std.json.encode("Unexpected token\n\nReceived arguments:\n${json}"))
+        out.push("}")
+        return out
+    }
+    let parsed = parse_json(parsed_text.clone())
+    if !parsed.is_object() {
+        let out = std.text.with_capacity(json.len() + 160)
+        out.push("{\"arguments\":{},\"argumentsError\":")
+        out.push(std.json.encode("Tool arguments must be a JSON object\n\nReceived arguments:\n${json}"))
+        out.push("}")
+        return out
+    }
+    "{\"arguments\":${parsed_text}}".clone()
+}
+
+fn drop_incomplete_unicode_escape(json: str) -> str {
+    let end = json.len()
+    if end == 0 { return json.clone() }
+    let mut_bs = end
+    while mut_bs > 0 {
+        mut_bs -= 1
+        if json.byte(mut_bs) == '\\' {
+            // count preceding backslashes to see if this one starts an escape
+            let mut_prev = mut_bs
+            let mut_count = 0u64
+            while mut_prev > 0 && json.byte(mut_prev - 1) == '\\' {
+                mut_prev -= 1
+                mut_count += 1
+            }
+            if mut_count % 2 == 1 { continue }
+            let tail = json[mut_bs..].clone()
+            if tail.starts_with("\\u") && tail.len() < 6 {
+                let mut_i = 2u64
+                let mut_ok = true
+                while mut_i < tail.len() {
+                    if !is_hex_digit(tail.byte(mut_i)) { mut_ok = false; break }
+                    mut_i += 1
+                }
+                if mut_ok { return json[0..mut_bs].clone() }
+            }
+            if tail.len() == 1 { return json[0..mut_bs].clone() }
+            break
+        }
+    }
+    json.clone()
+}
+
+pub fn parse_streaming_json(json: str) -> str {
+    let trimmed = json.trim()
+    if trimmed.len() == 0 { return "{}".clone() }
+    let direct = parse_json_with_repair(json)
+    if direct.len() > 0 && parse_json(direct.clone()).is_object() { return direct }
+    let cleaned = drop_incomplete_unicode_escape(json)
+    let processed = if cleaned.len() < json.len() { close_partial_json(repair_json(cleaned)) } else { close_partial_json(repair_json(json)) }
+    let v = parse_json(processed)
+    if v.is_object() { std.json.Value.encode(v) } else { "{}".clone() }
+}
+
+fn close_partial_json(s: str) -> str {
+    let out = s.clone()
+    // remove trailing incomplete escape \uXXXX
+    let mut_trimmed = out.trim().clone()
+    let mut_in_string = false
+    let mut_escape = false
+    let mut_i: u64 = 0
+    let mut_obj: i64 = 0
+    let mut_arr: i64 = 0
+    while mut_i < mut_trimmed.len() {
+        let d = std.text.decode_char(mut_trimmed, mut_i)
+        let ch = mut_trimmed[mut_i..mut_i + d.len].clone()
+        if mut_in_string {
+            if mut_escape { mut_escape = false }
+            else if ch == "\\" { mut_escape = true }
+            else if ch == "\"" { mut_in_string = false }
+        } else {
+            if ch == "\"" { mut_in_string = true }
+            else if ch == "{" { mut_obj += 1 }
+            else if ch == "}" { mut_obj -= 1 }
+            else if ch == "[" { mut_arr += 1 }
+            else if ch == "]" { mut_arr -= 1 }
+        }
+        mut_i += d.len
+    }
+    if mut_in_string { mut_trimmed.push("\"") }
+    // trim trailing comma/colon
+    while mut_trimmed.len() > 0 {
+        let last = mut_trimmed.byte(mut_trimmed.len() - 1)
+        if last == ',' { mut_trimmed = mut_trimmed[0..mut_trimmed.len() - 1].clone() } else { break }
+    }
+    while mut_arr > 0 { mut_trimmed.push("]"); mut_arr -= 1 }
+    while mut_obj > 0 { mut_trimmed.push("}"); mut_obj -= 1 }
+    mut_trimmed
+}
+
+// ---------- compatibility schema defaults ----------
+
+pub fn compat_schema_defaults_json() -> str {
+    r#"{"OpenAICompletions":{"supportsUsageInStreaming":true,"supportsFinishReason":true,"zaiToolStream":false,"supportsThinkingTokenBudget":false,"supportsOpenAIGrammarTools":false,"supportsMidConvoSystemMessages":false,"supportsMidConvoToolAdditions":false,"supportsStrictMode":false},"OpenAIResponses":{"supportsDeveloperRole":true,"supportsMidConvoSystemMessages":false,"supportsLongCacheRetention":true,"supportsOpenAIGrammarTools":false,"supportsAdditionalTools":false,"supportsToolSearch":false,"supportsExplicitPromptCacheMode":false,"supportsMidConvoEffort":false,"supportsMaxOutputTokens":true},"AnthropicMessages":{"supportsEagerToolInputStreaming":true,"supportsLongCacheRetention":true,"supportsCacheControlOnTools":true,"supportsTemperature":true,"forceAdaptiveThinking":false,"allowEmptySignature":false,"supportsStrictTools":false,"supportsMidConvoEffort":false,"supportsMidConvoSystemMessages":false,"supportsMidConvoToolChanges":false},"Bedrock":{"supportsStrictMode":false,"supportsReasoningReplay":true},"Provider":{"supportsUsageInStreaming":true,"supportsFinishReason":true,"zaiToolStream":false,"supportsThinkingTokenBudget":false,"supportsOpenAIGrammarTools":false,"supportsMidConvoSystemMessages":false,"supportsMidConvoToolAdditions":false,"supportsAdditionalTools":false,"supportsToolSearch":false,"supportsExplicitPromptCacheMode":false,"supportsMidConvoEffort":false,"supportsMaxOutputTokens":true,"supportsEagerToolInputStreaming":true,"supportsCacheControlOnTools":true,"supportsTemperature":true,"forceAdaptiveThinking":false,"allowEmptySignature":false,"supportsStrictTools":false,"supportsMidConvoToolChanges":false,"supportsReasoningReplay":true}}"#.clone()
+}
+
+
+// ---------- identity.ts residual exports ----------
+
+pub fn get_client_version(identity_json: str) -> str {
+    let id = parse_json(identity_json)
+    if id.is_object() {
+        if id.get_view("version") is .Some(v) {
+            if v.as_str() is .Some(ver) { return ver.clone() }
+        }
+    }
+    PI_AI_VERSION.clone()
+}
+
+pub fn user_agent_mode_type_json() -> str { user_agent_mode_json() }
+
+pub fn client_attribution_type_json() -> str { client_attribution_fields_json() }
+
+pub fn user_agent_mode_json() -> str {
+    r#"{"kind":"type","name":"UserAgentMode","forms":[{"kind":"literal","value":"short"},{"kind":"literal","value":"detailed"},{"kind":"object","fields":{"custom":"string"}}]}"#.clone()
+}
+
+pub fn client_attribution_fields_json() -> str {
+    r#"{"kind":"interface","name":"ClientAttribution","fields":{"name":{"type":"string","required":true},"url":{"type":"string","required":true},"categories":{"type":"string[]","required":false}}}"#.clone()
+}
+
+pub fn client_identity_target_fields_json() -> str {
+    r#"{"kind":"interface","name":"ClientIdentityTarget","fields":{"provider":{"type":"string","required":true,"readonly":true},"baseUrl":{"type":"string","required":true,"readonly":true}}}"#.clone()
+}
+
+fn n1_merge_options_identity(options_json: str, identity_json: str) -> str {
+    let opt = parse_json(options_json)
+    let existing = if opt.is_object() {
+        if opt.get_view("identity") is .Some(v) { std.json.Value.encode(v.to_owned()) } else { "null".clone() }
+    } else { "null".clone() }
+    let sources = std.text.with_capacity(identity_json.len() + existing.len() + 4)
+    sources.push("[")
+    sources.push(identity_json)
+    sources.push(",")
+    sources.push(existing)
+    sources.push("]")
+    let merged = merge_client_identity(sources)
+    let merged_val = parse_json(merged.clone())
+    let out = std.json.object()
+    if opt.is_object() {
+        if opt is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != "identity" {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+                i += 1
+            }
+        }
+    }
+    if !merged_val.is_null() {
+        out.push("identity", merged_val)
+    }
+    std.json.Value.encode(out.finish())
+}
+
+/// withClientIdentity's request-option merge (`withIdentity`):
+/// merges wrapper identity first, then whichever fields the request sets.
+pub fn with_client_identity(options_json: str, identity_json: str) -> str {
+    n1_merge_options_identity(options_json, identity_json)
+}
+
+/// Models wrapper seam: keeps the underlying models descriptor and applies the wrapper
+/// identity to every request option while preserving mutability metadata.
+pub fn with_client_identity_models_json(models_json: str, identity_json: str) -> str {
+    let models = parse_json(models_json)
+    let wrapper = std.json.object()
+    let merged = parse_json(n1_merge_options_identity("{}", identity_json))
+    if !merged.is_null() {
+        wrapper.push("identity", merged)
+    }
+    wrapper.push("models", if models.is_null() { std.json.Value.Null } else { models })
+    if models.is_object() {
+        if models is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "mutable" {
+                    wrapper.push("mutable", values[i].clone())
+                }
+                i += 1
+            }
+        }
+    }
+    std.json.Value.encode(wrapper.finish())
+}
+
+// ---------- overflow.ts residual export ----------
+
+/// getOverflowPatterns(): exact RegExp source/flags pairs from upstream OVERFLOW_PATTERNS.
+pub fn get_overflow_patterns() -> str {
+    r#"[{"source":"prompt (?:is )?too long","flags":"i"},{"source":"prompt exceeds max length","flags":"i"},{"source":"(?<![a-z0-9_])request_too_large(?![a-z0-9_])","flags":"i"},{"source":"decoded body exceeds \\d+ bytes","flags":"i"},{"source":"input is too long for requested model","flags":"i"},{"source":"exceeds the context window","flags":"i"},{"source":"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))","flags":"i"},{"source":"context window exceeded","flags":"i"},{"source":"input token count.*exceeds the maximum","flags":"i"},{"source":"maximum prompt length is \\d+","flags":"i"},{"source":"reduce the length of the messages","flags":"i"},{"source":"maximum context length is \\d+ tokens","flags":"i"},{"source":"exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?","flags":"i"},{"source":"input \\(\\d+ tokens\\) is longer than the model'?s context length \\(\\d+ tokens\\)","flags":"i"},{"source":"exceeds the limit of \\d+","flags":"i"},{"source":"exceeds the available context size","flags":"i"},{"source":"greater than the context length","flags":"i"},{"source":"context window exceeds limit","flags":"i"},{"source":"exceeded model token limit","flags":"i"},{"source":"too large for model with \\d+ maximum context length","flags":"i"},{"source":"prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?","flags":"i"},{"source":"model_context_window_exceeded","flags":"i"},{"source":"prompt too long; exceeded (?:max )?context length","flags":"i"},{"source":"range of input length should be","flags":"i"},{"source":"context[_ ]length[_ ]exceeded","flags":"i"},{"source":"too many tokens","flags":"i"},{"source":"token limit exceeded","flags":"i"},{"source":"^(?:[\\w -]+ API error \\(413\\):|413(?:\\s|:|$))","flags":"i"}]"#.clone()
+}
+
+// ---------- model-operations.ts residual helpers ----------
+
+pub fn assert_chat_model(model_json: str) -> Result<str, str> {
+    let m = parse_json(model_json)
+    if get_model_type(model_json) == "chat" { return Result.Ok(model_json.clone()) }
+    Result.Err("Model ${v_str(m.clone(), "provider")}/${v_str(m, "id")} is not a chat model")
+}
+
+pub fn assert_image_model(model_json: str) -> Result<str, str> {
+    let m = parse_json(model_json)
+    if get_model_type(model_json) == "image" { return Result.Ok(model_json.clone()) }
+    Result.Err("Model ${v_str(m.clone(), "provider")}/${v_str(m, "id")} is not an image model")
+}
+
+pub fn assert_classifier_model(model_json: str) -> Result<str, str> {
+    let m = parse_json(model_json)
+    if get_model_type(model_json) == "classifier" { return Result.Ok(model_json.clone()) }
+    Result.Err("Model ${v_str(m.clone(), "provider")}/${v_str(m, "id")} is not a classifier model")
+}
+
+pub fn assert_classifier_input_supported(model_json: str, context_json: str) -> Result<(), str> {
+    let m = parse_json(model_json)
+    let ctx = parse_json(context_json)
+    let images = ctx.get_view("images") ?? std.json.Value.Null
+    let has_images = images.is_array() && images.len() > 0
+    if has_images {
+        let input = m.get_view("input") ?? std.json.Value.Null
+        let accepts_image = false
+        if input.is_array() {
+            let i: u64 = 0
+            while i < input.len() {
+                if input.at_view(i) is .Some(v) && v.as_str() is .Some(s) && s == "image" { accepts_image = true }
+                i += 1
+            }
+        }
+        if !accepts_image {
+            return Result.Err("Model ${v_str(m.clone(), "provider")}/${v_str(m, "id")} does not accept image input")
+        }
+    }
+    Result.Ok(())
+}
+
+pub fn image_error_result(model_json: str, error_text: str, aborted: bool, timestamp: u64) -> str {
+    let m = parse_json(model_json)
+    let out = std.text.with_capacity(256)
+    out.push("{\"api\":")
+    out.push(std.json.encode(v_str(m.clone(), "api")))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(v_str(m.clone(), "provider")))
+    out.push(",\"model\":")
+    out.push(std.json.encode(v_str(m, "id")))
+    out.push(",\"output\":[],\"stopReason\":")
+    out.push(std.json.encode(if aborted { "aborted".clone() } else { "error".clone() }))
+    out.push(",\"errorMessage\":")
+    out.push(std.json.encode(error_text))
+    out.push(",\"timestamp\":")
+    out.push_u64(timestamp)
+    out.push("}")
+    out
+}
+
+pub fn classifier_error_result(model_json: str, error_text: str, aborted: bool, timestamp: u64) -> str {
+    let m = parse_json(model_json)
+    let out = std.text.with_capacity(256)
+    out.push("{\"api\":")
+    out.push(std.json.encode(v_str(m.clone(), "api")))
+    out.push(",\"provider\":")
+    out.push(std.json.encode(v_str(m.clone(), "provider")))
+    out.push(",\"model\":")
+    out.push(std.json.encode(v_str(m, "id")))
+    out.push(",\"answers\":{},\"stopReason\":")
+    out.push(std.json.encode(if aborted { "aborted".clone() } else { "error".clone() }))
+    out.push(",\"errorMessage\":")
+    out.push(std.json.encode(error_text))
+    out.push(",\"timestamp\":")
+    out.push_u64(timestamp)
+    out.push("}")
+    out
+}
+
+// ---------- validation.ts residual export ----------
+
+pub fn validate_tool_call(tools_json: str, tool_call_json: str) -> Result<str, str> {
+    let tools = parse_json(tools_json)
+    let tc = parse_json(tool_call_json)
+    let name = v_str(tc.clone(), "name")
+    let tool_found = false
+    if tools.is_array() {
+        let i: u64 = 0
+        while i < tools.len() {
+            if tools.at_view(i) is .Some(t) && v_str(t, "name") == name { tool_found = true }
+            i += 1
+        }
+    }
+    if !tool_found { return Result.Err("Tool \"${name}\" not found") }
+    let args = tc.get_view("arguments") ?? std.json.Value.Null
+    Result.Ok(std.json.Value.encode(args))
+}
+
+pub fn with_fetch_default_headers(move req0: http.ClientRequest) -> Result<http.ClientRequest, http.InvalidHeader> {
+    let r1 = try { req0.with_header("accept-encoding", "gzip, deflate")? } catch { e => return .Err(e) }
+    let r2 = try { r1.with_header("accept-language", "*")? } catch { e => return .Err(e) }
+    let r3 = try { r2.with_header("sec-fetch-mode", "cors")? } catch { e => return .Err(e) }
+    .Ok(r3)
+}

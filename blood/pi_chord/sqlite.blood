@@ -1,0 +1,2860 @@
+namespace pi_chord.sqlite
+
+// SQLite facade port of packages/chord/src/sqlite/* at 145f6b3a.
+// The portable driver surface is a JSON state seam: a database is a JSON object, every
+// operation returns the updated database (or `{ "error": ... }`) so callers can run
+// it without a host FFI. The SQL engine implements the DDL/DML the store and its
+// migrations use (CREATE/ALTER TABLE, CREATE/DROP INDEX, INSERT, UPDATE, DELETE,
+// SELECT, PRAGMA encoding and sqlite_schema).
+
+pub const BOUND_LIMIT: str = "LIMIT +?"
+
+priv fn vstr(v: std.json.Value, k: str) -> str { pi_chord.json.get_str(v.clone(), k) }
+priv fn vbool(v: std.json.Value, k: str, f: bool) -> bool { pi_chord.json.get_bool(v.clone(), k, f) }
+priv fn vi64(v: std.json.Value, k: str, f: i64) -> i64 { pi_chord.json.get_i64(v.clone(), k, f) }
+priv fn vobj(v: std.json.Value, k: str) -> std.json.Value { pi_chord.json.get(v.clone(), k) }
+priv fn jstr(s: str) -> std.json.Value { pi_chord.json.jstr(s) }
+priv fn jenc(v: std.json.Value) -> str { pi_chord.json.encode(v) }
+
+priv fn err(message: str) -> str {
+    pi_chord.json.encode(pi_chord.json.obj([("error", jstr(message))]))
+}
+pub fn is_error(db_json: str) -> bool {
+    let v = pi_chord.json.parse(db_json)
+    pi_chord.json.has(v.clone(), "error") || pi_chord.json.has(v, "code")
+}
+pub fn error_text(db_json: str) -> str {
+    let e = vstr(pi_chord.json.parse(db_json), "error")
+    if e == "" { return e }
+    "ERR_SQLITE_ERROR: ${e}"
+}
+
+fn trim_text(s: str) -> str { s.trim() }
+
+fn upper_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn strip_ident(s: str) -> str {
+    let t = trim_text(s.clone())
+    if t.len() >= 2 {
+        let b0 = t.byte(0)
+        let bl = t.byte(t.len() - 1)
+        if (b0 == '"' && bl == '"') || (b0 == '`' && bl == '`') || (b0 == '[' && bl == ']') {
+            return t[1..t.len()-1].clone().trim()
+        }
+    }
+    t
+}
+
+fn strip_parens(s: str) -> str {
+    let t = trim_text(s.clone())
+    if t.len() >= 2 && t.byte(0) == '(' && t.byte(t.len()-1) == ')' {
+        return t[1..t.len()-1].clone()
+    }
+    t
+}
+
+fn sql_upper_word(s: str) -> str {
+    let t = trim_text(s.clone())
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' { break }
+        i += 1
+    }
+    upper_ascii(t[0..i].clone())
+}
+
+// Splits top-level comma-separated fragments (honours parentheses and single/double quotes).
+fn split_top(s: str, sep: u8) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' {
+                if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false }
+            }
+        } else if in_double {
+            if c == '"' {
+                if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false }
+            }
+        } else if c == '\'' {
+            in_single = true
+        } else if c == '"' {
+            in_double = true
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if c == sep && depth == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = s[start..s.len()].clone()
+    if trim_text(tail.clone()).len() > 0 || out.len() > 0 { out.push(tail) }
+    out
+}
+
+fn split_statements(sql: str) -> Vec<str> {
+    let parts = split_top(sql.clone(), ';')
+    let out = Vec.new<str>()
+    for i in 0..parts.len() {
+        let p = trim_text(parts[i].clone())
+        if p.len() > 0 { out.push(p) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- literal parsing
+
+// The above avoided returning a string in a tuple whose first binding was wrong; do it cleanly.
+fn sql_literal(text: str) -> (std.json.Value, bool) {
+    let t = trim_text(text.clone())
+    if t.len() == 0 { return (.Null, false) }
+    let u = upper_ascii(t.clone())
+    if u == "NULL" { return (.Null, true) }
+    if u == "TRUE" { return (pi_chord.json.bool(true), true) }
+    if u == "FALSE" { return (pi_chord.json.bool(false), true) }
+    if t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'' {
+        let inner = t[1..t.len()-1].clone()
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < inner.len() {
+            if inner.byte(i) == '\'' && i + 1 < inner.len() && inner.byte(i + 1) == '\'' {
+                out.push_byte('\'')
+                i += 2
+            } else {
+                out.push_byte(inner.byte(i))
+                i += 1
+            }
+        }
+        return (.Str { value: out.to_str() ?? "" }, true)
+    }
+    if t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        return (.Str { value: t[1..t.len()-1].clone() }, true)
+    }
+    // number
+    let num_ok = true
+    let has_digit = false
+    let has_dot = false
+    let j: u64 = 0
+    if t.byte(0) == '-' || t.byte(0) == '+' { j = 1 }
+    while j < t.len() {
+        let c = t.byte(j)
+        if c >= '0' && c <= '9' { has_digit = true }
+        else if c == '.' && !has_dot { has_dot = true }
+        else if (c == 'e' || c == 'E') && has_digit { } else { num_ok = false }
+        j += 1
+    }
+    if num_ok && has_digit {
+        return (.Number { value: std.json.Number { text: t } }, true)
+    }
+    (.Null, false)
+}
+
+fn val_to_str_opt(v: std.json.Value) -> Option<str> {
+    if v is .Str { value: s } { return .Some(s.clone()) }
+    .None
+}
+
+fn val_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if a is .Number { value: an } {
+        if b is .Number { value: bn } {
+            return (std.num.parse_f64(an.text.clone()) ?? 0.0) == (std.num.parse_f64(bn.text.clone()) ?? 0.0)
+        }
+        return false
+    }
+    if a is .Str { value: as } {
+        if b is .Str { value: bs } { return as == bs }
+        return false
+    }
+    if a is .Bool { value: ab } {
+        if b is .Bool { value: bb } { return ab == bb }
+        return false
+    }
+    false
+}
+
+fn compare_vals(a: std.json.Value, b: std.json.Value) -> i64 {
+    if a is .Null && b is .Null { return 0 }
+    if a is .Null { return -1 }
+    if b is .Null { return 1 }
+    if a is .Number { value: an } {
+        if b is .Number { value: bn } {
+            let x = std.num.parse_f64(an.text.clone()) ?? 0.0
+            let y = std.num.parse_f64(bn.text.clone()) ?? 0.0
+            if x < y { return -1 }
+            if x > y { return 1 }
+            return 0
+        }
+    }
+    if a is .Str { value: as } {
+        if b is .Str { value: bs } {
+            if as < bs { return -1 }
+            if as > bs { return 1 }
+            return 0
+        }
+    }
+    if a is .Bool { value: ab } {
+        if b is .Bool { value: bb } {
+            let x = if ab { 1 } else { 0 }
+            let y = if bb { 1 } else { 0 }
+            return x - y
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- schema helpers
+
+fn empty_db(path: str, mode: str, wal: u64, busy: u64) -> std.json.Value {
+    pi_chord.json.obj([
+        ("kind", jstr("sqlite")),
+        ("path", jstr(path)),
+        ("mode", jstr(mode)),
+        ("walAutoCheckpointPages", pi_chord.json.numu(wal)),
+        ("busyTimeoutMs", pi_chord.json.numu(busy)),
+        ("closed", pi_chord.json.bool(false)),
+        ("tables", pi_chord.json.empty_obj()),
+        ("indexes", pi_chord.json.empty_obj()),
+        ("changes", pi_chord.json.numu(0)),
+        ("journalMode", jstr(if path == ":memory:" { "memory".clone() } else { "wal".clone() })),
+    ])
+}
+
+pub fn sqlite_database_new() -> str {
+    pi_chord.json.encode(empty_db(":memory:", "read-write", 1000, 5000))
+}
+
+pub fn open_node_sqlite_database(path: str, options_json: str) -> str {
+    let o = pi_chord.json.parse(options_json)
+    let mode = vstr(o.clone(), "mode")
+    let m = if mode == "read-only" { "read-only" } else { "read-write" }
+    let wal = pi_chord.json.get_u64(o.clone(), "walAutoCheckpointPages", 1000)
+    let busy = pi_chord.json.get_u64(o.clone(), "busyTimeoutMs", 5000)
+    pi_chord.json.encode(empty_db(path, m, wal, busy))
+}
+
+pub fn node_sqlite_database_new(db_json: str, mode: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let out = if mode == "read-only" { pi_chord.json.set(db, "mode", jstr("read-only")) }
+              else { pi_chord.json.set(db, "mode", jstr("read-write")) }
+    pi_chord.json.encode(out)
+}
+
+pub fn durable_object_sqlite_database_new(storage_json: str) -> str {
+    let _ = storage_json
+    let d = empty_db(":memory:", "read-write", 1000, 5000)
+    jenc(pi_chord.json.set(d, "kind", jstr("cloudflare-sqlite")))
+}
+
+pub fn sqlite_close(db_json: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    pi_chord.json.encode(pi_chord.json.set(db, "closed", pi_chord.json.bool(true)))
+}
+
+fn table_exists(db: std.json.Value, name: str) -> bool {
+    pi_chord.json.has(vobj(db.clone(), "tables"), name.clone())
+}
+
+fn get_table(db: std.json.Value, name: str) -> std.json.Value {
+    vobj(vobj(db.clone(), "tables"), name)
+}
+
+fn put_table(db: std.json.Value, name: str, table: std.json.Value) -> std.json.Value {
+    let tables = vobj(db.clone(), "tables")
+    let next = pi_chord.json.set(tables, name, table)
+    pi_chord.json.set(db, "tables", next)
+}
+
+fn put_index(db: std.json.Value, name: str, idx: std.json.Value) -> std.json.Value {
+    let idxs = vobj(db.clone(), "indexes")
+    pi_chord.json.set(db, "indexes", pi_chord.json.set(idxs, name, idx))
+}
+
+fn parse_column_def(def: str) -> (str, str, bool) {
+    // returns (name, type, primary_key)
+    let t = trim_text(def.clone())
+    let parts = t.split(" ")
+    let name = strip_ident(parts[0].clone())
+    let typ = if parts.len() > 1 { upper_ascii(parts[1].clone()) } else { "" }
+    let inline_pk = upper_ascii(t.clone()).contains("PRIMARY KEY")
+    (name, typ, inline_pk)
+}
+
+fn extract_paren_at(s: str, open_pos: u64) -> str {
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let i = open_pos
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' {
+                if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false }
+            }
+        } else if in_double {
+            if c == '"' {
+                if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false }
+            }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' {
+            depth -= 1
+            if depth == 0 { return s[open_pos + 1..i].clone() }
+        }
+        i += 1
+    }
+    s[open_pos + 1..s.len()].clone()
+}
+
+fn strip_constraint_prefix(f: str) -> str {
+    let t = trim_text(f.clone())
+    let u = upper_ascii(t.clone())
+    if u.starts_with("CONSTRAINT ") {
+        let rem = trim_text(t[11..t.len()].clone())
+        // skip constraint name
+        let sp = find_char(rem.clone(), ' ')
+        if sp < rem.len() { return trim_text(rem[sp + 1..rem.len()].clone()) }
+    }
+    t
+}
+
+fn parse_default_expr(full_def: str) -> (str, bool) {
+    let p = find_ci(full_def.clone(), " DEFAULT ")
+    if p >= full_def.len() { return ("".clone(), false) }
+    let rest = trim_text(full_def[p + 9..full_def.len()].clone())
+    if rest.len() == 0 { return ("".clone(), false) }
+    let c = rest.byte(0)
+    if c == 39 || c == 34 {
+        let q = c
+        let i: u64 = 1
+        while i < rest.len() {
+            let ch = rest.byte(i)
+            if ch == q {
+                if i + 1 < rest.len() && rest.byte(i + 1) == q { i += 2; continue }
+                return (rest[0..i + 1].clone(), true)
+            }
+            i += 1
+        }
+        return (rest.clone(), true)
+    }
+    if c == 40 {
+        let inner = trim_text(extract_paren_at(rest.clone(), 0))
+        return (inner, true)
+    }
+    let mut_i: u64 = 0
+    while mut_i < rest.len() {
+        let ch = rest.byte(mut_i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { break }
+        mut_i += 1
+    }
+    (rest[0..mut_i].clone(), true)
+}
+
+fn parse_table_schema(defs: str) -> (std.json.Value, std.json.Value, std.json.Value, std.json.Value) {
+    let frags = split_top(defs.clone(), ',')
+    let cols = pi_chord.json.empty_arr()
+    let pk = pi_chord.json.empty_arr()
+    let uniques = pi_chord.json.empty_arr()
+    let checks = pi_chord.json.empty_arr()
+    for i in 0..frags.len() {
+        let rawf = trim_text(frags[i].clone())
+        let f = strip_constraint_prefix(rawf.clone())
+        let fu = upper_ascii(f.clone())
+        if fu.starts_with("PRIMARY KEY") {
+            let k = find_char(f.clone(), '(')
+            if k < f.len() {
+                let inner = extract_paren_at(f.clone(), k)
+                let names = split_top(inner.clone(), ',')
+                for j in 0..names.len() { pk = pi_chord.json.arr_push(pk, jstr(strip_ident(names[j].clone()))) }
+            }
+            continue
+        }
+        if fu.starts_with("UNIQUE") {
+            let k = find_char(f.clone(), '(')
+            if k < f.len() {
+                let inner = extract_paren_at(f.clone(), k)
+                let names = split_top(inner.clone(), ',')
+                let one = pi_chord.json.empty_arr()
+                for j in 0..names.len() { one = pi_chord.json.arr_push(one, jstr(strip_ident(names[j].clone()))) }
+                uniques = pi_chord.json.arr_push(uniques, one)
+            }
+            continue
+        }
+        if fu.starts_with("CHECK") {
+            let k = find_char(f.clone(), '(')
+            if k < f.len() {
+                let inner = trim_text(extract_paren_at(f.clone(), k))
+                checks = pi_chord.json.arr_push(checks, jstr(inner))
+            }
+            continue
+        }
+        if fu.starts_with("FOREIGN") { continue }
+        // column definition
+        let t = f.clone()
+        let sp = find_char(t.clone(), ' ')
+        let name = strip_ident(if sp < t.len() { t[0..sp].clone() } else { t.clone() })
+        if name.len() == 0 { continue }
+        let rest = if sp < t.len() { trim_text(t[sp + 1..t.len()].clone()) } else { "".clone() }
+        let rest_u = upper_ascii(rest.clone())
+        let wend = first_word_end(rest.clone())
+        let maybe_type = if rest.len() > 0 { rest[0..wend].clone() } else { "".clone() }
+        let maybe_u = upper_ascii(maybe_type.clone())
+        let is_constraint_word = maybe_u == "PRIMARY" || maybe_u == "UNIQUE" || maybe_u == "CHECK" || maybe_u == "NOT" || maybe_u == "NULL" || maybe_u == "DEFAULT" || maybe_u == "REFERENCES" || maybe_u == "COLLATE" || maybe_u == "CONSTRAINT"
+        let typ = if rest.len() > 0 && !is_constraint_word { upper_ascii(maybe_type) } else { "".clone() }
+        let full_u = upper_ascii(t.clone())
+        let inline_pk = full_u.contains("PRIMARY KEY")
+        let inline_unique = full_u.contains(" UNIQUE") || rest_u.starts_with("UNIQUE")
+        let notnull = full_u.contains("NOT NULL")
+        let (def_expr, has_def) = parse_default_expr(t.clone())
+        let mut_col = pi_chord.json.obj([("name", jstr(name.clone())), ("type", jstr(typ)), ("notnull", pi_chord.json.bool(notnull))])
+        if has_def { mut_col = pi_chord.json.set(mut_col, "default", jstr(def_expr)) }
+        cols = pi_chord.json.arr_push(cols, mut_col)
+        if inline_pk { pk = pi_chord.json.arr_push(pk, jstr(name.clone())) }
+        if inline_unique {
+            let one = pi_chord.json.arr_push(pi_chord.json.empty_arr(), jstr(name.clone()))
+            uniques = pi_chord.json.arr_push(uniques, one)
+        }
+        // inline CHECK(...) occurrences
+        let mut_from: u64 = 0
+        while mut_from < full_u.len() {
+            let pos = find_ci(full_u[mut_from..full_u.len()].clone(), "CHECK(")
+            if pos >= full_u.len() - mut_from { break }
+            let pos2 = mut_from + pos + 5
+            let inner = trim_text(extract_paren_at(t.clone(), pos2))
+            checks = pi_chord.json.arr_push(checks, jstr(inner))
+            mut_from = pos2 + 1
+        }
+    }
+    (cols, pk, uniques, checks)
+}
+
+fn first_word_end(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '(' && s.byte(i) != ',' { i += 1 }
+    i
+}
+
+fn parse_table_columns(defs: str) -> (std.json.Value, std.json.Value) {
+    let r = parse_table_schema(defs)
+    (r.0, r.1)
+}
+
+fn create_table_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let u = upper_ascii(t.clone())
+    let if_not_exists = u.contains("IF NOT EXISTS")
+    let mut_k: u64 = 12
+    while mut_k < t.len() && (t.byte(mut_k) == ' ' || t.byte(mut_k) == '\t' || t.byte(mut_k) == '\n') { mut_k += 1 }
+    if if_not_exists {
+        let rem = trim_text(t[mut_k..t.len()].clone())
+        let ru = upper_ascii(rem.clone())
+        if ru.starts_with("IF NOT EXISTS") {
+            let mut_i: u64 = 0
+            let mut_seen: u64 = 0
+            while mut_i < rem.len() && mut_seen < 3 {
+                if rem.byte(mut_i) == ' ' || rem.byte(mut_i) == '\t' || rem.byte(mut_i) == '\n' {
+                    mut_seen += 1
+                    while mut_i < rem.len() && (rem.byte(mut_i) == ' ' || rem.byte(mut_i) == '\t' || rem.byte(mut_i) == '\n') { mut_i += 1 }
+                } else { mut_i += 1 }
+            }
+            mut_k = t.len() - rem.len() + mut_i
+        }
+    }
+    while mut_k < t.len() && (t.byte(mut_k) == ' ' || t.byte(mut_k) == '\t' || t.byte(mut_k) == '\n') { mut_k += 1 }
+    let mut_end: u64 = mut_k
+    while mut_end < t.len() {
+        let c = t.byte(mut_end)
+        if c == ' ' || c == '(' || c == '\t' || c == '\n' { break }
+        mut_end += 1
+    }
+    let name = strip_ident(t[mut_k..mut_end].clone())
+    if if_not_exists && table_exists(db.clone(), name.clone()) { return pi_chord.json.encode(db) }
+    let open = find_char(t.clone(), '(')
+    if open >= t.len() { return err("CREATE TABLE: missing column definitions") }
+    let depth: i64 = 0
+    let close = open
+    while close < t.len() {
+        let c = t.byte(close)
+        if c == '(' { depth += 1 }
+        else if c == ')' { depth -= 1; if depth == 0 { break } }
+        close += 1
+    }
+    if close >= t.len() { return err("CREATE TABLE: unbalanced parentheses") }
+    let defs = t[open + 1..close].clone()
+    let sch = parse_table_schema(defs)
+    let cols = sch.0
+    let pk = sch.1
+    let strict = upper_ascii(t[close..t.len()].clone()).contains("STRICT")
+    let without_rowid = upper_ascii(t[close..t.len()].clone()).contains("WITHOUT ROWID")
+    let table = pi_chord.json.obj([
+        ("name", jstr(name.clone())),
+        ("columns", cols),
+        ("pk", pk),
+        ("rows", pi_chord.json.empty_arr()),
+        ("uniques", sch.2),
+        ("checks", sch.3),
+        ("strict", pi_chord.json.bool(strict)),
+        ("withoutRowid", pi_chord.json.bool(without_rowid)),
+    ])
+    pi_chord.json.encode(put_table(db, name.clone(), table))
+}
+
+fn create_index_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (cols) [WHERE ...]
+    let idx_pos = find_ci(t.clone(), " INDEX ")
+    let after = trim_text(t[idx_pos + 7..t.len()].clone())
+    let after = if upper_ascii(after.clone()).starts_with("IF NOT EXISTS") {
+        let rem = trim_text(after[13..after.len()].clone())
+        rem
+    } else { after }
+    let name_end = find_char(after.clone(), ' ')
+    let name = strip_ident(after[0..name_end].clone())
+    let rest = trim_text(after[name_end..after.len()].clone())
+    if !upper_ascii(rest.clone()).starts_with("ON") { return err("CREATE INDEX: missing ON") }
+    let rest2 = trim_text(rest[2..rest.len()].clone())
+    let on_end = find_char(rest2.clone(), '(')
+    let table = strip_ident(rest2[0..on_end].clone())
+    let p = strip_parens(rest2[on_end..rest2.len()].clone())
+    let parts = split_top(p.clone(), ',')
+    let cols = pi_chord.json.empty_arr()
+    for i in 0..parts.len() {
+        // take first token before space (ASC/DESC)
+        let piece = trim_text(parts[i].clone())
+        let sp = find_char(piece.clone(), ' ')
+        let c0 = if sp < piece.len() { piece[0..sp].clone() } else { piece }
+        cols = pi_chord.json.arr_push(cols, jstr(strip_ident(c0)))
+    }
+    let idx = pi_chord.json.obj([
+        ("name", jstr(name.clone())),
+        ("table", jstr(table)),
+        ("columns", cols),
+        ("sql", jstr(t)),
+    ])
+    pi_chord.json.encode(put_index(db, name, idx))
+}
+
+fn find_char(s: str, ch: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch { return i }
+        i += 1
+    }
+    s.len()
+}
+
+fn find_ci(hay: str, needle: str) -> u64 {
+    let h = upper_ascii(hay.clone())
+    let n = upper_ascii(needle.clone())
+    if n.len() == 0 { return 0 }
+    let i: u64 = 0
+    while i + n.len() <= h.len() {
+        if h[i..i+n.len()].clone() == n { return i }
+        i += 1
+    }
+    h.len()
+}
+
+fn parse_row_values(text: str, db: std.json.Value) -> (std.json.Value, bool) {
+    let t = trim_text(text.clone())
+    if t.len() < 2 || t.byte(0) != '(' { return (pi_chord.json.empty_arr(), false) }
+    let p = strip_parens(t.clone())
+    let parts = split_top(p.clone(), ',')
+    let arr = pi_chord.json.empty_arr()
+    for i in 0..parts.len() {
+        let litd = sql_literal(parts[i].clone())
+        let v = litd.0
+        let ok = litd.1
+        if !ok { return (arr, false) }
+        arr = pi_chord.json.arr_push(arr, v)
+    }
+    (arr, true)
+}
+
+fn is_wrapped_parens(s: str) -> bool {
+    let t = trim_text(s.clone())
+    if t.len() < 2 || t.byte(0) != '(' { return false }
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if in_single {
+            if c == '\'' { if i + 1 < t.len() && t.byte(i + 1) == '\'' { i += 1 } else { in_single = false } }
+        } else if in_double {
+            if c == '"' { if i + 1 < t.len() && t.byte(i + 1) == '"' { i += 1 } else { in_double = false } }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' {
+            depth -= 1
+            if depth == 0 && i + 1 < t.len() { return false }
+            if depth == 0 { return i + 1 == t.len() }
+        }
+        i += 1
+    }
+    false
+}
+
+fn find_top_word(s: str, word: str) -> i64 {
+    let u = upper_ascii(s.clone())
+    let w = upper_ascii(word.clone())
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' { if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false } }
+        } else if in_double {
+            if c == '"' { if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false } }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && i + w.len() <= u.len() && u[i..i + w.len()].clone() == w {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+fn find_top_binary(s: str) -> (i64, str, u64) {
+    let u = upper_ascii(s.clone())
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' { if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false } }
+        } else if in_double {
+            if c == '"' { if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false } }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if i + 1 < s.len() {
+                let two = s[i..i + 2].clone()
+                if two == ">=" || two == "<=" || two == "<>" || two == "!=" {
+                    return (i.to_i64(), two, 2u64)
+                }
+            }
+            if c == '=' || c == '>' || c == '<' {
+                return (i.to_i64(), s[i..i + 1].clone(), 1u64)
+            }
+            let rest = u[i..u.len()].clone()
+            if rest.starts_with("LIKE") && (i == 0 || s.byte(i - 1) == ' ') && (i + 4 >= s.len() || s.byte(i + 4) == ' ') {
+                return (i.to_i64(), "LIKE".clone(), 4u64)
+            }
+            if rest.starts_with("GLOB") && (i == 0 || s.byte(i - 1) == ' ') && (i + 4 >= s.len() || s.byte(i + 4) == ' ') {
+                return (i.to_i64(), "GLOB".clone(), 4u64)
+            }
+        }
+        i += 1
+    }
+    (-1, "".clone(), 0u64)
+}
+
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn like_here(text: str, ti: u64, pat: str, pi: u64) -> bool {
+    if pi >= pat.len() { return ti >= text.len() }
+    let pc = pat.byte(pi)
+    if pc == 37 { // %
+        let mut_j = ti
+        while mut_j <= text.len() {
+            if like_here(text.clone(), mut_j, pat.clone(), pi + 1) { return true }
+            mut_j += 1
+        }
+        return false
+    }
+    if ti >= text.len() { return false }
+    if pc == 95 { // _
+        return like_here(text.clone(), ti + 1, pat.clone(), pi + 1)
+    }
+    let tc = text.byte(ti)
+    let c1 = if tc >= 65 && tc <= 90 { tc + 32 } else { tc }
+    let c2 = if pc >= 65 && pc <= 90 { pc + 32 } else { pc }
+    if c1 == c2 { return like_here(text.clone(), ti + 1, pat.clone(), pi + 1) }
+    false
+}
+
+fn like_match(text: str, pat: str) -> bool {
+    like_here(text, 0, pat, 0)
+}
+
+fn glob_here(text: str, ti: u64, pat: str, pi: u64) -> bool {
+    if pi >= pat.len() { return ti >= text.len() }
+    let pc = pat.byte(pi)
+    if pc == 42 { // *
+        let mut_j = ti
+        while mut_j <= text.len() {
+            if glob_here(text.clone(), mut_j, pat.clone(), pi + 1) { return true }
+            mut_j += 1
+        }
+        return false
+    }
+    if ti >= text.len() { return false }
+    if pc == 63 { return glob_here(text.clone(), ti + 1, pat.clone(), pi + 1) } // ?
+    if pc == 91 { // [
+        let close = pi + 1
+        while close < pat.len() && pat.byte(close) != 93 { close += 1 }
+        if close >= pat.len() { return false }
+        let tc = text.byte(ti)
+        let mut_neg = false
+        let mut_k = pi + 1
+        if mut_k < close && pat.byte(mut_k) == 94 { mut_neg = true; mut_k += 1 }
+        let matched = false
+        let mut_hit = false
+        while mut_k < close {
+            if mut_k + 2 < close && pat.byte(mut_k + 1) == 45 {
+                if tc >= pat.byte(mut_k) && tc <= pat.byte(mut_k + 2) { mut_hit = true }
+                mut_k += 3
+            } else {
+                if tc == pat.byte(mut_k) { mut_hit = true }
+                mut_k += 1
+            }
+        }
+        let _ = matched
+        let ok = if mut_neg { !mut_hit } else { mut_hit }
+        if ok { return glob_here(text.clone(), ti + 1, pat.clone(), close + 1) }
+        return false
+    }
+    if text.byte(ti) == pc { return glob_here(text.clone(), ti + 1, pat.clone(), pi + 1) }
+    false
+}
+
+fn glob_match(text: str, pat: str) -> bool {
+    glob_here(text, 0, pat, 0)
+}
+
+fn is_truthy(v: std.json.Value) -> bool {
+    if v is .Null { return false }
+    if v is .Bool { value: b } { return b }
+    if v is .Number { value: n } { return (std.num.parse_f64(n.text.clone()) ?? 0.0) != 0.0 }
+    if v is .Str { value: s } { return s.len() > 0 }
+    false
+}
+
+fn json_path_get(v0: std.json.Value, path: str) -> std.json.Value {
+    let t = trim_text(path.clone())
+    if !t.starts_with("$") { return pi_chord.json.null() }
+    let mut_v = v0.clone()
+    let i: u64 = 1
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 46 { // .
+            let start = i + 1
+            let j = start
+            while j < t.len() && t.byte(j) != 46 && t.byte(j) != 91 { j += 1 }
+            let key = t[start..j].clone()
+            mut_v = pi_chord.json.get(mut_v.clone(), key)
+            i = j
+        } else if c == 91 { // [
+            let j = i + 1
+            while j < t.len() && t.byte(j) != 93 { j += 1 }
+            let idx_txt = trim_text(t[i + 1..j].clone())
+            let idx = std.num.parse_u64(idx_txt.clone()) ?? 0
+            mut_v = pi_chord.json.arr_get(mut_v.clone(), idx)
+            i = j + 1
+        } else { i += 1 }
+    }
+    mut_v.clone()
+}
+
+fn json_path_exists(v0: std.json.Value, path: str) -> bool {
+    let t = trim_text(path.clone())
+    if !t.starts_with("$") { return false }
+    let mut_v = v0.clone()
+    let i: u64 = 1
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 46 {
+            let start = i + 1
+            let j = start
+            while j < t.len() && t.byte(j) != 46 && t.byte(j) != 91 { j += 1 }
+            let key = t[start..j].clone()
+            if !(mut_v is .Object { .. }) { return false }
+            if !pi_chord.json.has(mut_v.clone(), key.clone()) { return false }
+            mut_v = pi_chord.json.get(mut_v.clone(), key)
+            i = j
+        } else if c == 91 {
+            let j = i + 1
+            while j < t.len() && t.byte(j) != 93 { j += 1 }
+            let idx_txt = trim_text(t[i + 1..j].clone())
+            let idx = std.num.parse_u64(idx_txt.clone()) ?? 0
+            if !(mut_v is .List { .. }) { return false }
+            if idx >= pi_chord.json.arr_len(mut_v.clone()) { return false }
+            mut_v = pi_chord.json.arr_get(mut_v.clone(), idx)
+            i = j + 1
+        } else { i += 1 }
+    }
+    true
+}
+
+fn find_top_addsub(s: str) -> i64 {
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let mut_last: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' { if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false } }
+        } else if in_double {
+            if c == '"' { if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false } }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && (c == 43 || c == 45) {
+            let prev: u8 = if i == 0 { 0 } else { s.byte(i - 1) }
+            let unary = i == 0 || prev == 43 || prev == 45 || prev == 42 || prev == 47 || prev == 37 || prev == 40 || prev == 44 || prev == 38 || prev == 124
+            if !unary { mut_last = i.to_i64() }
+        }
+        i += 1
+    }
+    mut_last
+}
+
+fn find_top_muldiv(s: str) -> i64 {
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let mut_last: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if in_single {
+            if c == '\'' { if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 1 } else { in_single = false } }
+        } else if in_double {
+            if c == '"' { if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 1 } else { in_double = false } }
+        } else if c == '\'' { in_single = true }
+        else if c == '"' { in_double = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && (c == 42 || c == 47 || c == 37) {
+            mut_last = i.to_i64()
+        }
+        i += 1
+    }
+    mut_last
+}
+
+fn value_num_f64(v: std.json.Value) -> f64 {
+    if v is .Number { value: n } { return std.num.parse_f64(n.text.clone()) ?? 0.0 }
+    if v is .Str { value: s } { return std.num.parse_f64(s.clone()) ?? 0.0 }
+    0.0
+}
+
+fn pow10_i64(n: i64) -> f64 {
+    let r: f64 = 1.0
+    let k = if n < 0 { -n } else { n }
+    for i in 0..k { r = r * 10.0 }
+    if n < 0 { 1.0 / r } else { r }
+}
+
+fn number_result(x: f64) -> std.json.Value {
+    if x == x.floor() && x.abs() < 9007199254740992.0 {
+        return pi_chord.json.num(x.to_i64())
+    }
+    pi_chord.json.numf(x)
+}
+
+fn json_type_of(v: std.json.Value) -> str {
+    if v is .Null { return "null" }
+    if v is .Bool { value: b } { return if b { "true".clone() } else { "false".clone() } }
+    if v is .Number { value: n } {
+        if n.text.contains(".") || n.text.contains("e") || n.text.contains("E") { return "real" }
+        return "integer"
+    }
+    if v is .Str { return "text".clone() }
+    if v is .List { return "array".clone() }
+    if v is .Object { return "object".clone() }
+    "null".clone()
+}
+
+fn eval_expr(row: std.json.Value, expr: str) -> std.json.Value {
+    let t = trim_text(expr.clone())
+    if t.len() == 0 { return pi_chord.json.null() }
+    if is_wrapped_parens(t.clone()) {
+        return eval_expr(row.clone(), t[1..t.len() - 1].clone())
+    }
+    if upper_ascii(t.clone()).starts_with("CASE ") {
+        let epos = find_top_word(t.clone(), " END")
+        if epos >= 0 && trim_text(t[epos.to_u64()+4..t.len()].clone()).len() == 0 {
+            let body = t[4..epos.to_u64()].clone()
+            let mut_pos: u64 = 0
+            let mut_matched = false
+            let mut_result = pi_chord.json.null()
+            while mut_pos < body.len() {
+                let tail = body[mut_pos..body.len()].clone()
+                let rw = find_top_word(tail.clone(), " WHEN ")
+                let re = find_top_word(tail.clone(), " ELSE ")
+                let mut_which = ""
+                let mut_rel: i64 = -1
+                if rw >= 0 { mut_which = "w".clone(); mut_rel = rw }
+                if re >= 0 && (mut_rel < 0 || re < mut_rel) { mut_which = "e".clone(); mut_rel = re }
+                if mut_rel < 0 { break }
+                let kpos = mut_pos + mut_rel.to_u64()
+                if mut_which == "e" {
+                    let else_expr = trim_text(body[kpos + 6..body.len()].clone())
+                    if !mut_matched { mut_result = eval_expr(row.clone(), else_expr) }
+                    break
+                }
+                let after_when = kpos + 6
+                let ttail = body[after_when..body.len()].clone()
+                let trel = find_top_word(ttail, " THEN ")
+                if trel < 0 { break }
+                let then_pos = after_when + trel.to_u64()
+                let cond_txt = trim_text(body[after_when..then_pos].clone())
+                let after_then = then_pos + 6
+                let vtail = body[after_then..body.len()].clone()
+                let nw = find_top_word(vtail.clone(), " WHEN ")
+                let ne = find_top_word(vtail.clone(), " ELSE ")
+                let mut_vend = body.len()
+                let mut_vrel: i64 = -1
+                if nw >= 0 { mut_vrel = nw }
+                if ne >= 0 && (mut_vrel < 0 || ne < mut_vrel) { mut_vrel = ne }
+                if mut_vrel >= 0 { mut_vend = after_then + mut_vrel.to_u64() }
+                let val_txt = trim_text(body[after_then..mut_vend].clone())
+                if !mut_matched && is_truthy(eval_expr(row.clone(), cond_txt)) {
+                    mut_result = eval_expr(row.clone(), val_txt)
+                    mut_matched = true
+                }
+                mut_pos = mut_vend
+            }
+            return mut_result
+        }
+    }
+    let lit_early = sql_literal(t.clone())
+    if lit_early.1 { return lit_early.0 }
+    let orp = find_top_word(t.clone(), " OR ")
+    if orp >= 0 {
+        let p = orp.to_u64()
+        let l = eval_expr(row.clone(), t[0..p].clone())
+        let r = eval_expr(row.clone(), t[p + 4..t.len()].clone())
+        return pi_chord.json.bool(is_truthy(l) || is_truthy(r))
+    }
+    let andp = find_top_word(t.clone(), " AND ")
+    if andp >= 0 {
+        let p = andp.to_u64()
+        let l = eval_expr(row.clone(), t[0..p].clone())
+        let r = eval_expr(row.clone(), t[p + 5..t.len()].clone())
+        return pi_chord.json.bool(is_truthy(l) && is_truthy(r))
+    }
+    let tu = upper_ascii(t.clone())
+    if tu.starts_with("NOT ") {
+        let v = eval_expr(row.clone(), t[4..t.len()].clone())
+        return pi_chord.json.bool(!is_truthy(v))
+    }
+    let isnull = find_top_word(t.clone(), " IS NOT NULL")
+    if isnull >= 0 {
+        let v = eval_expr(row.clone(), t[0..isnull.to_u64()].clone())
+        return pi_chord.json.bool(!(v is .Null))
+    }
+    let isnull2 = find_top_word(t.clone(), " IS NULL")
+    if isnull2 >= 0 {
+        let v = eval_expr(row.clone(), t[0..isnull2.to_u64()].clone())
+        return pi_chord.json.bool(v is .Null)
+    }
+    let bin = find_top_binary(t.clone())
+    if bin.0 >= 0 {
+        let p = bin.0.to_u64()
+        let op = bin.1.clone()
+        let skip = bin.2
+        let l = eval_expr(row.clone(), t[0..p].clone())
+        let r = eval_expr(row.clone(), t[p + skip..t.len()].clone())
+        if op == "LIKE" {
+            let ls = if l is .Str { value: s } { s.clone() } else { "" }
+            let rs = if r is .Str { value: s } { s.clone() } else { "" }
+            return pi_chord.json.bool(like_match(ls, rs))
+        }
+        if op == "GLOB" {
+            let ls = if l is .Str { value: s } { s.clone() } else { "" }
+            let rs = if r is .Str { value: s } { s.clone() } else { "" }
+            return pi_chord.json.bool(glob_match(ls, rs))
+        }
+        if l is .Null || r is .Null { return pi_chord.json.null() }
+        let cmp = compare_vals(l, r)
+        if op == "=" { return pi_chord.json.bool(cmp == 0) }
+        if op == "!=" || op == "<>" { return pi_chord.json.bool(cmp != 0) }
+        if op == ">" { return pi_chord.json.bool(cmp > 0) }
+        if op == "<" { return pi_chord.json.bool(cmp < 0) }
+        if op == ">=" { return pi_chord.json.bool(cmp >= 0) }
+        if op == "<=" { return pi_chord.json.bool(cmp <= 0) }
+    }
+    let addpos = find_top_addsub(t.clone())
+    if addpos >= 0 {
+        let p = addpos.to_u64()
+        let op = t[p..p + 1].clone()
+        let l = eval_expr(row.clone(), t[0..p].clone())
+        let r = eval_expr(row.clone(), t[p + 1..t.len()].clone())
+        if l is .Null || r is .Null { return pi_chord.json.null() }
+        let lv = value_num_f64(l)
+        let rv = value_num_f64(r)
+        if op == "+" { return number_result(lv + rv) }
+        return number_result(lv - rv)
+    }
+    let mulpos = find_top_muldiv(t.clone())
+    if mulpos >= 0 {
+        let p = mulpos.to_u64()
+        let op = t[p..p + 1].clone()
+        let l = eval_expr(row.clone(), t[0..p].clone())
+        let r = eval_expr(row.clone(), t[p + 1..t.len()].clone())
+        if l is .Null || r is .Null { return pi_chord.json.null() }
+        let lv = value_num_f64(l)
+        let rv = value_num_f64(r)
+        if op == "*" { return number_result(lv * rv) }
+        if rv == 0.0 { return pi_chord.json.null() }
+        if op == "/" { return number_result(lv / rv) }
+        return number_result(lv - (lv / rv).floor() * rv)
+    }
+    // function call
+    let openp = find_char(t.clone(), '(')
+    if openp < t.len() && t.byte(t.len() - 1) == 41 {
+        let fname = upper_ascii(trim_text(t[0..openp].clone()))
+        let inner = extract_paren_at(t.clone(), openp)
+        let args = split_top(inner.clone(), ',')
+        if fname == "CAST" {
+            let padded = " ${inner} "
+            let aspos = find_top_word(padded.clone(), " AS ")
+            if aspos >= 0 {
+                let src = trim_text(padded[0..aspos.to_u64()].clone())
+                let target = upper_ascii(trim_text(padded[aspos.to_u64()+4..padded.len()-1].clone()))
+                let v = eval_expr(row.clone(), src)
+                if v is .Null { return pi_chord.json.null() }
+                if target == "INTEGER" || target == "INT" {
+                    if v is .Number { value: n } {
+                        let x = std.num.parse_f64(n.text.clone()) ?? 0.0
+                        let tx = if x < 0.0 { (-x).floor() } else { x.floor() }
+                        return pi_chord.json.num(tx.to_i64())
+                    }
+                    if v is .Str { value: ss } {
+                        let trimmed = trim_text(ss.clone())
+                        let mut_end: u64 = 0
+                        if mut_end < trimmed.len() && (trimmed.byte(0) == 45 || trimmed.byte(0) == 43) { mut_end = 1 }
+                        let mut_have = false
+                        while mut_end < trimmed.len() && trimmed.byte(mut_end) >= 48 && trimmed.byte(mut_end) <= 57 { mut_end += 1; mut_have = true }
+                        if mut_have { return pi_chord.json.num(std.num.parse_i64(trimmed[0..mut_end].clone()) ?? 0) }
+                        return pi_chord.json.num(0)
+                    }
+                    if v is .Bool { value: b } { return pi_chord.json.num(if b { 1 } else { 0 }) }
+                    return pi_chord.json.num(0)
+                }
+                if target == "REAL" || target == "NUMERIC" || target == "FLOAT" || target == "DOUBLE" {
+                    return pi_chord.json.numf(value_num_f64(v))
+                }
+                if target == "TEXT" {
+                    if v is .Str { value: ss } { return pi_chord.json.jstr(ss.clone()) }
+                    if v is .Number { value: n } { return pi_chord.json.jstr(n.text.clone()) }
+                    if v is .Bool { value: b } { return pi_chord.json.jstr(if b { "1".clone() } else { "0".clone() }) }
+                    return pi_chord.json.null()
+                }
+            }
+            return pi_chord.json.null()
+        }
+        if fname == "ROUND" {
+            if args.len() < 1 { return pi_chord.json.null() }
+            let v = eval_expr(row.clone(), args[0].clone())
+            if v is .Null { return pi_chord.json.null() }
+            let x = value_num_f64(v)
+            let mut_d: i64 = 0
+            if args.len() >= 2 {
+                let dv = eval_expr(row.clone(), args[1].clone())
+                if dv is .Null { return pi_chord.json.null() }
+                mut_d = value_num_f64(dv).to_i64()
+            }
+            let factor = pow10_i64(mut_d)
+            let mut_r = x
+            if mut_d >= 0 {
+                if x >= 0.0 { mut_r = ((x * factor) + 0.5).floor() / factor }
+                else { mut_r = (-(((-x) * factor) + 0.5).floor()) / factor }
+            }
+            return number_result(mut_r)
+        }
+        if fname == "COALESCE" {
+            for ai in 0..args.len() {
+                let av = eval_expr(row.clone(), args[ai].clone())
+                if !(av is .Null) { return av }
+            }
+            return pi_chord.json.null()
+        }
+        if fname == "NULLIF" {
+            if args.len() < 2 { return pi_chord.json.null() }
+            let a = eval_expr(row.clone(), args[0].clone())
+            let b = eval_expr(row.clone(), args[1].clone())
+            if !(a is .Null) && !(b is .Null) && val_eq(a.clone(), b.clone()) { return pi_chord.json.null() }
+            return a
+        }
+        if fname == "JSON_OBJECT" {
+            let out = pi_chord.json.empty_obj()
+            let mut_i: u64 = 0
+            while mut_i + 1 < args.len() {
+                let kv = eval_expr(row.clone(), args[mut_i].clone())
+                let vv = eval_expr(row.clone(), args[mut_i + 1].clone())
+                let key = if kv is .Str { value: ks } { ks.clone() } else { pi_chord.json.encode(kv) }
+                let jv = if vv is .Null { pi_chord.json.null() }
+                    else if vv is .Bool { value: bv } { pi_chord.json.num(if bv { 1 } else { 0 }) }
+                    else { vv.clone() }
+                out = pi_chord.json.set(out, key, jv)
+                mut_i += 2
+            }
+            return pi_chord.json.jstr(pi_chord.json.encode(out))
+        }
+        if fname == "JSON_ARRAY" {
+            let out = pi_chord.json.empty_arr()
+            for ai in 0..args.len() {
+                let av = eval_expr(row.clone(), args[ai].clone())
+                let jv = if av is .Bool { value: bv } { pi_chord.json.num(if bv { 1 } else { 0 }) } else { av }
+                out = pi_chord.json.arr_push(out, jv)
+            }
+            return pi_chord.json.jstr(pi_chord.json.encode(out))
+        }
+        if fname == "JSON_VALID" {
+            if args.len() < 1 { return pi_chord.json.num(0) }
+            let av = eval_expr(row.clone(), args[0].clone())
+            if !(av is .Str { .. }) { return pi_chord.json.num(0) }
+            let pair = pi_chord.json.parse_bool_ok(if av is .Str { value: asv } { asv.clone() } else { "" })
+            return pi_chord.json.num(if pair.1 { 1 } else { 0 })
+        }
+        if fname == "SQLITE_VERSION" {
+            return pi_chord.json.jstr("3.53.4")
+        }
+        if fname == "LENGTH" {
+            if args.len() == 0 { return pi_chord.json.null() }
+            let v = eval_expr(row.clone(), args[0].clone())
+            if v is .Str { value: s } {
+                // SQLite length counts Unicode code points.
+                let count: u64 = 0
+                let i: u64 = 0
+                while i < s.len() {
+                    let b = s.byte(i)
+                    let n = if (b & 0x80) == 0 { 1 } else if (b & 0xe0) == 0xc0 { 2 } else if (b & 0xf0) == 0xe0 { 3 } else if (b & 0xf8) == 0xf0 { 4 } else { 1 }
+                    i += n
+                    count += 1
+                }
+                return pi_chord.json.numu(count)
+            }
+            if v is .Null { return pi_chord.json.null() }
+            if v is .Number { value: n } { return jstr("${n.text.len()}") }
+            return pi_chord.json.numu(0)
+        }
+        if fname == "JSON_TYPE" {
+            if args.len() < 1 { return pi_chord.json.null() }
+            let doc = eval_expr(row.clone(), args[0].clone())
+            if !(doc is .Str { .. }) { return pi_chord.json.null() }
+            let docs = if doc is .Str { value: s } { s.clone() } else { "" }
+            let parsed = pi_chord.json.parse(docs)
+            let mut_val = parsed.clone()
+            if args.len() >= 2 {
+                let pathv = eval_expr(row.clone(), args[1].clone())
+                if pathv is .Str { value: ps } {
+                    if !json_path_exists(parsed.clone(), ps.clone()) { return pi_chord.json.null() }
+                    mut_val = json_path_get(parsed, ps.clone())
+                }
+            }
+            return pi_chord.json.jstr(json_type_of(mut_val))
+        }
+        if fname == "JSON_ARRAY_LENGTH" {
+            if args.len() < 1 { return pi_chord.json.null() }
+            let doc = eval_expr(row.clone(), args[0].clone())
+            if !(doc is .Str { .. }) { return pi_chord.json.null() }
+            let docs = if doc is .Str { value: s } { s.clone() } else { "" }
+            let parsed = pi_chord.json.parse(docs)
+            let mut_val = parsed.clone()
+            if args.len() >= 2 {
+                let pathv = eval_expr(row.clone(), args[1].clone())
+                if pathv is .Str { value: ps } {
+                    if !json_path_exists(parsed.clone(), ps.clone()) { return pi_chord.json.null() }
+                    mut_val = json_path_get(parsed, ps.clone())
+                }
+            }
+            if mut_val is .List { .. } { return pi_chord.json.numu(pi_chord.json.arr_len(mut_val)) }
+            if mut_val is .Object { .. } { return pi_chord.json.numu(0) }
+            return pi_chord.json.null()
+        }
+        if fname == "JSON_EXTRACT" {
+            if args.len() < 2 { return pi_chord.json.null() }
+            let doc = eval_expr(row.clone(), args[0].clone())
+            let pathv = eval_expr(row.clone(), args[1].clone())
+            if !(doc is .Str { .. }) || !(pathv is .Str { .. }) { return pi_chord.json.null() }
+            let docs = if doc is .Str { value: s } { s.clone() } else { "" }
+            let paths = if pathv is .Str { value: s } { s.clone() } else { "" }
+            let parsed = pi_chord.json.parse(docs)
+            let jv = json_path_get(parsed, paths)
+            if jv is .Bool { value: bv } { return pi_chord.json.num(if bv { 1 } else { 0 }) }
+            if jv is .List { .. } || jv is .Object { .. } { return pi_chord.json.jstr(pi_chord.json.encode(jv)) }
+            return jv
+        }
+        if fname == "LOWER" {
+            if args.len() == 0 { return pi_chord.json.null() }
+            let v = eval_expr(row.clone(), args[0].clone())
+            if v is .Str { value: s } { return pi_chord.json.jstr(std.text.ascii_lower_str(s.clone())) }
+            return v
+        }
+        if fname == "UPPER" {
+            if args.len() == 0 { return pi_chord.json.null() }
+            let v = eval_expr(row.clone(), args[0].clone())
+            if v is .Str { value: s } { return pi_chord.json.jstr(upper_ascii(s.clone())) }
+            return v
+        }
+        if fname == "ABS" {
+            if args.len() == 0 { return pi_chord.json.null() }
+            let v = eval_expr(row.clone(), args[0].clone())
+            if v is .Null { return pi_chord.json.null() }
+            if v is .Number { value: n } {
+                let x = std.num.parse_f64(n.text.clone()) ?? 0.0
+                return number_result(if x < 0.0 { -x } else { x })
+            }
+            return v
+        }
+        if fname == "CHANGES" {
+            return pi_chord.json.numu(0)
+        }
+    }
+    let litd = sql_literal(t.clone())
+    if litd.1 { return litd.0 }
+    let col = strip_ident(t.clone())
+    if row is .Object { .. } && pi_chord.json.has(row.clone(), col.clone()) {
+        return pi_chord.json.get(row, col)
+    }
+    if col.contains(".") {
+        let dot = find_char(col.clone(), '.')
+        let short = col[dot + 1..col.len()].clone()
+        if row is .Object { .. } && pi_chord.json.has(row.clone(), short.clone()) {
+            return pi_chord.json.get(row, short)
+        }
+    }
+    pi_chord.json.null()
+}
+
+fn unique_conflicts(db: std.json.Value, table: std.json.Value, row: std.json.Value, skip_idx: i64) -> (i64, str, std.json.Value) {
+    let name = vstr(table.clone(), "name")
+    let rows = vobj(table.clone(), "rows")
+    let nr = pi_chord.json.arr_len(rows.clone())
+    let uniques = vobj(table.clone(), "uniques")
+    let nu = pi_chord.json.arr_len(uniques.clone())
+    for ui in 0..nu {
+        let cols = pi_chord.json.arr_get(uniques.clone(), ui)
+        let nc = pi_chord.json.arr_len(cols.clone())
+        if nc == 0 { continue }
+        let mut_has_null = false
+        for ci in 0..nc {
+            let cn = pi_chord.json.as_str(pi_chord.json.arr_get(cols.clone(), ci))
+            if pi_chord.json.get(row.clone(), cn) is .Null { mut_has_null = true }
+        }
+        if mut_has_null { continue }
+        for ri in 0..nr {
+            if ri.to_i64() == skip_idx { continue }
+            let existing = pi_chord.json.arr_get(rows.clone(), ri)
+            let same = true
+            for ci in 0..nc {
+                let cn = pi_chord.json.as_str(pi_chord.json.arr_get(cols.clone(), ci))
+                if !val_eq(pi_chord.json.get(existing.clone(), cn.clone()), pi_chord.json.get(row.clone(), cn.clone())) { same = false; break }
+            }
+            if same {
+                let colnames = ""
+                for ci in 0..nc {
+                    if ci > 0 { colnames = "${colnames}, " }
+                    colnames = "${colnames}${name}.${pi_chord.json.as_str(pi_chord.json.arr_get(cols.clone(), ci))}"
+                }
+                return (ri.to_i64(), "UNIQUE constraint failed: ${colnames}", cols)
+            }
+        }
+    }
+    (-1, "".clone(), pi_chord.json.empty_arr())
+}
+
+fn check_constraints(table: std.json.Value, row: std.json.Value) -> str {
+    let checks = vobj(table.clone(), "checks")
+    let nc = pi_chord.json.arr_len(checks.clone())
+    for i in 0..nc {
+        let expr = pi_chord.json.as_str(pi_chord.json.arr_get(checks.clone(), i))
+        let v = eval_expr(row.clone(), expr.clone())
+        if !(v is .Null) && !is_truthy(v) {
+            return "CHECK constraint failed: ${expr}"
+        }
+    }
+    ""
+}
+
+fn find_pk_conflict(table: std.json.Value, row: std.json.Value, skip_idx: i64) -> i64 {
+    let pk = vobj(table.clone(), "pk")
+    let npk = pi_chord.json.arr_len(pk.clone())
+    if npk == 0 { return -1 }
+    let nr = pi_chord.json.arr_len(vobj(table.clone(), "rows"))
+    for ri in 0..nr {
+        if ri.to_i64() == skip_idx { continue }
+        let existing = pi_chord.json.arr_get(vobj(table.clone(), "rows"), ri)
+        let same = true
+        for pi in 0..npk {
+            let pname = pi_chord.json.as_str(pi_chord.json.arr_get(pk.clone(), pi))
+            let a = pi_chord.json.get(existing.clone(), pname.clone())
+            let b = pi_chord.json.get(row.clone(), pname)
+            if a is .Null || b is .Null || !val_eq(a, b) { same = false; break }
+        }
+        if same { return ri.to_i64() }
+    }
+    -1
+}
+
+fn conflict_target_matches(target: std.json.Value, cols: std.json.Value) -> bool {
+    let nt = pi_chord.json.arr_len(target.clone())
+    if nt == 0 { return true }
+    let nc = pi_chord.json.arr_len(cols.clone())
+    if nt != nc { return false }
+    for i in 0..nt {
+        let a = ascii_lower(strip_ident(pi_chord.json.as_str(pi_chord.json.arr_get(target.clone(), i))))
+        let found = false
+        for j in 0..nc {
+            let b = ascii_lower(strip_ident(pi_chord.json.as_str(pi_chord.json.arr_get(cols.clone(), j))))
+            if a == b { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn apply_conflict_update(existing: std.json.Value, new_row: std.json.Value, set_text: str) -> std.json.Value {
+    let assigns = split_top(set_text.clone(), ',')
+    let mut_next = existing.clone()
+    let mut_evalrow = existing.clone()
+    let newkeys = pi_chord.json.keys(new_row.clone())
+    for ki in 0..newkeys.len() {
+        let k = newkeys[ki].clone()
+        let ev = pi_chord.json.get(new_row.clone(), k.clone())
+        mut_evalrow = pi_chord.json.set(mut_evalrow, "excluded.${k}", ev)
+    }
+    for ai in 0..assigns.len() {
+        let a = trim_text(assigns[ai].clone())
+        let eqp = find_char(a.clone(), '=')
+        if eqp >= a.len() { continue }
+        let col = strip_ident(a[0..eqp].clone())
+        let vexpr = trim_text(a[eqp + 1..a.len()].clone())
+        let v = eval_expr(mut_evalrow.clone(), vexpr)
+        mut_next = pi_chord.json.set(mut_next, col, v)
+    }
+    mut_next
+}
+
+fn insert_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let into = find_ci(t.clone(), " INTO ")
+    if into >= t.len() { return err("INSERT: missing INTO") }
+    let head_u = upper_ascii(t[6..into].clone())
+    let mut_rest = trim_text(t[into + 6..t.len()].clone())
+    let mut_or_ignore = head_u.contains("OR IGNORE")
+    let mut_or_replace = head_u.contains("OR REPLACE")
+    let rest_u = upper_ascii(mut_rest.clone())
+    if rest_u.starts_with("OR IGNORE ") { mut_or_ignore = true; mut_rest = trim_text(mut_rest[10..mut_rest.len()].clone()) }
+    if rest_u.starts_with("OR REPLACE ") { mut_or_replace = true; mut_rest = trim_text(mut_rest[11..mut_rest.len()].clone()) }
+    let or_ignore = mut_or_ignore
+    let or_replace = mut_or_replace
+    let rest = mut_rest
+    let mut_k: u64 = 0
+    while mut_k < rest.len() && rest.byte(mut_k) != ' ' && rest.byte(mut_k) != '(' { mut_k += 1 }
+    let name = strip_ident(rest[0..mut_k].clone())
+    if !table_exists(db.clone(), name.clone()) { return err("INSERT: no such table ${name}") }
+    let tail = trim_text(rest[mut_k..rest.len()].clone())
+    let mut_cols = pi_chord.json.empty_arr()
+    let mut_values_part = tail.clone()
+    if tail.len() > 0 && tail.byte(0) == '(' {
+        let depth: i64 = 0
+        let close = 0
+        while close < tail.len() {
+            let c = tail.byte(close)
+            if c == '(' { depth += 1 } else if c == ')' { depth -= 1; if depth == 0 { break } }
+            close += 1
+        }
+        let inner = extract_paren_at(tail.clone(), 0)
+        let cs = split_top(inner.clone(), ',')
+        for i in 0..cs.len() { mut_cols = pi_chord.json.arr_push(mut_cols, jstr(strip_ident(cs[i].clone()))) }
+        mut_values_part = trim_text(tail[close + 1..tail.len()].clone())
+    }
+    let vpos = find_ci(mut_values_part.clone(), "VALUES")
+    if vpos >= mut_values_part.len() { return err("INSERT: missing VALUES") }
+    let vals_text = trim_text(mut_values_part[vpos + 6..mut_values_part.len()].clone())
+    // Parse one or more parenthesized value tuples and the trailing conflict clause.
+    let tuples = Vec.new<str>()
+    let mut_pos: u64 = 0
+    let mut_tail = ""
+    while mut_pos < vals_text.len() {
+        while mut_pos < vals_text.len() && (vals_text.byte(mut_pos) == ' ' || vals_text.byte(mut_pos) == ',' || vals_text.byte(mut_pos) == '\n' || vals_text.byte(mut_pos) == '\t') { mut_pos += 1 }
+        if mut_pos >= vals_text.len() { break }
+        if vals_text.byte(mut_pos) != '(' { break }
+        let depth: i64 = 0
+        let close = mut_pos
+        let in_single = false
+        while close < vals_text.len() {
+            let c = vals_text.byte(close)
+            if in_single {
+                if c == '\'' { if close + 1 < vals_text.len() && vals_text.byte(close + 1) == '\'' { close += 1 } else { in_single = false } }
+            } else if c == '\'' { in_single = true }
+            else if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1; if depth == 0 { break } }
+            close += 1
+        }
+        tuples.push(vals_text[mut_pos..close + 1].clone())
+        mut_pos = close + 1
+        while mut_pos < vals_text.len() && (vals_text.byte(mut_pos) == ' ' || vals_text.byte(mut_pos) == '\n' || vals_text.byte(mut_pos) == '\t') { mut_pos += 1 }
+        if mut_pos < vals_text.len() && vals_text.byte(mut_pos) == ',' { mut_pos += 1; continue }
+        break
+    }
+    if mut_pos < vals_text.len() { mut_tail = trim_text(vals_text[mut_pos..vals_text.len()].clone()) }
+    // Parse ON CONFLICT clause
+    let mut_conf_target = pi_chord.json.empty_arr()
+    let mut_conf_update = ""
+    let mut_do_nothing = false
+    let conf_pos = find_ci(mut_tail.clone(), "ON CONFLICT")
+    if conf_pos < mut_tail.len() {
+        let mut_after = trim_text(mut_tail[conf_pos + 11..mut_tail.len()].clone())
+        if mut_after.len() > 0 && mut_after.byte(0) == '(' {
+            let inner = extract_paren_at(mut_after.clone(), 0)
+            let cs = split_top(inner.clone(), ',')
+            for i in 0..cs.len() { mut_conf_target = pi_chord.json.arr_push(mut_conf_target, jstr(strip_ident(cs[i].clone()))) }
+            let close = find_char(mut_after.clone(), ')')
+            mut_after = if close < mut_after.len() { trim_text(mut_after[close + 1..mut_after.len()].clone()) } else { "".clone() }
+        }
+        let du = upper_ascii(mut_after.clone())
+        if du.contains("DO NOTHING") { mut_do_nothing = true }
+        let upd_pos = find_ci(mut_after.clone(), "DO UPDATE SET")
+        if upd_pos < mut_after.len() {
+            mut_conf_update = trim_text(mut_after[upd_pos + 13..mut_after.len()].clone())
+            // strip optional trailing RETURNING
+            let ret = find_ci(mut_conf_update.clone(), " RETURNING ")
+            if ret < mut_conf_update.len() { mut_conf_update = trim_text(mut_conf_update[0..ret].clone()) }
+        }
+    }
+    let table0 = get_table(db.clone(), name.clone())
+    let tcols = vobj(table0.clone(), "columns")
+    let n = pi_chord.json.arr_len(tcols.clone())
+    let mut_col_names = mut_cols.clone()
+    if pi_chord.json.arr_len(mut_col_names.clone()) == 0 {
+        for i in 0..n { mut_col_names = pi_chord.json.arr_push(mut_col_names, jstr(vstr(pi_chord.json.arr_get(tcols.clone(), i), "name"))) }
+    }
+    let cur_db = db.clone()
+    let mut_changes: u64 = 0
+    for ti in 0..tuples.len() {
+        let rvd = parse_row_values(tuples[ti].clone(), cur_db.clone())
+        let vals = rvd.0
+        let ok = rvd.1
+        if !ok { return err("INSERT: malformed values") }
+        let nv = pi_chord.json.arr_len(vals.clone())
+        if nv != pi_chord.json.arr_len(mut_col_names.clone()) { return err("INSERT: column/value count mismatch") }
+        let row = pi_chord.json.empty_obj()
+        for i in 0..nv {
+            let col = pi_chord.json.as_str(pi_chord.json.arr_get(mut_col_names.clone(), i))
+            row = pi_chord.json.set(row, col, pi_chord.json.arr_get(vals.clone(), i))
+        }
+        for i in 0..n {
+            let colobj = pi_chord.json.arr_get(tcols.clone(), i)
+            let cname = vstr(colobj.clone(), "name")
+            if !pi_chord.json.has(row.clone(), cname.clone()) {
+                let defraw = vstr(colobj, "default")
+                let mut_dv = pi_chord.json.null()
+                if defraw != "" {
+                    let litd = sql_literal(defraw.clone())
+                    if litd.1 { mut_dv = litd.0 }
+                }
+                row = pi_chord.json.set(row, cname, mut_dv)
+            }
+        }
+        let tbl = get_table(cur_db.clone(), name.clone())
+        let rows = vobj(tbl.clone(), "rows")
+        let pk_idx = find_pk_conflict(tbl.clone(), row.clone(), -1)
+        if pk_idx >= 0 {
+            if mut_do_nothing || or_ignore { continue }
+            if mut_conf_update != "" {
+                let existing = pi_chord.json.arr_get(rows.clone(), pk_idx.to_u64())
+                let updated = apply_conflict_update(existing, row.clone(), mut_conf_update.clone())
+                let ce = check_constraints(tbl.clone(), updated.clone())
+                if ce != "" { return err(ce) }
+                let newrows = pi_chord.json.arr_set(rows.clone(), pk_idx.to_u64(), updated)
+                let tbl2 = pi_chord.json.set(tbl, "rows", newrows)
+                cur_db = put_table(cur_db, name.clone(), tbl2)
+                mut_changes += 1
+                continue
+            }
+            if or_replace {
+                let newrows = pi_chord.json.arr_set(rows.clone(), pk_idx.to_u64(), row.clone())
+                let tbl2 = pi_chord.json.set(tbl, "rows", newrows)
+                cur_db = put_table(cur_db, name.clone(), tbl2)
+                mut_changes += 1
+                continue
+            }
+            let pknames = vobj(tbl.clone(), "pk")
+            let cols_s = ""
+            for pi in 0..pi_chord.json.arr_len(pknames.clone()) {
+                if pi > 0 { cols_s = "${cols_s}, " }
+                cols_s = "${cols_s}${name}.${pi_chord.json.as_str(pi_chord.json.arr_get(pknames.clone(), pi))}"
+            }
+            return err("UNIQUE constraint failed: ${cols_s}")
+        }
+        let ucf = unique_conflicts(cur_db.clone(), tbl.clone(), row.clone(), -1)
+        if ucf.0 >= 0 {
+            if mut_do_nothing || or_ignore { continue }
+            if mut_conf_update != "" && conflict_target_matches(mut_conf_target.clone(), ucf.2.clone()) {
+                let existing = pi_chord.json.arr_get(rows.clone(), ucf.0.to_u64())
+                let updated = apply_conflict_update(existing, row.clone(), mut_conf_update.clone())
+                let ce = check_constraints(tbl.clone(), updated.clone())
+                if ce != "" { return err(ce) }
+                let newrows = pi_chord.json.arr_set(rows.clone(), ucf.0.to_u64(), updated)
+                let tbl2 = pi_chord.json.set(tbl, "rows", newrows)
+                cur_db = put_table(cur_db, name.clone(), tbl2)
+                mut_changes += 1
+                continue
+            }
+            if or_replace {
+                let newrows = pi_chord.json.arr_set(rows.clone(), ucf.0.to_u64(), row.clone())
+                let tbl2 = pi_chord.json.set(tbl, "rows", newrows)
+                cur_db = put_table(cur_db, name.clone(), tbl2)
+                mut_changes += 1
+                continue
+            }
+            return err(ucf.1)
+        }
+        let ce = check_constraints(tbl.clone(), row.clone())
+        if ce != "" { return err(ce) }
+        let newrows = pi_chord.json.arr_push(rows.clone(), row.clone())
+        let tbl2 = pi_chord.json.set(tbl, "rows", newrows)
+        cur_db = put_table(cur_db, name.clone(), tbl2)
+        mut_changes += 1
+    }
+    pi_chord.json.encode(pi_chord.json.set(cur_db, "changes", pi_chord.json.numu(mut_changes)))
+}
+
+// A condition is a small list of AND terms; each supports =, !=, <>, >=, <=, >, <, IN (...), IS NULL, IS NOT NULL.
+fn split_top_and_ci(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let mut_i: u64 = 0
+    let su = upper_ascii(s.clone())
+    let depth: i64 = 0
+    let in_single = false
+    let mut_between = false
+    while mut_i < s.len() {
+        let c = s.byte(mut_i)
+        if in_single {
+            if c == '\'' {
+                if mut_i + 1 < s.len() && s.byte(mut_i + 1) == '\'' { mut_i += 1 } else { in_single = false }
+            }
+        } else if c == '\'' { in_single = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if mut_i + 9 <= su.len() && su[mut_i..mut_i+9].clone() == " BETWEEN " {
+                mut_between = true
+            }
+            if mut_i + 5 <= su.len() && su[mut_i..mut_i+5].clone() == " AND " {
+                if mut_between {
+                    mut_between = false
+                    mut_i += 5
+                    continue
+                }
+                out.push(s[start..mut_i].clone())
+                mut_i += 5
+                start = mut_i
+                continue
+            }
+        }
+        mut_i += 1
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn eval_condition(row: std.json.Value, cond: str, table_cols_extra: std.json.Value) -> bool {
+    let _ = table_cols_extra
+    let c = trim_text(cond.clone())
+    if c.len() == 0 { return true }
+    // strip outer parens
+    let c2 = strip_parens(c.clone())
+    let ors = split_top_ci(c2.clone(), " OR ")
+    if ors.len() > 1 {
+        for i in 0..ors.len() {
+            if eval_condition(row.clone(), trim_text(ors[i].clone()), pi_chord.json.empty_arr()) { return true }
+        }
+        return false
+    }
+    let terms = split_top_and_ci(c2.clone())
+    for i in 0..terms.len() {
+        let term = trim_text(terms[i].clone())
+        if term.len() == 0 { continue }
+        if !eval_term(row.clone(), term.clone()) { return false }
+    }
+    true
+}
+
+fn split_top_ci(s: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let mut_i: u64 = 0
+    let su = upper_ascii(s.clone())
+    let sep_u = upper_ascii(sep.clone())
+    let depth: i64 = 0
+    let in_single = false
+    while mut_i < s.len() {
+        let c = s.byte(mut_i)
+        if in_single {
+            if c == '\'' {
+                if mut_i + 1 < s.len() && s.byte(mut_i + 1) == '\'' { mut_i += 1 } else { in_single = false }
+            }
+        } else if c == '\'' { in_single = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && mut_i + sep.len() <= su.len() && su[mut_i..mut_i + sep.len()].clone() == sep_u {
+            out.push(s[start..mut_i].clone())
+            mut_i += sep.len()
+            start = mut_i
+            continue
+        }
+        mut_i += 1
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+fn eval_term(row: std.json.Value, term: str) -> bool {
+    let t = trim_text(term.clone())
+    if t.len() == 0 { return true }
+    if t.byte(0) == '(' && t.byte(t.len() - 1) == ')' {
+        return eval_condition(row, t[1..t.len()-1].clone(), pi_chord.json.empty_arr())
+    }
+    let bin = find_top_binary(t.clone())
+    if bin.0 >= 0 && (bin.1 == "LIKE" || bin.1 == "GLOB") {
+        return is_truthy(eval_expr(row, t.clone()))
+    }
+    let u = upper_ascii(t.clone())
+    // IS NULL / IS NOT NULL
+    let is_null_pos = find_ci(t.clone(), " IS NULL")
+    if is_null_pos < t.len() {
+        let col = strip_ident(t[0..is_null_pos].clone())
+        let v = pi_chord.json.get(row.clone(), col)
+        return v is .Null
+    }
+    let is_not_null_pos = find_ci(t.clone(), " IS NOT NULL")
+    if is_not_null_pos < t.len() {
+        let col = strip_ident(t[0..is_not_null_pos].clone())
+        let v = pi_chord.json.get(row.clone(), col)
+        return !(v is .Null)
+    }
+    // IN (list) / BETWEEN
+    let in_pos2 = find_top_word(t.clone(), " IN ")
+    if in_pos2 >= 0 {
+        let p = in_pos2.to_u64()
+        let left = eval_expr(row.clone(), trim_text(t[0..p].clone()))
+        let rest = trim_text(t[p + 4..t.len()].clone())
+        if left is .Null { return false }
+        let inner = strip_parens(rest.clone())
+        let items = split_top(inner, ',')
+        for ii in 0..items.len() {
+            let rv = eval_expr(row.clone(), trim_text(items[ii].clone()))
+            if !(rv is .Null) && val_eq(left.clone(), rv) { return true }
+        }
+        return false
+    }
+    let bet_pos = find_top_word(t.clone(), " BETWEEN ")
+    if bet_pos >= 0 {
+        let p = bet_pos.to_u64()
+        let left = eval_expr(row.clone(), trim_text(t[0..p].clone()))
+        let rest = trim_text(t[p + 9..t.len()].clone())
+        let andp = find_top_word(rest.clone(), " AND ")
+        if andp < 0 { return false }
+        let lo = eval_expr(row.clone(), trim_text(rest[0..andp.to_u64()].clone()))
+        let hi = eval_expr(row.clone(), trim_text(rest[andp.to_u64() + 5..rest.len()].clone()))
+        if left is .Null || lo is .Null || hi is .Null { return false }
+        return compare_vals(left, lo) >= 0 && compare_vals(left, hi) <= 0
+    }
+    // IN (list)
+    let in_pos = find_ci(t.clone(), " IN ")
+    if in_pos < t.len() {
+        let col = strip_ident(t[0..in_pos].clone())
+        let rest = trim_text(t[in_pos + 4..t.len()].clone())
+        let p = strip_parens(rest.clone())
+        let items = split_top(p.clone(), ',')
+        let v = pi_chord.json.get(row.clone(), col)
+        for i in 0..items.len() {
+            let litd = sql_literal(items[i].clone())
+            let lit = litd.0
+            let ok = litd.1
+            if ok && val_eq(v.clone(), lit) { return true }
+        }
+        return false
+    }
+    // comparison operators (scan outside quotes)
+    let ops = [" >= ", " <= ", " <> ", " != ", " = ", " > ", " < "]
+    for oi in 0..ops.len() {
+        let op = ops[oi].clone()
+        let pos = find_ci(t.clone(), op.clone())
+        if pos < t.len() {
+            let col = strip_ident(t[0..pos].clone())
+            let rhs = trim_text(t[pos + op.len()..t.len()].clone())
+            let litd = sql_literal(rhs.clone())
+            let lit = litd.0
+            let ok = litd.1
+            if !ok {
+                // column comparison with another column
+                let other = pi_chord.json.get(row.clone(), strip_ident(rhs.clone()))
+                let v = pi_chord.json.get(row.clone(), col)
+                let cmp = compare_vals(v, other)
+                if op.trim() == "=" { return cmp == 0 }
+                if op.trim() == "<>" || op.trim() == "!=" { return cmp != 0 }
+                if op.trim() == ">" { return cmp > 0 }
+                if op.trim() == "<" { return cmp < 0 }
+                if op.trim() == ">=" { return cmp >= 0 }
+                if op.trim() == "<=" { return cmp <= 0 }
+                return false
+            }
+            let v = pi_chord.json.get(row.clone(), col)
+            // NULL compared with anything is unknown/false
+            if v is .Null || lit is .Null { return false }
+            let cmp = compare_vals(v, lit)
+            let o = op.trim()
+            if o == "=" { return cmp == 0 }
+            if o == "<>" || o == "!=" { return cmp != 0 }
+            if o == ">" { return cmp > 0 }
+            if o == "<" { return cmp < 0 }
+            if o == ">=" { return cmp >= 0 }
+            if o == "<=" { return cmp <= 0 }
+            return false
+        }
+    }
+    // truthy reference (not needed)
+    true
+}
+
+fn update_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let set_pos = find_ci(t.clone(), " SET ")
+    if set_pos >= t.len() { return err("UPDATE: missing SET") }
+    let after_update = trim_text(t[7..set_pos].clone())
+    let name = strip_ident(after_update.clone())
+    if !table_exists(db.clone(), name.clone()) { return err("UPDATE: no such table ${name}") }
+    let rest = t[set_pos + 5..t.len()].clone()
+    let where_pos = find_ci(rest.clone(), " WHERE ")
+    let sets_text = if where_pos < rest.len() { rest[0..where_pos].clone() } else { rest.clone() }
+    let where_text = if where_pos < rest.len() { trim_text(rest[where_pos + 7..rest.len()].clone()) } else { "".clone() }
+    let tbl = get_table(db.clone(), name.clone())
+    let rows = vobj(tbl.clone(), "rows")
+    let nr = pi_chord.json.arr_len(rows.clone())
+    let changes: u64 = 0
+    for ri in 0..nr {
+        let row = pi_chord.json.arr_get(rows.clone(), ri)
+        if where_text.len() > 0 && !eval_condition(row.clone(), where_text.clone(), pi_chord.json.empty_arr()) { continue }
+        let assigns = split_top(sets_text.clone(), ',')
+        let next = row.clone()
+        for ai in 0..assigns.len() {
+            let a = trim_text(assigns[ai].clone())
+            let eqp = find_char(a.clone(), '=')
+            if eqp >= a.len() { return err("UPDATE: malformed assignment") }
+            let col = strip_ident(a[0..eqp].clone())
+            let vexpr = trim_text(a[eqp + 1..a.len()].clone())
+            let rv = eval_expr(row.clone(), vexpr)
+            next = pi_chord.json.set(next, col, rv)
+        }
+        let pkconf = find_pk_conflict(tbl.clone(), next.clone(), ri.to_i64())
+        if pkconf >= 0 && pkconf != ri.to_i64() { return err("UNIQUE constraint failed: ${name}.${pi_chord.json.as_str(pi_chord.json.arr_get(vobj(tbl.clone(), "pk"), 0))}") }
+        let ucf = unique_conflicts(db.clone(), tbl.clone(), next.clone(), ri.to_i64())
+        if ucf.0 >= 0 { return err(ucf.1) }
+        let ce = check_constraints(tbl.clone(), next.clone())
+        if ce != "" { return err(ce) }
+        rows = pi_chord.json.arr_set(rows, ri, next)
+        changes += 1
+    }
+    let out = put_table(db.clone(), name.clone(), pi_chord.json.set(tbl, "rows", rows))
+    pi_chord.json.encode(pi_chord.json.set(out, "changes", pi_chord.json.numu(changes)))
+}
+
+fn delete_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let after = trim_text(t[6..t.len()].clone())
+    let from = find_ci(after.clone(), " FROM ")
+    let rest = if upper_ascii(after.clone()).starts_with("FROM ") { trim_text(after[5..after.len()].clone()) } else { trim_text(after[from + 6..after.len()].clone()) }
+    let where_pos = find_ci(rest.clone(), " WHERE ")
+    let name = strip_ident(if where_pos < rest.len() { rest[0..where_pos].clone() } else { rest.clone() })
+    let where_text = if where_pos < rest.len() { trim_text(rest[where_pos + 7..rest.len()].clone()) } else { "".clone() }
+    if !table_exists(db.clone(), name.clone()) { return err("DELETE: no such table ${name}") }
+    let tbl = get_table(db.clone(), name.clone())
+    let rows = vobj(tbl.clone(), "rows")
+    let nr = pi_chord.json.arr_len(rows.clone())
+    let kept = pi_chord.json.empty_arr()
+    let changes: u64 = 0
+    for ri in 0..nr {
+        let row = pi_chord.json.arr_get(rows.clone(), ri)
+        let matches = where_text.len() == 0 || eval_condition(row.clone(), where_text.clone(), pi_chord.json.empty_arr())
+        
+    }
+    let kept2 = pi_chord.json.empty_arr()
+    for ri in 0..nr {
+        let row = pi_chord.json.arr_get(rows.clone(), ri)
+        let matches = where_text.len() == 0 || eval_condition(row.clone(), where_text.clone(), pi_chord.json.empty_arr())
+        if !matches { kept2 = pi_chord.json.arr_push(kept2, row.clone()) }
+    }
+    let out = put_table(db.clone(), name.clone(), pi_chord.json.set(tbl, "rows", kept2))
+    pi_chord.json.encode(pi_chord.json.set(out, "changes", pi_chord.json.numu(nr - pi_chord.json.arr_len(kept2.clone()))))
+}
+
+fn sql_val_text(v: std.json.Value) -> str {
+    if v is .Str { value: s } { return s.clone() }
+    if v is .Number { value: n } { return n.text.clone() }
+    if v is .Bool { value: b } { return if b { "1".clone() } else { "0".clone() } }
+    ""
+}
+
+fn eval_aggregate(expr_raw: str, rows: std.json.Value) -> std.json.Value {
+    let e = trim_text(expr_raw.clone())
+    let openp = find_char(e.clone(), '(')
+    if openp >= e.len() { return pi_chord.json.null() }
+    let fname = upper_ascii(trim_text(e[0..openp].clone()))
+    let mut_close = e.len()
+    let mut_j = openp
+    let mut_depth: i64 = 0
+    while mut_j < e.len() {
+        let ch = e.byte(mut_j)
+        if ch == 40 { mut_depth += 1 }
+        else if ch == 41 {
+            mut_depth -= 1
+            if mut_depth == 0 { mut_close = mut_j; break }
+        }
+        mut_j += 1
+    }
+    let mut_inner = ""
+    if mut_close < e.len() && mut_close > openp { mut_inner = trim_text(e[openp + 1..mut_close].clone()) }
+    let nr = pi_chord.json.arr_len(rows.clone())
+    if fname == "COUNT" {
+        if mut_inner == "*" { return pi_chord.json.numu(nr) }
+        let inner_u = upper_ascii(mut_inner.clone())
+        if inner_u.starts_with("DISTINCT ") {
+            let inner = trim_text(mut_inner[9..mut_inner.len()].clone())
+            let seen = Vec.new<std.json.Value>()
+            for i in 0..nr {
+                let v = eval_expr(pi_chord.json.arr_get(rows.clone(), i), inner.clone())
+                if v is .Null { continue }
+                let mut_dup = false
+                for j in 0..seen.len() {
+                    if val_eq(seen[j].clone(), v.clone()) { mut_dup = true; break }
+                }
+                if !mut_dup { seen.push(v) }
+            }
+            return pi_chord.json.numu(seen.len())
+        }
+        let c: u64 = 0
+        for i in 0..nr {
+            let v = eval_expr(pi_chord.json.arr_get(rows.clone(), i), mut_inner.clone())
+            if !(v is .Null) { c += 1 }
+        }
+        return pi_chord.json.numu(c)
+    }
+    if fname == "GROUP_CONCAT" {
+        let fargs = split_top(mut_inner.clone(), ',')
+        if fargs.len() < 1 { return pi_chord.json.null() }
+        let vexpr = trim_text(fargs[0].clone())
+        let mut_sep = ",".clone()
+        let mut_has_sep = false
+        if fargs.len() >= 2 {
+            let sv = eval_expr(pi_chord.json.empty_obj(), trim_text(fargs[1].clone()))
+            if !(sv is .Null) { mut_sep = sql_val_text(sv); mut_has_sep = true }
+        }
+        let _ = mut_has_sep
+        let acc = ""
+        let mut_have = false
+        for i in 0..nr {
+            let v = eval_expr(pi_chord.json.arr_get(rows.clone(), i), vexpr.clone())
+            if v is .Null { continue }
+            if mut_have { acc = "${acc}${mut_sep}" }
+            acc = "${acc}${sql_val_text(v)}"
+            mut_have = true
+        }
+        if !mut_have { return pi_chord.json.null() }
+        return pi_chord.json.jstr(acc)
+    }
+    if fname == "SUM" || fname == "MIN" || fname == "MAX" || fname == "AVG" || fname == "TOTAL" {
+        let inner_u = upper_ascii(mut_inner.clone())
+        let mut_distinct = false
+        let mut_iexpr = mut_inner.clone()
+        if inner_u.starts_with("DISTINCT ") {
+            mut_distinct = true
+            mut_iexpr = trim_text(mut_inner[9..mut_inner.len()].clone())
+        }
+        let mut_seen = false
+        let mut_sum = 0.0
+        let mut_cnt: u64 = 0
+        let mut_best = pi_chord.json.null()
+        let mut_uniq = Vec.new<std.json.Value>()
+        for i in 0..nr {
+            let v = eval_expr(pi_chord.json.arr_get(rows.clone(), i), mut_iexpr.clone())
+            if v is .Null { continue }
+            if mut_distinct {
+                let mut_dup = false
+                for j in 0..mut_uniq.len() {
+                    if val_eq(mut_uniq[j].clone(), v.clone()) { mut_dup = true; break }
+                }
+                if mut_dup { continue }
+                mut_uniq.push(v.clone())
+            }
+            if !mut_seen { mut_best = v.clone(); mut_seen = true }
+            else {
+                let cmp = compare_vals(v.clone(), mut_best.clone())
+                if fname == "MIN" && cmp < 0 { mut_best = v.clone() }
+                if fname == "MAX" && cmp > 0 { mut_best = v.clone() }
+            }
+            mut_sum = mut_sum + value_num_f64(v)
+            mut_cnt += 1
+        }
+        if fname == "MIN" || fname == "MAX" {
+            if !mut_seen { return pi_chord.json.null() }
+            return mut_best
+        }
+        if fname == "TOTAL" {
+            return number_result(mut_sum)
+        }
+        if mut_cnt == 0 { return pi_chord.json.null() }
+        if fname == "AVG" { return number_result(mut_sum / mut_cnt.to_f64()) }
+        return number_result(mut_sum)
+    }
+    pi_chord.json.null()
+}
+
+fn project_group(group_rows: std.json.Value, select_list: str) -> std.json.Value {
+    let items = split_top(select_list.clone(), ',')
+    let out = pi_chord.json.empty_obj()
+    let rep = if pi_chord.json.arr_len(group_rows.clone()) > 0 { pi_chord.json.arr_get(group_rows.clone(), 0) } else { pi_chord.json.empty_obj() }
+    for ii in 0..items.len() {
+        let item = trim_text(items[ii].clone())
+        let sad = split_alias(item.clone())
+        let expr = sad.0
+        let alias = sad.1
+        let eu = upper_ascii(expr.clone())
+        let key = projection_key(expr.clone(), alias.clone())
+        let mut_v = pi_chord.json.null()
+        if eu.starts_with("COUNT(") || eu.starts_with("SUM(") || eu.starts_with("MIN(") || eu.starts_with("MAX(") || eu.starts_with("AVG(") || eu.starts_with("TOTAL(") || eu.starts_with("GROUP_CONCAT(") {
+            mut_v = eval_aggregate(expr.clone(), group_rows.clone())
+        } else {
+            mut_v = eval_expr(rep.clone(), expr.clone())
+        }
+        out = pi_chord.json.set(out, key, mut_v)
+    }
+    out
+}
+
+fn augment_row_with_aggregates(row0: std.json.Value, text: str, group_rows: std.json.Value) -> std.json.Value {
+    let my_row = row0.clone()
+    let u = upper_ascii(text.clone())
+    let funcs = ["COUNT(", "SUM(", "MIN(", "MAX(", "AVG(", "TOTAL(", "GROUP_CONCAT("]
+    let mut_i: u64 = 0
+    while mut_i < text.len() {
+        let matched = false
+        for fi in 0..funcs.len() {
+            let f = funcs[fi].clone()
+            if mut_i + f.len() <= u.len() && u[mut_i..mut_i + f.len()].clone() == f {
+                let openp = mut_i + f.len() - 1
+                let mut_j = openp
+                let mut_depth: i64 = 0
+                while mut_j < text.len() {
+                    let ch = text.byte(mut_j)
+                    if ch == 40 { mut_depth += 1 }
+                    else if ch == 41 {
+                        mut_depth -= 1
+                        if mut_depth == 0 { break }
+                    }
+                    mut_j += 1
+                }
+                if mut_j < text.len() {
+                    let sub = text[mut_i..mut_j + 1].clone()
+                    let val = eval_aggregate(sub.clone(), group_rows.clone())
+                    my_row = pi_chord.json.set(my_row, sub.clone(), val)
+                    my_row = pi_chord.json.set(my_row, upper_ascii(sub.clone()), val)
+                    mut_i = mut_j + 1
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { mut_i += 1 }
+    }
+    my_row
+}
+
+fn projection_key(expr: str, alias: str) -> str {
+    if alias.len() > 0 { return alias.clone() }
+    let t = trim_text(expr.clone())
+    let mut_ok = true
+    let mut_dot = false
+    let mut_last: u64 = 0
+    let mut_i: u64 = 0
+    while mut_i < t.len() {
+        let c = t.byte(mut_i)
+        let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46
+        if !okc { mut_ok = false; break }
+        if c == 46 { mut_dot = true; mut_last = mut_i + 1 }
+        mut_i += 1
+    }
+    if mut_ok && mut_dot { return t[mut_last..t.len()].clone() }
+    t
+}
+
+fn add_prefixed_keys(row: std.json.Value, alias: str, out0: std.json.Value) -> std.json.Value {
+    let out = out0.clone()
+    if row is .Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            let k = keys[i].clone()
+            if alias.len() > 0 && !k.contains(".") {
+                out = pi_chord.json.set(out, "${alias}.${k}", values[i].clone())
+            }
+        }
+    }
+    out
+}
+
+fn subquery_exists(db: std.json.Value, outer_row: std.json.Value, outer_alias: str, sub_sql: str) -> bool {
+    let t = trim_text(sub_sql.clone())
+    let from_pos = find_top_word(t.clone(), " FROM ")
+    if from_pos < 0 { return false }
+    let after_from = trim_text(t[from_pos.to_u64() + 6..t.len()].clone())
+    let sp = find_char(after_from.clone(), ' ')
+    let inner_name = strip_ident(if sp < after_from.len() { after_from[0..sp].clone() } else { after_from.clone() })
+    let where_pos = find_top_word(t.clone(), " WHERE ")
+    let where_txt = if where_pos >= 0 { trim_text(t[where_pos.to_u64() + 7..t.len()].clone()) } else { "".clone() }
+    if !table_exists(db.clone(), inner_name.clone()) { return false }
+    let tbl = get_table(db.clone(), inner_name.clone())
+    let rows = vobj(tbl, "rows")
+    let nr = pi_chord.json.arr_len(rows.clone())
+    for ri in 0..nr {
+        let brow = pi_chord.json.arr_get(rows.clone(), ri)
+        let mut_merged = add_prefixed_keys(brow.clone(), inner_name.clone(), brow)
+        mut_merged = add_prefixed_keys(outer_row.clone(), outer_alias.clone(), mut_merged)
+        if where_txt.len() == 0 || eval_condition_db(db.clone(), mut_merged.clone(), inner_name.clone(), where_txt.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn eval_condition_db(db: std.json.Value, row: std.json.Value, alias: str, cond: str) -> bool {
+    let c = trim_text(cond.clone())
+    if c.len() == 0 { return true }
+    let c2 = strip_parens(c.clone())
+    let ors = split_top_ci(c2.clone(), " OR ")
+    if ors.len() > 1 {
+        for i in 0..ors.len() {
+            if eval_condition_db(db.clone(), row.clone(), alias.clone(), trim_text(ors[i].clone())) { return true }
+        }
+        return false
+    }
+    let terms = split_top_and_ci(c2.clone())
+    for i in 0..terms.len() {
+        let term = trim_text(terms[i].clone())
+        if term.len() == 0 { continue }
+        let eu = upper_ascii(term.clone())
+        if eu.starts_with("EXISTS") || eu.contains("NOT EXISTS") {
+            let is_not = eu.contains("NOT EXISTS")
+            let epos = find_ci(term.clone(), "EXISTS")
+            let op = find_char(term[epos..term.len()].clone(), '(')
+            if op < term.len() - epos {
+                let open_pos = epos + op
+                let inner = extract_paren_at(term.clone(), open_pos)
+                let hit = subquery_exists(db.clone(), row.clone(), alias.clone(), inner)
+                if is_not { if hit { return false } } else { if !hit { return false } }
+                continue
+            }
+        }
+        if !eval_condition(row.clone(), term.clone(), pi_chord.json.empty_arr()) { return false }
+    }
+    true
+}
+
+fn select_stmt(db: std.json.Value, sql: str) -> str {
+    let raw_t = trim_text(sql.clone())
+    let mut_ucheck = find_top_word(raw_t.clone(), " UNION ALL ")
+    if mut_ucheck < 0 { mut_ucheck = find_top_word(raw_t.clone(), " UNION ") }
+    if mut_ucheck >= 0 {
+        let mut_compound = raw_t.clone()
+        let mut_global_order = "".clone()
+        let ord = find_top_word(mut_compound.clone(), " ORDER BY ")
+        if ord >= 0 {
+            mut_global_order = trim_text(mut_compound[ord.to_u64() + 10..mut_compound.len()].clone())
+            mut_compound = trim_text(mut_compound[0..ord.to_u64()].clone())
+        }
+        let mut_combined = pi_chord.json.empty_arr()
+        let mut_remain = mut_compound
+        let mut_iter: u64 = 0
+        let mut_first_keys = pi_chord.json.empty_arr()
+        let mut_have_first = false
+        while mut_iter < 64 {
+            let ua = find_top_word(mut_remain.clone(), " UNION ALL ")
+            let up = find_top_word(mut_remain.clone(), " UNION ")
+            let mut_part = mut_remain.clone()
+            let mut_is_last = true
+            if ua >= 0 {
+                mut_part = trim_text(mut_remain[0..ua.to_u64()].clone())
+                mut_remain = trim_text(mut_remain[ua.to_u64() + 11..mut_remain.len()].clone())
+                mut_is_last = false
+            } else if up >= 0 {
+                mut_part = trim_text(mut_remain[0..up.to_u64()].clone())
+                mut_remain = trim_text(mut_remain[up.to_u64() + 7..mut_remain.len()].clone())
+                mut_is_last = false
+            }
+            let pr = select_stmt(db.clone(), mut_part)
+            if is_error(pr.clone()) { return pr }
+            let pa = pi_chord.json.parse(pr)
+            if !mut_have_first {
+                if pi_chord.json.arr_len(pa.clone()) > 0 {
+                    let firstrow = pi_chord.json.arr_get(pa.clone(), 0)
+                    if firstrow is .Object { keys, .. } {
+                        for ki in 0..std.buf.len(keys) { mut_first_keys = pi_chord.json.arr_push(mut_first_keys, jstr(keys[ki].clone())) }
+                    }
+                }
+                mut_have_first = true
+            }
+            for ri in 0..pi_chord.json.arr_len(pa.clone()) {
+                let prow = pi_chord.json.arr_get(pa.clone(), ri)
+                let nk = pi_chord.json.arr_len(mut_first_keys.clone())
+                if nk > 0 {
+                    let pkeys = pi_chord.json.keys(prow.clone())
+                    let mapped = pi_chord.json.empty_obj()
+                    for ki in 0..nk {
+                        let target = pi_chord.json.as_str(pi_chord.json.arr_get(mut_first_keys.clone(), ki))
+                        let srcval = if ki < pkeys.len() { pi_chord.json.get(prow.clone(), pkeys[ki].clone()) } else { pi_chord.json.null() }
+                        mapped = pi_chord.json.set(mapped, target, srcval)
+                    }
+                    mut_combined = pi_chord.json.arr_push(mut_combined, mapped)
+                } else {
+                    mut_combined = pi_chord.json.arr_push(mut_combined, prow)
+                }
+            }
+            if mut_is_last { break }
+            mut_iter += 1
+        }
+        if mut_global_order.len() > 0 {
+            let ord_items = split_top(mut_global_order, ',')
+            let n = pi_chord.json.arr_len(mut_combined.clone())
+            let i: u64 = 1
+            while i < n {
+                let keyrow = pi_chord.json.arr_get(mut_combined.clone(), i)
+                let j = i
+                while j > 0 {
+                    let prev = pi_chord.json.arr_get(mut_combined.clone(), j - 1)
+                    let cmp = compare_rows_expr(prev.clone(), keyrow.clone(), ord_items.clone())
+                    if cmp <= 0 { break }
+                    mut_combined = pi_chord.json.arr_set(mut_combined, j, prev)
+                    j -= 1
+                }
+                mut_combined = pi_chord.json.arr_set(mut_combined, j, keyrow)
+                i += 1
+            }
+        }
+        return pi_chord.json.encode(mut_combined)
+    }
+    let t = raw_t
+    let rest = trim_text(t[6..t.len()].clone())
+    let from_pos = find_top_word(rest.clone(), " FROM ")
+    let where_pos = find_top_word(rest.clone(), " WHERE ")
+    let order_pos = find_top_word(rest.clone(), " ORDER BY ")
+    let limit_pos = find_top_word(rest.clone(), " LIMIT ")
+    let group_pos = find_top_word(rest.clone(), " GROUP BY ")
+    let having_pos = find_top_word(rest.clone(), " HAVING ")
+    let first_pos = rest.len()
+    if from_pos >= 0 && from_pos.to_u64() < first_pos { first_pos = from_pos.to_u64() }
+    if where_pos >= 0 && where_pos.to_u64() < first_pos { first_pos = where_pos.to_u64() }
+    if order_pos >= 0 && order_pos.to_u64() < first_pos { first_pos = order_pos.to_u64() }
+    if limit_pos >= 0 && limit_pos.to_u64() < first_pos { first_pos = limit_pos.to_u64() }
+    if group_pos >= 0 && group_pos.to_u64() < first_pos { first_pos = group_pos.to_u64() }
+    if having_pos >= 0 && having_pos.to_u64() < first_pos { first_pos = having_pos.to_u64() }
+    let mut_select_list = trim_text(rest[0..first_pos].clone())
+    let mut_distinct = false
+    let slu = upper_ascii(mut_select_list.clone())
+    if slu.starts_with("DISTINCT ") {
+        mut_distinct = true
+        mut_select_list = trim_text(mut_select_list[9..mut_select_list.len()].clone())
+    }
+    let select_list = mut_select_list
+    let table_name = ""
+    if from_pos >= 0 {
+        let fs = from_pos.to_u64() + 6
+        let fe = rest.len()
+        if where_pos >= 0 && where_pos.to_u64() > fs && where_pos.to_u64() < fe { fe = where_pos.to_u64() }
+        if order_pos >= 0 && order_pos.to_u64() > fs && order_pos.to_u64() < fe { fe = order_pos.to_u64() }
+        if limit_pos >= 0 && limit_pos.to_u64() > fs && limit_pos.to_u64() < fe { fe = limit_pos.to_u64() }
+        if group_pos >= 0 && group_pos.to_u64() > fs && group_pos.to_u64() < fe { fe = group_pos.to_u64() }
+        if having_pos >= 0 && having_pos.to_u64() > fs && having_pos.to_u64() < fe { fe = having_pos.to_u64() }
+        let raw_table = trim_text(rest[fs..fe].clone())
+        let sp = find_char(raw_table.clone(), ' ')
+        table_name = strip_ident(if sp < raw_table.len() { raw_table[0..sp].clone() } else { raw_table.clone() })
+    }
+    let where_text = if where_pos >= 0 {
+        let ws = where_pos.to_u64() + 7
+        let we = rest.len()
+        if order_pos >= 0 && order_pos.to_u64() > ws && order_pos.to_u64() < we { we = order_pos.to_u64() }
+        if limit_pos >= 0 && limit_pos.to_u64() > ws && limit_pos.to_u64() < we { we = limit_pos.to_u64() }
+        if group_pos >= 0 && group_pos.to_u64() > ws && group_pos.to_u64() < we { we = group_pos.to_u64() }
+        if having_pos >= 0 && having_pos.to_u64() > ws && having_pos.to_u64() < we { we = having_pos.to_u64() }
+        trim_text(rest[ws..we].clone())
+    } else { "".clone() }
+    let group_text = if group_pos >= 0 {
+        let gs = group_pos.to_u64() + 10
+        let ge = rest.len()
+        if order_pos >= 0 && order_pos.to_u64() > gs && order_pos.to_u64() < ge { ge = order_pos.to_u64() }
+        if limit_pos >= 0 && limit_pos.to_u64() > gs && limit_pos.to_u64() < ge { ge = limit_pos.to_u64() }
+        if having_pos >= 0 && having_pos.to_u64() > gs && having_pos.to_u64() < ge { ge = having_pos.to_u64() }
+        trim_text(rest[gs..ge].clone())
+    } else { "".clone() }
+    let having_text = if having_pos >= 0 {
+        let hs = having_pos.to_u64() + 8
+        let he = rest.len()
+        if order_pos >= 0 && order_pos.to_u64() > hs && order_pos.to_u64() < he { he = order_pos.to_u64() }
+        if limit_pos >= 0 && limit_pos.to_u64() > hs && limit_pos.to_u64() < he { he = limit_pos.to_u64() }
+        trim_text(rest[hs..he].clone())
+    } else { "".clone() }
+    let order_text = if order_pos >= 0 {
+        let os = order_pos.to_u64() + 10
+        let oe = rest.len()
+        if limit_pos >= 0 && limit_pos.to_u64() > os && limit_pos.to_u64() < oe { oe = limit_pos.to_u64() }
+        trim_text(rest[os..oe].clone())
+    } else { "".clone() }
+    let limit_n: i64 = -1
+    let offset_n: i64 = 0
+    if limit_pos >= 0 {
+        let ltxt = trim_text(rest[limit_pos.to_u64() + 7..rest.len()].clone())
+        let offp = find_ci(ltxt.clone(), " OFFSET ")
+        let lim_part = if offp < ltxt.len() { trim_text(ltxt[0..offp].clone()) } else { ltxt.clone() }
+        let comma = find_char(lim_part.clone(), ',')
+        if comma < lim_part.len() {
+            offset_n = std.num.parse_i64(trim_text(lim_part[0..comma].clone())) ?? 0
+            limit_n = std.num.parse_i64(trim_text(lim_part[comma + 1..lim_part.len()].clone())) ?? -1
+        } else {
+            limit_n = std.num.parse_i64(lim_part.clone()) ?? -1
+            if offp < ltxt.len() { offset_n = std.num.parse_i64(trim_text(ltxt[offp + 8..ltxt.len()].clone())) ?? 0 }
+        }
+    }
+    let su = upper_ascii(select_list.clone())
+    if su.starts_with("CHANGES(") {
+        let ch = pi_chord.json.get_u64(db.clone(), "changes", 0)
+        return pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.obj([("changes", pi_chord.json.numu(ch))])]))
+    }
+    if table_name == "sqlite_schema" || table_name == "sqlite_master" {
+        let rows = pi_chord.json.empty_arr()
+        let tables = vobj(db.clone(), "tables")
+        let tkeys = pi_chord.json.keys(tables.clone())
+        for i in 0..tkeys.len() {
+            let tn = tkeys[i].clone()
+            let row = pi_chord.json.obj([("type", jstr("table")), ("name", jstr(tn.clone())), ("tbl_name", jstr(tn.clone())), ("sql", jstr(""))])
+            if where_text.len() > 0 && !eval_condition(row.clone(), where_text.clone(), pi_chord.json.empty_arr()) { continue }
+            rows = pi_chord.json.arr_push(rows, row)
+        }
+        let idxs = vobj(db.clone(), "indexes")
+        let ikeys = pi_chord.json.keys(idxs.clone())
+        for i in 0..ikeys.len() {
+            let iname = ikeys[i].clone()
+            let idx = pi_chord.json.get(idxs.clone(), iname.clone())
+            let tbl = vstr(idx.clone(), "table")
+            let row = pi_chord.json.obj([("type", jstr("index")), ("name", jstr(iname.clone())), ("tbl_name", jstr(tbl.clone())), ("sql", jstr(vstr(idx, "sql")))])
+            if where_text.len() > 0 && !eval_condition(row.clone(), where_text.clone(), pi_chord.json.empty_arr()) { continue }
+            rows = pi_chord.json.arr_push(rows, row)
+        }
+        let proj = apply_projection(rows.clone(), select_list.clone(), "")
+        if mut_distinct { return pi_chord.json.encode(distinct_rows(proj)) }
+        return pi_chord.json.encode(proj)
+    }
+    if table_name.len() == 0 {
+        let parts = split_top(select_list.clone(), ',')
+        let row = pi_chord.json.empty_obj()
+        let out = row
+        for i in 0..parts.len() {
+            let item = trim_text(parts[i].clone())
+            let sad = split_alias(item.clone())
+            let expr = sad.0
+            let alias = sad.1
+            let eu = upper_ascii(expr.clone())
+            let v = if eu.starts_with("CHANGES(") {
+                pi_chord.json.numu(pi_chord.json.get_u64(db.clone(), "changes", 0))
+            } else {
+                eval_expr(pi_chord.json.empty_obj(), expr.clone())
+            }
+            out = pi_chord.json.set(out, projection_key(expr.clone(), alias.clone()), v)
+        }
+        return pi_chord.json.encode(pi_chord.json.arr([out]))
+    }
+    if !table_exists(db.clone(), table_name.clone()) {
+        return err("SELECT: no such table ${table_name}")
+    }
+    let tbl = get_table(db.clone(), table_name.clone())
+    let rows0 = vobj(tbl.clone(), "rows")
+    let nr = pi_chord.json.arr_len(rows0.clone())
+    let matched = pi_chord.json.empty_arr()
+    for ri in 0..nr {
+        let row = pi_chord.json.arr_get(rows0.clone(), ri)
+        if where_text.len() > 0 && !eval_condition_db(db.clone(), row.clone(), table_name.clone(), where_text.clone()) { continue }
+        matched = pi_chord.json.arr_push(matched, row)
+    }
+    let is_agg = group_text.len() > 0 || having_text.len() > 0
+        || su.contains("COUNT(") || su.contains("SUM(") || su.contains("MIN(") || su.contains("MAX(") || su.contains("AVG(") || su.contains("TOTAL(") || su.contains("GROUP_CONCAT(")
+    let mut_final = pi_chord.json.empty_arr()
+    if is_agg {
+        let groups = pi_chord.json.empty_arr()
+        let gkeys = pi_chord.json.empty_arr()
+        if group_text.len() == 0 {
+            let g = pi_chord.json.obj([("row", pi_chord.json.empty_obj()), ("rows", matched.clone())])
+            // representative row if any
+            if pi_chord.json.arr_len(matched.clone()) > 0 {
+                g = pi_chord.json.set(g, "row", pi_chord.json.arr_get(matched.clone(), 0))
+            }
+            groups = pi_chord.json.arr_push(groups, g)
+            gkeys = pi_chord.json.arr_push(gkeys, jstr(""))
+        } else {
+            let gexprs = split_top(group_text.clone(), ',')
+            for ri in 0..pi_chord.json.arr_len(matched.clone()) {
+                let row = pi_chord.json.arr_get(matched.clone(), ri)
+                let mut_key = ""
+                for gi in 0..gexprs.len() {
+                    let ge_raw = trim_text(gexprs[gi].clone())
+                    let geu = upper_ascii(ge_raw.clone())
+                    let mut_ge = ge_raw.clone()
+                    if geu.ends_with(" DESC") { mut_ge = trim_text(ge_raw[0..ge_raw.len() - 5].clone()) }
+                    else if geu.ends_with(" ASC") { mut_ge = trim_text(ge_raw[0..ge_raw.len() - 4].clone()) }
+                    let gv = eval_expr(row.clone(), mut_ge)
+                    mut_key = "${mut_key}|${pi_chord.json.encode(gv)}"
+                }
+                let mut_found: i64 = -1
+                for gi in 0..pi_chord.json.arr_len(gkeys.clone()) {
+                    if pi_chord.json.as_str(pi_chord.json.arr_get(gkeys.clone(), gi)) == mut_key { mut_found = gi.to_i64(); break }
+                }
+                if mut_found >= 0 {
+                    let idx = mut_found.to_u64()
+                    let g = pi_chord.json.arr_get(groups.clone(), idx)
+                    let grows = pi_chord.json.arr_push(pi_chord.json.get(g.clone(), "rows"), row.clone())
+                    groups = pi_chord.json.arr_set(groups, idx, pi_chord.json.set(g, "rows", grows))
+                } else {
+                    let g = pi_chord.json.obj([("row", row.clone()), ("rows", pi_chord.json.arr([row.clone()]))])
+                    groups = pi_chord.json.arr_push(groups, g)
+                    gkeys = pi_chord.json.arr_push(gkeys, jstr(mut_key))
+                }
+            }
+        }
+        let projected = pi_chord.json.empty_arr()
+        for gi in 0..pi_chord.json.arr_len(groups.clone()) {
+            let g = pi_chord.json.arr_get(groups.clone(), gi)
+            let grows = pi_chord.json.get(g.clone(), "rows")
+            let mut_proj = project_group(grows.clone(), select_list.clone())
+            if having_text.len() > 0 {
+                let hrow = augment_row_with_aggregates(mut_proj.clone(), having_text.clone(), grows)
+                if !eval_condition(hrow, having_text.clone(), pi_chord.json.empty_arr()) { continue }
+            }
+            projected = pi_chord.json.arr_push(projected, mut_proj)
+        }
+        if order_text.len() > 0 {
+            let ord_items = split_top(order_text.clone(), ',')
+            let n = pi_chord.json.arr_len(projected.clone())
+            let i: u64 = 1
+            while i < n {
+                let keyrow = pi_chord.json.arr_get(projected.clone(), i)
+                let j = i
+                while j > 0 {
+                    let prev = pi_chord.json.arr_get(projected.clone(), j - 1)
+                    let cmp = compare_rows_expr(prev.clone(), keyrow.clone(), ord_items.clone())
+                    if cmp <= 0 { break }
+                    projected = pi_chord.json.arr_set(projected, j, prev)
+                    j -= 1
+                }
+                projected = pi_chord.json.arr_set(projected, j, keyrow)
+                i += 1
+            }
+        }
+        if mut_distinct { mut_final = distinct_rows(projected) } else { mut_final = projected }
+    } else {
+        if order_text.len() > 0 {
+            let ord_items = split_top(order_text.clone(), ',')
+            let n = pi_chord.json.arr_len(matched.clone())
+            let i: u64 = 1
+            while i < n {
+                let keyrow = pi_chord.json.arr_get(matched.clone(), i)
+                let j = i
+                while j > 0 {
+                    let prev = pi_chord.json.arr_get(matched.clone(), j - 1)
+                    let cmp = compare_rows_expr(prev.clone(), keyrow.clone(), ord_items.clone())
+                    if cmp <= 0 { break }
+                    matched = pi_chord.json.arr_set(matched, j, prev)
+                    j -= 1
+                }
+                matched = pi_chord.json.arr_set(matched, j, keyrow)
+                i += 1
+            }
+        }
+        let projected = apply_projection(matched.clone(), select_list.clone(), table_name.clone())
+        if mut_distinct { mut_final = distinct_rows(projected) } else { mut_final = projected }
+    }
+    if limit_n >= 0 || offset_n > 0 {
+        let n = pi_chord.json.arr_len(mut_final.clone())
+        let start = if offset_n < 0 { 0 } else if offset_n.to_u64() > n { n } else { offset_n.to_u64() }
+        let take = if limit_n < 0 { n - start } else if limit_n.to_u64() > n - start { n - start } else { limit_n.to_u64() }
+        let trimmed = pi_chord.json.empty_arr()
+        for i in 0..take { trimmed = pi_chord.json.arr_push(trimmed, pi_chord.json.arr_get(mut_final.clone(), start + i)) }
+        mut_final = trimmed
+    }
+    pi_chord.json.encode(mut_final)
+}
+
+fn distinct_rows(rows: std.json.Value) -> std.json.Value {
+    let out = pi_chord.json.empty_arr()
+    let seen = pi_chord.json.empty_arr()
+    for i in 0..pi_chord.json.arr_len(rows.clone()) {
+        let r = pi_chord.json.arr_get(rows.clone(), i)
+        let key = pi_chord.json.encode(r.clone())
+        let mut_dup = false
+        for j in 0..pi_chord.json.arr_len(seen.clone()) {
+            if pi_chord.json.as_str(pi_chord.json.arr_get(seen.clone(), j)) == key { mut_dup = true; break }
+        }
+        if !mut_dup {
+            out = pi_chord.json.arr_push(out, r)
+            seen = pi_chord.json.arr_push(seen, jstr(key))
+        }
+    }
+    out
+}
+
+fn compare_rows_expr(a: std.json.Value, b: std.json.Value, ord_items: Vec<str>) -> i64 {
+    for oi in 0..ord_items.len() {
+        let item = trim_text(ord_items[oi].clone())
+        let iu = upper_ascii(item.clone())
+        let mut_desc = false
+        let mut_expr = item.clone()
+        if iu.ends_with(" DESC") { mut_desc = true; mut_expr = trim_text(item[0..item.len() - 5].clone()) }
+        else if iu.ends_with(" ASC") { mut_expr = trim_text(item[0..item.len() - 4].clone()) }
+        let va = eval_expr(a.clone(), mut_expr.clone())
+        let vb = eval_expr(b.clone(), mut_expr.clone())
+        let cmp = compare_vals(va, vb)
+        if cmp != 0 { return if mut_desc { -cmp } else { cmp } }
+    }
+    0
+}
+
+fn split_alias(item: str) -> (str, str) {
+    let t = trim_text(item.clone())
+    let as_pos = find_top_word(t.clone(), " AS ")
+    if as_pos >= 0 {
+        return (trim_text(t[0..as_pos.to_u64()].clone()), strip_ident(t[as_pos.to_u64() + 4..t.len()].clone()))
+    }
+    (t, "".clone())
+}
+
+fn apply_projection(rows: std.json.Value, select_list: str, table: str) -> std.json.Value {
+    let _ = table
+    let sl = trim_text(select_list.clone())
+    if sl == "*" { return rows.clone() }
+    let items = split_top(sl.clone(), ',')
+    let out = pi_chord.json.empty_arr()
+    let nr = pi_chord.json.arr_len(rows.clone())
+    for ri in 0..nr {
+        let row = pi_chord.json.arr_get(rows.clone(), ri)
+        let acc = pi_chord.json.empty_obj()
+        for ii in 0..items.len() {
+            let item = trim_text(items[ii].clone())
+            let sad = split_alias(item.clone())
+            let expr = sad.0
+            let alias = sad.1
+            let key = projection_key(expr.clone(), alias.clone())
+            let v = eval_expr(row.clone(), expr.clone())
+            acc = pi_chord.json.set(acc, key, v)
+        }
+        out = pi_chord.json.arr_push(out, acc)
+    }
+    out
+}
+
+fn alter_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let after = trim_text(t[11..t.len()].clone())
+    let rest = after.clone()
+    let name_end = find_char(rest.clone(), ' ')
+    let name = strip_ident(rest[0..name_end].clone())
+    let tail = trim_text(rest[name_end..rest.len()].clone())
+    if !table_exists(db.clone(), name.clone()) { return err("ALTER TABLE: no such table ${name}") }
+    let tbl = get_table(db.clone(), name.clone())
+    let tu = upper_ascii(tail.clone())
+    if tu.starts_with("ADD COLUMN") || tu.starts_with("ADD ") {
+        let def = if tu.starts_with("ADD COLUMN ") { trim_text(tail[11..tail.len()].clone()) } else { trim_text(tail[4..tail.len()].clone()) }
+        let cdd = parse_column_def(def.clone())
+        let cn = cdd.0
+        let ct = cdd.1
+        let cols = vobj(tbl.clone(), "columns")
+        let exists = false
+        for i in 0..pi_chord.json.arr_len(cols.clone()) {
+            if vstr(pi_chord.json.arr_get(cols.clone(), i), "name") == cn { exists = true }
+        }
+        if exists { return pi_chord.json.encode(db) }
+        let ncols = pi_chord.json.arr_push(cols, pi_chord.json.obj([("name", jstr(cn.clone())), ("type", jstr(ct))]))
+        // existing rows get null for new column (absent column behaves null)
+        let ntbl = pi_chord.json.set(tbl, "columns", ncols)
+        return pi_chord.json.encode(put_table(db, name, ntbl))
+    }
+    if tu.starts_with("DROP COLUMN") {
+        let cn = strip_ident(trim_text(tail[11..tail.len()].clone()))
+        let cols = vobj(tbl.clone(), "columns")
+        let ncols = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(cols.clone()) {
+            let c = pi_chord.json.arr_get(cols.clone(), i)
+            if vstr(c.clone(), "name") != cn { ncols = pi_chord.json.arr_push(ncols, c) }
+        }
+        let rows = vobj(tbl.clone(), "rows")
+        let nrows = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(rows.clone()) {
+            nrows = pi_chord.json.arr_push(nrows, pi_chord.json.remove(pi_chord.json.arr_get(rows.clone(), i), cn.clone()))
+        }
+        let ntbl = pi_chord.json.set(pi_chord.json.set(tbl, "columns", ncols), "rows", nrows)
+        return pi_chord.json.encode(put_table(db, name, ntbl))
+    }
+    if tu.starts_with("RENAME COLUMN") {
+        let rem = trim_text(tail[13..tail.len()].clone())
+        let to_pos = find_ci(rem.clone(), " TO ")
+        if to_pos >= rem.len() { return err("ALTER TABLE: malformed RENAME COLUMN") }
+        let from = strip_ident(rem[0..to_pos].clone())
+        let to = strip_ident(rem[to_pos + 4..rem.len()].clone())
+        let cols = vobj(tbl.clone(), "columns")
+        let ncols = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(cols.clone()) {
+            let c = pi_chord.json.arr_get(cols.clone(), i)
+            if vstr(c.clone(), "name") == from {
+                ncols = pi_chord.json.arr_push(ncols, pi_chord.json.set(c, "name", jstr(to.clone())))
+            } else { ncols = pi_chord.json.arr_push(ncols, c) }
+        }
+        let rows = vobj(tbl.clone(), "rows")
+        let nrows = pi_chord.json.empty_arr()
+        for i in 0..pi_chord.json.arr_len(rows.clone()) {
+            let r = pi_chord.json.arr_get(rows.clone(), i)
+            let nr = r.clone()
+            if pi_chord.json.has(r.clone(), from.clone()) {
+                let v = pi_chord.json.get(r.clone(), from.clone())
+                nr = pi_chord.json.set(pi_chord.json.remove(r, from.clone()), to.clone(), v)
+            }
+            nrows = pi_chord.json.arr_push(nrows, nr)
+        }
+        let ntbl = pi_chord.json.set(pi_chord.json.set(tbl, "columns", ncols), "rows", nrows)
+        return pi_chord.json.encode(put_table(db, name, ntbl))
+    }
+    err("ALTER TABLE: unsupported change")
+}
+
+fn drop_stmt(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let u = upper_ascii(t.clone())
+    if u.starts_with("DROP INDEX") {
+        let rem = trim_text(t[10..t.len()].clone())
+        if upper_ascii(rem.clone()).starts_with("IF EXISTS") { rem = trim_text(rem[9..rem.len()].clone()) }
+        let name = strip_ident(rem.clone())
+        let idxs = vobj(db.clone(), "indexes")
+        return pi_chord.json.encode(pi_chord.json.set(db, "indexes", pi_chord.json.remove(idxs, name)))
+    }
+    if u.starts_with("DROP TABLE") {
+        let rem = trim_text(t[10..t.len()].clone())
+        if upper_ascii(rem.clone()).starts_with("IF EXISTS") { rem = trim_text(rem[9..rem.len()].clone()) }
+        let name = strip_ident(rem.clone())
+        return pi_chord.json.encode(pi_chord.json.set(db, "tables", pi_chord.json.remove(vobj(db.clone(), "tables"), name)))
+    }
+    err("DROP: unsupported statement")
+}
+
+fn exec_single(db: std.json.Value, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    if t.len() == 0 { return pi_chord.json.encode(db) }
+    if vbool(db.clone(), "closed", false) { return err("database is closed") }
+    let w = sql_upper_word(t.clone())
+    if w == "CREATE" {
+        let u = upper_ascii(t.clone())
+        if u.contains(" TABLE ") { return create_table_stmt(db, t) }
+        if u.contains(" INDEX ") { return create_index_stmt(db, t) }
+        return err("CREATE: unsupported statement")
+    }
+    if w == "INSERT" { return insert_stmt(db, t) }
+    if w == "UPDATE" { return update_stmt(db, t) }
+    if w == "DELETE" { return delete_stmt(db, t) }
+    if w == "ALTER" { return alter_stmt(db, t) }
+    if w == "SELECT" { return select_stmt(db, t) }
+    if w == "DROP" { return drop_stmt(db, t) }
+    if w == "PRAGMA" {
+        let u = upper_ascii(t.clone())
+        if u.starts_with("PRAGMA ENCODING") {
+            return pi_chord.json.encode(pi_chord.json.set(db, "encoding", jstr("UTF-8")))
+        }
+        let body = trim_text(t[6..t.len()].clone())
+        let eq = find_char(body.clone(), '=')
+        if eq < body.len() {
+            let pname = ascii_lower(trim_text(body[0..eq].clone()))
+            let pval = ascii_lower(trim_text(body[eq + 1..body.len()].clone()))
+            if pname == "journal_mode" {
+                return pi_chord.json.encode(pi_chord.json.set(db, "journalMode", jstr(pval)))
+            }
+            if pname == "encoding" {
+                return pi_chord.json.encode(pi_chord.json.set(db, "encoding", jstr("UTF-8")))
+            }
+        }
+        return pi_chord.json.encode(db)
+    }
+    if w == "BEGIN" || w == "COMMIT" || w == "ROLLBACK" { return pi_chord.json.encode(db) }
+    err("unsupported SQL: ${t}")
+}
+
+pub fn sqlite_exec(db_json: str, sql: str) -> str {
+    let db = pi_chord.json.parse(db_json)
+    let stmts = split_statements(sql.clone())
+    let cur = db
+    for i in 0..stmts.len() {
+        let res = exec_single(cur.clone(), stmts[i].clone())
+        if is_error(res.clone()) { return res }
+        cur = pi_chord.json.parse(res)
+    }
+    pi_chord.json.encode(cur)
+}
+
+pub fn sqlite_run(db_json: str, sql: str) -> str { sqlite_exec(db_json, sql) }
+
+pub fn sqlite_run_counted(db_json: str, sql: str) -> str {
+    let res = sqlite_exec(db_json, sql)
+    if is_error(res.clone()) { return res }
+    let db = pi_chord.json.parse(res.clone())
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("database", db),
+        ("count", pi_chord.json.numu(pi_chord.json.get_u64(pi_chord.json.parse(res), "changes", 0))),
+    ]))
+}
+
+pub fn sqlite_get(db_json: str, sql: str) -> str {
+    let res = select_stmt(pi_chord.json.parse(db_json), trim_text(sql.clone()))
+    if is_error(res.clone()) { return res }
+    let arr = pi_chord.json.parse(res)
+    let n = pi_chord.json.arr_len(arr.clone())
+    if n == 0 { return "{\"value\":null}" }
+    let v = pi_chord.json.arr_get(arr, 0)
+    pi_chord.json.encode(pi_chord.json.obj([("value", v)]))
+}
+
+pub fn sqlite_all(db_json: str, sql: str) -> str {
+    let t = trim_text(sql.clone())
+    let u = upper_ascii(t.clone())
+    if u.starts_with("SELECT") || u.starts_with("PRAGMA") {
+        if u.starts_with("PRAGMA") {
+            let db = pi_chord.json.parse(db_json)
+            let body = trim_text(t[6..t.len()].clone())
+            let eq = find_char(body.clone(), '=')
+            let pname_raw = if eq < body.len() { trim_text(body[0..eq].clone()) } else { trim_text(body.clone()) }
+            let pname = ascii_lower(pname_raw.clone())
+            if pname == "encoding" {
+                return pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.obj([("encoding", jstr("UTF-8"))])]))
+            }
+            if pname == "user_version" {
+                return pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.obj([("user_version", pi_chord.json.numu(0))])]))
+            }
+            if pname == "foreign_keys" {
+                return pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.obj([("foreign_keys", pi_chord.json.numu(1))])]))
+            }
+            if pname == "journal_mode" {
+                let jm = pi_chord.json.get_str(db.clone(), "journalMode")
+                let jm = if jm == "" { if vstr(db.clone(), "path") == ":memory:" { "memory".clone() } else { "wal".clone() } } else { jm }
+                return pi_chord.json.encode(pi_chord.json.arr([pi_chord.json.obj([("journal_mode", jstr(jm))])]))
+            }
+            if pname.starts_with("table_info") {
+                let lp = find_char(body.clone(), '(')
+                let rp = find_char(body.clone(), ')')
+                if lp < body.len() && rp < body.len() && rp > lp {
+                    let mut_tn = trim_text(body[lp + 1..rp].clone())
+                    if mut_tn.len() >= 2 && ((mut_tn.byte(0) == 39 && mut_tn.byte(mut_tn.len() - 1) == 39) || (mut_tn.byte(0) == 34 && mut_tn.byte(mut_tn.len() - 1) == 34)) {
+                        mut_tn = mut_tn[1..mut_tn.len() - 1].clone()
+                    }
+                    let tn = strip_ident(mut_tn)
+                    if table_exists(db.clone(), tn.clone()) {
+                        let tbl = get_table(db.clone(), tn.clone())
+                        let cols = vobj(tbl.clone(), "columns")
+                        let pks = vobj(tbl.clone(), "pk")
+                        let out = pi_chord.json.empty_arr()
+                        for ci in 0..pi_chord.json.arr_len(cols.clone()) {
+                            let col = pi_chord.json.arr_get(cols.clone(), ci)
+                            let cn = vstr(col.clone(), "name")
+                            let mut_pk: u64 = 0
+                            for pi in 0..pi_chord.json.arr_len(pks.clone()) {
+                                if pi_chord.json.as_str(pi_chord.json.arr_get(pks.clone(), pi)) == cn { mut_pk = pi + 1; break }
+                            }
+                            let mut_dflt = pi_chord.json.null()
+                            let defraw = vstr(col.clone(), "default")
+                            if defraw != "" {
+                                mut_dflt = pi_chord.json.jstr(defraw.clone())
+                            }
+                            let nn = pi_chord.json.get_bool(col.clone(), "notnull", false)
+                            let row = pi_chord.json.obj([
+                                ("cid", pi_chord.json.numu(ci)),
+                                ("name", jstr(cn.clone())),
+                                ("type", jstr(vstr(col, "type"))),
+                                ("notnull", pi_chord.json.numu(if nn { 1 } else { 0 })),
+                                ("dflt_value", mut_dflt),
+                                ("pk", pi_chord.json.numu(mut_pk)),
+                            ])
+                            out = pi_chord.json.arr_push(out, row)
+                        }
+                        return pi_chord.json.encode(out)
+                    }
+                }
+                return pi_chord.json.encode(pi_chord.json.empty_arr())
+            }
+            return pi_chord.json.encode(pi_chord.json.empty_arr())
+        }
+        return select_stmt(pi_chord.json.parse(db_json), t)
+    }
+    err("all: not a query")
+}
+
+pub fn sqlite_transaction(db_json: str, ops_json: str) -> str {
+    // ops: [{"op":"exec"|"run"|"run_counted"|"get"|"all","sql":...,"params":[...]}]
+    let ops = pi_chord.json.parse(ops_json)
+    let cur = pi_chord.json.parse(db_json)
+    let results = pi_chord.json.empty_arr()
+    let n = pi_chord.json.arr_len(ops.clone())
+    for i in 0..n {
+        let op = pi_chord.json.arr_get(ops.clone(), i)
+        let kind = vstr(op.clone(), "op")
+        let sql = vstr(op.clone(), "sql")
+        if kind == "all" {
+            let r = sqlite_all(pi_chord.json.encode(cur.clone()), sql)
+            if is_error(r.clone()) { return r }
+            results = pi_chord.json.arr_push(results, pi_chord.json.parse(r))
+        } else if kind == "get" {
+            let r = sqlite_get(pi_chord.json.encode(cur.clone()), sql)
+            if is_error(r.clone()) { return r }
+            results = pi_chord.json.arr_push(results, pi_chord.json.parse(r))
+        } else {
+            let r = sqlite_exec(pi_chord.json.encode(cur.clone()), sql)
+            if is_error(r.clone()) { return r }
+            cur = pi_chord.json.parse(r)
+            if kind == "run_counted" {
+                results = pi_chord.json.arr_push(results, pi_chord.json.numu(pi_chord.json.get_u64(cur.clone(), "changes", 0)))
+            } else {
+                results = pi_chord.json.arr_push(results, pi_chord.json.null())
+            }
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([
+        ("ok", pi_chord.json.bool(true)),
+        ("database", cur),
+        ("results", results),
+    ]))
+}
+
+pub fn validate_sqlite_schema_prefix(prefix: str) -> str {
+    let ok = prefix.len() > 0
+    if !ok { return err("Invalid SQLite schema prefix ${prefix}") }
+    let b0 = prefix.byte(0)
+    let first = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
+    if !first { return err("Invalid SQLite schema prefix ${prefix}") }
+    let i: u64 = 1
+    while i < prefix.len() {
+        let b = prefix.byte(i)
+        let good = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !good { return err("Invalid SQLite schema prefix ${prefix}") }
+        i += 1
+    }
+    let lower = std.text.ascii_lower_str(prefix.clone())
+    if lower.starts_with("sqlite_") { return err("SQLite schema prefix ${prefix} is reserved") }
+    "{\"ok\":true}"
+}
+
+pub fn validate_prefix_json(prefix: str) -> str { validate_sqlite_schema_prefix(prefix) }
+
+pub fn apply_sqlite_migrations(db_json: str, migrations_json: str, options_json: str) -> str {
+    let opts = pi_chord.json.parse(options_json)
+    let table = vstr(opts.clone(), "table")
+    let v = validate_sqlite_schema_prefix(table.clone())
+    if is_error(v.clone()) { return v }
+    let migrations = pi_chord.json.parse(migrations_json)
+    let n = pi_chord.json.arr_len(migrations.clone())
+    // Contiguous versions starting at 1, before touching the database
+    for i in 0..n {
+        let m = pi_chord.json.arr_get(migrations.clone(), i)
+        let ver = pi_chord.json.get_u64(m, "version", 0)
+        if ver != i + 1 { return err("SQLite migrations must have contiguous versions starting at 1") }
+    }
+    let db = pi_chord.json.parse(db_json)
+    // transaction: bootstrap metadata
+    let boot1 = "CREATE TABLE IF NOT EXISTS ${table} (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL CHECK (version >= 0)) STRICT"
+    let r1 = sqlite_exec(pi_chord.json.encode(db.clone()), boot1)
+    if is_error(r1.clone()) { return r1 }
+    db = pi_chord.json.parse(r1)
+    let r2 = sqlite_exec(pi_chord.json.encode(db.clone()), "INSERT OR IGNORE INTO ${table} (singleton, version) VALUES (1, 0)")
+    if is_error(r2.clone()) { return r2 }
+    db = pi_chord.json.parse(r2)
+    let r3 = sqlite_get(pi_chord.json.encode(db.clone()), "SELECT version FROM ${table} WHERE singleton = 1")
+    if is_error(r3.clone()) { return r3 }
+    let row = pi_chord.json.get(pi_chord.json.parse(r3), "value")
+    if row is .Null { return err("SQLite schema metadata is missing") }
+    let current = if n == 0 { 0u64 } else { pi_chord.json.get_u64(pi_chord.json.arr_get(migrations.clone(), n - 1), "version", 0) }
+    let current_ver = pi_chord.json.get_u64(row.clone(), "version", 0)
+    if current_ver > current {
+        return err("SQLite schema version ${current_ver} is newer than supported version ${current}")
+    }
+    for i in 0..n {
+        let m = pi_chord.json.arr_get(migrations.clone(), i)
+        let ver = pi_chord.json.get_u64(m.clone(), "version", 0)
+        if ver <= current_ver { continue }
+        let stmts = pi_chord.json.get(m.clone(), "statements")
+        let ns = pi_chord.json.arr_len(stmts.clone())
+        for si in 0..ns {
+            let stmt = pi_chord.json.as_str(pi_chord.json.arr_get(stmts.clone(), si))
+            let rr = sqlite_exec(pi_chord.json.encode(db.clone()), stmt)
+            if is_error(rr.clone()) { return rr }
+            db = pi_chord.json.parse(rr)
+        }
+        let upd = sqlite_exec(pi_chord.json.encode(db.clone()), "UPDATE ${table} SET version = ${ver} WHERE singleton = 1")
+        if is_error(upd.clone()) { return upd }
+        db = pi_chord.json.parse(upd)
+    }
+    pi_chord.json.encode(db)
+}
+
+// Bind rules of the Durable Object adapter: blobs become ArrayBuffers, bigint outside safe int refused.
+pub fn durable_object_bind_value(value_json: str) -> str {
+    let v = pi_chord.json.parse(value_json)
+    if v is .Number { value: n } {
+        // numbers here are decimal text; check integer safe range
+        let txt = n.text.clone()
+        if txt.contains(".") { return pi_chord.json.encode(pi_chord.json.obj([("value", v.clone())])) }
+        let parsed = std.num.parse_i64(txt.clone()) ?? 0
+        if parsed > 9007199254740991 || parsed < -9007199254740991 {
+            return err("Durable Object SQL cannot bind ${parsed} without losing precision")
+        }
+    }
+    pi_chord.json.encode(pi_chord.json.obj([("value", v)]))
+}
+
+pub fn durable_object_row(row_json: str) -> str {
+    let row = pi_chord.json.parse(row_json)
+    // BLOB conversion is represented in JSON as the same object; ArrayBuffer bytes stay as the JSON array it came as.
+    pi_chord.json.encode(row)
+}

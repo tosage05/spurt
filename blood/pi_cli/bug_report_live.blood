@@ -1,0 +1,859 @@
+/// `/bug` / `/share` live orchestration: classic ZIP output (utils/zip.ts),
+/// bug-report metadata/redaction/bundle (core/bug-report.ts + bug-report-upload.ts),
+/// and session upload transport (modes/interactive/{bug-report,session-share}.ts).
+namespace pi_cli.bug_report_live
+
+pub const BUG_REPORT_CUSTOM_ENTRY_TYPE: str = "pi.bug-report"
+pub const BUG_REPORT_SCHEMA_VERSION: u64 = 1
+pub const REDACTED: str = "<redacted>"
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if field_of(v, key) is .Some(x) { return x.as_bool() }
+    .None
+}
+
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    match env_opt("HOME") { .Some(h) => if h.len() > 0 { h } else { "." }, .None => "." }
+}
+
+pub fn agent_dir() -> str needs { std.sys.Env } {
+    match env_opt("PI_CODING_AGENT_DIR") {
+        .Some(d) => if d.len() > 0 { pi_base.types.resolve_path(d) } else { std.path.join(home_dir(), ".pi/agent") },
+        .None => std.path.join(home_dir(), ".pi/agent"),
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+// ---------------------------------------------------------------------------
+// utils/zip.ts (exact local/central ZIP records, deflate raw + crc32)
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((v & 0xff).to_u8())
+    b.push_byte(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((v & 0xff).to_u8())
+    b.push_byte(((v >> 8) & 0xff).to_u8())
+    b.push_byte(((v >> 16) & 0xff).to_u8())
+    b.push_byte(((v >> 24) & 0xff).to_u8())
+}
+
+fn dos_date_time(now_ts: std.time.Timestamp) -> (u64, u64) needs { std.sys.Clock } {
+    let dt = std.time.local(now_ts) catch { _ => std.time.utc(now_ts) }
+    let year: i64 = dt.date.year.to_i64()
+    if year < 1980 { year = 1980 }
+    let month = dt.date.month.to_u64()
+    let day = dt.date.day.to_u64()
+    let hour = dt.time.hour.to_u64()
+    let minute = dt.time.minute.to_u64()
+    let second = dt.time.second.to_u64()
+    let t = (hour << 11) | (minute << 5) | (second >> 1)
+    let d = ((year - 1980).to_u64() << 9) | (month << 5) | day
+    (t, d)
+}
+
+/// `createZipArchive(entries)` bytes. entries JSON: [{name, data}] (data UTF-8 str).
+pub fn zip_bytes_at(entries_json: str, now_ns: i64) -> Vec<u8> needs { std.sys.Clock } {
+    let entries = jparse(entries_json)
+    let ts = std.time.Timestamp { ns: now_ns }
+    let (dos_time, dos_day) = dos_date_time(ts)
+    let files = std.bytes.Bytes.with_capacity(1024)
+    let directory = std.bytes.Bytes.with_capacity(512)
+    let mut_offset: u64 = 0
+    let count: u64 = if entries.is_array() { entries.len() } else { 0 }
+    let i: u64 = 0
+    while i < count {
+        let ent = entries.at(i) ?? std.json.Value.Null
+        let name = str_field(ent.clone(), "name") ?? ""
+        let data_s = str_field(ent, "data") ?? ""
+        let name_bytes = std.bytes.of_str(name)
+        let data_bytes = std.bytes.of_str(data_s)
+        let compressed = std.compress.deflate.deflate(data_bytes.view_of())
+        let checksum = std.hash.crc32(data_bytes.view_of())
+        let cs: u64 = compressed.len()
+        let us: u64 = data_bytes.len()
+        let nl: u64 = name_bytes.len()
+        // local header
+        push_u32_le(mut files, 0x04034b50)
+        push_u16_le(mut files, 20)
+        push_u16_le(mut files, 0x0800)
+        push_u16_le(mut files, 8)
+        push_u16_le(mut files, dos_time)
+        push_u16_le(mut files, dos_day)
+        push_u32_le(mut files, checksum.to_u64())
+        push_u32_le(mut files, cs)
+        push_u32_le(mut files, us)
+        push_u16_le(mut files, nl)
+        push_u16_le(mut files, 0)
+        files.push_bytes(name_bytes.view_of())
+        for j in 0..compressed.len() { files.push_byte(compressed[j]) }
+        // central header
+        push_u32_le(mut directory, 0x02014b50)
+        push_u16_le(mut directory, 20)
+        push_u16_le(mut directory, 20)
+        push_u16_le(mut directory, 0x0800)
+        push_u16_le(mut directory, 8)
+        push_u16_le(mut directory, dos_time)
+        push_u16_le(mut directory, dos_day)
+        push_u32_le(mut directory, checksum.to_u64())
+        push_u32_le(mut directory, cs)
+        push_u32_le(mut directory, us)
+        push_u16_le(mut directory, nl)
+        push_u16_le(mut directory, 0)
+        push_u16_le(mut directory, 0)
+        push_u16_le(mut directory, 0)
+        push_u16_le(mut directory, 0)
+        push_u32_le(mut directory, 0)
+        push_u32_le(mut directory, mut_offset)
+        directory.push_bytes(name_bytes.view_of())
+        mut_offset += 30 + nl + cs
+        i += 1
+    }
+    let dir_len = directory.len()
+    files.push_bytes(directory.view_of())
+    // end of central directory
+    push_u32_le(mut files, 0x06054b50)
+    push_u16_le(mut files, 0)
+    push_u16_le(mut files, 0)
+    push_u16_le(mut files, count)
+    push_u16_le(mut files, count)
+    push_u32_le(mut files, dir_len)
+    push_u32_le(mut files, mut_offset)
+    push_u16_le(mut files, 0)
+    let mut_vec: Vec<u8> = Vec.with_capacity(files.len())
+    let view = files.view_of()
+    let k: u64 = 0
+    while k < view.len() { mut_vec.push(view[k]); k += 1 }
+    mut_vec
+}
+
+pub fn write_zip_archive(file_path: str, entries_json: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = zip_bytes_at(entries_json, std.sys.Clock.now().to_i64())
+    write_bytes_mkdir(file_path, bytes)
+}
+
+priv fn write_bytes_mkdir(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = pi_base.types.dirname(path.clone())
+    if dir.len() > 0 && dir != "." {
+        let mk = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk { return .Err("failed to write file") }
+    }
+    let ok = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("failed to write file") }
+    .Ok(())
+}
+
+/// Files shared by upload and zip from a bundle JSON: same contract as
+/// `bugReportFiles(bundle)` (name/contentType/data).
+pub fn bug_report_files_json(bundle_json: str) -> str {
+    pi_cli.upstream_core.bug_report_files_json(bundle_json)
+}
+
+/// Write `pi-bug-report-<id>.zip` into cwd (or explicit path) from bundle JSON.
+/// Returns `{ok:true,path,id}` or `{ok:false,error}`.
+pub fn write_bug_report_archive_json(bundle_json: str, file_path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let bundle = jparse(bundle_json)
+    let meta = field_of(bundle.clone(), "metadata") ?? pi_base.types.empty_object()
+    let id = str_field(meta, "id") ?? ""
+    let mut_path = file_path.clone()
+    if mut_path.len() == 0 {
+        let cwd = env_opt("PWD") ?? "."
+        let base = if id.len() > 0 { pi_cli.upstream_core.bug_report_archive_file_name(id.clone()) } else { "pi-bug-report.zip".clone() }
+        mut_path = std.path.join(if cwd.len() > 0 { cwd } else { "." }, base)
+    }
+    let files_json = pi_cli.upstream_core.bug_report_files_json(bundle_json)
+    let files = jparse(files_json)
+    let entries = "["
+    if files.is_array() {
+        let i: u64 = 0
+        while i < files.len() {
+            let f = files.at(i) ?? std.json.Value.Null
+            if i > 0 { entries.push(",") }
+            let o = std.json.object()
+            o.push("name", jstr(str_field(f.clone(), "name") ?? ""))
+            o.push("data", jstr(str_field(f, "data") ?? ""))
+            entries.push(std.json.Value.encode(o.finish()))
+            i += 1
+        }
+    }
+    entries.push("]")
+    match write_zip_archive(mut_path.clone(), entries) {
+        .Ok(_) => {
+            let out = std.json.object()
+            out.push("ok", std.json.Value.Bool { value: true })
+            out.push("path", jstr(mut_path))
+            out.push("id", jstr(id))
+            std.json.Value.encode(out.finish())
+        },
+        .Err(e) => {
+            let out = std.json.object()
+            out.push("ok", std.json.Value.Bool { value: false })
+            out.push("error", jstr(e))
+            std.json.Value.encode(out.finish())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bug report metadata / diagnostics / bundle
+// ---------------------------------------------------------------------------
+
+pub fn is_sensitive_key(key: str) -> bool { pi_cli.upstream_core.is_sensitive_key(key) }
+pub fn redact_url(value: str) -> str { pi_cli.upstream_core.redact_url(value) }
+pub fn redact_json_value_json(value_json: str) -> str { pi_cli.upstream_core.redact_json_value_json(value_json) }
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match env_opt(name) {
+        .Some(v) => v.len() > 0 && v != "0" && v != "false",
+        .None => false,
+    }
+}
+
+/// Exact `collectEnvironment()` shape (versions/platform from process environment).
+pub fn collect_environment_json() -> str needs { std.sys.Env, std.sys.Clock } {
+    let env = env_opt("SHELL") ?? ""
+    let mut_shell = ""
+    if env.len() > 0 {
+        let parts = env.split("/")
+        if parts.len() > 0 { mut_shell = parts[parts.len() - 1].clone() }
+    }
+    let term = env_opt("TERM") ?? ""
+    let program = env_opt("TERM_PROGRAM") ?? ""
+    let program_ver = env_opt("TERM_PROGRAM_VERSION") ?? ""
+    let colorterm = env_opt("COLORTERM") ?? ""
+    let pi_envs: Vec<str> = Vec.new()
+    for p in std.sys.Env.vars() {
+        if p.0.starts_with("PI_") { pi_envs.push(p.0.clone()) }
+    }
+    pi_envs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let env_list = std.json.object()
+    let arr = std.buf.new<std.json.Value>()
+    for name in pi_envs { std.buf.push(mut arr, jstr(name)) }
+    let o = std.json.object()
+    o.push("version", jstr("1.12.0"))
+    o.push("userAgent", jstr("pi/1.12.0 (cli-agent)"))
+    o.push("runtime", jstr("node/v${env_opt("PI_NODE_VERSION") ?? "0.0.0"}"))
+    o.push("platform", jstr(env_opt("PI_PLATFORM") ?? "linux"))
+    o.push("arch", jstr(env_opt("PI_ARCH") ?? "x64"))
+    o.push("osRelease", jstr(env_opt("PI_OS_RELEASE") ?? ""))
+    o.push("osVersion", jstr(env_opt("PI_OS_VERSION") ?? ""))
+    o.push("shell", if mut_shell.len() > 0 { jstr(mut_shell) } else { std.json.Value.Null })
+    let term_obj = std.json.object()
+    term_obj.push("term", if term.len() > 0 { jstr(term) } else { std.json.Value.Null })
+    term_obj.push("program", if program.len() > 0 { jstr(program) } else { std.json.Value.Null })
+    term_obj.push("programVersion", if program_ver.len() > 0 { jstr(program_ver) } else { std.json.Value.Null })
+    term_obj.push("colorterm", if colorterm.len() > 0 { jstr(colorterm) } else { std.json.Value.Null })
+    term_obj.push("tmux", std.json.Value.Bool { value: env_flag("TMUX") })
+    term_obj.push("ssh", std.json.Value.Bool { value: env_flag("SSH_CONNECTION") || env_flag("SSH_CLIENT") || env_flag("SSH_TTY") })
+    term_obj.push("ci", std.json.Value.Bool { value: env_flag("CI") })
+    o.push("terminal", term_obj.finish())
+    o.push("piEnvironmentVariables", std.json.Value.List { items: arr })
+    std.json.Value.encode(o.finish())
+}
+
+fn redact_settings_json(settings: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if settings is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != "trackingId" && keys[i] != "deviceId" {
+                out.push(keys[i].clone(), values[i].clone())
+            }
+            i += 1
+        }
+    }
+    let encoded = std.json.Value.encode(out.finish())
+    jparse(redact_json_value_json(encoded))
+}
+
+/// `collectBugReportMetadata(options)` from JSON options containing id?, hint?,
+/// sessionId, cwd, includeSession, includeSummary, messageCount, model?, modelRuntime?,
+/// thinkingLevel, extensions, extensionErrors, globalSettings, projectSettings.
+pub fn collect_bug_report_metadata_json(options_json: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let opts = jparse(options_json)
+    let hint_raw = str_field(opts.clone(), "hint") ?? ""
+    let hint = hint_raw.trim()
+    let id = str_field(opts.clone(), "id") ?? ""
+    let mut_id = id
+    if mut_id.len() == 0 {
+        let raw = std.sys.Random.bytes(16u64) ?? []
+        let hx = std.enc.hex_str(raw)
+        mut_id = if hx.len() >= 32 { "${hx[0..8]}-${hx[8..12]}-7${hx[13..16]}-8${hx[17..20]}-${hx[20..32]}" } else { "00000000-0000-7000-8000-000000000000" }
+    }
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let include_session = bool_field(opts.clone(), "includeSession") ?? false
+    let include_summary = bool_field(opts.clone(), "includeSummary") ?? false
+    let o = std.json.object()
+    o.push("schemaVersion", std.json.Value.from_u64(BUG_REPORT_SCHEMA_VERSION))
+    o.push("id", jstr(mut_id))
+    o.push("createdAt", jstr(ts))
+    o.push("hint", if hint.len() > 0 { jstr(hint) } else { std.json.Value.Null })
+    o.push("environment", jparse(collect_environment_json()))
+    let sess = std.json.object()
+    sess.push("id", jstr(str_field(opts.clone(), "sessionId") ?? ""))
+    sess.push("included", std.json.Value.Bool { value: include_session })
+    sess.push("summaryIncluded", std.json.Value.Bool { value: include_summary })
+    let msg_count = field_of(opts.clone(), "messageCount") ?? std.json.Value.from_u64(0)
+    sess.push("messageCount", msg_count)
+    if include_session { sess.push("cwd", jstr(str_field(opts.clone(), "cwd") ?? "")) }
+    o.push("session", sess.finish())
+    // model description
+    let model = field_of(opts.clone(), "model") ?? std.json.Value.Null
+    if model.is_null() {
+        o.push("model", std.json.Value.Null)
+    } else {
+        let m = std.json.object()
+        m.push("provider", jstr(str_field(model.clone(), "provider") ?? ""))
+        m.push("id", jstr(str_field(model.clone(), "id") ?? ""))
+        m.push("name", jstr(str_field(model.clone(), "name") ?? ""))
+        m.push("api", jstr(str_field(model.clone(), "api") ?? ""))
+        m.push("baseUrl", jstr(redact_url(str_field(model.clone(), "baseUrl") ?? "")))
+        m.push("reasoning", std.json.Value.Bool { value: bool_field(model.clone(), "reasoning") ?? false })
+        if field_of(model.clone(), "input") is .Some(iv) { m.push("input", iv) } else { m.push("input", jparse("[]")) }
+        m.push("contextWindow", field_of(model.clone(), "contextWindow") ?? std.json.Value.from_u64(0))
+        m.push("maxTokens", field_of(model.clone(), "maxTokens") ?? std.json.Value.from_u64(0))
+        let sp = field_of(model.clone(), "samplingParams") ?? std.json.Value.Null
+        if sp.is_null() { m.push("samplingParams", std.json.Value.Null) } else { m.push("samplingParams", jparse(redact_json_value_json(std.json.Value.encode(sp)))) }
+        let compat = field_of(model.clone(), "compat") ?? std.json.Value.Null
+        if compat.is_null() { m.push("compat", std.json.Value.Null) } else { m.push("compat", jparse(redact_json_value_json(std.json.Value.encode(compat)))) }
+        let tlm = field_of(model.clone(), "thinkingLevelMap") ?? std.json.Value.Null
+        m.push("thinkingLevelMap", tlm)
+        let hdrs = field_of(model, "headers") ?? pi_base.types.empty_object()
+        let hk = pi_base.types.obj_keys(hdrs)
+        hk.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let arr = std.buf.new<std.json.Value>()
+        for k in hk { std.buf.push(mut arr, jstr(k)) }
+        m.push("headerNames", std.json.Value.List { items: arr })
+        o.push("model", m.finish())
+    }
+    // provider describe (from opts.provider or model/provider map)
+    let provider = field_of(opts.clone(), "provider") ?? std.json.Value.Null
+    if provider.is_null() {
+        o.push("provider", std.json.Value.Null)
+    } else {
+        let p = std.json.object()
+        p.push("id", jstr(str_field(provider.clone(), "id") ?? ""))
+        p.push("name", jstr(str_field(provider.clone(), "name") ?? ""))
+        let bu = str_field(provider.clone(), "baseUrl") ?? ""
+        p.push("baseUrl", if bu.len() > 0 { jstr(redact_url(bu)) } else { std.json.Value.Null })
+        let hdrs = field_of(provider.clone(), "headers") ?? pi_base.types.empty_object()
+        let hk = pi_base.types.obj_keys(hdrs)
+        hk.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let arr = std.buf.new<std.json.Value>()
+        for k in hk { std.buf.push(mut arr, jstr(k)) }
+        p.push("headerNames", std.json.Value.List { items: arr })
+        p.push("authTypes", field_of(provider.clone(), "authTypes") ?? jparse("[]"))
+        p.push("authStatus", field_of(provider.clone(), "authStatus") ?? std.json.Value.Null)
+        p.push("usingOAuth", field_of(provider.clone(), "usingOAuth") ?? std.json.Value.Bool { value: false })
+        p.push("registeredByExtension", field_of(provider, "registeredByExtension") ?? std.json.Value.Bool { value: false })
+        o.push("provider", p.finish())
+    }
+    o.push("thinkingLevel", field_of(opts.clone(), "thinkingLevel") ?? jstr("off"))
+    let exts = field_of(opts.clone(), "extensions") ?? jparse("[]")
+    o.push("extensions", exts)
+    o.push("extensionErrors", field_of(opts.clone(), "extensionErrors") ?? jparse("[]"))
+    let settings = std.json.object()
+    settings.push("global", redact_settings_json(field_of(opts.clone(), "globalSettings") ?? pi_base.types.empty_object()))
+    settings.push("project", redact_settings_json(field_of(opts, "projectSettings") ?? pi_base.types.empty_object()))
+    o.push("settings", settings.finish())
+    std.json.Value.encode(o.finish())
+}
+
+/// `collectBugReportDiagnostics(sessionManager, crashes)` from a JSONL session file path.
+pub fn collect_bug_report_diagnostics_json(session_file: str, crashes_json: str) -> str needs { std.sys.Fs } {
+    pi_sessions.sessions.bug_report_diagnostics(session_file, crashes_json)
+}
+
+/// Build bundle from options: metadata (or options fields), diagnostics, sessionJsonl?, summary?.
+pub fn build_bug_report_bundle_json(request_json: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let req = jparse(request_json)
+    let metadata = if field_of(req.clone(), "metadata") is .Some(m) { m } else {
+        jparse(collect_bug_report_metadata_json(std.json.Value.encode(req.clone())))
+    }
+    let diagnostics = if field_of(req.clone(), "diagnostics") is .Some(d) { d } else {
+        let sf = str_field(req.clone(), "sessionFile") ?? ""
+        let crashes = field_of(req.clone(), "crashes") ?? jparse("[]")
+        if sf.len() > 0 { jparse(pi_sessions.sessions.bug_report_diagnostics(sf, std.json.Value.encode(crashes))) }
+        else {
+            let o = std.json.object()
+            o.push("schemaVersion", std.json.Value.from_u64(BUG_REPORT_SCHEMA_VERSION))
+            o.push("sessionId", jstr(str_field(req.clone(), "sessionId") ?? ""))
+            o.push("entryCount", std.json.Value.from_u64(0))
+            o.push("assistantMessageCount", std.json.Value.from_u64(0))
+            o.push("assistant", jparse("[]"))
+            o.push("crashes", crashes)
+            o.finish()
+        }
+    }
+    let o = std.json.object()
+    o.push("metadata", metadata)
+    o.push("diagnostics", diagnostics)
+    if field_of(req.clone(), "sessionJsonl") is .Some(sj) { o.push("sessionJsonl", sj) }
+    else if bool_field(req.clone(), "includeSession") ?? false {
+        let sf = str_field(req.clone(), "sessionFile") ?? ""
+        if sf.len() > 0 {
+            // Serialize branch with a pi.share trailing entry derived from state or empty.
+            let state = field_of(req.clone(), "state") ?? jstr("{}")
+            let mutated = jparse(pi_sessions.export.export_share_jsonl(sf, "/tmp/pi-bug-report-share-${std.sys.Clock.now()}.jsonl", std.json.Value.encode(state)))
+            if bool_field(mutated.clone(), "ok") ?? false {
+                let path = str_field(mutated, "path") ?? ""
+                if path.len() > 0 {
+                    let body = read_text_opt(path.clone()) ?? ""
+                    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+                    o.push("sessionJsonl", jstr(body))
+                }
+            }
+        }
+    }
+    if field_of(req.clone(), "summary") is .Some(sm) { o.push("summary", sm) }
+    std.json.Value.encode(o.finish())
+}
+
+/// Record the bug report custom entry in the session and clear crashes when attached.
+pub fn record_bug_report_in_session(session_file: str, bundle_json: str, delivery: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let bundle = jparse(bundle_json)
+    let meta = field_of(bundle.clone(), "metadata") ?? pi_base.types.empty_object()
+    let diagnostics = field_of(bundle, "diagnostics") ?? pi_base.types.empty_object()
+    let data = std.json.object()
+    data.push("id", jstr(str_field(meta.clone(), "id") ?? ""))
+    data.push("createdAt", jstr(str_field(meta.clone(), "createdAt") ?? ""))
+    let hv = field_of(meta.clone(), "hint") ?? std.json.Value.Null
+    data.push("hint", hv)
+    let sess = field_of(meta, "session") ?? pi_base.types.empty_object()
+    data.push("sessionIncluded", std.json.Value.Bool { value: bool_field(sess.clone(), "included") ?? false })
+    data.push("summaryIncluded", std.json.Value.Bool { value: bool_field(sess, "summaryIncluded") ?? false })
+    data.push("delivery", jstr(delivery))
+    if path.len() > 0 { data.push("path", jstr(path)) }
+    let appended = pi_sessions.sessions.session_append_custom_entry(session_file.clone(), BUG_REPORT_CUSTOM_ENTRY_TYPE.clone(), std.json.Value.encode(data.finish()))
+    let crashes = field_of(jparse(bundle_json), "diagnostics") ?? pi_base.types.empty_object()
+    let crash_arr = field_of(crashes, "crashes") ?? jparse("[]")
+    if crash_arr.is_array() && crash_arr.len() > 0 {
+        let crash_path = std.path.join(agent_dir(), "crashes.json")
+        pi_cli.upstream_core.clear_crash_log(crash_path)
+    }
+    appended
+}
+
+// ---------------------------------------------------------------------------
+// bug-report upload (multipart POST /v1/bug-reports)
+// ---------------------------------------------------------------------------
+
+fn radius_gateway() -> str needs { std.sys.Env } {
+    pi_base.core_extra.get_radius_gateway_url()
+}
+
+/// Read the Radius credential from auth.json/env and refresh an OAuth token that is
+/// within five minutes of expiry. Returns empty when unavailable.
+pub fn radius_token_json() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client, std.sys.Random } {
+    let path = std.path.join(agent_dir(), "auth.json")
+    let text_opt = read_text_opt(path)
+    if text_opt is .Some(tx) {
+        let root = jparse(tx)
+        let entry = field_of(root, "radius") ?? std.json.Value.Null
+        if !entry.is_null() {
+            let kind = str_field(entry.clone(), "type") ?? ""
+            if kind == "api_key" {
+                let key = str_field(entry, "key") ?? ""
+                if key.len() > 0 { return std.json.encode(jstr(key)) }
+            }
+            if kind == "oauth" {
+                let mut_cred = entry.clone()
+                let exp = field_of(entry.clone(), "expires") ?? std.json.Value.from_u64(0)
+                let now_ms = pi_sessions.sessions.now_ms()
+                let exp_ms = if exp.as_f64() is .Some(f) { f.to_u64() } else if exp.as_u64() is .Some(n) { n } else { 0u64 }
+                if exp_ms <= now_ms + 300000u64 {
+                    let opts = jparse("{\"gateway\":${std.json.encode(pi_base.core_extra.get_radius_gateway_url())}}")
+                    let refreshed_text = pi_providers.oauth.refresh("radius", std.json.Value.encode(entry), opts)
+                    let refreshed = jparse(refreshed_text)
+                    if field_of(refreshed.clone(), "error") is .None {
+                        mut_cred = jparse(pi_cli.auth_live.normalize_oauth_expiry_public(std.json.Value.encode(refreshed)))
+                    }
+                }
+                let access = str_field(mut_cred, "access") ?? ""
+                if access.len() > 0 { return std.json.encode(jstr(access)) }
+            }
+        }
+    }
+    if env_opt("RADIUS_API_KEY") is .Some(v) {
+        if v.len() > 0 { return std.json.encode(jstr(v)) }
+    }
+    "null".clone()
+}
+
+priv fn upload_error_json(msg: str) -> str {
+    let out = std.json.object()
+    out.push("ok", std.json.Value.Bool { value: false })
+    out.push("message", jstr(msg))
+    std.json.Value.encode(out.finish())
+}
+
+/// `uploadBugReport(bundle, options)`: multipart POST to `{gateway}/v1/bug-reports`.
+/// options: {token?, gatewayUrl?, boundary?}. Returns `{ok:true,id}` or
+/// `{ok:false,message}` with the exact upstream error text.
+pub fn upload_bug_report_json(bundle_json: str, options_json: str) -> str needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let opts = jparse(options_json)
+    let token = str_field(opts.clone(), "token") ?? ""
+    let gateway = if str_field(opts.clone(), "gatewayUrl") is .Some(g) { if g.len() > 0 { g } else { radius_gateway() } } else { radius_gateway() }
+    let boundary = if str_field(opts.clone(), "boundary") is .Some(b) { if b.len() > 0 { b } else { "----pi-bug-report-boundary".clone() } } else {
+        let raw = std.sys.Random.bytes(12u64) ?? []
+        "----pi-bug-report-${std.enc.hex_str(raw)}"
+    }
+    let files = jparse(pi_cli.upstream_core.bug_report_files_json(bundle_json))
+    let body = std.bytes.Bytes.with_capacity(2048)
+    if files.is_array() {
+        let i: u64 = 0
+        while i < files.len() {
+            let f = files.at(i) ?? std.json.Value.Null
+            let name = str_field(f.clone(), "name") ?? ""
+            let mime = str_field(f.clone(), "contentType") ?? "application/octet-stream"
+            let data = str_field(f, "data") ?? ""
+            body.push_str("--${boundary}\r\n")
+            body.push_str("Content-Disposition: form-data; name=\"${name}\"; filename=\"${name}\"\r\n")
+            body.push_str("Content-Type: ${mime}\r\n\r\n")
+            body.push_str(data)
+            body.push_str("\r\n")
+            i += 1
+        }
+    }
+    body.push_str("--${boundary}--\r\n")
+    let body_text = body.to_str() catch { _ => "" }
+    let base = pi_base.core_extra.normalize_radius_gateway_url(gateway)
+    let url = "${base}/v1/bug-reports"
+    let mut_req: http.ClientRequest = http.ClientRequest.post(url)
+    let ct = http.ClientTimeout { connect_ms: 30000u64, headers_ms: 30000u64, total_ms: 60000u64, idle_ms: 60000u64 }
+    mut_req = mut_req.with_timeout(ct)
+    if token.len() > 0 {
+        let h1 = try { mut_req.with_header("Authorization", "Bearer ${token}")? } catch { _ => return upload_error_json("Bug report upload failed: invalid Authorization header") }
+        mut_req = h1
+    }
+    let h2 = try { mut_req.with_header("Content-Type", "multipart/form-data; boundary=${boundary}")? } catch { _ => return upload_error_json("Bug report upload failed: invalid Content-Type header") }
+    mut_req = h2
+    mut_req = mut_req.with_text_body(body_text)
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some(http.Client.execute(mut_req)?) } catch { _ => Option.None }
+    match resp_opt {
+        .Some(resp) => {
+            let text = std.text.from_utf8_lossy(resp.bytes())
+            let parsed = jparse(text)
+            let ok_body = bool_field(parsed.clone(), "ok") ?? false
+            if resp.status >= 200u16 && resp.status <= 299u16 && ok_body {
+                let br = field_of(parsed.clone(), "bug_report") ?? pi_base.types.empty_object()
+                let id = str_field(br, "id") ?? ""
+                if id.len() > 0 {
+                    let out = std.json.object()
+                    out.push("ok", std.json.Value.Bool { value: true })
+                    out.push("id", jstr(id))
+                    return std.json.Value.encode(out.finish())
+                }
+            }
+            let mut_detail = str_field(parsed.clone(), "description") ?? str_field(parsed, "error") ?? ""
+            if mut_detail.len() == 0 {
+                mut_detail = if resp.status == 400u16 { "Bad Request".clone() } else { "${resp.status}" }
+            }
+            let out = std.json.object()
+            out.push("ok", std.json.Value.Bool { value: false })
+            out.push("message", jstr("Bug report upload failed: ${mut_detail}"))
+            std.json.Value.encode(out.finish())
+        },
+        .None => {
+            let out = std.json.object()
+            out.push("ok", std.json.Value.Bool { value: false })
+            out.push("message", jstr("Bug report upload failed: fetch failed"))
+            std.json.Value.encode(out.finish())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /share orchestration (Radius artifact upload + gh gist fallback)
+// ---------------------------------------------------------------------------
+
+priv fn run_capture(program: str, args_json: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    let args_v = jparse(args_json)
+    if args_v.is_array() {
+        let i: u64 = 0
+        while i < args_v.len() {
+            if (args_v.at(i) ?? std.json.Value.Null).as_str() is .Some(s) { std.sys.arg(mut cmd, s) }
+            i += 1
+        }
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => return "{\"started\":false,\"code\":null,\"stdout\":\"\",\"stderr\":\"\"}" }
+    child.close_stdin()
+    let limit_ns = timeout_ms * 1_000_000u64
+    let wr: Option<std.sys.Exit> = try { child.wait_within(limit_ns)? } catch { std.sys.IoError { .. } => Option.None }
+    let out = if wr is .Some(_) {
+        try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
+    } else {
+        child.abort()
+        std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true, elapsed_ms: 0 }
+    }
+    let code: i64 = match out.status {
+        .Code { code: c } => c.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        _ => -1,
+    }
+    let o = std.json.object()
+    o.push("started", std.json.Value.Bool { value: true })
+    if code < 0 { o.push("code", std.json.Value.Null) } else { o.push("code", std.json.Value.from_i64(code)) }
+    o.push("stdout", jstr(out.stdout))
+    o.push("stderr", jstr(out.stderr))
+    std.json.Value.encode(o.finish())
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Live Radius artifact upload matching tryShareViaRadius wire semantics. Blood's
+/// http.Client supplies the Content-Length framing itself, so unlike the upstream
+/// fetch header list only Authorization and Content-Type are set explicitly.
+pub fn radius_upload_live_json(gateway: str, token: str, body: str, timeout_ms: u64) -> str needs { http.Client } {
+    let url = pi_sessions.share.radius_artifact_url(gateway)
+    let body_bytes = std.bytes.of_str(body.clone())
+    let mut_req: http.ClientRequest = http.ClientRequest.post(url)
+    let ct = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    mut_req = mut_req.with_timeout(ct)
+    let h1 = try { mut_req.with_header("Authorization", "Bearer ${token}")? } catch { _ => return "{\"ok\":false,\"message\":${pi_cli.args.json_escape("Failed to upload Radius artifact: invalid Authorization header")}}" }
+    mut_req = h1
+    let h2 = try { mut_req.with_header("Content-Type", "application/x-ndjson")? } catch { _ => return "{\"ok\":false,\"message\":${pi_cli.args.json_escape("Failed to upload Radius artifact: invalid Content-Type header")}}" }
+    mut_req = h2
+    let _ = body_bytes.len()
+    mut_req = mut_req.with_text_body(body)
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some(http.Client.execute(mut_req)?) } catch { _ => Option.None }
+    match resp_opt {
+        .Some(resp) => {
+            let body_text = std.text.from_utf8_lossy(resp.bytes())
+            pi_sessions.share.radius_upload_result_json(resp.status, body_text)
+        },
+        .None => "{\"ok\":false,\"message\":${pi_cli.args.json_escape("Failed to upload Radius artifact: fetch failed")}}",
+    }
+}
+
+/// `/share`: export JSONL (with pi.share trailing entry), upload to Radius when a token is
+/// available, or create a private GitHub gist via `gh`. Returns
+/// `{ok:true,status,url?,gistUrl?}` or `{ok:false,error}`.
+pub fn share_session_json(request_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let req = jparse(request_json)
+    let session_file = str_field(req.clone(), "sessionFile") ?? ""
+    let state_json = std.json.Value.encode(field_of(req.clone(), "state") ?? jstr("{}"))
+    let destination = str_field(req.clone(), "destination") ?? "auto"
+    let mut_token = str_field(req.clone(), "token") ?? ""
+    if mut_token.len() == 0 && destination != "gist" {
+        let tk = jparse(radius_token_json())
+        if tk.as_str() is .Some(s) { mut_token = s }
+    }
+    let tmpbase = env_opt("TMPDIR") ?? "/tmp"
+    let tmp_ok = try { std.sys.Fs.exists(tmpbase.clone())? } catch { std.sys.IoError { .. } => false }
+    if !tmp_ok {
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to export session: ENOENT: no such file or directory"))
+        return std.json.Value.encode(o.finish())
+    }
+    let rnd = std.enc.hex_str(std.sys.Random.bytes(8u64) ?? [])
+    let jsonl_file = std.path.join(tmpbase.clone(), "pi-share-${rnd}.jsonl")
+    let html_file = std.path.join(tmpbase.clone(), "pi-share-${rnd}.html")
+    let exported = jparse(pi_sessions.export.export_share_jsonl(session_file.clone(), jsonl_file.clone(), state_json))
+    if !(bool_field(exported.clone(), "ok") ?? false) {
+        let err = str_field(exported, "error") ?? "failed to export session"
+        remove_if_exists(jsonl_file)
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to export session: ${err}"))
+        return std.json.Value.encode(o.finish())
+    }
+    if destination != "gist" {
+        if mut_token.len() > 0 {
+            let body = read_text_opt(jsonl_file.clone()) ?? ""
+            let gateway = str_field(req.clone(), "gatewayUrl") ?? radius_gateway()
+            let up = jparse(radius_upload_live_json(gateway, mut_token, body, 30000u64))
+            remove_if_exists(jsonl_file)
+            if bool_field(up.clone(), "ok") ?? false {
+                let url = str_field(up, "url") ?? ""
+                let status = pi_sessions.share.radius_share_status_json(url.clone())
+                let status_text = jparse(status).as_str() ?? ""
+                let o = std.json.object()
+                o.push("ok", std.json.Value.Bool { value: true })
+                o.push("status", jstr(status_text))
+                o.push("url", jstr(url))
+                return std.json.Value.encode(o.finish())
+            }
+            let msg = str_field(up, "message") ?? "Failed to upload Radius artifact: unknown error"
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool { value: false })
+            o.push("error", jstr(msg))
+            return std.json.Value.encode(o.finish())
+        }
+        if destination == "radius" {
+            remove_if_exists(jsonl_file)
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool { value: false })
+            o.push("error", jstr(pi_sessions.share.RADIUS_AUTH_MISSING))
+            return std.json.Value.encode(o.finish())
+        }
+    }
+    // Gist path.
+    let auth_check = jparse(run_capture("gh", "[\"auth\",\"status\"]", 15000u64))
+    if !(bool_field(auth_check.clone(), "started") ?? false) {
+        remove_if_exists(jsonl_file)
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr(pi_sessions.share.GIST_NOT_INSTALLED))
+        return std.json.Value.encode(o.finish())
+    }
+    let auth_code = field_of(auth_check.clone(), "code") ?? std.json.Value.Null
+    if !(auth_code.as_i64() is .Some(0)) && !(auth_code.as_u64() is .Some(0)) {
+        remove_if_exists(jsonl_file)
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr(pi_sessions.share.GIST_LOGIN_REQUIRED))
+        return std.json.Value.encode(o.finish())
+    }
+    let theme = str_field(req, "themeName") ?? "dark"
+    let html_res = jparse(pi_sessions.export.export_html_theme(session_file, html_file.clone(), theme))
+    if !(bool_field(html_res.clone(), "ok") ?? true) {
+        let err = str_field(html_res, "error") ?? "failed to export html"
+        remove_if_exists(jsonl_file)
+        remove_if_exists(html_file)
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to export session: ${err}"))
+        return std.json.Value.encode(o.finish())
+    }
+    let gist_args = "[\"gist\",\"create\",\"--public=false\",${std.json.encode(html_file.clone())}]"
+    let res = jparse(run_capture("gh", gist_args, 30000u64))
+    remove_if_exists(jsonl_file)
+    remove_if_exists(html_file.clone())
+    let started = bool_field(res.clone(), "started") ?? false
+    if !started {
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to create gist: spawn gh ENOENT"))
+        return std.json.Value.encode(o.finish())
+    }
+    let code_ok = (field_of(res.clone(), "code") ?? std.json.Value.Null).as_i64() == .Some(0) || (field_of(res.clone(), "code") ?? std.json.Value.Null).as_u64() == .Some(0)
+    if !code_ok {
+        let stderr = str_field(res.clone(), "stderr") ?? ""
+        let detail = stderr.trim()
+        let shown = if detail.len() > 0 { detail } else { "Unknown error".clone() }
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to create gist: ${shown}"))
+        return std.json.Value.encode(o.finish())
+    }
+    let out_text = str_field(res, "stdout") ?? ""
+    let parsed = jparse(pi_sessions.share.parse_gist_output_json(out_text))
+    if !(bool_field(parsed.clone(), "ok") ?? false) {
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr(str_field(parsed, "message") ?? "Failed to parse gist ID from gh output"))
+        return std.json.Value.encode(o.finish())
+    }
+    let gist_url = str_field(parsed.clone(), "gistUrl") ?? ""
+    let gist_id = str_field(parsed.clone(), "id") ?? ""
+    let status_enc = pi_sessions.share.gist_share_status_json(gist_url.clone(), gist_id.clone())
+    let status_text = jparse(status_enc).as_str() ?? ""
+    let preview = pi_sessions.export.share_viewer_url(gist_id.clone())
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("status", jstr(status_text))
+    o.push("url", jstr(preview))
+    o.push("gistUrl", jstr(gist_url))
+    o.push("id", jstr(gist_id))
+    std.json.Value.encode(o.finish())
+}
+
+/// Interactive `/bug` orchestration result for a selected delivery (no prompts): build the
+/// bundle from request, then upload or export zip and record the session entry.
+/// request: {bundleRequest:{...}, delivery:"upload"|"zip", hint?, includeSession?, includeSummary?,
+///            token?, gatewayUrl?, cwd?, sessionFile?, archivePath?}
+pub fn report_bug_finish_json(request_json: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let req = jparse(request_json)
+    let mut_bundle_req = field_of(req.clone(), "bundleRequest") ?? req.clone()
+    let delivery = str_field(req.clone(), "delivery") ?? "zip"
+    if delivery == "upload" && (env_opt("PI_OFFLINE") is .Some(_) || env_opt("PI_OFFLINE").is_some()) {
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Uploading bug reports requires online mode. Use Export as Zip instead."))
+        return std.json.Value.encode(o.finish())
+    }
+    let bundle_text = build_bug_report_bundle_json(std.json.Value.encode(mut_bundle_req))
+    let bundle = jparse(bundle_text.clone())
+    let session_file = str_field(req.clone(), "sessionFile") ?? str_field(jparse(std.json.Value.encode(mut_bundle_req.clone())), "sessionFile") ?? ""
+    if delivery == "upload" {
+        let token = str_field(req.clone(), "token") ?? ""
+        let opts = "{\"token\":${std.json.encode(token)},\"gatewayUrl\":${std.json.encode(str_field(req.clone(), "gatewayUrl") ?? "")}}"
+        let up = jparse(upload_bug_report_json(bundle_text.clone(), opts))
+        if bool_field(up.clone(), "ok") ?? false {
+            let id = str_field(up, "id") ?? ""
+            if session_file.len() > 0 {
+                let _ = record_bug_report_in_session(session_file, bundle_text, "upload", "")
+            }
+            let o = std.json.object()
+            o.push("ok", std.json.Value.Bool { value: true })
+            o.push("status", jstr("Bug report uploaded. Report ID: ${id}"))
+            o.push("id", jstr(id))
+            return std.json.Value.encode(o.finish())
+        }
+        let err = str_field(up, "message") ?? "Bug report upload failed"
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr(err))
+        return std.json.Value.encode(o.finish())
+    }
+    let archive_path = str_field(req, "archivePath") ?? ""
+    let zip_res = jparse(write_bug_report_archive_json(bundle_text.clone(), archive_path))
+    if !(bool_field(zip_res.clone(), "ok") ?? false) {
+        let o = std.json.object()
+        o.push("ok", std.json.Value.Bool { value: false })
+        o.push("error", jstr("Failed to write bug report: ${str_field(zip_res, "error") ?? "unknown error"}"))
+        return std.json.Value.encode(o.finish())
+    }
+    let path = str_field(zip_res.clone(), "path") ?? ""
+    let id = str_field(zip_res, "id") ?? ""
+    if session_file.len() > 0 {
+        let _ = record_bug_report_in_session(session_file, bundle_text, "zip", path.clone())
+    }
+    let o = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("path", jstr(path.clone()))
+    o.push("id", jstr(id))
+    o.push("status", jstr("Bug report exported to: ${path}\nReport ID: ${id}"))
+    std.json.Value.encode(o.finish())
+}
+
+/// Dispatch-friendly alias for interactive `/bug` prompt metadata and status strings.
+pub fn bug_report_constants_json() -> str {
+    let o = std.json.object()
+    o.push("cancelled", jstr("Bug report cancelled"))
+    o.push("offlineError", jstr("Uploading bug reports requires online mode. Use Export as Zip instead."))
+    o.push("disclaimer", jstr("This report goes to the Pi developers (Earendil) and is not shared publicly. It includes your pi version, operating system, the current model and provider configuration (without API keys), loaded extensions, settings, and provider error diagnostics from this session."))
+    o.push("transcriptNote", jstr("The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session."))
+    std.json.Value.encode(o.finish())
+}

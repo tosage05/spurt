@@ -1,0 +1,255 @@
+/// Live Radius artifact upload and GitHub gist share orchestration (core/radius.ts network path,
+/// modes/interactive/session-share.ts network path, core/bug-report-upload.ts request framing).
+namespace pi_sessions.share
+
+pub const RADIUS_ARTIFACT_PATH: str = "/v1/artifacts"
+pub const RADIUS_ARTIFACT_VISIBILITY: str = "organization"
+pub const RADIUS_ARTIFACT_TITLE: str = "Pi session"
+pub const RADIUS_SHARE_CANCELLED: str = "Share cancelled"
+pub const RADIUS_SHARE_ERROR_PREFIX: str = "Failed to upload Radius artifact: "
+pub const RADIUS_AUTH_MISSING: str = "Radius authentication is not configured. Run '/login radius' first."
+pub const GIST_LOGIN_REQUIRED: str = "GitHub CLI is not logged in. Run 'gh auth login' first."
+pub const GIST_NOT_INSTALLED: str = "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/"
+pub const GIST_CREATE_ERROR_PREFIX: str = "Failed to create gist: "
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+/// `URL("/v1/artifacts", gateway)` with `visibility=organization`, `title=Pi session` query params.
+pub fn radius_artifact_url(gateway: str) -> str {
+    let base = pi_base.core_extra.normalize_radius_gateway_url(gateway)
+    "${base}${RADIUS_ARTIFACT_PATH}?visibility=${RADIUS_ARTIFACT_VISIBILITY}&title=Pi+session"
+}
+
+/// `tryShareViaRadius` request headers JSON: Authorization Bearer, Content-Type, Content-Length.
+pub fn radius_upload_headers_json(token: str, body_len: u64) -> str {
+    compact(pi_base.types.obj_of([
+        ("Authorization", pi_base.types.jstr("Bearer ${token}")),
+        ("Content-Type", pi_base.types.jstr("application/x-ndjson")),
+        ("Content-Length", pi_base.types.jstr("${body_len}")),
+    ]))
+}
+
+/// Parse a Radius artifact upload response body/status like tryShareViaRadius:
+/// returns `{ok:true,url}` or `{ok:false,message}` with the exact upstream error text.
+pub fn radius_upload_result_json(status: u16, body: str) -> str {
+    let parsed = parse_opt(body)
+    let mut_error = "".clone()
+    let mut_url = "".clone()
+    if parsed is .Some(v) {
+        if v is .Object { .. } {
+            if vstr(v.clone(), "error") is .Some(e) { mut_error = e }
+            if vget(v.clone(), "artifact") is .Some(art) {
+                if vstr(art, "canonical_url") is .Some(u) { mut_url = u }
+            }
+        }
+    }
+    let ok_status = status >= 200u16 && status <= 299u16
+    if ok_status && mut_url.len() > 0 {
+        let out = std.json.object()
+        out.push("ok", .Bool { value: true })
+        out.push("url", .Str { value: mut_url })
+        return compact(out.finish())
+    }
+    let detail = if mut_error.len() > 0 { mut_error } else { "${status}" }
+    let out = std.json.object()
+    out.push("ok", .Bool { value: false })
+    out.push("message", .Str { value: "${RADIUS_SHARE_ERROR_PREFIX}${detail}" })
+    compact(out.finish())
+}
+
+/// Live `tryShareViaRadius`: POST the exported JSONL artifact to the gateway's `/v1/artifacts`.
+pub fn radius_upload_artifact_json(gateway: str, token: str, body: str, timeout_ms: u64) -> str needs { http.Client } {
+    let url = radius_artifact_url(gateway)
+    let body_bytes = std.bytes.of_str(body.clone())
+    let mut_req: http.ClientRequest = http.ClientRequest.post(url)
+    let ct = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    mut_req = mut_req.with_timeout(ct)
+    let h1 = try { mut_req.with_header("Authorization", "Bearer ${token}")? } catch { _ => return "{\"ok\":false,\"message\":${jstr("${RADIUS_SHARE_ERROR_PREFIX}invalid Authorization header")}}" }
+    mut_req = h1
+    let h2 = try { mut_req.with_header("Content-Type", "application/x-ndjson")? } catch { _ => return "{\"ok\":false,\"message\":${jstr("${RADIUS_SHARE_ERROR_PREFIX}invalid Content-Type header")}}" }
+    mut_req = h2
+    let h3 = try { mut_req.with_header("Content-Length", "${body_bytes.len()}")? } catch { _ => return "{\"ok\":false,\"message\":${jstr("${RADIUS_SHARE_ERROR_PREFIX}invalid Content-Length header")}}" }
+    mut_req = h3
+    mut_req = mut_req.with_text_body(body)
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some(http.Client.execute(mut_req)?) } catch { _ => Option.None }
+    match resp_opt {
+        .Some(resp) => {
+            let body_text = std.text.from_utf8_lossy(resp.bytes())
+            radius_upload_result_json(resp.status, body_text)
+        },
+        .None => "{\"ok\":false,\"message\":${jstr("${RADIUS_SHARE_ERROR_PREFIX}fetch failed")}}",
+    }
+}
+
+/// Share routing decision from settings destination, radius provider/token availability:
+/// `{action:"radius"|"gist"|"error", message?}`.
+pub fn share_decision_json(destination: str, has_provider: bool, has_token: bool) -> str {
+    if destination == "gist" {
+        return "{\"action\":\"gist\"}"
+    }
+    if has_provider && has_token {
+        return "{\"action\":\"radius\"}"
+    }
+    if destination == "radius" {
+        return "{\"action\":\"error\",\"message\":${jstr(RADIUS_AUTH_MISSING)}}"
+    }
+    "{\"action\":\"gist\"}"
+}
+
+/// Whether an artifact upload failure under destination "radius" stops (no gist fallback) or falls back.
+pub fn share_should_fallback_gist(destination: str) -> bool { destination != "radius" }
+
+/// `gh gist create --public=false <file>` argv JSON.
+pub fn gist_create_args_json(tmp_file: str) -> str {
+    "[${jstr("gist")},${jstr("create")},${jstr("--public=false")},${jstr(tmp_file)}]"
+}
+
+/// Parse `gh gist create` stdout like session-share: trim, split "/", last segment is id.
+pub fn parse_gist_output_json(stdout: str) -> str {
+    let gist_url = stdout.trim().clone()
+    let gist_id = if gist_url.len() == 0 { "".clone() } else {
+        let parts = gist_url.split("/")
+        if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "".clone() }
+    }
+    let out = std.json.object()
+    if gist_id.len() == 0 {
+        out.push("ok", .Bool { value: false })
+        out.push("message", .Str { value: "Failed to parse gist ID from gh output" })
+    } else {
+        out.push("ok", .Bool { value: true })
+        out.push("gistUrl", .Str { value: gist_url })
+        out.push("id", .Str { value: gist_id })
+    }
+    compact(out.finish())
+}
+
+/// Exact `gh` failure text (`Failed to create gist: ${stderr.trim() || "Unknown error"}`).
+pub fn gist_create_error_json(stderr: str) -> str {
+    let detail = stderr.trim()
+    let shown = if detail.len() > 0 { detail } else { "Unknown error".clone() }
+    jstr("${GIST_CREATE_ERROR_PREFIX}${shown}")
+}
+
+/// OSC-8 hyperlink matching `hyperlink(text, url)` used by showStatus for gist and Radius URLs.
+pub fn hyperlink(text: str, url: str) -> str {
+    if url.len() > 8192 { return text.clone() }
+    "\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\"
+}
+
+/// `showStatus` text for a gist share result (with viewer URL from export.share_viewer_url).
+pub fn gist_share_status_json(gist_url: str, gist_id: str) -> str needs { std.sys.Env } {
+    let preview = pi_sessions.export.share_viewer_url(gist_id)
+    let text = "Share URL: ${hyperlink(preview.clone(), preview)}\nGist: ${hyperlink(gist_url.clone(), gist_url)}"
+    jstr(text)
+}
+
+/// Radius share status text.
+pub fn radius_share_status_json(share_url: str) -> str {
+    jstr("Share URL: ${hyperlink(share_url.clone(), share_url)}")
+}
+
+/// Bug report multipart field encoding helper (bug-report-upload.ts file fields):
+/// returns multipart/form-data body bytes hex? Returns `{boundary,bodyHex,contentType}` for a list of
+/// `{name,mimeType,dataHex}` fields. Boundary supplied by caller (deterministic testing).
+pub fn bug_report_multipart_json(boundary: str, fields_json: str) -> str {
+    let fields_v = parse_opt(fields_json) ?? .Null
+    let fields = match fields_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    // Build real bytes and hex-encode them.
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let name = vstr(f.clone(), "name") ?? ""
+        let mime = vstr(f.clone(), "mimeType") ?? "application/octet-stream"
+        let data_hex = vstr(f, "dataHex") ?? ""
+        bytes.push_str("--${boundary}\r\n")
+        bytes.push_str("Content-Disposition: form-data; name=\"${name}\"; filename=\"${name}\"\r\n")
+        bytes.push_str("Content-Type: ${mime}\r\n\r\n")
+        push_hex_bytes(mut bytes, data_hex)
+        bytes.push_str("\r\n")
+    }
+    bytes.push_str("--${boundary}--\r\n")
+    let hex = std.enc.hex_str(bytes.view_of())
+    let out = std.json.object()
+    out.push("boundary", .Str { value: boundary.clone() })
+    out.push("contentType", .Str { value: "multipart/form-data; boundary=${boundary}" })
+    out.push("bodyHex", .Str { value: hex })
+    compact(out.finish())
+}
+
+fn push_hex_bytes(mut bytes: std.bytes.Bytes, hex: str) {
+    let nibbles = "0123456789abcdef"
+    let bs: [u8] = hex
+    let i: u64 = 0
+    while i + 1 < bs.len {
+        let hi = hex_nib(bs[i]).to_u64()
+        let lo = hex_nib(bs[i + 1]).to_u64()
+        bytes.push_byte((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    let _ = nibbles
+}
+
+fn hex_nib(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 0 }
+}
+
+/// Parse Radius bug report upload response: `{ok:true,id}` or error with exact text.
+pub fn bug_report_upload_result_json(status: u16, body: str) -> str {
+    let parsed = parse_opt(body)
+    if status >= 200u16 && status <= 299u16 {
+        if parsed is .Some(v) {
+            if vstr(v.clone(), "ok") == .Some("true") || pi_base.types.value_as_bool(vget(v.clone(), "ok") ?? .Bool { value: false }, false) {
+                if vget(v.clone(), "bug_report") is .Some(br) {
+                    if vstr(br, "id") is .Some(id) {
+                        let out = std.json.object()
+                        out.push("ok", .Bool { value: true })
+                        out.push("id", .Str { value: id })
+                        return compact(out.finish())
+                    }
+                }
+            }
+        }
+    }
+    let mut_detail = "".clone()
+    if parsed is .Some(v) {
+        if vstr(v.clone(), "description") is .Some(d) { mut_detail = d }
+        else if vstr(v.clone(), "error") is .Some(e) { mut_detail = e }
+    }
+    let detail = if mut_detail.len() > 0 { mut_detail } else { "${status}" }
+    let out = std.json.object()
+    out.push("ok", .Bool { value: false })
+    out.push("message", .Str { value: "Bug report upload failed: ${detail}" })
+    compact(out.finish())
+}

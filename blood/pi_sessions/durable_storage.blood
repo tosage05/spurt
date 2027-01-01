@@ -1,0 +1,301 @@
+/// SQLite / IndexedDB backend surface from packages/durable/src/storage: exact identifier prefixing,
+/// migration DDL (versions 1-3), and portable commit check rules shared by both adapters.
+/// (The Blood workspace has no sqlite dependency; callers bind the generated DDL to canonical Blood SQLite `bsqlite`/`sql`.)
+namespace pi_sessions.durable_storage
+
+pub const CURRENT_SQLITE_SCHEMA_VERSION: u64 = 3
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+
+fn trim_text(s: str) -> str {
+    let start = s.trim()
+    start
+}
+
+/// `validateSqliteSchemaPrefix(prefix)` -> `{ok}` or `{ok:false,name,message}`.
+pub fn validate_sqlite_prefix_json(prefix_json: str) -> str {
+    let v = parse_opt(prefix_json) ?? .Null
+    let prefix = match v { .Str { value } => value, _ => return "{\"ok\":false,\"name\":\"Error\",\"message\":\"Invalid SQLite schema prefix\"}" }
+    // /^[A-Za-z_][A-Za-z0-9_]*$/
+    let valid = prefix.len() > 0
+    let mut_i: u64 = 0
+    if !valid { return "{\"ok\":false,\"name\":\"Error\",\"message\":${jstr("Invalid SQLite schema prefix ${jstr(prefix)}")}}" }
+    if valid {
+        let b0 = prefix.byte(0)
+        if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_') { return "{\"ok\":false,\"name\":\"Error\",\"message\":${jstr("Invalid SQLite schema prefix ${jstr(prefix)}")}}" }
+        mut_i = 1
+        while mut_i < prefix.len() {
+            let b = prefix.byte(mut_i)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+            if !ok { return "{\"ok\":false,\"name\":\"Error\",\"message\":${jstr("Invalid SQLite schema prefix ${jstr(prefix)}")}}" }
+            mut_i += 1
+        }
+    }
+    let lower = std.text.ascii_lower_str(prefix.clone())
+    if lower.starts_with("sqlite_") {
+        return "{\"ok\":false,\"name\":\"Error\",\"message\":${jstr("SQLite schema prefix ${jstr(prefix)} is reserved")}}"
+    }
+    "{\"ok\":true}"
+}
+
+fn table_names() -> [str; 9] {
+    ["durable_schema", "durable_metadata", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "document_revisions"]
+}
+
+fn index_names() -> [str; 17] {
+    ["conversations_by_owner_conversation", "conversations_by_owner_task", "entries_by_conversation", "entry_heads_by_conversation", "tasks_by_status", "tasks_by_conversation", "tasks_by_kind", "tasks_by_abort_requested", "tasks_by_background", "submissions_by_request", "submissions_by_conversation", "submissions_by_status", "documents_by_address", "documents_by_scope", "documents_by_scope_kind", "document_revisions_by_kind", "unused"]
+}
+
+fn prefixed(name: str, prefix: str) -> str { "${prefix}${name}" }
+
+/// `createSqliteSchema(prefix?)` -> `{ok, tables:{...}, indexes:{...}}` or validation error.
+pub fn sqlite_schema_json(prefix_json: str) -> str {
+    let pv = parse_opt(prefix_json) ?? .Null
+    let prefix = "".clone()
+    if !(pv is .Null) {
+        let val = validate_sqlite_prefix_json(prefix_json.clone())
+        if vbool(parse_opt(val.clone()) ?? .Null, "ok") != .Some(true) { return val }
+        if pv is .Str { value } { prefix = value }
+    }
+    let t_names = ["durable_schema", "durable_metadata", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "document_revisions"]
+    let t_keys = ["durableSchema", "durableMetadata", "recordIds", "conversations", "entries", "tasks", "submissions", "documents", "documentRevisions"]
+    let i_names = ["conversations_by_owner_conversation", "conversations_by_owner_task", "entries_by_conversation", "entry_heads_by_conversation", "tasks_by_status", "tasks_by_conversation", "tasks_by_kind", "tasks_by_abort_requested", "tasks_by_background", "submissions_by_request", "submissions_by_conversation", "submissions_by_status", "documents_by_address", "documents_by_scope", "documents_by_scope_kind", "document_revisions_by_kind"]
+    let i_keys = ["conversationsByOwnerConversation", "conversationsByOwnerTask", "entriesByConversation", "entryHeadsByConversation", "tasksByStatus", "tasksByConversation", "tasksByKind", "tasksByAbortRequested", "tasksByBackground", "submissionsByRequest", "submissionsByConversation", "submissionsByStatus", "documentsByAddress", "documentsByScope", "documentsByScopeKind", "documentRevisionsByKind"]
+    let t_parts: Vec<str> = Vec.new()
+    for i in 0..t_names.len() { t_parts.push("${jstr(t_keys[i])}:${jstr(prefixed(t_names[i], prefix.clone()))}") }
+    let i_parts: Vec<str> = Vec.new()
+    for i in 0..i_names.len() { i_parts.push("${jstr(i_keys[i])}:${jstr(prefixed(i_names[i], prefix.clone()))}") }
+    "{\"ok\":true,\"tables\":{${std.text.join(t_parts, ",")}},\"indexes\":{${std.text.join(i_parts, ",")}}}"
+}
+
+fn stmt_array(statements: Vec<str>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..statements.len() { parts.push(jstr(statements[i].clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Exact ordered migration SQL statements (versions 1, 2, 3) with optional table prefix.
+pub fn sqlite_migrations_json(prefix_json: str) -> str {
+    let pv = parse_opt(prefix_json) ?? .Null
+    let prefix = "".clone()
+    if !(pv is .Null) {
+        let val = validate_sqlite_prefix_json(prefix_json.clone())
+        if vbool(parse_opt(val.clone()) ?? .Null, "ok") != .Some(true) { return val }
+        if pv is .Str { value } { prefix = value }
+    }
+    let p = prefix.clone()
+    let t = table_names()
+    let ix = index_names()
+    let labels = ["durableSchema", "durableMetadata", "recordIds", "conversations", "entries", "tasks", "submissions", "documents", "documentRevisions"]
+    let _ = labels
+    let schema = prefixed("durable_schema", p.clone())
+    let meta = prefixed("durable_metadata", p.clone())
+    let ids = prefixed("record_ids", p.clone())
+    let conv = prefixed("conversations", p.clone())
+    let entries = prefixed("entries", p.clone())
+    let tasks = prefixed("tasks", p.clone())
+    let subs = prefixed("submissions", p.clone())
+    let docs = prefixed("documents", p.clone())
+    let revs = prefixed("document_revisions", p.clone())
+    let _ = t
+    let i_conv_owner = prefixed("conversations_by_owner_conversation", p.clone())
+    let i_conv_task = prefixed("conversations_by_owner_task", p.clone())
+    let i_entries_conv = prefixed("entries_by_conversation", p.clone())
+    let i_entry_heads = prefixed("entry_heads_by_conversation", p.clone())
+    let i_tasks_status = prefixed("tasks_by_status", p.clone())
+    let i_tasks_conv = prefixed("tasks_by_conversation", p.clone())
+    let i_tasks_kind = prefixed("tasks_by_kind", p.clone())
+    let i_tasks_abort = prefixed("tasks_by_abort_requested", p.clone())
+    let i_tasks_bg = prefixed("tasks_by_background", p.clone())
+    let i_subs_req = prefixed("submissions_by_request", p.clone())
+    let i_subs_conv = prefixed("submissions_by_conversation", p.clone())
+    let i_subs_status = prefixed("submissions_by_status", p.clone())
+    let i_docs_addr = prefixed("documents_by_address", p.clone())
+    let i_docs_scope = prefixed("documents_by_scope", p.clone())
+    let i_docs_scope_kind = prefixed("documents_by_scope_kind", p.clone())
+    let i_revs_kind = prefixed("document_revisions_by_kind", p.clone())
+    let _ = ix
+    let v1: Vec<str> = Vec.new()
+    v1.push("CREATE TABLE ${meta} (\n\t\t\tsingleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n\t\t\tnext_id TEXT NOT NULL,\n\t\t\tnext_seq INTEGER NOT NULL\n\t\t) STRICT")
+    v1.push("INSERT INTO ${meta} (singleton, next_id, next_seq) VALUES (1, '2', 1)")
+    v1.push("CREATE TABLE ${ids} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\trecord_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))\n\t\t) STRICT")
+    v1.push("CREATE TABLE ${conv} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\towner_conversation_id INTEGER,\n\t\t\towner_task_id INTEGER,\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_conv_owner} ON ${conv} (owner_conversation_id, id)")
+    v1.push("CREATE INDEX ${i_conv_task} ON ${conv} (owner_task_id, id)")
+    v1.push("CREATE TABLE ${entries} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\tconversation_id INTEGER NOT NULL,\n\t\t\thead INTEGER,\n\t\t\tcommit_seq INTEGER NOT NULL,\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_entries_conv} ON ${entries} (conversation_id, id DESC)")
+    v1.push("CREATE INDEX ${i_entry_heads} ON ${entries} (conversation_id, id DESC) WHERE head IS NOT NULL")
+    v1.push("CREATE TABLE ${tasks} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\tconversation_id INTEGER NOT NULL,\n\t\t\tkind TEXT NOT NULL,\n\t\t\tstatus TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'completing', 'terminal')),\n\t\t\tabort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),\n\t\t\tbackground INTEGER NOT NULL CHECK (background IN (0, 1)),\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_tasks_status} ON ${tasks} (status, id)")
+    v1.push("CREATE INDEX ${i_tasks_conv} ON ${tasks} (conversation_id, id)")
+    v1.push("CREATE INDEX ${i_tasks_kind} ON ${tasks} (kind, id)")
+    v1.push("CREATE INDEX ${i_tasks_abort} ON ${tasks} (abort_requested, id)")
+    v1.push("CREATE INDEX ${i_tasks_bg} ON ${tasks} (background, id)")
+    v1.push("CREATE TABLE ${subs} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\tconversation_id INTEGER NOT NULL,\n\t\t\trequest_id TEXT,\n\t\t\tstatus TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_subs_req} ON ${subs} (conversation_id, request_id)")
+    v1.push("CREATE INDEX ${i_subs_conv} ON ${subs} (conversation_id, id)")
+    v1.push("CREATE INDEX ${i_subs_status} ON ${subs} (status, id)")
+    v1.push("CREATE TABLE ${docs} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\tkind TEXT NOT NULL,\n\t\t\tfamily INTEGER NOT NULL CHECK (family IN (0, 1)),\n\t\t\tkey_value TEXT NOT NULL,\n\t\t\tscope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'conversation', 'task')),\n\t\t\towner_id INTEGER NOT NULL,\n\t\t\tcreated_at INTEGER NOT NULL,\n\t\t\tretired_at INTEGER,\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_docs_addr}\n\t\t\tON ${docs} (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at)")
+    v1.push("CREATE INDEX ${i_docs_scope} ON ${docs} (scope_kind, owner_id, id)")
+    v1.push("CREATE INDEX ${i_docs_scope_kind} ON ${docs} (scope_kind, owner_id, kind, id)")
+    v1.push("CREATE TABLE ${revs} (\n\t\t\tdocument_id INTEGER NOT NULL,\n\t\t\tseq INTEGER NOT NULL,\n\t\t\tkind TEXT NOT NULL CHECK (kind IN ('base', 'delta')),\n\t\t\tversion INTEGER NOT NULL,\n\t\t\tcontent TEXT NOT NULL CHECK (json_valid(content)),\n\t\t\tPRIMARY KEY (document_id, seq)\n\t\t) STRICT")
+    v1.push("CREATE INDEX ${i_revs_kind} ON ${revs} (document_id, kind, seq DESC)")
+    let v2: Vec<str> = Vec.new()
+    let rebuilt = "${tasks}_v2"
+    v2.push("CREATE TABLE ${rebuilt} (\n\t\t\tid INTEGER PRIMARY KEY,\n\t\t\tconversation_id INTEGER NOT NULL,\n\t\t\tkind TEXT NOT NULL,\n\t\t\tstatus TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),\n\t\t\tabort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),\n\t\t\tbackground INTEGER NOT NULL CHECK (background IN (0, 1)),\n\t\t\trecord TEXT NOT NULL CHECK (json_valid(record))\n\t\t) STRICT")
+    v2.push("INSERT INTO ${rebuilt} (id, conversation_id, kind, status, abort_requested, background, record)\n\t\t\tSELECT id, conversation_id, kind, status, abort_requested, background, record FROM ${tasks}")
+    v2.push("DROP TABLE ${tasks}")
+    v2.push("ALTER TABLE ${rebuilt} RENAME TO ${tasks}")
+    v2.push("CREATE INDEX ${i_tasks_status} ON ${tasks} (status, id)")
+    v2.push("CREATE INDEX ${i_tasks_conv} ON ${tasks} (conversation_id, id)")
+    v2.push("CREATE INDEX ${i_tasks_kind} ON ${tasks} (kind, id)")
+    v2.push("CREATE INDEX ${i_tasks_abort} ON ${tasks} (abort_requested, id)")
+    v2.push("CREATE INDEX ${i_tasks_bg} ON ${tasks} (background, id)")
+    let v3: Vec<str> = Vec.new()
+    let check_tbl = "${schema}_v3_check"
+    let esc_tasks = "(replace(kind, '\\\\', '') GLOB '*\\ud[89a-f]*' OR replace(kind, '\\\\', '') GLOB '*\\u0000*')"
+    let esc_subs = "(replace(request_id, '\\\\', '') GLOB '*\\ud[89a-f]*' OR replace(request_id, '\\\\', '') GLOB '*\\u0000*')"
+    let esc_docs_kind = "(replace(kind, '\\\\', '') GLOB '*\\ud[89a-f]*' OR replace(kind, '\\\\', '') GLOB '*\\u0000*')"
+    let esc_docs_key = "(replace(key_value, '\\\\', '') GLOB '*\\ud[89a-f]*' OR replace(key_value, '\\\\', '') GLOB '*\\u0000*')"
+    v3.push("CREATE TABLE ${check_tbl} (refused INTEGER\n\t\t\tCONSTRAINT \"an indexed string holds a lone surrogate or NUL, which plain text cannot keep\" CHECK (refused = 0))")
+    v3.push("INSERT INTO ${check_tbl} SELECT\n\t\t\t(SELECT count(*) FROM ${tasks} WHERE ${esc_tasks})\n\t\t\t+ (SELECT count(*) FROM ${subs} WHERE request_id IS NOT NULL AND ${esc_subs})\n\t\t\t+ (SELECT count(*) FROM ${docs} WHERE ${esc_docs_kind} OR ${esc_docs_key})")
+    v3.push("DROP TABLE ${check_tbl}")
+    v3.push("UPDATE ${tasks} SET kind = json_extract(kind, '$')")
+    v3.push("UPDATE ${subs} SET request_id = json_extract(request_id, '$') WHERE request_id IS NOT NULL")
+    v3.push("UPDATE ${docs} SET kind = json_extract(kind, '$'), key_value = json_extract(key_value, '$')")
+    let m1 = "{\"version\":1,\"statements\":${stmt_array(v1)}}"
+    let m2 = "{\"version\":2,\"statements\":${stmt_array(v2)}}"
+    let m3 = "{\"version\":3,\"statements\":${stmt_array(v3)}}"
+    "[${m1},${m2},${m3}]"
+}
+
+/// Current schema version (last migration's version).
+pub fn sqlite_current_version_json() -> str { "${CURRENT_SQLITE_SCHEMA_VERSION}" }
+
+/// Whether a database schema version is newer than this portable core supports.
+pub fn sqlite_version_supported_json(version: u64) -> bool { version <= CURRENT_SQLITE_SCHEMA_VERSION }
+
+// ---------------------------------------------------------------------------
+// IndexedDB / SQLite shared commit check rules (storage conformance invariants)
+// ---------------------------------------------------------------------------
+
+/// Validate a list of write batches in order against already claimed IDs (`owned_ids` map id->kind).
+/// `batches_json`: array of arrays of writes `{type, value|id|record}`. Returns
+/// `{stored, refused?:{message}, ownedIds}`: batches before the first refused commit, refused batch writes nothing.
+pub fn storage_commit_check_json(owned_ids_json: str, batches_json: str) -> str {
+    let owned = parse_opt(owned_ids_json) ?? pi_base.types.empty_object()
+    let batches_v = parse_opt(batches_json) ?? .Null
+    let batches = match batches_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+    let mut_owned = owned.clone()
+    let mut_stored: u64 = 0
+    for bi in 0..batches.len() {
+        let writes_v = batches[bi].clone()
+        let writes = match writes_v { .List { items } => items, _ => std.buf.new<std.json.Value>() }
+        let mut_checked = mut_owned.clone()
+        let mut_refused = "".clone()
+        for wi in 0..writes.len() {
+            let w = writes[wi].clone()
+            let wtype = vstr(w.clone(), "type") ?? ""
+            let mut_id: Option<u64> = .None
+            if vget(w.clone(), "value") is .Some(val_rec) {
+                if vget(val_rec.clone(), "id") is .Some(.Number { value: nv }) {
+                    let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0 }
+                    mut_id = .Some(n)
+                } else if vstr(val_rec, "id") is .Some(s) {
+                    let n = std.num.parse_u64(s.clone()) catch { _ => 0 }
+                    mut_id = .Some(n)
+                }
+            }
+            if mut_id is .None {
+                if vget(w.clone(), "id") is .Some(.Number { value: nv }) {
+                    let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0 }
+                    mut_id = .Some(n)
+                } else if vget(w.clone(), "record") is .Some(rec) {
+                    if vget(rec, "id") is .Some(.Number { value: nv }) {
+                        let n = std.num.parse_u64(nv.text.clone()) catch { _ => 0 }
+                        mut_id = .Some(n)
+                    }
+                }
+            }
+            if mut_id is .Some(id) {
+                let id_s = "${id}"
+                let kind = if wtype == "conversation" { "conversation" }
+                    else if wtype == "entry" { "entry" }
+                    else if wtype == "task" { "task" }
+                    else if wtype == "submission" { "submission" }
+                    else if wtype == "document.create" || wtype == "document.change" || wtype == "document.copy" { "document" }
+                    else { "" }
+                if kind.len() > 0 {
+                    if vget(mut_checked.clone(), id_s.clone()) is .Some(prev_kind) {
+                        let prev_s = match prev_kind { .Str { value } => value, _ => "" }
+                        mut_refused = "Error: ID ${id_s} already belongs to ${prev_s}"
+                        break
+                    }
+                    mut_checked = pi_base.types.obj_set(mut_checked, id_s, .Str { value: kind })
+                }
+            }
+            if wtype == "document.copy" {
+                let rec = vget(w.clone(), "record") ?? .Null
+                let kind = vstr(rec, "kind") ?? ""
+                if kind == "mismatch" {
+                    let mut_cid = "".clone()
+                    if vget(w.clone(), "record") is .Some(r) {
+                        if vget(r.clone(), "id") is .Some(.Number { value: nv }) { mut_cid = nv.text.clone() }
+                        else if vget(r, "id") is .Some(.Str { value: cid }) { mut_cid = cid }
+                    }
+                    mut_refused = "Document copy ${mut_cid} was rejected"
+                    break
+                }
+            }
+        }
+        if mut_refused.len() > 0 {
+            let out = std.json.object()
+            out.push("stored", .Number { value: std.json.Number { text: "${mut_stored}" } })
+            let refused = std.json.object()
+            refused.push("error", .Str { value: mut_refused })
+            out.push("refused", refused.finish())
+            out.push("ownedIds", mut_owned)
+            return compact(out.finish())
+        }
+        mut_owned = mut_checked
+        mut_stored += 1
+    }
+    let out = std.json.object()
+    out.push("stored", .Number { value: std.json.Number { text: "${mut_stored}" } })
+    out.push("ownedIds", mut_owned)
+    compact(out.finish())
+}
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}

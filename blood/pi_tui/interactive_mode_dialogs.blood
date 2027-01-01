@@ -1,0 +1,461 @@
+/// pi_tui.interactive_mode_dialogs — exact runtime-coupled port of the extension UI
+/// callbacks and dialog stack in
+/// packages/coding-agent/src/modes/interactive/interactive-mode.ts
+/// (pi v1.12.0, 145f6b3a), lines 2501-3319:
+/// setupExtensionShortcuts, setExtensionStatus, setExtensionWidget, clearExtensionWidgets,
+/// resetExtensionUI, createExtensionUIContext, push/remove/showTopExtensionDialog,
+/// showExtensionSelector/Confirm/Input/Editor/Custom/Notify/Error, setCustomEditorComponent.
+namespace pi_tui.interactive_mode_dialogs
+
+pub const MAX_WIDGET_LINES: u64 = 8
+pub const WIDGET_TRUNCATED_NOTICE: str = "... (widget truncated)"
+pub const SHORTCUT_HANDLER_ERROR_PREFIX: str = "Shortcut handler error: "
+pub const DIALOG_BLOCKED_SOURCE: str = "extension-dialog"
+pub const OVERLAY_BLOCKED_SOURCE_PREFIX: str = "extension-overlay:"
+
+/// Upstream `dialogBlockedStatus(kind, title)`: first line of the title only.
+pub fn dialog_blocked_status(kind: str, title: str) -> str {
+    let first = title.clone()
+    let cr = std.text.find(first.clone(), "\r") ?? first.len()
+    let lf = std.text.find(first.clone(), "\n") ?? first.len()
+    let cut = if cr < lf { cr } else { lf }
+    let message = first[0..cut]
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("kind", kind),
+        pi_tui.terminal.jstr_field("message", message),
+    ])
+}
+
+/// Upstream `createExtensionUIContext()` callback table. Every callback is named exactly as in pi.
+pub fn extension_ui_context_methods() -> Vec<str> {
+    [
+        "select", "confirm", "input", "notify", "onTerminalInput", "setStatus",
+        "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator",
+        "setHiddenThinkingLabel", "setWidget", "setFooter", "setHeader", "setTitle",
+        "custom", "pasteToEditor", "setEditorText", "getEditorText", "editor",
+        "addAutocompleteProvider", "setEditorComponent", "getEditorComponent",
+        "theme", "getAllThemes", "getTheme", "setTheme",
+        "getToolsExpanded", "setToolsExpanded",
+    ]
+}
+
+pub fn extension_ui_context_json() -> str {
+    let names = extension_ui_context_methods()
+    let out: Vec<str> = []
+    for n in names { out.push(pi_tui.terminal.jquote(n.clone())) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// State JSON:
+/// `{extensionDialogs,extensionOverlays,nextBlockingOverlayId,focus,blocked,
+///   editorText,savedText,widgetsAbove,widgetsBelow,statuses,shortcuts,actions}`.
+pub fn dialogs_new(editor_text: str) -> str {
+    pi_tui.terminal.jobj([
+        ("extensionDialogs", "[]"),
+        ("extensionOverlays", "[]"),
+        ("nextBlockingOverlayId", "0"),
+        ("focus", "\"editor\""),
+        ("blocked", "null"),
+        pi_tui.terminal.jstr_field("editorText", editor_text),
+        pi_tui.terminal.jstr_field("savedText", editor_text),
+        ("widgetsAbove", "[]"),
+        ("widgetsBelow", "[]"),
+        ("statuses", "[]"),
+        ("shortcuts", "[]"),
+        ("actions", "[]"),
+    ])
+}
+
+priv fn with_fields(state_json: str, updates: Vec<(str, str)>) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let pairs: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let val = std.text.concat(values[i].encode(), "")
+                let j: u64 = 0
+                while j < updates.len() {
+                    if updates[j].0 == k { val = updates[j].1.clone() }
+                    j += 1
+                }
+                pairs.push((k, val))
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    let u: u64 = 0
+    while u < updates.len() {
+        let found = false
+        let q: u64 = 0
+        while q < pairs.len() {
+            if pairs[q].0 == updates[u].0 { found = true }
+            q += 1
+        }
+        if !found { pairs.push((updates[u].0.clone(), updates[u].1.clone())) }
+        u += 1
+    }
+    pi_tui.terminal.jobj(pairs)
+}
+
+priv fn append_action(state_json: str, action: str) -> str {
+    let acts = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions")
+    acts.push(action.clone())
+    with_fields(state_json, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+}
+
+/// Upstream `pushExtensionDialog` + `showTopExtensionDialog`: dialogs form a stack,
+/// a newly pushed dialog covers the previous one, and blocked status reflects the top.
+pub fn push_extension_dialog(state_json: str, dialog_json: str) -> str {
+    let dialogs = pi_tui.terminal.jvalues(pi_tui.terminal.jget(pi_tui.terminal.jparse(state_json), "extensionDialogs"))
+    let encoded: Vec<str> = []
+    for d in dialogs { encoded.push(d.encode()) }
+    encoded.push(dialog_json.clone())
+    show_top_extension_dialog(with_fields(state_json, [("extensionDialogs", "[${std.text.join(encoded, ",")}]")]))
+}
+
+/// Upstream `removeExtensionDialog`: if the visible dialog is removed, restore the previous one or the editor.
+pub fn remove_extension_dialog(state_json: str, dialog_id: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let dialogs = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "extensionDialogs"))
+    let out: Vec<str> = []
+    let removed_idx: i64 = -1
+    let i: u64 = 0
+    while i < dialogs.len() {
+        if pi_tui.terminal.jstr(dialogs[i], "id") == dialog_id { removed_idx = i.to_i64() }
+        else { out.push(dialogs[i].encode()) }
+        i += 1
+    }
+    if removed_idx < 0 { return state_json.clone() }
+    let s = with_fields(state_json, [("extensionDialogs", "[${std.text.join(out, ",")}]")])
+    if removed_idx.to_u64() == dialogs.len() - 1 { show_top_extension_dialog(s) } else { s }
+}
+
+/// Upstream `showTopExtensionDialog`: focus the top dialog (or editor), set blocked status.
+pub fn show_top_extension_dialog(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let dialogs = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "extensionDialogs"))
+    if dialogs.is_empty() {
+        return with_fields(state_json, [
+            ("focus", "\"editor\""),
+            ("blocked", "null"),
+        ])
+    }
+    let top = dialogs[dialogs.len() - 1]
+    let id = pi_tui.terminal.jstr(top, "id")
+    let blocked = pi_tui.terminal.jget(top, "blocked")
+    let blocked_json = if blocked.is_null() { "null" } else { blocked.encode() }
+    with_fields(state_json, [
+        ("focus", pi_tui.terminal.jquote("dialog:${id}")),
+        ("blocked", blocked_json),
+    ])
+}
+
+/// Upstream `showExtensionSelector`: construct a selector dialog, honour an already-aborted signal.
+pub fn show_extension_selector(state_json: str, title: str, options_json: str,
+    opts_json: str, dialog_id: str) -> str {
+    let opts = pi_tui.terminal.jparse(opts_json)
+    if pi_tui.terminal.jbool(opts, "signalAborted") {
+        return append_action(state_json, "dialog:resolve:undefined")
+    }
+    let kind = pi_tui.terminal.jstr(opts, "blockedKind")
+    let blocked_kind = if kind.is_empty() { "question" } else { kind }
+    let dialog = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("id", dialog_id),
+        pi_tui.terminal.jstr_field("type", "selector"),
+        pi_tui.terminal.jstr_field("title", title),
+        ("options", options_json.clone()),
+        ("selected", "0"),
+        ("timeout", "${pi_tui.terminal.ju64(opts, "timeout")}"),
+        ("blocked", dialog_blocked_status(blocked_kind, title)),
+    ])
+    push_extension_dialog(state_json, dialog)
+}
+
+/// Upstream `showExtensionConfirm`: selector over ["Yes", "No"] with `permission` blocked kind.
+pub fn show_extension_confirm(state_json: str, title: str, message: str,
+    opts_json: str, dialog_id: str) -> str {
+    let opts = pi_tui.terminal.jparse(opts_json)
+    let kind = pi_tui.terminal.jstr(opts, "blockedKind")
+    let blocked_kind = if kind.is_empty() { "permission" } else { kind }
+    let merged = with_fields(opts_json, [pi_tui.terminal.jstr_field("blockedKind", blocked_kind)])
+    show_extension_selector(state_json, "${title}\n${message}", "[\"Yes\",\"No\"]", merged, dialog_id)
+}
+
+/// Upstream `showExtensionInput`.
+pub fn show_extension_input(state_json: str, title: str, placeholder: str,
+    opts_json: str, dialog_id: str) -> str {
+    let opts = pi_tui.terminal.jparse(opts_json)
+    if pi_tui.terminal.jbool(opts, "signalAborted") {
+        return append_action(state_json, "dialog:resolve:undefined")
+    }
+    let kind = pi_tui.terminal.jstr(opts, "blockedKind")
+    let blocked_kind = if kind.is_empty() { "question" } else { kind }
+    let dialog = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("id", dialog_id),
+        pi_tui.terminal.jstr_field("type", "input"),
+        pi_tui.terminal.jstr_field("title", title),
+        pi_tui.terminal.jstr_field("placeholder", placeholder),
+        ("value", "\"\""),
+        ("blocked", dialog_blocked_status(blocked_kind, title)),
+    ])
+    push_extension_dialog(state_json, dialog)
+}
+
+/// Upstream `showExtensionEditor`.
+pub fn show_extension_editor(state_json: str, title: str, prefill: str, dialog_id: str) -> str {
+    let dialog = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("id", dialog_id),
+        pi_tui.terminal.jstr_field("type", "editor"),
+        pi_tui.terminal.jstr_field("title", title),
+        pi_tui.terminal.jstr_field("value", prefill),
+        ("blocked", dialog_blocked_status("question", title)),
+    ])
+    push_extension_dialog(state_json, dialog)
+}
+
+/// Upstream `showExtensionCustom`: inline dialog or overlay with `extension-overlay:N` blocked source.
+pub fn show_extension_custom(state_json: str, options_json: str, dialog_id: str) -> str {
+    let opts = pi_tui.terminal.jparse(options_json)
+    let is_overlay = pi_tui.terminal.jbool(opts, "overlay")
+    let next_id = pi_tui.terminal.ju64(pi_tui.terminal.jparse(state_json), "nextBlockingOverlayId")
+    let blocked = pi_tui.terminal.jget(opts, "blocked")
+    let blocked_json = if blocked.is_null() { "null" } else { blocked.encode() }
+    if is_overlay {
+        let overlays = pi_tui.terminal.jvalues(pi_tui.terminal.jget(pi_tui.terminal.jparse(state_json), "extensionOverlays"))
+        let encoded_overlays: Vec<str> = []
+        for o in overlays { encoded_overlays.push(o.encode()) }
+        let source = ""
+        if blocked_json != "null" { source.push("${OVERLAY_BLOCKED_SOURCE_PREFIX}${next_id}") }
+        let entry = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("id", dialog_id),
+            pi_tui.terminal.jstr_field("blockedSource", source),
+            ("blocked", blocked_json.clone()),
+            pi_tui.terminal.jbool_field("hidden", false),
+        ])
+        encoded_overlays.push(entry.clone())
+        let s = with_fields(state_json, [
+            ("extensionOverlays", "[${std.text.join(encoded_overlays, ",")}]"),
+            ("nextBlockingOverlayId", "${next_id + 1}"),
+        ])
+        if source.is_empty() { s } else { with_fields(s, [("blocked", blocked_json)]) }
+    } else {
+        let dialog = pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("id", dialog_id),
+            pi_tui.terminal.jstr_field("type", "custom"),
+            ("blocked", blocked_json),
+        ])
+        push_extension_dialog(state_json, dialog)
+    }
+}
+
+/// Upstream `showExtensionCustom` close(): removes the specific overlay (not the topmost),
+/// clears its blocked source, and restores editor text for inline dialogs.
+pub fn close_extension_custom(state_json: str, dialog_id: str, result: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let overlays = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "extensionOverlays"))
+    let out: Vec<str> = []
+    let was_overlay = false
+    let remaining_blocked: str = "null"
+    let i: u64 = 0
+    while i < overlays.len() {
+        let o = overlays[i]
+        if pi_tui.terminal.jstr(o, "id") == dialog_id {
+            was_overlay = true
+        } else {
+            out.push(o.encode())
+            let b = pi_tui.terminal.jget(o, "blocked")
+            if !b.is_null() { remaining_blocked = b.encode() }
+        }
+        i += 1
+    }
+    if was_overlay {
+        let s = with_fields(state_json, [
+            ("extensionOverlays", "[${std.text.join(out, ",")}]"),
+            ("blocked", remaining_blocked),
+        ])
+        return append_action(s, "custom:resolve:${result}")
+    }
+    let s = remove_extension_dialog(state_json, dialog_id)
+    let text = pi_tui.terminal.jstr(pi_tui.terminal.jparse(s), "savedText")
+    append_action(with_fields(s, [pi_tui.terminal.jstr_field("editorText", text)]), "custom:resolve:${result}")
+}
+
+/// Upstream `showExtensionNotify` / `showExtensionError`.
+pub fn show_extension_notify(state_json: str, message: str, notify_type: str) -> str {
+    let target = if notify_type == "error" { "error" }
+        else if notify_type == "warning" { "warning" }
+        else { "status" }
+    append_action(state_json, "${target}:${pi_tui.terminal.jquote(message)}")
+}
+
+/// Upstream `showExtensionError(extensionPath, error, stack?)`.
+pub fn show_extension_error(state_json: str, extension_path: str, error: str, stack: str) -> str {
+    let msg = "Extension \"${extension_path}\" error: ${error}"
+    let actions = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions")
+    actions.push("chat:error:${pi_tui.terminal.jquote(msg)}")
+    if !stack.is_empty() {
+        let lines = stack.split("\n")
+        let i: u64 = 1
+        let stack_lines: Vec<str> = []
+        while i < lines.len() {
+            stack_lines.push("  ${lines[i].trim()}")
+            i += 1
+        }
+        if !stack_lines.is_empty() {
+            actions.push("chat:stack:${pi_tui.terminal.jquote(std.text.join(stack_lines, "\n"))}")
+        }
+    }
+    with_fields(state_json, [("actions", pi_tui.terminal.jstr_arr_encode(actions))])
+}
+
+/// Upstream `setExtensionWidget`: MAX_WIDGET_LINES limit and truncation notice.
+pub fn set_extension_widget(state_json: str, key: str, lines_json: str, placement: str) -> str {
+    let lines = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(lines_json))
+    let field = if placement == "belowEditor" { "widgetsBelow" } else { "widgetsAbove" }
+    let v = pi_tui.terminal.jparse(state_json)
+    let above = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "widgetsAbove"))
+    let below = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "widgetsBelow"))
+    let list = if placement == "belowEditor" { below.clone() } else { above.clone() }
+    let kept: Vec<str> = []
+    for e in list { if pi_tui.terminal.jstr(e, "key") != key { kept.push(e.encode()) } }
+    let updated = kept.clone()
+    if lines_json != "null" {
+        let visible: Vec<str> = []
+        let i: u64 = 0
+        while i < lines.len() && i < MAX_WIDGET_LINES {
+            visible.push(lines[i].encode())
+            i += 1
+        }
+        if lines.len() > MAX_WIDGET_LINES {
+            visible.push(pi_tui.terminal.jquote(WIDGET_TRUNCATED_NOTICE))
+        }
+        updated.push(pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("key", key),
+            ("lines", "[${std.text.join(visible, ",")}]"),
+        ]))
+    }
+    with_fields(state_json, [(field, "[${std.text.join(updated, ",")}]")])
+}
+
+pub fn clear_extension_widgets(state_json: str) -> str {
+    with_fields(state_json, [("widgetsAbove", "[]"), ("widgetsBelow", "[]")])
+}
+
+/// Upstream `setExtensionStatus(key, text)` — clearing an empty status removes the entry.
+pub fn set_extension_status(state_json: str, key: str, text: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let statuses = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "statuses"))
+    let kept: Vec<str> = []
+    for e in statuses { if pi_tui.terminal.jstr(e, "key") != key { kept.push(e.encode()) } }
+    if !text.is_empty() {
+        kept.push(pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("key", key),
+            pi_tui.terminal.jstr_field("text", text),
+        ]))
+    }
+    with_fields(state_json, [("statuses", "[${std.text.join(kept, ",")}]")])
+}
+
+/// Upstream `setupExtensionShortcuts`: extension shortcut registration and handler error prefix.
+pub fn setup_extension_shortcuts(state_json: str, shortcuts_json: str) -> str {
+    with_fields(state_json, [("shortcuts", shortcuts_json.clone())])
+}
+
+pub fn shortcut_handler_error(err: str) -> str {
+    "${SHORTCUT_HANDLER_ERROR_PREFIX}${err}"
+}
+
+/// Upstream `ExtensionSelectorComponent.handleInput` key dispatch on the focused dialog.
+/// Returns `{state, actions}` with `dialog:resolve:<value>` or `dialog:resolve:undefined`.
+pub fn dialog_key(move state_json: str, key_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let dialogs = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "extensionDialogs"))
+    let actions_before = pi_tui.terminal.jstr_arr(v, "actions").len()
+    if dialogs.is_empty() { return pi_tui.terminal.jobj([("state", state_json), ("actions", "[]")]) }
+    let top = dialogs[dialogs.len() - 1].clone()
+    let id = pi_tui.terminal.jstr(top.clone(), "id")
+    let s = state_json
+    let key = pi_tui.terminal.jstr(pi_tui.terminal.jparse(key_json), "key")
+    if pi_tui.terminal.key_matches(key_json, "escape|ctrl+c") {
+        return finish_key(remove_extension_dialog(s, id.clone()), "dialog:resolve:undefined", actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "up") || key == "k" {
+        let cur = pi_tui.terminal.ju64(top.clone(), "selected")
+        let next = if cur > 0 { cur - 1 } else { 0 }
+        let updated = pi_tui.interactive_mode_runtime.with_fields(top.encode(), [("selected", "${next}")])
+        let kept: Vec<str> = []
+        let i: u64 = 0
+        while i < dialogs.len() - 1 { kept.push(dialogs[i].encode()); i += 1 }
+        kept.push(updated.clone())
+        return finish_key(with_fields(s, [("extensionDialogs", "[${std.text.join(kept, ",")}]")]), "", actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "down") || key == "j" {
+        let cur = pi_tui.terminal.ju64(top.clone(), "selected")
+        let opts = pi_tui.terminal.jvalues(pi_tui.terminal.jget(top.clone(), "options"))
+        let next = if cur + 1 < opts.len() { cur + 1 } else { cur }
+        let updated = pi_tui.interactive_mode_runtime.with_fields(top.encode(), [("selected", "${next}")])
+        let kept: Vec<str> = []
+        let i: u64 = 0
+        while i < dialogs.len() - 1 { kept.push(dialogs[i].encode()); i += 1 }
+        kept.push(updated.clone())
+        return finish_key(with_fields(s, [("extensionDialogs", "[${std.text.join(kept, ",")}]")]), "", actions_before)
+    }
+    if pi_tui.terminal.key_matches(key_json, "enter") {
+        let opts = pi_tui.terminal.jstr_arr(top.clone(), "options")
+        let sel = pi_tui.terminal.ju64(top.clone(), "selected")
+        let chosen = if opts.is_empty() || sel >= opts.len() { "undefined" }
+            else { pi_tui.terminal.jquote(opts[sel].clone()) }
+        return finish_key(remove_extension_dialog(s, id.clone()), "dialog:resolve:${chosen}", actions_before)
+    }
+    finish_key(s, "", actions_before)
+}
+
+/// Upstream `resetExtensionUI`: reload/session switches drop overlays and release blocked status
+/// without calling done(), dispose dialogs and restore the editor.
+pub fn reset_extension_ui(state_json: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let overlays = pi_tui.terminal.jvalues(pi_tui.terminal.jget(v, "extensionOverlays"))
+    let sources: Vec<str> = []
+    for o in overlays {
+        let src = pi_tui.terminal.jstr(o, "blockedSource")
+        if !src.is_empty() { sources.push("overlay:clear:${src}") }
+    }
+    let s = with_fields(state_json, [
+        ("extensionDialogs", "[]"),
+        ("extensionOverlays", "[]"),
+        ("widgetsAbove", "[]"),
+        ("widgetsBelow", "[]"),
+        ("statuses", "[]"),
+        ("focus", "\"editor\""),
+        ("blocked", "null"),
+    ])
+    let acts = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(s), "actions")
+    acts.push("reset_extension_ui".clone())
+    for src in sources { acts.push(src.clone()) }
+    with_fields(s, [("actions", pi_tui.terminal.jstr_arr_encode(acts))])
+}
+
+/// Upstream `setCustomEditorComponent`: an open dialog keeps the editor slot.
+pub fn set_custom_editor_component(state_json: str, dialog_open: bool, new_text: str) -> str {
+    let v = pi_tui.terminal.jparse(state_json)
+    let current = pi_tui.terminal.jstr(v, "editorText")
+    let target = if new_text.is_empty() { current.clone() } else { new_text }
+    let s = with_fields(state_json, [pi_tui.terminal.jstr_field("editorText", target.clone())])
+    if dialog_open { s } else { with_fields(s, [("focus", "\"editor\"")]) }
+}
+
+priv fn finish_key(state_json: str, action: str, actions_before: u64) -> str {
+    let acts = pi_tui.terminal.jstr_arr(pi_tui.terminal.jparse(state_json), "actions")
+    let new_acts: Vec<str> = []
+    let i = actions_before
+    while i < acts.len() { new_acts.push(acts[i].clone()); i += 1 }
+    if !action.is_empty() { new_acts.push(action.clone()) }
+    let clean = with_fields(state_json, [("actions", "[]")])
+    pi_tui.terminal.jobj([
+        ("state", clean),
+        ("actions", pi_tui.terminal.jstr_arr_encode(new_acts)),
+    ])
+}

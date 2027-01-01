@@ -1,0 +1,155 @@
+namespace pi_agent
+
+// ============================================================================
+// File mutation queue (core/tools/file-mutation-queue.ts)
+//
+// Upstream serializes mutations by an in-process map keyed by every path a
+// mutation may touch (`getMutationQueueKey` per path: realpath when it exists,
+// lexical resolved path on ENOENT/ENOTDIR), with a registration queue that
+// reserves all keys in request order.  Here the same multi-key reservation set
+// is implemented with canonical cross-process flock locks, one lock file per
+// key, acquired in a global key order so concurrent reservations cannot
+// deadlock.  Edit reserves every read candidate spelling, not one canonical
+// spelling, matching `withFileMutationQueues(candidates.map(...))`.
+// ============================================================================
+
+fn is_missing_io(e: std.sys.IoError) -> bool {
+    e.kind == .NotFound || e.kind == .NotDir
+}
+
+// getMutationQueueKey for one already-resolved absolute path.
+pub fn file_mutation_key_for_abs(abs: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let resolved: Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.resolve(abs.clone())?) } catch { e => .Err(e) }
+    match resolved {
+        .Ok(real) => {
+            // Fs.resolve folds a missing trailing component after its resolved
+            // prefix; Node's realpath fails ENOENT there and the upstream queue
+            // key falls back to the lexical exactly-resolved path.
+            let exists = try { std.sys.Fs.exists(abs.clone())? } catch { _ => false }
+            if exists { .Ok(path_comparison_key(real)) } else { .Ok(path_comparison_key(abs)) }
+        },
+        .Err(e) => {
+            if is_missing_io(e) {
+                .Ok(path_comparison_key(abs))
+            } else {
+                .Err(e)
+            }
+        },
+    }
+}
+
+// getPathComparisonKey(resolve(filePath)): the lexical fallback of
+// getMutationQueueKey (a path with no real path, a link loop, a name too long).
+fn file_mutation_lexical_key(abs: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let base = if workspace == "" { "." } else { workspace }
+    let resolved = resolve_to_cwd(abs, base)
+    path_comparison_key(resolved)
+}
+
+// `withFileMutationQueues` key set: deduplicated keys in first-seen order.
+// `file_paths` are absolute candidate paths in request order (the path as
+// written first).  The written path's non-absence error is fatal; every other
+// path catches any key-resolution error and reserves its lexical place.
+pub fn file_mutation_queue_keys(file_paths: Vec<str>, workspace: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let keys: Vec<str> = Vec.new<str>()
+    for i in 0..file_paths.len() {
+        let abs = file_paths[i].clone()
+        let key = if i == 0 {
+            match file_mutation_key_for_abs(abs.clone()) {
+                .Ok(k) => k,
+                .Err(_e) => return .Err("file mutation queue key failed"),
+            }
+        } else {
+            match file_mutation_key_for_abs(abs.clone()) {
+                .Ok(k) => k,
+                .Err(_) => file_mutation_lexical_key(abs.clone(), workspace),
+            }
+        }
+        if !keys.contains(key.clone()) { keys.push(key) }
+    }
+    .Ok(keys)
+}
+
+pub fn file_mutation_queue_keys_json(file_paths_json: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let parsed = parse_json_or_null(file_paths_json)
+    let paths: Vec<str> = Vec.new<str>()
+    if parsed is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { paths.push(s) }
+        }
+    }
+    match file_mutation_queue_keys(paths, workspace) {
+        .Ok(keys) => {
+            let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in 0..keys.len() { arr.push(j_str(keys[i].clone())) }
+            let b = std.json.object()
+            b.push("ok", j_bool(true))
+            b.push("keys", j_arr(arr))
+            b.finish().encode()
+        },
+        .Err(e) => {
+            let b = std.json.object()
+            b.push("ok", j_bool(false))
+            b.push("error", j_str(e))
+            b.finish().encode()
+        },
+    }
+}
+
+// Single-path helper used by callers/tests: the key of the path as written.
+pub fn file_mutation_lock_key(file_path: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let abs = resolve_to_cwd(file_path, workspace)
+    match file_mutation_key_for_abs(abs.clone()) {
+        .Ok(k) => k,
+        .Err(_) => file_mutation_lexical_key(abs, workspace),
+    }
+}
+
+pub fn file_mutation_lock_path_for_key(key: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let dir = std.path.join(temp_dir_env(), "pi-file-mutation-locks")
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { _ => {} }
+    let digest = std.hash.blake3(std.bytes.of_str(key).view_of())
+    let name = std.enc.hex_32(digest)
+    name.push(".lock")
+    std.path.join(dir, name)
+}
+
+pub fn file_mutation_lock_path(file_path: str, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    file_mutation_lock_path_for_key(file_mutation_lock_key(file_path, workspace))
+}
+
+pub fn file_mutation_lock_acquire(file_path: str, workspace: str) -> Result<std.sys.Fs.Lock, std.sys.IoError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let lp = file_mutation_lock_path(file_path, workspace)
+    try { .Ok(std.sys.Fs.lock_path(lp, .Exclusive)?) } catch { e => .Err(e) }
+}
+
+// Reserve every key of a mutation set.  Locks are acquired in sorted key order
+// so two multi-key mutations can never hold one another's next lock; the
+// returned linear locks must all be released by file_mutation_release_keys.
+pub fn file_mutation_acquire_keys(keys: Vec<str>) -> Result<Vec<std.sys.Fs.Lock>, std.sys.IoError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    let sorted = keys.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    let locks: Vec<std.sys.Fs.Lock> = Vec.new_linear<std.sys.Fs.Lock>()
+    for i in 0..sorted.len() {
+        let lp = file_mutation_lock_path_for_key(sorted[i].clone())
+        let lock = match try { std.sys.Fs.lock_path(lp, .Exclusive)? } {
+            .Ok(l) => l,
+            .Err(e) => {
+                file_mutation_release_keys(move locks)
+                return .Err(e)
+            },
+        }
+        locks.push_linear(move lock)
+    }
+    .Ok(move locks)
+}
+
+pub fn file_mutation_release_keys(move locks: Vec<std.sys.Fs.Lock>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    Vec.drain_with<std.sys.Fs.Lock>(move locks, |move l: std.sys.Fs.Lock| {
+        std.sys.Fs.Lock.release(move l)
+    })
+}
+
+pub fn file_mutation_lock_release(move lock: std.sys.Fs.Lock) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    std.sys.Fs.Lock.release(move lock)
+}

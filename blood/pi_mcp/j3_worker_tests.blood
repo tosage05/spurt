@@ -1,0 +1,128 @@
+/// J3 runtime tests: real OS-thread codemode worker isolation, Cloudflare Durable Object RPC
+/// exchange wire semantics, WebSocket frame codec, and alarm/wake state rules.
+namespace pi_mcp.j3_worker_tests
+
+priv fn pj(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    ""
+}
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    false
+}
+priv fn jnum(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(i) { return i }
+        if x.as_u64() is .Some(u) { return u.to_i64() }
+        if x.as_f64() is .Some(f) { return f.to_i64() }
+    }
+    0
+}
+priv fn vget(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+
+test "J3 codemode worker backend runs in true OS thread and isolates VMs" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let w = pi_mcp.codemode_quickjs.create_worker_vm(pi_mcp.codemode_quickjs.QUICKJS_WASM_PATH.clone(), false, 0u64, 0.0, 16777216i64, pi_mcp.codemode_runtime.WORKER_MAX_STACK_SIZE, 0i64, 5000i64)
+        assert w != 0u64
+        let tid = pi_mcp.codemode_quickjs.worker_thread_id(w)
+        assert tid != 0u64
+        let rid = pi_mcp.codemode_quickjs.worker_start(w, "return 42;", "[]", "[]", "{}", "[]")
+        assert rid == 1i32
+        let mut_saw_done = false
+        let guard = 0u64
+        while guard < 1000u64 && !mut_saw_done {
+            let ev_json = pi_mcp.codemode_quickjs.worker_next_event_json(w)
+            if ev_json.len() == 0 { break }
+            let ev = pj(ev_json)
+            if jstr(ev.clone(), "type") == "done" {
+                assert jbool(ev.clone(), "ok")
+                assert jstr(ev, "value") == "42"
+                mut_saw_done = true
+            }
+        }
+        assert mut_saw_done
+        pi_mcp.codemode_quickjs.worker_destroy(w)
+        // sandbox_execute_json worker backend dispatches to the isolated worker, including tools/store.
+        let req = r#"{"backend":"worker","timeoutMs":5000,"data":{"code":"const r = await tools.calc({}); store(\"k\", r.value + 1); return r.value + 1;","tools":[{"name":"calc","jsName":"calc","description":"","result":{"value":41}}],"globals":[],"pendingNamespaces":[],"store":{}}}"#
+        let out = pj(pi_mcp.codemode_runtime.sandbox_execute_json(req))
+        assert jbool(out.clone(), "ok")
+        assert pi_base.types.encode(vget(out.clone(), "value")) == "42"
+        assert pi_base.types.encode(vget(vget(vget(out, "storeWrites"), "set"), "k")) == "42"
+        // A runaway worker respects the wall timeout and still reports timeout error.
+        let loop_req = r#"{"backend":"worker","timeoutMs":30,"data":{"code":"while (true) {}", "tools":[],"globals":[],"pendingNamespaces":[],"store":{}}}"#
+        let loop_out = pj(pi_mcp.codemode_runtime.sandbox_execute_json(loop_req))
+        assert !jbool(loop_out.clone(), "ok")
+        let err = vget(loop_out, "error")
+        assert jstr(err.clone(), "kind") == "timeout"
+        assert jstr(err, "message").contains("Execution timed out after 30 ms")
+    }
+}
+
+test "J3 Cloudflare Durable Object RPC exchange and caps wire semantics" {
+    provide { pi_mcp.codemode_quickjs.QuickJSNative } {
+        let request = r#"{"interruptBudget":200000,"data":{"code":"const v = await tools.a({}); return v;","tools":[{"name":"a","jsName":"a","description":""}],"globals":[],"pendingNamespaces":[],"store":{},"memoryLimitBytes":4000000}}"#
+        let replies = r#"[[{"type":"result","id":1,"ok":true,"payload":"[1,2]"}]]"#
+        let res = pj(pi_mcp.cloudflare_rpc.cloudflare_durable_object_execute_json("{}", request, replies))
+        assert jbool(res.clone(), "ok")
+        let eff = vget(res.clone(), "effective")
+        assert jnum(eff.clone(), "interruptBudget") == 100000i64
+        assert jnum(eff, "memoryLimitBytes") == 4000000i64
+        let exchanges = vget(res.clone(), "exchanges")
+        assert exchanges.is_array() && exchanges.len() == 2u64
+        let first = pj(pi_base.types.encode(exchanges.at_view(0) ?? std.json.Value.Null))
+        assert first.is_array() && first.len() >= 1u64
+        let call_ev = first.at_view(0) ?? std.json.Value.Null
+        assert jstr(call_ev.clone(), "type") == "call" && jstr(call_ev, "name") == "a"
+        let second = pj(pi_base.types.encode(exchanges.at_view(1) ?? std.json.Value.Null))
+        let done = second.at_view(second.len() - 1u64) ?? std.json.Value.Null
+        assert jstr(done.clone(), "type") == "done" && jstr(done, "value") == "[1,2]"
+        assert jbool(res.clone(), "terminal")
+        // Direct fetch handler is a 404 ("Not found"), as cloudflare.ts route.
+        let fetch = pj(pi_mcp.cloudflare_rpc.cloudflare_durable_object_fetch_json("POST", "/execute", false))
+        assert jnum(fetch.clone(), "status") == 404i64
+        assert jstr(fetch, "body") == "Not found"
+        // WebSocket text frame codec round-trips exchange batches.
+        let frame = pj(pi_mcp.cloudflare_rpc.cloudflare_websocket_encode_json(r#"[{"type":"done","ok":true,"value":"1","writes":"[]"}]"#))
+        assert jbool(frame.clone(), "ok") && jnum(frame.clone(), "opcode") == 1i64
+        let dec = pj(pi_mcp.cloudflare_rpc.cloudflare_websocket_decode_json(pi_base.types.encode(frame)))
+        assert jbool(dec.clone(), "ok")
+        let msgs = vget(dec, "messages")
+        assert jstr(msgs.at_view(0) ?? std.json.Value.Null, "type") == "done"
+        let bad = pj(pi_mcp.cloudflare_rpc.cloudflare_websocket_decode_json(r#"{"fin":true,"opcode":2,"payload":{}}"#))
+        assert !jbool(bad, "ok")
+        let mods = pj(pi_mcp.cloudflare_rpc.cloudflare_modules_declarations_json())
+        assert !jbool(mods.clone(), "published")
+        let meta = pj(pi_mcp.cloudflare_rpc.cloudflare_entry_metadata_json())
+        assert jnum(meta.clone(), "defaultRemoteMemoryLimitBytes") == 33554432i64
+        assert jstr(meta, "httpBody") == "Not found"
+    }
+}
+
+test "J3 Cloudflare Durable Object alarm wake and delivery semantics" {
+    assert pi_mcp.cloudflare_rpc.cloudflare_alarm_at_json(r#"{"active":true,"at":5000}"#, 1000, 2000, 500) == "2500"
+    assert pi_mcp.cloudflare_rpc.cloudflare_alarm_at_json(r#"{"active":true,"at":5000}"#, 0, 1000, 9000) == "5000"
+    assert pi_mcp.cloudflare_rpc.cloudflare_alarm_at_json(r#"{"active":false}"#, 0, 1000, 9000) == "null"
+    assert pi_mcp.cloudflare_rpc.cloudflare_arm_json(r#"{"active":false}"#, 0, 0, 0) == r#"{"action":"deleteAlarm","at":null}"#
+    assert pi_mcp.cloudflare_rpc.cloudflare_arm_json(r#"{"active":true}"#, 0, 100, 50) == r#"{"action":"setAlarm","at":150}"#
+    assert pi_mcp.cloudflare_rpc.cloudflare_native_timer_declined_json(true, true) == "null"
+    assert pi_mcp.cloudflare_rpc.cloudflare_native_timer_declined_json(true, false) == r#"{"armed":true}"#
+    assert pi_mcp.cloudflare_rpc.cloudflare_open_arm_json("null", 1000, 500) == r#"{"action":"setAlarm","at":1500,"fallback":true}"#
+    assert pi_mcp.cloudflare_rpc.cloudflare_open_arm_json("1400", 1000, 500) == r#"{"action":"keepAlarm","at":1400,"fallback":false}"#
+    let n0 = pj(pi_mcp.cloudflare_rpc.cloudflare_wake_notify_json("null", r#"{"active":true,"at":5000}"#))
+    assert jbool(n0.clone(), "notify")
+    let n1 = pj(pi_mcp.cloudflare_rpc.cloudflare_wake_notify_json(r#"{"active":true,"at":5000}"#, r#"{"active":true,"at":5000}"#))
+    assert !jbool(n1.clone(), "notify")
+    assert jnum(vget(n1, "lastWake"), "at") == 5000i64
+    let turn = pj(pi_mcp.cloudflare_rpc.cloudflare_alarm_turn_json(r#"{"alarmAt":1000,"wake":{"active":false}}"#, 1500, 500))
+    assert jbool(turn.clone(), "fired")
+    assert !jbool(vget(turn.clone(), "wake"), "active")
+    let early = pj(pi_mcp.cloudflare_rpc.cloudflare_alarm_turn_json(r#"{"alarmAt":5000,"wake":{"active":true,"at":6000}}"#, 1500, 500))
+    assert !jbool(early.clone(), "fired")
+    assert jstr(vget(early.clone(), "arm"), "action") == "keepAlarm"
+}

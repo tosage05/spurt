@@ -1,0 +1,343 @@
+namespace pi_agent.j5_gap
+
+priv fn p(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn content_of(r: std.json.Value) -> str {
+    pi_agent.content_text(pi_agent.j_get(r, "content"))
+}
+
+test "J5 parallel tool batch runs concurrently and preserves upstream event/result order" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("j5_par")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\""
+        req.push(td.path())
+        req.push("\",\"messages\":[],\"includeEvents\":true,\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":{\"command\":\"sleep 0.65; printf one\"}},{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"bash\",\"arguments\":{\"command\":\"sleep 0.25; printf two\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\"}]}")
+        let t0 = pi_agent.now_ms()
+        let res = p(pi_agent.run_agent_loop_json(req))
+        let t1 = pi_agent.now_ms()
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+        // Serialized tools take >= 0.90 s; a real concurrent batch takes ~0.65 s.
+        assert elapsed < 800
+        let msgs = pi_agent.j_get(res.clone(), "messages")
+        let result_texts: Vec<str> = Vec.new<str>()
+        if msgs is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "toolResult" {
+                    result_texts.push(pi_agent.content_text(pi_agent.j_get(items[i].clone(), "content")))
+                }
+            }
+        }
+        assert result_texts.len() == 2 && result_texts[0] == "one" && result_texts[1] == "two"
+        let ev = pi_agent.j_get(res, "events")
+        if ev is std.json.Value.List { items } {
+            let starts: Vec<str> = Vec.new<str>()
+            let ends: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let e = p(items[i].as_str() ?? "{}")
+                let typ = pi_agent.j_get_str(e.clone(), "type", "")
+                let data = pi_agent.j_get(e, "data")
+                if typ == "tool_execution_start" {
+                    starts.push(pi_agent.j_get_str(data, "toolCallId", ""))
+                } else if typ == "tool_execution_end" {
+                    ends.push(pi_agent.j_get_str(data, "toolCallId", ""))
+                }
+            }
+            assert starts.len() == 2 && starts[0] == "c1" && starts[1] == "c2"
+            assert ends.len() == 2 && ends[0] == "c2" && ends[1] == "c1"
+        } else { assert false }
+    }
+}
+
+test "J5 file mutation queue reserves every edit candidate spelling" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("j5_queue")?
+        defer std.test.TempDir.close_quiet(move td)
+        let actual = std.path.join(td.path(), "meeting notes.md")
+        std.sys.Fs.write(actual.clone(), std.bytes.of_str("before"))?
+        let written = "meeting\u{3000}notes.md"
+        let cands = pi_agent.read_candidates(written.clone(), td.path())
+        assert cands.len() >= 2
+        let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for i in 0..cands.len() { arr.push(pi_agent.j_str(cands[i].clone())) }
+        let kj = p(pi_agent.file_mutation_queue_keys_json(pi_agent.j_arr(arr).encode(), td.path()))
+        assert pi_agent.j_get_bool(kj.clone(), "ok", false)
+        let keys = pi_agent.j_get(kj, "keys")
+        let mut_n: u64 = 0
+        let has_written = false
+        let has_actual = false
+        let kw = pi_agent.path_comparison_key(std.path.join(td.path(), written.clone()))
+        let ka = pi_agent.path_comparison_key(actual.clone())
+        if keys is std.json.Value.List { items } {
+            mut_n = items.len()
+            for i in 0..items.len() {
+                let s = items[i].as_str() ?? ""
+                if s == kw { has_written = true }
+                if s == ka { has_actual = true }
+            }
+        }
+        assert mut_n >= 2 && has_written && has_actual
+        // Different spellings are distinct queue keys (not collapsed to one canonical key).
+        assert pi_agent.file_mutation_lock_key(written.clone(), td.path()) != pi_agent.file_mutation_lock_key("meeting notes.md", td.path())
+        // Editing through the alternate spelling still succeeds and preserves its queue reservation.
+        let e = p(pi_agent.run_edit(p("{\"path\":\"meeting notes.md\",\"edits\":[{\"oldText\":\"before\",\"newText\":\"after\"}]}"), td.path()))
+        assert !pi_agent.j_get_bool(e, "isError", true)
+        assert pi_agent.read_text_or_empty(actual) == "after"
+    }
+}
+
+test "J5 find matches fd path-anchored glob semantics from upstream regressions" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("j5_find")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = std.path.join(td.path(), "src/app")
+        for d in ["src", "lib", "test", "pkg/src"] {
+            std.sys.Fs.make_dir_all(std.path.join(project.clone(), d.clone()))?
+        }
+        std.sys.Fs.write(std.path.join(project.clone(), "src/a.ts"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(project.clone(), "lib/b.ts"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(project.clone(), "test/c.ts"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(project.clone(), "pkg/src/d.ts"), std.bytes.of_str(""))?
+
+        let r1 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"src/**/*.ts\",\"path\":\"${project}\"}"), td.path())))
+        assert r1 == "src/a.ts"
+        let r2 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"app/**/*.ts\",\"path\":\"${project}\"}"), td.path())))
+        assert r2 == "No files found matching pattern"
+        let r3 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"**/src/*.ts\",\"path\":\"${project}\"}"), td.path())))
+        assert r3.contains("src/a.ts") && r3.contains("pkg/src/d.ts")
+        let r4 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"*.ts\",\"path\":\"${project}\"}"), td.path())))
+        assert r4.contains("lib/b.ts") && r4.contains("pkg/src/d.ts") && r4.contains("src/a.ts") && r4.contains("test/c.ts")
+        let r5 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"pkg/src/*.ts\",\"path\":\"${project}\"}"), td.path())))
+        assert r5 == "pkg/src/d.ts"
+        let r6 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"**/parent/child/*\",\"path\":\".\"}"), td.path())))
+        assert r6 == "No files found matching pattern"
+
+        // Smart case is decided by the user's pattern, even when the search path has uppercase letters.
+        let upper = std.path.join(td.path(), "Upper")
+        std.sys.Fs.make_dir_all(std.path.join(upper.clone(), "src"))?
+        std.sys.Fs.write(std.path.join(upper.clone(), "src/A.ts"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(upper.clone(), "src/b.ts"), std.bytes.of_str(""))?
+        let r7 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"src/a.ts\",\"path\":\"${upper}\"}"), td.path())))
+        assert r7 == "src/A.ts"
+        let r8 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"src/B.ts\",\"path\":\"${upper}\"}"), td.path())))
+        assert r8 == "No files found matching pattern"
+
+        // Glob characters in the search path are escaped literally.
+        let globroot = std.path.join(td.path(), "w*?[1]{x,y}/src")
+        std.sys.Fs.make_dir_all(std.path.join(globroot.clone(), "src"))?
+        std.sys.Fs.write(std.path.join(globroot.clone(), "src/a.ts"), std.bytes.of_str(""))?
+        let r9 = content_of(p(pi_agent.run_find(p("{\"pattern\":\"src/*.ts\",\"path\":\"${globroot}\"}"), td.path())))
+        assert r9 == "src/a.ts"
+    }
+}
+
+test "J5 find limit and relativize root paths match upstream" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("j5_findlim")?
+        defer std.test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "src"))?
+        std.sys.Fs.write(std.path.join(td.path(), "src/a.ts"), std.bytes.of_str(""))?
+        std.sys.Fs.write(std.path.join(td.path(), "src/b.ts"), std.bytes.of_str(""))?
+        let r = p(pi_agent.run_find(p("{\"pattern\":\"*.ts\",\"path\":\".\",\"limit\":1}"), td.path()))
+        assert !pi_agent.j_get_bool(r.clone(), "isError", true)
+        assert content_of(r.clone()).contains("[1 results limit reached. Use limit=2 for more, or refine pattern]")
+        assert pi_agent.j_get_u64(pi_agent.j_get(r, "details"), "resultLimitReached", 0) == 1
+    }
+    assert pi_agent.relativize_find_result_path("/home/user/file.txt", "/") == "home/user/file.txt"
+    assert pi_agent.relativize_find_result_path("/home/user/project/", "/") == "home/user/project/"
+    assert pi_agent.relativize_find_result_path("/home/user/file\\", "/home/user") == "file\\"
+    assert pi_agent.relativize_find_result_path("/tmp/results/dir/", "/workspace/project") == "../../tmp/results/dir/"
+}
+
+test "J5 grep spawns rg with exact binary/utf16/regex-error behavior" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive } {
+        let td = std.test.TempDir.with_prefix("j5_grep")?
+        defer std.test.TempDir.close_quiet(move td)
+        // Binary file with NUL on the matching line: rg --json still reports the text and NUL byte.
+        std.sys.Fs.write(std.path.join(td.path(), "bin.dat"), std.bytes.of_str("foo\u{0000}bar\n"))?
+        let rb = p(pi_agent.run_grep(p("{\"pattern\":\"foo\",\"path\":\"bin.dat\"}"), td.path()))
+        assert !pi_agent.j_get_bool(rb.clone(), "isError", true)
+        let tb = content_of(rb)
+        assert tb.contains("bin.dat:1: foo") && tb.contains("bar")
+        // Invalid regex surfaces ripgrep's exact stderr text.
+        let re = p(pi_agent.run_grep(p("{\"pattern\":\"(\",\"path\":\".\"}"), td.path()))
+        assert pi_agent.j_get_bool(re.clone(), "isError", false)
+        assert content_of(re).contains("regex parse error")
+        assert content_of(re).contains("unclosed group")
+        // An explicit file search displays only the basename, like upstream formatPath.
+        std.sys.Fs.write(std.path.join(td.path(), "plain.txt"), std.bytes.of_str("needle\n"))?
+        let rf = p(pi_agent.run_grep(p("{\"pattern\":\"needle\",\"path\":\"plain.txt\"}"), td.path()))
+        assert content_of(rf) == "plain.txt:1: needle"
+        // Glob is relative to the search dir and leading ./ is stripped, matching upstream.
+        std.sys.Fs.make_dir_all(std.path.join(td.path(), "sub"))?
+        std.sys.Fs.write(std.path.join(td.path(), "sub/x.js"), std.bytes.of_str("needle\n"))?
+        let rg = p(pi_agent.run_grep(p("{\"pattern\":\"needle\",\"path\":\".\",\"glob\":\"./sub/*.js\"}"), td.path()))
+        assert content_of(rg) == "sub/x.js:1: needle"
+    }
+}
+
+test "J5 llama client progress, SSE events, HF helpers and index flow" {
+    let lp = p(pi_agent.llama_parse_load_progress_json(r#"{"progress":{"stages":["a","b"],"current":"b","value":0.5}}"#))
+    assert pi_agent.j_get_str(lp.clone(), "message", "") == "Loading b"
+    let lr = lp.get_view("ratio") ?? std.json.Value.Null
+    let lr_f = lr.as_f64() ?? -1.0
+    assert lr_f > 0.74 && lr_f < 0.76
+    assert pi_agent.llama_parse_load_progress_json("{}") == "null"
+
+    let dp = p(pi_agent.llama_parse_download_progress_json(r#"{"progress":{"f1":{"done":100,"total":300},"f2":{"done":50,"total":100}}}"#))
+    assert pi_agent.j_get_str(dp.clone(), "message", "") == "Downloading model"
+    assert pi_agent.j_get_str(dp.clone(), "detail", "") == "150 B / 400 B"
+    let dr = (dp.get_view("ratio") ?? std.json.Value.Null).as_f64() ?? -1.0
+    assert dr > 0.37 && dr < 0.38
+    assert pi_agent.llama_parse_download_progress_json(r#"{"progress":{"f":{"done":0,"total":0}}}"#) == "null"
+
+    let evs = p(pi_agent.llama_watch_events_json("data: {\"model\":\"m\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}\n\ndata: {broken\n\ndata: {\"model\":\"m\"}\n\n"))
+    if evs is std.json.Value.List { items } {
+        assert items.len() == 1
+        assert pi_agent.j_get_str(items[0].clone(), "model", "") == "m"
+        assert pi_agent.j_get_str(items[0].clone(), "event", "") == "model_status"
+    } else { assert false }
+
+    let pm = p(pi_agent.llama_parse_huggingface_model_json("owner/repo:Q4_K_M"))
+    assert pi_agent.j_get_str(pm.clone(), "repository", "") == "owner/repo"
+    assert pi_agent.j_get_str(pm, "quantization", "") == "Q4_K_M"
+    let pm2 = p(pi_agent.llama_parse_huggingface_model_json("owner/repo"))
+    assert pi_agent.j_get_str(pm2.clone(), "repository", "") == "owner/repo"
+    assert pm2.get_view("quantization") is .None
+    let ql = p(pi_agent.llama_quantization_option_label_json(r#"{"name":"Q4_K_M","size":1024}"#))
+    assert ql.as_str() == .Some("Q4_K_M · 1.00 KiB · recommended")
+    let ql2 = p(pi_agent.llama_quantization_option_label_json(r#"{"name":"Q8_0"}"#))
+    assert ql2.as_str() == .Some("Q8_0")
+    let details = r#"{"quantizations":[{"name":"Q4_K_M","size":1024},{"name":"Q8_0"}]}"#
+    let ch = p(pi_agent.llama_quantization_choice_name_json(details, "Q4_K_M · 1.00 KiB · recommended"))
+    assert ch.as_str() == .Some("Q4_K_M")
+    assert (p(pi_agent.llama_connection_error_message_json("TypeError: fetch failed"))).as_str() == .Some("Could not connect to the server.")
+    assert (p(pi_agent.llama_connection_error_message_json("boom"))).as_str() == .Some("boom")
+    assert pi_agent.llama_provider_id() == "llama.cpp"
+    assert pi_agent.llama_default_server_url() == "http://127.0.0.1:9931"
+    assert pi_agent.llama_command_description() == "Manage llama.cpp router models"
+    assert pi_agent.tool_search_tool_name() == "tool_search"
+    assert pi_agent.tool_search_default_limit() == 8
+    let ext = p(pi_agent.create_tool_search_extension_json())
+    assert pi_agent.j_get_bool(ext.clone(), "defaultActive", true) == false
+    assert pi_agent.j_get_str(pi_agent.j_get(ext, "definition"), "exposure", "") == "model-only"
+}
+
+test "J5 llama UI state machine is bound to the live event flow seam" {
+    let catalog = r#"[{"id":"gemma-3-12b","source":"preset","status":{"value":"loaded"}},{"id":"qwen3.8-27b","source":"preset","status":{"value":"unloaded"}}]"#
+    let models_ev = "{\"type\":\"models\",\"serverUrl\":\"http://127.0.0.1:9931\",\"models\":${catalog}}"
+    let st = pi_agent.llama_ui_dispatch_event_json("{}", models_ev)
+    let down = pi_agent.llama_ui_dispatch_event_json(st.clone(), r#"{"type":"input","data":"\u001b[B"}"#)
+    let enter = pi_agent.llama_ui_dispatch_event_json(down, r#"{"type":"input","data":"\r"}"#)
+    let act = p(pi_agent.llama_ui_action_json(enter.clone()))
+    assert pi_agent.j_get_str(act.clone(), "type", "") == "model"
+    assert pi_agent.j_get_str(pi_agent.j_get(act, "model"), "id", "") == "qwen3.8-27b"
+    // Once an action resolved, further input does not mutate the decided state.
+    let after = pi_agent.llama_ui_dispatch_event_json(enter.clone(), r#"{"type":"input","data":"\u001b"}"#)
+    assert pi_agent.llama_ui_action_json(after) == pi_agent.llama_ui_action_json(enter)
+
+    let confirm = pi_agent.llama_ui_dispatch_event_json("{}", r#"{"type":"confirm","title":"Unload?","message":"gemma"}"#)
+    let yes = pi_agent.llama_ui_dispatch_event_json(confirm, r#"{"type":"input","data":"\r"}"#)
+    let yact = p(pi_agent.llama_ui_action_json(yes))
+    assert pi_agent.j_get_str(yact, "value", "") == "Yes"
+
+    let search = pi_agent.llama_ui_dispatch_event_json("{}", r#"{"type":"search_open"}"#)
+    let s1 = pi_agent.llama_ui_dispatch_event_json(search, r#"{"type":"input","data":"q"}"#)
+    let s2 = pi_agent.llama_ui_dispatch_event_json(s1, r#"{"type":"input","data":"w"}"#)
+    let s3 = pi_agent.llama_ui_dispatch_event_json(s2, r#"{"type":"search_results","query":"qw","results":[{"id":"qwen/a-GGUF","downloads":1000},{"id":"qwen/b-GGUF","downloads":1000}]}"#)
+    let s4 = pi_agent.llama_ui_dispatch_event_json(s3, r#"{"type":"input","data":"\r"}"#)
+    let sact = p(pi_agent.llama_ui_action_json(s4))
+    assert pi_agent.j_get_str(sact, "value", "") == "qwen/a-GGUF"
+
+    let prog = pi_agent.llama_ui_dispatch_event_json("{}", r#"{"type":"progress","title":"Loading model","model":"qwen","message":"Starting…","ratio":0.5,"detail":""}"#)
+    let pst = p(prog)
+    assert pi_agent.j_get_str(pst.clone(), "screen", "") == "progress"
+    assert pi_agent.j_get_str(pst, "message", "") == "Starting…"
+    let upd = p(pi_agent.llama_ui_dispatch_event_json(pst.encode(), r#"{"type":"progress_update","message":"Loading weights","ratio":0.25}"#))
+    assert pi_agent.j_get_str(upd, "message", "") == "Loading weights"
+}
+
+test "J5 llama UI browsed selection falls back to best match when old row disappears" {
+    let s0 = pi_agent.llama_ui_search_state_json()
+    let s1 = pi_agent.llama_ui_search_state_after_input_json(s0, "qw")
+    let s2 = pi_agent.llama_ui_apply_search_results_json(s1, "qw", r#"[{"id":"qwen/a-GGUF","downloads":1000},{"id":"qwen/b-GGUF","downloads":1000},{"id":"qwen/c-GGUF","downloads":1000}]"#)
+    let s3 = pi_agent.llama_ui_handle_input_json(s2, "e")
+    let s4 = pi_agent.llama_ui_handle_input_json(s3, "\u{001b}[B")
+    let s5 = pi_agent.llama_ui_apply_search_results_json(s4, "qwe", r#"[{"id":"qwen/new-GGUF","downloads":1000},{"id":"qwen/a-GGUF","downloads":1000}]"#)
+    assert pi_agent.j_get_u64(p(s5), "selectedIndex", 99) == 0
+}
+
+test "J5 executionMode=sequential tool forces sequential ordering and after/before hooks finalize results" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.test.TempDir.with_prefix("j5_seq")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\""
+        req.push(td.path())
+        req.push("\",\"messages\":[],\"includeEvents\":true,\"tools\":[{\"name\":\"write\",\"description\":\"Write\",\"parameters\":{\"type\":\"object\"},\"executionMode\":\"sequential\"}],\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"A\"}},{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"B\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\"}]}")
+        let res = p(pi_agent.run_agent_loop_json(req))
+        assert pi_agent.j_get_str(res.clone(), "stopReason", "") == "stop"
+        let ev = pi_agent.j_get(res, "events")
+        if ev is std.json.Value.List { items } {
+            let seq: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let e = p(items[i].as_str() ?? "{}")
+                let typ = pi_agent.j_get_str(e.clone(), "type", "")
+                if typ == "tool_execution_start" || typ == "tool_execution_end" {
+                    let id = pi_agent.j_get_str(pi_agent.j_get(e, "data"), "toolCallId", "")
+                    let tag = if typ == "tool_execution_start" { "s:" } else { "e:" }
+                    tag.push(id)
+                    seq.push(tag)
+                }
+            }
+            assert seq == ["s:c1", "e:c1", "s:c2", "e:c2"]
+        } else { assert false }
+        // afterToolCall can replace content / set error, and the end event + tool result reflect it.
+        let req2 = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\""
+        req2.push(td.path())
+        req2.push("\",\"messages\":[],\"includeEvents\":true,\"afterToolCall\":{\"isError\":true,\"content\":\"redacted\",\"details\":{\"patched\":true}},\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"A\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stopReason\":\"stop\"}]}")
+        let res2 = p(pi_agent.run_agent_loop_json(req2))
+        let msgs = pi_agent.j_get(res2, "messages")
+        if msgs is std.json.Value.List { items } {
+            let found = false
+            for i in 0..items.len() {
+                let m = items[i].clone()
+                if pi_agent.j_get_str(m.clone(), "role", "") == "toolResult" {
+                    assert pi_agent.j_get_bool(m.clone(), "isError", false)
+                    assert pi_agent.content_text(pi_agent.j_get(m.clone(), "content")) == "redacted"
+                    assert pi_agent.j_get_bool(pi_agent.j_get(m, "details"), "patched", false)
+                    found = true
+                }
+            }
+            assert found
+        } else { assert false }
+        // beforeToolCall terminate ends the batch after one turn (no next model request).
+        let req3 = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\"/tmp\",\"messages\":[],\"beforeToolCall\":{\"block\":true,\"reason\":\"Blocked by policy\",\"terminate\":true},\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"/tmp/j5-never.txt\",\"content\":\"X\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"should not run\"}],\"stopReason\":\"stop\"}]}"
+        let res3 = p(pi_agent.run_agent_loop_json(req3))
+        let msgs3 = pi_agent.j_get(res3, "messages")
+        let assistant_count: u64 = 0
+        let blocked_err = false
+        if msgs3 is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "assistant" { assistant_count += 1 }
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "toolResult" {
+                    assert pi_agent.j_get_bool(items[i].clone(), "isError", false)
+                    assert pi_agent.content_text(pi_agent.j_get(items[i].clone(), "content")) == "Blocked by policy"
+                }
+            }
+        }
+        assert assistant_count == 1
+        // afterToolCall terminate also ends the batch after one model turn.
+        let req4 = "{\"model\":\"m\",\"provider\":\"mock\",\"workspace\":\"/tmp\",\"messages\":[],\"afterToolCall\":{\"terminate\":true},\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"bash\",\"arguments\":{\"command\":\"printf ok\"}}],\"stopReason\":\"toolUse\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"should not run\"}],\"stopReason\":\"stop\"}]}"
+        let res4 = p(pi_agent.run_agent_loop_json(req4))
+        let assistant4: u64 = 0
+        if pi_agent.j_get(res4, "messages") is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if pi_agent.j_get_str(items[i].clone(), "role", "") == "assistant" { assistant4 += 1 }
+            }
+        }
+        assert assistant4 == 1
+    }
+}

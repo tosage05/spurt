@@ -1,0 +1,590 @@
+/// Port of core/package-manager.ts (sources, identity, settings persistence,
+/// managed npm/git installs, local paths, offline mode, update/list/remove).
+namespace pi_cli.package_manager
+
+pub fn json_escape(s: str) -> str { pi_cli.args.json_escape(s) }
+
+priv fn parse(t: str) -> std.json.Value {
+    try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => .Null }
+}
+priv fn encode(v: std.json.Value) -> str { std.json.Value.encode(v) }
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try { std.json.Value.get(v, key)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+priv fn elem_of(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try { std.json.Value.at(v, i)? } catch { NotFound { .. } => return .None }
+    .Some(r)
+}
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if field_of(v, key) is .Some(x) { return x.as_str() }
+    .None
+}
+priv fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn ju64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn jarr(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    .List { items: b }
+}
+priv fn jstr_arr(items: Vec<str>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, jstr(items[i].clone())) }
+    .List { items: b }
+}
+priv fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let k = std.buf.new<str>()
+    let v = std.buf.new<std.json.Value>()
+    for p in pairs {
+        std.buf.push(mut k, p.0.clone())
+        std.buf.push(mut v, p.1.clone())
+    }
+    .Object { keys: k, values: v }
+}
+
+pub fn agent_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PI_CODING_AGENT_DIR") {
+        .Some(d) => if d.len() > 0 { d.clone() } else { std.path.join(pi_base.types.home_dir(), ".pi/agent") },
+        .None => std.path.join(pi_base.types.home_dir(), ".pi/agent"),
+    }
+}
+
+pub fn is_local_path(value: str) -> bool {
+    let trimmed = value.trim()
+    let prefixes: [str; 8] = ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:", "gitlab:"]
+    for p in prefixes {
+        if trimmed.starts_with(p) { return false }
+    }
+    true
+}
+
+pub fn parse_npm_spec_json(spec: str) -> str {
+    // Upstream regex /^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/ over the raw spec (no trim).
+    // Group 1 cannot contain '@' except an optional leading '@'; optional group 2 is
+    // everything after the first '@' from position 1 (or 0 for unscoped specs) and
+    // must be non-empty with no JS line terminator (dot does not match newlines).
+    let mut_name = spec.clone()
+    let mut_version = ""
+    let mut_split: Option<u64> = .None
+    let search_start: u64 = if spec.len() > 0 && spec.byte(0) == '@' { 1 } else { 0 }
+    let mut_i = search_start
+    while mut_i < spec.len() {
+        if spec.byte(mut_i) == '@' { mut_split = .Some(mut_i); break }
+        mut_i += 1
+    }
+    if mut_split is .Some(at) {
+        let base = spec[0..at].clone()
+        let ver = spec[at + 1..].clone()
+        let base_ok = if base.len() > 0 && base.byte(0) == '@' { base.len() >= 2 } else { base.len() >= 1 }
+        if base_ok && ver.len() > 0 && !has_js_line_terminator(ver.clone()) {
+            mut_name = base
+            mut_version = ver
+        }
+    }
+    if mut_version.len() > 0 {
+        let p = Vec.with_capacity(2)
+        p.push(("name", jstr(mut_name)))
+        p.push(("version", jstr(mut_version)))
+        return encode(obj(p))
+    }
+    let p = Vec.with_capacity(1)
+    p.push(("name", jstr(mut_name)))
+    encode(obj(p))
+}
+
+priv fn has_js_line_terminator(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10 || b == 13 { return true }
+        if b == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_semver_exact(v: str) -> bool {
+    if v.len() == 0 { return false }
+    // strict numeric x.y.z with optional -prerelease/+build
+    let mut_i: u64 = 0
+    let mut_parts: u64 = 0
+    let mut_digits: u64 = 0
+    while mut_i < v.len() {
+        let b = v.byte(mut_i)
+        if b >= '0' && b <= '9' { mut_digits += 1; mut_i += 1; continue }
+        if b == '.' {
+            if mut_digits == 0 { return false }
+            mut_parts += 1
+            mut_digits = 0
+            mut_i += 1
+            continue
+        }
+        if b == '-' || b == '+' {
+            if mut_parts != 2 || mut_digits == 0 { return false }
+            return valid_suffix(v[mut_i + 1..].clone())
+        }
+        return false
+    }
+    mut_parts == 2 && mut_digits > 0
+}
+
+priv fn valid_suffix(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-' || b == '+'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn parse_source_json(source: str) -> str {
+    let s = source.trim()
+    if s.starts_with("npm:") {
+        let spec = s[4..].trim()
+        let np = parse(parse_npm_spec_json(spec.clone()))
+        let name = str_field(np.clone(), "name") ?? spec.clone()
+        let version = str_field(np, "version") ?? ""
+        let pinned = is_semver_exact(version.clone())
+        let p = Vec.with_capacity(6)
+        p.push(("type", jstr("npm")))
+        p.push(("spec", jstr(spec)))
+        p.push(("name", jstr(name)))
+        if version.len() > 0 { p.push(("version", jstr(version))) }
+        p.push(("pinned", jbool(pinned)))
+        return encode(obj(p))
+    }
+    if is_local_path(s.clone()) {
+        let p = Vec.with_capacity(2)
+        p.push(("type", jstr("local")))
+        p.push(("path", jstr(s)))
+        return encode(obj(p))
+    }
+    let git = pi_base.util.parse_git_url(s)
+    if git != "null" { return git }
+    let p = Vec.with_capacity(2)
+    p.push(("type", jstr("local")))
+    p.push(("path", jstr(s)))
+    encode(obj(p))
+}
+
+priv fn find_char(s: str, c: u8) -> Option<u64> { find_char_from(s, c, 0) }
+priv fn find_char_from(s: str, c: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == c { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// POSIX-style relative path from base to target (both absolute normalized).
+pub fn relative_path(target: str, base: str) -> str {
+    let t = pi_base.types.normalize_abs(target)
+    let b = pi_base.types.normalize_abs(base)
+    let tsegs = split_path(t)
+    let bsegs = split_path(b)
+    let mut_common: u64 = 0
+    while mut_common < tsegs.len() && mut_common < bsegs.len() && tsegs[mut_common] == bsegs[mut_common] {
+        mut_common += 1
+    }
+    let out = Vec.new()
+    let mut_i = mut_common
+    while mut_i < bsegs.len() {
+        out.push("..".clone())
+        mut_i += 1
+    }
+    let mut_j = mut_common
+    while mut_j < tsegs.len() {
+        out.push(tsegs[mut_j].clone())
+        mut_j += 1
+    }
+    std.text.join(out, "/")
+}
+
+priv fn split_path(path: str) -> Vec<str> {
+    let out = Vec.new()
+    for seg in path.split("/") {
+        if seg.len() > 0 && seg != "." { out.push(seg.clone()) }
+    }
+    out
+}
+
+pub fn base_dir_for_scope(local: bool, cwd: str) -> str needs { std.sys.Env } {
+    if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi") } else { pi_base.types.resolve_path(agent_dir()) }
+}
+
+pub fn resolve_source_path(source: str, base_dir: str) -> str needs { std.sys.Env } {
+    let p = parse(parse_source_json(source))
+    let raw = str_field(p, "path") ?? source
+    if raw.starts_with("/") { return pi_base.types.normalize_abs(raw) }
+    if raw == "~" { return pi_base.types.home_dir() }
+    if raw.starts_with("~/") { return pi_base.types.normalize_abs(std.path.join(pi_base.types.home_dir(), raw[2..].clone())) }
+    pi_base.types.normalize_abs(std.path.join(base_dir, raw))
+}
+
+pub fn package_identity(source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p.clone(), "type") ?? ""
+    if kind == "npm" { return "npm:${str_field(p, "name") ?? ""}" }
+    if kind == "git" { return "git:${str_field(p.clone(), "host") ?? ""}/${str_field(p, "path") ?? ""}" }
+    let base = base_dir_for_scope(local, cwd)
+    "local:${resolve_source_path(source, base)}"
+}
+
+pub fn normalize_source_for_settings(source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p, "type") ?? ""
+    if kind != "local" { return source.clone() }
+    let base = base_dir_for_scope(local, cwd)
+    let cwd_abs = pi_base.types.resolve_path(cwd)
+    let resolved = resolve_source_path(source, cwd_abs)
+    let rel = relative_path(resolved, base)
+    if rel.len() == 0 { ".".clone() } else { rel }
+}
+
+pub fn package_sources_match(existing: str, input_source: str, local: bool, cwd: str) -> bool needs { std.sys.Env } {
+    let left = if existing.starts_with("npm:") || existing.starts_with("git:") || existing.starts_with("http") || existing.starts_with("ssh:") || existing.contains("://") || existing.starts_with("git@") {
+        // Treat settings entry relative local paths via base.
+        package_identity_for_settings(existing, local, cwd)
+    } else {
+        package_identity_for_settings(existing, local, cwd)
+    }
+    let right = package_identity(input_source, false, cwd)
+    left == right
+}
+
+priv fn package_identity_for_settings(source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p.clone(), "type") ?? ""
+    if kind == "npm" { return "npm:${str_field(p, "name") ?? ""}" }
+    if kind == "git" { return "git:${str_field(p.clone(), "host") ?? ""}/${str_field(p, "path") ?? ""}" }
+    let base = base_dir_for_scope(local, cwd)
+    "local:${resolve_source_path(source, base)}"
+}
+
+priv fn settings_scope_key(local: bool) -> str { if local { "project" } else { "global" } }
+
+pub fn settings_add_package_json(settings_json: str, source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let root = parse(settings_json)
+    let valid_obj = root is .Object { .. }
+    let base = if valid_obj { root.clone() } else { pi_base.types.empty_object() }
+    let current = field_of(base.clone(), "packages") ?? jarr(Vec.new())
+    let normalized = normalize_source_for_settings(source.clone(), local, cwd)
+    let next: Vec<std.json.Value> = Vec.new()
+    let mut_changed = false
+    let mut_found = false
+    if current.is_array() {
+        let n = current.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(current.clone(), i) is .Some(item) {
+                let s = package_entry_source(item.clone())
+                if package_sources_match(s.clone(), source.clone(), local, cwd) {
+                    let existing_normalized = if item.as_str() is .Some(_) {
+                        jstr(normalized.clone())
+                    } else {
+                        let obj = item.clone()
+                        pi_base.types.obj_put(mut obj, "source", jstr(normalized.clone()))
+                        obj
+                    }
+                    if item.as_str() is .Some(es) && es == normalized {
+                        // already present unchanged
+                        next.push(item.clone())
+                        mut_found = true
+                    } else {
+                        next.push(existing_normalized)
+                        mut_changed = true
+                        mut_found = true
+                    }
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    if !mut_found {
+        next.push(jstr(normalized))
+        mut_changed = true
+    }
+    let updated = pi_base.types.obj_set(base.clone(), "packages", jarr(next))
+    let p = Vec.with_capacity(2)
+    p.push(("changed", jbool(mut_changed)))
+    p.push(("json", updated))
+    encode(obj(p))
+}
+
+pub fn settings_remove_package_json(settings_json: str, source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let root = parse(settings_json)
+    let base = if root is .Object { .. } { root.clone() } else { pi_base.types.empty_object() }
+    let current = field_of(base.clone(), "packages") ?? jarr(Vec.new())
+    let next: Vec<std.json.Value> = Vec.new()
+    let mut_removed = false
+    if current.is_array() {
+        let n = current.len()
+        let i: u64 = 0
+        while i < n {
+            if elem_of(current.clone(), i) is .Some(item) {
+                let s = package_entry_source(item.clone())
+                if package_sources_match(s, source.clone(), local, cwd) {
+                    mut_removed = true
+                } else {
+                    next.push(item.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    let updated = pi_base.types.obj_set(base.clone(), "packages", jarr(next))
+    let p = Vec.with_capacity(2)
+    p.push(("removed", jbool(mut_removed)))
+    p.push(("json", updated))
+    encode(obj(p))
+}
+
+priv fn package_entry_source(item: std.json.Value) -> str {
+    if item.as_str() is .Some(s) { return s.clone() }
+    if item is .Object { .. } {
+        return str_field(item, "source") ?? ""
+    }
+    ""
+}
+
+pub fn configured_package_entries_json(user_settings: str, project_settings: str) -> str {
+    let out: Vec<std.json.Value> = Vec.new()
+    append_entries(mut out, parse(user_settings), "user")
+    append_entries(mut out, parse(project_settings), "project")
+    encode(jarr(out))
+}
+
+priv fn append_entries(mut out: Vec<std.json.Value>, root: std.json.Value, scope: str) {
+    if !root.is_object() { return }
+    if field_of(root, "packages") is .Some(pk) {
+        if pk.is_array() {
+            let n = pk.len()
+            let i: u64 = 0
+            while i < n {
+                if elem_of(pk.clone(), i) is .Some(item) {
+                    let source = package_entry_source(item.clone())
+                    let filtered = item.is_object()
+                    let p = Vec.with_capacity(3)
+                    p.push(("source", jstr(source)))
+                    p.push(("scope", jstr(scope)))
+                    p.push(("filtered", jbool(filtered)))
+                    out.push(obj(p))
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn installed_path_for_source(source: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p.clone(), "type") ?? ""
+    if kind == "npm" {
+        let name = str_field(p, "name") ?? ""
+        let root = if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi/npm") } else { std.path.join(pi_base.types.resolve_path(agent_dir()), "npm") }
+        return std.path.join(std.path.join(root, "node_modules"), name)
+    }
+    if kind == "git" {
+        let root = if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi/git") } else { std.path.join(pi_base.types.resolve_path(agent_dir()), "git") }
+        return std.path.join(std.path.join(root, str_field(p.clone(), "host") ?? ""), str_field(p, "path") ?? "")
+    }
+    let base = base_dir_for_scope(local, cwd)
+    resolve_source_path(source, base)
+}
+
+pub fn suggestion_for_source(source: str, configured_json: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let arr = parse(configured_json)
+    if !arr.is_array() { return "" }
+    let trimmed = source.trim()
+    let n = arr.len()
+    let i: u64 = 0
+    while i < n {
+        if elem_of(arr.clone(), i) is .Some(pkg) {
+            let source_str = str_field(pkg.clone(), "source") ?? ""
+            let p = parse(parse_source_json(source_str.clone()))
+            let kind = str_field(p.clone(), "type") ?? ""
+            if kind == "npm" {
+                if trimmed == (str_field(p.clone(), "name") ?? "") || trimmed == (str_field(p.clone(), "spec") ?? "") {
+                    return source_str
+                }
+            } else if kind == "git" {
+                let shorthand = "${str_field(p.clone(), "host") ?? ""}/${str_field(p.clone(), "path") ?? ""}"
+                let mut_ref = str_field(p, "ref") ?? ""
+                if trimmed == shorthand || (mut_ref.len() > 0 && trimmed == "$shorthand@$mut_ref") {
+                    return source_str
+                }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn no_matching_message(source: str, configured_json: str, local: bool, cwd: str) -> str needs { std.sys.Env } {
+    let sug = suggestion_for_source(source.clone(), configured_json, local, cwd)
+    if sug.len() > 0 { return "No matching package found for $source. Did you mean $sug?" }
+    "No matching package found for $source"
+}
+
+// ---------------------------------------------------------------------------
+// Command operations (install/remove/update) with real npm/git/local handling.
+// ---------------------------------------------------------------------------
+
+fn shell_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    b.push_byte('\'')
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\'' { b.push_str("'\\''") } else { b.push_byte(s.byte(i)) }
+        i += 1
+    }
+    b.push_byte('\'')
+    b.to_str() ?? "''"
+}
+
+fn run_shell(script: str, cwd: str) -> Result<(i64, str), str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.shell_command(script)
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd.clone()) }
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to run command"),
+        std.sys.Nonzero { .. } => return .Err("command failed"),
+    }
+    let code: i64 = match output.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => 0,
+    }
+    .Ok((code, output.stdout.clone()))
+}
+
+pub fn ensure_npm_project(root: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let pj = std.path.join(root.clone(), "package.json")
+    let exists = try { std.sys.Fs.exists(pj.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let _ = try { std.sys.Fs.write_atomic(pj, "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}")?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let gi = std.path.join(root, ".gitignore")
+    let giex = try { std.sys.Fs.exists(gi.clone())? } catch { std.sys.IoError { .. } => false }
+    if !giex {
+        let _ = try { std.sys.Fs.write_atomic(gi, "*\n!.gitignore\n")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Runs install side effects for a source, returning "" on success or error message.
+pub fn install_source_side_effects(source: str, local: bool, cwd: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p.clone(), "type") ?? ""
+    if kind == "local" {
+        let base = base_dir_for_scope(local.clone(), cwd.clone())
+        let resolved = resolve_source_path(source.clone(), base)
+        let exists = try { std.sys.Fs.exists(resolved.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists { return "Path does not exist: $resolved" }
+        return ""
+    }
+    if kind == "npm" {
+        let spec = str_field(p.clone(), "spec") ?? source
+        let name = str_field(p, "name") ?? ""
+        let root = if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi/npm") } else { std.path.join(pi_base.types.resolve_path(agent_dir()), "npm") }
+        ensure_npm_project(root.clone())
+        let script = "npm install ${shell_quote(spec)} --prefix ${shell_quote(root)} --legacy-peer-deps --no-audit --no-fund"
+        match run_shell(script, cwd) {
+            .Ok(res) => if res.0 != 0 {
+                let _ = name
+                return "npm install ${spec} failed with code ${res.0}"
+            } else { return "" },
+            .Err(e) => return e,
+        }
+    }
+    if kind == "git" {
+        let repo = str_field(p.clone(), "repo") ?? ""
+        let ref = str_field(p.clone(), "ref") ?? ""
+        let root = if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi/git") } else { std.path.join(pi_base.types.resolve_path(agent_dir()), "git") }
+        let target = installed_path_for_source(source.clone(), local, cwd)
+        let exists = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let parent = pi_base.types.dirname(target.clone())
+            let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = root
+            let script = "git clone ${shell_quote(repo.clone())} ${shell_quote(target.clone())}"
+            match run_shell(script, cwd.clone()) {
+                .Ok(res) => if res.0 != 0 {
+                    return "git clone ${repo} ${target} failed with code ${res.0}"
+                },
+                .Err(e) => return e,
+            }
+            if ref.len() > 0 {
+                let co = "git checkout ${shell_quote(ref.clone())}"
+                match run_shell(co, target.clone()) {
+                    .Ok(res) => if res.0 != 0 { return "git checkout ${ref} failed with code ${res.0}" },
+                    .Err(e) => return e,
+                }
+            }
+        } else if ref.len() > 0 {
+            let fetch = "git fetch origin ${shell_quote(ref.clone())}"
+            match run_shell(fetch, target.clone()) {
+                .Ok(res) => if res.0 != 0 { return "git fetch origin ${ref} failed with code ${res.0}" },
+                .Err(e) => return e,
+            }
+        }
+        let pj = std.path.join(target.clone(), "package.json")
+        let has_pj = try { std.sys.Fs.exists(pj)? } catch { std.sys.IoError { .. } => false }
+        if has_pj {
+            match run_shell("npm install --omit=dev --legacy-peer-deps --no-audit --no-fund", target) {
+                .Ok(res) => if res.0 != 0 { return "npm install --omit=dev --legacy-peer-deps --no-audit --no-fund failed with code ${res.0}" },
+                .Err(e) => return e,
+            }
+        }
+        return ""
+    }
+    "Unsupported install source: $source"
+}
+
+pub fn remove_source_side_effects(source: str, local: bool, cwd: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p.clone(), "type") ?? ""
+    if kind == "local" { return "" }
+    let target = installed_path_for_source(source.clone(), local.clone(), cwd.clone())
+    let exists = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+    if kind == "npm" {
+        if !exists { return "" }
+        let root = if local { std.path.join(pi_base.types.resolve_path(cwd), ".pi/npm") } else { std.path.join(pi_base.types.resolve_path(agent_dir()), "npm") }
+        let name = str_field(p, "name") ?? ""
+        let script = "npm uninstall ${shell_quote(name.clone())} --prefix ${shell_quote(root)} --legacy-peer-deps --no-audit --no-fund"
+        match run_shell(script, cwd) {
+            .Ok(res) => if res.0 != 0 { return "npm uninstall ${name} failed with code ${res.0}" },
+            .Err(e) => return e,
+        }
+        return ""
+    }
+    if kind == "git" {
+        if !exists { return "" }
+        let _ = try { std.sys.Fs.remove_tree(target)?; true } catch { std.sys.IoError { .. } => false }
+        return ""
+    }
+    ""
+}
+
+pub fn offline_json() -> str needs { std.sys.Env } {
+    if pi_cli.upstream_core.is_offline_mode_enabled() { "true" } else { "false" }
+}
+
+
+/// Local source existence preflight without spawning processes.
+pub fn local_source_missing_error(source: str, local: bool, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let p = parse(parse_source_json(source))
+    let kind = str_field(p, "type") ?? ""
+    if kind != "local" { return "" }
+    let base = base_dir_for_scope(local, cwd)
+    let resolved = resolve_source_path(source, base)
+    let exists = try { std.sys.Fs.exists(resolved.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return "Path does not exist: $resolved" }
+    ""
+}

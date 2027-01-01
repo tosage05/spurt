@@ -1,0 +1,2178 @@
+/// Wave-L L5 completion: packages/ai utilities closed 1:1 —
+/// utils/{string-enum,session-resources,diagnostics,abort-signals,abort,event-stream,
+/// node-http-proxy,provider-env,retry,provider-retry,openrouter-finish-reason},
+/// providers/{openrouter-api,openrouter-user-models}.
+namespace pi_providers.l5_core_utils
+
+fn jparse(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn v_str(v: std.json.Value, key: str) -> str {
+    pi_providers.media.val_str(v, key)
+}
+
+fn v_bool(v: std.json.Value, key: str, fb: bool) -> bool {
+    pi_providers.media.val_bool(v, key, fb)
+}
+
+fn v_f64(v: std.json.Value, key: str, fb: f64) -> f64 {
+    pi_providers.media.val_f64(v, key, fb)
+}
+
+fn v_u64(v: std.json.Value, key: str, fb: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(u) { return u }
+        if x.as_i64() is .Some(i) && i >= 0 { return i.to_u64() }
+        if x.as_f64() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    fb
+}
+
+fn lower(s: str) -> str { std.text.ascii_lower_str(s.clone()) }
+
+fn arr_has_str(v: std.json.Value, target: str) -> bool {
+    if !v.is_array() { return false }
+    let i: u64 = 0
+    while i < v.len() {
+        if v.at_view(i) is .Some(x) {
+            if x.as_str() is .Some(s) && s == target { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// UTF-16 code-unit length, matching JavaScript String.length.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s.clone(), i)
+        let cp = d.c.to_u64()
+        n += if cp > 0xFFFFu64 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    n
+}
+
+fn utf16_ceil_div4(n: u64) -> u64 { (n + 3u64) / 4u64 }
+
+// ============================================================================
+// utils/string-enum.ts — StringEnum
+// ============================================================================
+
+/// StringEnum(values, options): `{ type: "string", enum: values, ... }`.
+pub fn string_enum(values_json: str, options_json: str) -> str {
+    let values = jparse(values_json)
+    let options = jparse(options_json)
+    let out = std.text.with_capacity(values_json.len() + 96)
+    out.push("{\"type\":\"string\",\"enum\":")
+    out.push(std.json.Value.encode(values))
+    if options.is_object() {
+        if options.get_view("description") is .Some(dv) {
+            if dv.as_str() is .Some(ds) && ds.len() > 0 {
+                out.push(",\"description\":")
+                out.push(std.json.encode(ds))
+            }
+        }
+        if options.get_view("default") is .Some(defv) {
+            if defv.as_str() is .Some(ds) && ds.len() > 0 {
+                out.push(",\"default\":")
+                out.push(std.json.encode(ds))
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ============================================================================
+// session-resources.ts — SessionResourceCleanup registry
+// ============================================================================
+
+pub fn session_resources_new() -> str { "{\"cleanups\":[]}".clone() }
+
+pub fn register_session_resource_cleanup(state_json: str, cleanup_id: str) -> str {
+    let state = jparse(state_json)
+    let arr = state.get_view("cleanups") ?? std.json.Value.Null
+    let out = std.text.with_capacity(state_json.len() + cleanup_id.len() + 64)
+    out.push("{\"cleanups\":[")
+    let first = true
+    let exists = false
+    if arr.is_array() {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(entry) {
+                if v_str(entry, "id") == cleanup_id { exists = true }
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.Value.encode(entry.to_owned()))
+            }
+            i += 1
+        }
+    }
+    if !exists {
+        if !first { out.push(",") }
+        out.push("{\"id\":")
+        out.push(std.json.encode(cleanup_id))
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn unregister_session_resource_cleanup(state_json: str, cleanup_id: str) -> str {
+    let state = jparse(state_json)
+    let arr = state.get_view("cleanups") ?? std.json.Value.Null
+    let out = std.text.with_capacity(state_json.len() + 32)
+    out.push("{\"cleanups\":[")
+    let first = true
+    if arr.is_array() {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(entry) {
+                if v_str(entry, "id") != cleanup_id {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push(std.json.Value.encode(entry.to_owned()))
+                }
+            }
+            i += 1
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// cleanupSessionResources: invokes each registered cleanup in insertion order with sessionId.
+/// A cleanup entry may carry `"error": <thrownValue>` to model a throwing callback.
+pub fn cleanup_session_resources(state_json: str, session_id_json: str) -> str {
+    let state = jparse(state_json)
+    let arr = state.get_view("cleanups") ?? std.json.Value.Null
+    let session_id = jparse(session_id_json)
+    let invocations = std.text.with_capacity(128)
+    invocations.push("[")
+    let errors = std.text.with_capacity(128)
+    errors.push("[")
+    let first_inv = true
+    let first_err = true
+    let err_count: u64 = 0
+    if arr.is_array() {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr.at_view(i) is .Some(entry) {
+                if !first_inv { invocations.push(",") }
+                first_inv = false
+                invocations.push("{\"id\":")
+                invocations.push(std.json.encode(v_str(entry, "id")))
+                invocations.push(",\"sessionId\":")
+                invocations.push(std.json.Value.encode(session_id.clone()))
+                if entry.get_view("error") is .Some(ev) && !ev.is_null() {
+                    invocations.push(",\"threw\":true,\"error\":")
+                    invocations.push(std.json.Value.encode(ev.to_owned()))
+                    invocations.push("}")
+                    if !first_err { errors.push(",") }
+                    first_err = false
+                    errors.push(std.json.Value.encode(ev.to_owned()))
+                    err_count += 1
+                } else {
+                    invocations.push(",\"threw\":false}")
+                }
+            }
+            i += 1
+        }
+    }
+    invocations.push("]")
+    errors.push("]")
+    let out = std.text.with_capacity(256)
+    out.push("{\"invocations\":")
+    out.push(invocations)
+    if err_count > 0 {
+        out.push(",\"ok\":false,\"error\":{\"name\":\"AggregateError\",\"message\":\"Failed to cleanup session resources\",\"errors\":")
+        out.push(errors)
+        out.push("}}")
+    } else {
+        out.push(",\"ok\":true}")
+    }
+    out
+}
+
+// ============================================================================
+// utils/diagnostics.ts
+// ============================================================================
+
+fn is_error_value(v: std.json.Value) -> bool {
+    v.is_object() && v_bool(v, "$$error", false)
+}
+
+fn js_string(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.is_null() { return "null" }
+    if v is .Number { .. } { return std.json.Value.encode(v) }
+    if v.is_array() {
+        let out = std.text.with_capacity(32)
+        let i: u64 = 0
+        while i < v.len() {
+            if i > 0 { out.push(",") }
+            if v.at_view(i) is .Some(x) {
+                if x.is_null() { out.push("") } else { out.push(js_string(x.to_owned())) }
+            }
+            i += 1
+        }
+        return out
+    }
+    "[object Object]"
+}
+
+/// formatThrownValue(value): Error -> message || name; string -> string; otherwise String(value).
+pub fn format_thrown_value(value_json: str) -> str {
+    let v = jparse(value_json)
+    if is_error_value(v) {
+        let msg = v_str(v.clone(), "message")
+        if msg.len() > 0 { return msg }
+        return v_str(v, "name")
+    }
+    if v.as_str() is .Some(s) { return s }
+    js_string(v)
+}
+
+/// extractDiagnosticError(error): DiagnosticErrorInfo JSON.
+pub fn extract_diagnostic_error(error_json: str) -> str {
+    let v = jparse(error_json)
+    if !is_error_value(v) {
+        let out = std.text.with_capacity(64)
+        out.push("{\"name\":\"ThrownValue\",\"message\":")
+        out.push(std.json.encode(format_thrown_value(error_json)))
+        out.push("}")
+        return out
+    }
+    let name = v_str(v.clone(), "name")
+    let message0 = v_str(v.clone(), "message")
+    let message = if message0.len() > 0 { message0 } else { name.clone() }
+    let out = std.text.with_capacity(128)
+    out.push("{")
+    let first = true
+    if name.len() > 0 {
+        out.push("\"name\":")
+        out.push(std.json.encode(name))
+        first = false
+    }
+    if !first { out.push(",") }
+    out.push("\"message\":")
+    out.push(std.json.encode(message))
+    if v.get_view("stack") is .Some(sv) && sv.as_str() is .Some(st) {
+        out.push(",\"stack\":")
+        out.push(std.json.encode(st))
+    }
+    if v.get_view("code") is .Some(cv) {
+        if cv.as_str() is .Some(cs) {
+            out.push(",\"code\":")
+            out.push(std.json.encode(cs))
+        } else if cv.as_f64() is .Some(cf) {
+            out.push(",\"code\":")
+            std.text.push_f64_shortest_compact(mut out, cf)
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn create_assistant_message_diagnostic_at(type: str, error_json: str, details_json: str, timestamp_ms: u64) -> str {
+    let details = jparse(details_json)
+    let out = std.text.with_capacity(160)
+    out.push("{\"type\":")
+    out.push(std.json.encode(type))
+    out.push(",\"timestamp\":")
+    out.push_u64(timestamp_ms)
+    out.push(",\"error\":")
+    out.push(extract_diagnostic_error(error_json))
+    if !details.is_null() {
+        out.push(",\"details\":")
+        out.push(std.json.Value.encode(details))
+    }
+    out.push("}")
+    out
+}
+
+pub fn create_assistant_message_diagnostic(type: str, error_json: str, details_json: str) -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.now() / 1_000_000u64
+    create_assistant_message_diagnostic_at(type, error_json, details_json, ts)
+}
+
+/// appendAssistantMessageDiagnostic: returns message with diagnostic appended.
+pub fn append_assistant_message_diagnostic(message_json: str, diagnostic_json: str) -> str {
+    let message = jparse(message_json)
+    let diag = jparse(diagnostic_json)
+    let existing_v = message.get_view("diagnostics") ?? std.json.Value.Null
+    let existing = existing_v.to_owned()
+    let out = std.text.with_capacity(message_json.len() + diagnostic_json.len() + 64)
+    out.push("{")
+    let first = true
+    if message.clone() is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != "diagnostics" {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(keys[i].clone()))
+                out.push(":")
+                out.push(std.json.Value.encode(values[i].clone()))
+            }
+            i += 1
+        }
+    }
+    if !first { out.push(",") }
+    out.push("\"diagnostics\":[")
+    let first_d = true
+    if existing.is_array() {
+        let i: u64 = 0
+        while i < existing.len() {
+            if existing.at_view(i) is .Some(d) {
+                if !first_d { out.push(",") }
+                first_d = false
+                out.push(std.json.Value.encode(d.to_owned()))
+            }
+            i += 1
+        }
+    }
+    if !first_d { out.push(",") }
+    out.push(std.json.Value.encode(diag))
+    out.push("]}")
+    out
+}
+
+// ============================================================================
+// utils/abort-signals.ts + utils/abort.ts
+// ============================================================================
+
+fn signal_aborted(sig: std.json.Value) -> bool {
+    if !sig.is_object() { return false }
+    v_bool(sig, "aborted", false)
+}
+
+fn signal_has_reason(sig: std.json.Value) -> bool {
+    sig.get_view("reason") is .Some(_)
+}
+
+pub fn abort_reason_json(signal_json: str) -> str {
+    let sig = jparse(signal_json)
+    if signal_has_reason(sig.clone()) {
+        return std.json.Value.encode(sig.get_view("reason") ?? std.json.Value.Null).clone()
+    }
+    "{\"name\":\"AbortError\",\"message\":\"The operation was aborted\"}".clone()
+}
+
+/// combineAbortSignals: read-only result view with optional event/cleanup seam methods below.
+pub fn combine_abort_signals(signals_json: str) -> str {
+    let signals = jparse(signals_json)
+    let active = std.text.with_capacity(signals_json.len() + 64)
+    active.push("[")
+    let count: u64 = 0
+    let first = true
+    if signals.is_array() {
+        let i: u64 = 0
+        while i < signals.len() {
+            if signals.at_view(i) is .Some(s) && !s.is_null() {
+                if !first { active.push(",") }
+                first = false
+                active.push(std.json.Value.encode(s.to_owned()))
+            }
+            i += 1
+        }
+    }
+    active.push("]")
+    let active_arr = jparse(active)
+    let out = std.text.with_capacity(256)
+    if active_arr.len() == 0 {
+        out.push("{\"signal\":null,\"cleanup\":\"noop\",\"mode\":\"none\",\"sources\":[],\"cleanupExecuted\":false}")
+        return out
+    }
+    if active_arr.len() == 1 {
+        let s = active_arr.at_view(0) ?? std.json.Value.Null
+        out.push("{\"signal\":")
+        out.push(std.json.Value.encode(s.to_owned()))
+        out.push(",\"cleanup\":\"noop\",\"mode\":\"passthrough\",\"sources\":")
+        out.push(active)
+        out.push(",\"aborted\":")
+        out.push(if signal_aborted(s) { "true" } else { "false" })
+        out.push(",\"reason\":")
+        if signal_has_reason(s.clone()) {
+            out.push(std.json.Value.encode(s.get_view("reason") ?? std.json.Value.Null))
+        } else { out.push("null") }
+        out.push(",\"cleanupExecuted\":false}")
+        return out
+    }
+    let aborted = false
+    let reason = std.json.Value.Null
+    let i: u64 = 0
+    while i < active_arr.len() {
+        if active_arr.at_view(i) is .Some(s) {
+            if !aborted && signal_aborted(s.clone()) {
+                aborted = true
+                if signal_has_reason(s.clone()) {
+                    reason = json_get(s.clone(), "reason")
+                } else {
+                    reason = jparse("{\"name\":\"AbortError\",\"message\":\"The operation was aborted\"}")
+                }
+            }
+        }
+        i += 1
+    }
+    out.push("{\"signal\":{\"aborted\":")
+    out.push(if aborted { "true" } else { "false" })
+    out.push(",\"reason\":")
+    out.push(std.json.Value.encode(reason))
+    out.push("},\"cleanup\":\"listeners\",\"mode\":\"controller\",\"sources\":")
+    out.push(active)
+    out.push(",\"aborted\":")
+    out.push(if aborted { "true" } else { "false" })
+    out.push(",\"reason\":")
+    out.push(std.json.Value.encode(reason))
+    out.push(",\"cleanupExecuted\":false}")
+    out
+}
+
+/// combinedAbortSignalAbort(state, sourceIndex, reasonJson): trigger one source aborted listener.
+pub fn combined_abort_signal_abort(state_json: str, source_index: u64, reason_json: str) -> str {
+    let state = jparse(state_json)
+    let mode = v_str(state.clone(), "mode")
+    if mode == "none" { return state_json.clone() }
+    if mode == "passthrough" {
+        let sources = state.get_view("sources") ?? std.json.Value.Null
+        if source_index != 0 || v_bool(state.clone(), "aborted", false) { return state_json.clone() }
+        let reason = jparse(reason_json)
+        let out = std.text.with_capacity(192)
+        out.push("{\"signal\":{\"aborted\":true,\"reason\":")
+        out.push(std.json.Value.encode(reason.clone()))
+        out.push("},\"cleanup\":\"noop\",\"mode\":\"passthrough\",\"sources\":[{\"aborted\":true,\"reason\":")
+        out.push(std.json.Value.encode(reason.clone()))
+        out.push("}],\"aborted\":true,\"reason\":")
+        out.push(std.json.Value.encode(reason))
+        out.push(",\"cleanupExecuted\":false}")
+        return out
+    }
+    if v_bool(state.clone(), "aborted", false) { return state_json.clone() }
+    let sources = state.get_view("sources") ?? std.json.Value.Null
+    if !sources.is_array() || source_index >= sources.len() { return state_json.clone() }
+    if v_bool(state.clone(), "cleanupExecuted", false) { return state_json.clone() }
+    let reason = jparse(reason_json)
+    let out = std.text.with_capacity(state_json.len() + 64)
+    out.push("{\"signal\":{\"aborted\":true,\"reason\":")
+    out.push(std.json.Value.encode(reason))
+    out.push("},\"cleanup\":\"listeners\",\"mode\":\"controller\",\"sources\":")
+    out.push(std.json.Value.encode(sources.to_owned()))
+    out.push(",\"aborted\":true,\"reason\":")
+    out.push(std.json.Value.encode(reason))
+    out.push(",\"cleanupExecuted\":false}")
+    out
+}
+
+pub fn combined_abort_signal_cleanup(state_json: str) -> str {
+    let state = jparse(state_json)
+    let out = std.text.with_capacity(state_json.len() + 32)
+    out.push("{\"signal\":")
+    out.push(std.json.Value.encode((state.get_view("signal") ?? std.json.Value.Null).to_owned()))
+    out.push(",\"cleanup\":\"noop\",\"mode\":")
+    out.push(std.json.encode(v_str(state.clone(), "mode")))
+    out.push(",\"sources\":")
+    out.push(std.json.Value.encode((state.get_view("sources") ?? std.json.Value.Null).to_owned()))
+    out.push(",\"aborted\":")
+    out.push(if v_bool(state.clone(), "aborted", false) { "true" } else { "false" })
+    out.push(",\"reason\":")
+    out.push(std.json.Value.encode((state.get_view("reason") ?? std.json.Value.Null).to_owned()))
+    out.push(",\"cleanupExecuted\":true}")
+    out
+}
+
+/// operationSignal(signal?): undefined/null creates a fresh non-aborted operation-local signal.
+pub fn operation_signal(signal_json: str) -> str {
+    let s = jparse(signal_json)
+    if s.is_null() {
+        return "{\"aborted\":false,\"reason\":null,\"fresh\":true}".clone()
+    }
+    std.json.Value.encode(s)
+}
+
+/// raceWithAbortSignal seam: operation_json describes the promise outcome/abort timing.
+/// {kind:"resolve",value} | {kind:"reject",reason} | {kind:"pending",abortedBeforeSettle:bool}
+pub fn race_with_abort_signal(operation_json: str, signal_json: str) -> str {
+    let sig = jparse(signal_json)
+    if signal_aborted(sig.clone()) {
+        let out = std.text.with_capacity(128)
+        out.push("{\"status\":\"rejected\",\"reason\":")
+        out.push(abort_reason_json(signal_json))
+        out.push(",\"abandoned\":true}")
+        return out
+    }
+    let op = jparse(operation_json)
+    let kind = v_str(op.clone(), "kind")
+    if kind == "resolve" {
+        let out = std.text.with_capacity(128)
+        out.push("{\"status\":\"fulfilled\",\"value\":")
+        out.push(std.json.Value.encode((op.get_view("value") ?? std.json.Value.Null).to_owned()))
+        out.push("}")
+        return out
+    }
+    if kind == "reject" {
+        let out = std.text.with_capacity(128)
+        out.push("{\"status\":\"rejected\",\"reason\":")
+        out.push(std.json.Value.encode((op.get_view("reason") ?? std.json.Value.Null).to_owned()))
+        out.push(",\"abandoned\":false}")
+        return out
+    }
+    if v_bool(op.clone(), "abortedBeforeSettle", false) {
+        let out = std.text.with_capacity(128)
+        out.push("{\"status\":\"rejected\",\"reason\":")
+        out.push(abort_reason_json(signal_json))
+        out.push(",\"abandoned\":false}")
+        return out
+    }
+    "{\"status\":\"pending\",\"abandoned\":false}".clone()
+}
+
+// ============================================================================
+// utils/event-stream.ts — EventStream + AssistantMessageEventStream
+// ============================================================================
+
+pub struct StreamWaiter {
+    id: u64 = 0
+    delivered: bool = false
+    done: bool = false
+    value_json: str = "null"
+}
+
+/// Generic event stream state; synchronous seam over the FIFO/waiter semantics.
+pub struct EventStream {
+    done: bool = false
+    queue: Vec<str> = []
+    waiters: Vec<StreamWaiter> = []
+    result_json: str = "null"
+    result_resolved: bool = false
+    next_waiter_id: u64 = 1
+}
+
+pub struct AssistantMessageEventStream {
+    stream: EventStream = EventStream {}
+    started_at_ms: u64 = 0
+    started_at_monotonic_ns: u64 = 0
+}
+
+pub fn EventStream.new() -> EventStream {
+    EventStream { done: false, queue: Vec.new<str>(), waiters: Vec.new<StreamWaiter>(), result_json: "null".clone(), result_resolved: false, next_waiter_id: 1 }
+}
+
+priv fn waiter_find_idx(ws: Vec<StreamWaiter>, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < ws.len() {
+        if ws[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// push(event, isComplete, extractResult): ignores pushes after completion.
+pub fn EventStream.push(mut s: EventStream, event_json: str, is_complete: bool, extract_result_json: str) {
+    if s.done { return }
+    if is_complete {
+        s.done = true
+        s.result_json = extract_result_json.clone()
+        s.result_resolved = true
+    }
+    let wi: u64 = 0
+    while wi < s.waiters.len() {
+        if !s.waiters[wi].delivered && !s.waiters[wi].done {
+            s.waiters[wi].delivered = true
+            s.waiters[wi].value_json = event_json.clone()
+            return
+        }
+        wi += 1
+    }
+    s.queue.push(event_json.clone())
+}
+
+/// end(result?, hasResult): marks done and wakes waiting consumers with done=true.
+pub fn EventStream.end(mut s: EventStream, result_json: str, has_result: bool) {
+    s.done = true
+    if has_result {
+        s.result_json = result_json.clone()
+        s.result_resolved = true
+    }
+    let wi: u64 = 0
+    while wi < s.waiters.len() {
+        if !s.waiters[wi].delivered && !s.waiters[wi].done {
+            s.waiters[wi].done = true
+        }
+        wi += 1
+    }
+}
+
+pub fn EventStream.result_json(s: EventStream) -> str { s.result_json.clone() }
+pub fn EventStream.result_resolved(s: EventStream) -> bool { s.result_resolved }
+pub fn EventStream.is_done(s: EventStream) -> bool { s.done }
+pub fn EventStream.queued_count(s: EventStream) -> u64 { s.queue.len() }
+
+/// next(): async iterator request. Buffered events return immediately; otherwise registers a waiter.
+pub fn EventStream.next(mut s: EventStream) -> u64 {
+    let id = s.next_waiter_id
+    s.next_waiter_id += 1
+    if s.queue.len() > 0 {
+        let ev = s.queue[0].clone()
+        let rest: Vec<str> = Vec.new()
+        let i: u64 = 1
+        while i < s.queue.len() {
+            rest.push(s.queue[i].clone())
+            i += 1
+        }
+        s.queue = rest
+        s.waiters.push(StreamWaiter { id, delivered: true, done: false, value_json: ev })
+        return id
+    }
+    if s.done {
+        s.waiters.push(StreamWaiter { id, delivered: false, done: true, value_json: "null".clone() })
+        return id
+    }
+    s.waiters.push(StreamWaiter { id, delivered: false, done: false, value_json: "null".clone() })
+    id
+}
+
+/// take(requestId) -> {done, value}
+pub fn EventStream.take(s: EventStream, request_id: u64) -> str {
+    let idx = waiter_find_idx(s.waiters, request_id)
+    if idx < 0 { return "{\"done\":true,\"value\":null}".clone() }
+    let w = s.waiters[idx.to_u64()]
+    let out = std.text.with_capacity(64)
+    out.push("{\"done\":")
+    out.push(if w.done { "true" } else { "false" })
+    out.push(",\"value\":")
+    if w.done && !w.delivered { out.push("null") } else { out.push(w.value_json) }
+    out.push("}")
+    out
+}
+
+/// drain remaining buffered events in FIFO order as a JSON array.
+pub fn EventStream.drain(mut s: EventStream) -> str {
+    let out = std.text.with_capacity(128)
+    out.push("[")
+    let i: u64 = 0
+    while i < s.queue.len() {
+        if i > 0 { out.push(",") }
+        out.push(s.queue[i].clone())
+        i += 1
+    }
+    out.push("]")
+    s.queue.clear()
+    out
+}
+
+pub fn AssistantMessageEventStream.new() -> AssistantMessageEventStream needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ms = now / 1_000_000u64
+    AssistantMessageEventStream { stream: EventStream.new(), started_at_ms: ms, started_at_monotonic_ns: now }
+}
+
+pub fn AssistantMessageEventStream.new_at(started_at_ms: u64, started_at_monotonic_ns: u64) -> AssistantMessageEventStream {
+    AssistantMessageEventStream { stream: EventStream.new(), started_at_ms, started_at_monotonic_ns }
+}
+
+fn json_set_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = keys.clone()
+        let nv = values.clone()
+        let found = false
+        let i: u64 = 0
+        while i < nk.len() {
+            if nk[i] == key {
+                std.buf.set(mut nv, i, value.clone())
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            std.buf.push(mut nk, key.clone())
+            std.buf.push(mut nv, value.clone())
+        }
+        std.json.Value.Object { keys: nk, values: nv }
+    } else { v }
+}
+
+fn json_remove_key(v: std.json.Value, key: str) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != key {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i += 1
+        }
+        return std.json.Value.Object { keys: nk, values: nv }
+    }
+    v.clone()
+}
+
+fn json_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+
+fn json_has_key(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+priv fn time_message_json(mut s: AssistantMessageEventStream, message_json: str, now_mono_ns: u64) -> str {
+    let msg = jparse(message_json)
+    if !msg.is_object() { return message_json.clone() }
+    // #time returns before mutating when this.done is already true.
+    if s.stream.done { return message_json.clone() }
+    if json_has_key(msg.clone(), "durationMs") { return message_json.clone() }
+    let ts = v_f64(msg.clone(), "timestamp", 0.0)
+    if ts < s.started_at_ms.to_f64() { return message_json.clone() }
+    let elapsed_ns = if now_mono_ns >= s.started_at_monotonic_ns { now_mono_ns - s.started_at_monotonic_ns } else { 0u64 }
+    let ms = (elapsed_ns.to_f64() / 1_000_000.0);
+    let rounded = std.f64.floor(ms + 0.5)
+    let duration = if rounded < 0.0 { 0u64 } else { rounded.to_u64() }
+    let updated = json_set_key(msg, "durationMs", std.json.Value.Number { value: std.json.Number { text: "${duration}" } })
+    std.json.Value.encode(updated)
+}
+
+/// AssistantMessageEventStream.push(event, nowMonotonicNs): applies durationMs timing then forwards.
+/// Returns the possibly updated event JSON ("" when ignored because already done).
+pub fn AssistantMessageEventStream.push(mut s: AssistantMessageEventStream, event_json: str, now_mono_ns: u64) -> str {
+    if s.stream.done { return "".clone() }
+    let ev = jparse(event_json)
+    let etype = v_str(ev.clone(), "type")
+    let mut_out_event = event_json.clone()
+    let extract = "null".clone()
+    if etype == "done" {
+        let m = json_get(ev.clone(), "message")
+        let timed = time_message_json(mut s, std.json.Value.encode(m), now_mono_ns)
+        let timed_v = jparse(timed)
+        let upd = json_set_key(ev, "message", timed_v)
+        mut_out_event = std.json.Value.encode(upd)
+        extract = std.json.Value.encode(timed_v)
+    } else if etype == "error" {
+        let e = json_get(ev.clone(), "error")
+        let timed = time_message_json(mut s, std.json.Value.encode(e), now_mono_ns)
+        let timed_v = jparse(timed)
+        let upd = json_set_key(ev, "error", timed_v)
+        mut_out_event = std.json.Value.encode(upd)
+        extract = std.json.Value.encode(timed_v)
+    }
+    let complete = etype == "done" || etype == "error"
+    s.stream.push(mut_out_event.clone(), complete, extract)
+    mut_out_event
+}
+
+/// AssistantMessageEventStream.end(result?, hasResult, nowMonotonicNs) -> possibly timed result JSON.
+pub fn AssistantMessageEventStream.end(mut s: AssistantMessageEventStream, result_json: str, has_result: bool, now_mono_ns: u64) -> str {
+    let mut_result = result_json.clone()
+    if has_result {
+        let timed = time_message_json(mut s, result_json, now_mono_ns)
+        // #time does not set done, then super.end sets it.
+        mut_result = timed.clone()
+        s.stream.end(timed, true)
+    } else {
+        s.stream.end("null".clone(), false)
+    }
+    mut_result
+}
+
+pub fn AssistantMessageEventStream.push_now(mut s: AssistantMessageEventStream, event_json: str) -> str needs { std.sys.Clock } {
+    s.push(event_json, std.sys.Clock.now())
+}
+
+pub fn AssistantMessageEventStream.end_now(mut s: AssistantMessageEventStream, result_json: str, has_result: bool) -> str needs { std.sys.Clock } {
+    s.end(result_json, has_result, std.sys.Clock.now())
+}
+
+pub fn create_assistant_message_event_stream() -> AssistantMessageEventStream needs { std.sys.Clock } {
+    AssistantMessageEventStream.new()
+}
+
+// ============================================================================
+// utils/provider-env.ts
+// ============================================================================
+
+fn env_val_truthy(v: std.json.Value, name: str) -> Option<str> {
+    if v.is_object() {
+        if v.get_view(name) is .Some(x) {
+            if x.as_str() is .Some(s) && s.len() > 0 { return .Some(s) }
+        }
+    }
+    .None
+}
+
+pub fn parse_proc_environ(data: str) -> str {
+    let out = std.text.with_capacity(data.len() + 32)
+    out.push("{")
+    let first = true
+    for entry in data.split("\u{0000}") {
+        let idx = entry.find("=") ?? std.u64.MAX
+        if idx > 0 && idx != std.u64.MAX {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(entry[0..idx].clone()))
+            out.push(":")
+            out.push(std.json.encode(entry[idx + 1..].clone()))
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Full getProviderEnvValue semantics with explicit process env/Bun sandbox inputs.
+pub fn get_provider_env_value_full(
+    name: str,
+    env_json: str,
+    process_env_json: str,
+    is_bun: bool,
+    proc_environ: str,
+) -> Option<str> {
+    let env = jparse(env_json)
+    if env_val_truthy(env.clone(), name) is .Some(s) { return .Some(s) }
+    let proc = jparse(process_env_json)
+    if env_val_truthy(proc.clone(), name) is .Some(s) { return .Some(s) }
+    if !is_bun { return .None }
+    let proc_keys: u64 = if proc.is_object() { proc.len() } else { 0 }
+    if proc_keys > 0 { return .None }
+    let proc_map = jparse(parse_proc_environ(proc_environ))
+    env_val_truthy(proc_map, name)
+}
+
+/// getProviderEnvValue(name, env?): scoped override, process env, then Bun /proc fallback.
+pub fn get_provider_env_value(name: str, env_json: str) -> Option<str> needs { std.sys.Env } {
+    let env = jparse(env_json)
+    if env_val_truthy(env, name) is .Some(s) { return .Some(s) }
+    std.sys.Env.var_non_empty(name)
+}
+
+// ============================================================================
+// utils/retry.ts — classification, retryDelayMs, retryAssistantCall
+// ============================================================================
+
+pub const DEFAULT_MAX_AGENT_RETRY_DELAY_MS: f64 = 60000.0
+pub const MAX_SAFE_INTEGER_F64: f64 = 9007199254740991.0
+
+fn contains_ci(haystack_lower: str, needle: str) -> bool {
+    haystack_lower.contains(lower(needle))
+}
+
+/// Exact matcher for a sequence of literal parts with optional one arbitrary char (`.?`) between parts.
+fn match_opt_seq_at(s: str, parts: Vec<str>, idx: u64, pos: u64, allow_gap: bool) -> bool {
+    if idx >= parts.len() { return true }
+    let part = parts[idx].clone()
+    let plen = part.len()
+    if pos + plen > s.len() { return false }
+    if !s.is_char_boundary(pos) || !s.is_char_boundary(pos + plen) { return false }
+    if s[pos..pos + plen].clone() == part {
+        let next = pos + plen
+        if idx + 1 >= parts.len() { return true }
+        if match_opt_seq_at(s, parts.clone(), idx + 1, next, true) { return true }
+        if next < s.len() {
+            if match_opt_seq_at(s, parts.clone(), idx + 1, next + 1, true) { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn contains_opt_seq(s: str, parts: Vec<str>) -> bool {
+    if parts.len() == 0 { return true }
+    let first = parts[0].clone()
+    let mut_start: u64 = 0
+    while mut_start + first.len() <= s.len() {
+        if s.is_char_boundary(mut_start) && s.is_char_boundary(mut_start + first.len()) && s[mut_start..mut_start + first.len()].clone() == first {
+            let next = mut_start + first.len()
+            if match_opt_seq_at(s, parts.clone(), 1, next, true) { return true }
+            if next < s.len() && match_opt_seq_at(s, parts.clone(), 1, next + 1, true) { return true }
+        }
+        mut_start += 1
+    }
+    false
+}
+
+fn contains_opt2(s: str, a: str, b: str) -> bool {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone()); v.push(b.clone())
+    contains_opt_seq(s, v)
+}
+fn contains_opt3(s: str, a: str, b: str, c: str) -> bool {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone())
+    contains_opt_seq(s, v)
+}
+fn contains_opt4(s: str, a: str, b: str, c: str, d: str) -> bool {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone())
+    contains_opt_seq(s, v)
+}
+
+fn is_alnum_lower_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+fn is_alnum_underscore_lower_byte(b: u8) -> bool {
+    is_alnum_lower_byte(b) || b == '_'
+}
+
+fn has_boundary_status(s: str) -> bool {
+    let values = ["429", "500", "502", "503", "504", "520", "524", "525"]
+    let mut_i: u64 = 0
+    while mut_i < s.len() {
+        if s.byte(mut_i) >= '0' && s.byte(mut_i) <= '9' {
+            let mut_j = mut_i
+            while mut_j < s.len() && s.byte(mut_j) >= '0' && s.byte(mut_j) <= '9' { mut_j += 1 }
+            let before_ok = mut_i == 0 || !is_alnum_lower_byte(s.byte(mut_i - 1))
+            let after_ok = mut_j >= s.len() || !is_alnum_lower_byte(s.byte(mut_j))
+            if before_ok && after_ok {
+                let tok = s[mut_i..mut_j].clone()
+                for v in values {
+                    if tok == v { return true }
+                }
+            }
+            mut_i = mut_j
+        } else {
+            mut_i += 1
+        }
+    }
+    false
+}
+
+fn has_boundary_code(s: str, codes: [str; 5]) -> bool {
+    let mut_i: u64 = 0
+    while mut_i < s.len() {
+        let b = s.byte(mut_i)
+        if b >= 'a' && b <= 'z' {
+            for code in codes {
+                let lowcode = lower(code)
+                let clen = lowcode.len()
+                if mut_i + clen <= s.len() && s[mut_i..mut_i + clen].clone() == lowcode {
+                    let before_ok = mut_i == 0 || !is_alnum_underscore_lower_byte(s.byte(mut_i - 1))
+                    let after_ok = mut_i + clen >= s.len() || !is_alnum_underscore_lower_byte(s.byte(mut_i + clen))
+                    if before_ok && after_ok { return true }
+                }
+            }
+        }
+        mut_i += 1
+    }
+    false
+}
+
+fn match_type_api_error(s: str) -> bool {
+    let mut_search: u64 = 0
+    loop {
+        let idx = try { s.find_from("\"type\"", mut_search)? } catch { std.NotFound { .. } => return false }
+        let mut_p = idx + 6
+        while mut_p < s.len() && (s.byte(mut_p) == ' ' || s.byte(mut_p) == '\t' || s.byte(mut_p) == '\n' || s.byte(mut_p) == '\r') { mut_p += 1 }
+        if mut_p < s.len() && s.byte(mut_p) == ':' {
+            mut_p += 1
+            while mut_p < s.len() && (s.byte(mut_p) == ' ' || s.byte(mut_p) == '\t' || s.byte(mut_p) == '\n' || s.byte(mut_p) == '\r') { mut_p += 1 }
+            let needle = "\"api_error\""
+            if mut_p + needle.len() <= s.len() && s[mut_p..mut_p + needle.len()].clone() == needle {
+                return true
+            }
+        }
+        mut_search = idx + 6
+    }
+}
+
+fn match_code_1308(s: str) -> bool {
+    let mut_search: u64 = 0
+    loop {
+        let idx = try { s.find_from("\"code\"", mut_search)? } catch { std.NotFound { .. } => return false }
+        let mut_p = idx + 6
+        while mut_p < s.len() && (s.byte(mut_p) == ' ' || s.byte(mut_p) == '\t' || s.byte(mut_p) == '\n' || s.byte(mut_p) == '\r') { mut_p += 1 }
+        if mut_p < s.len() && s.byte(mut_p) == ':' {
+            mut_p += 1
+            while mut_p < s.len() && (s.byte(mut_p) == ' ' || s.byte(mut_p) == '\t' || s.byte(mut_p) == '\n' || s.byte(mut_p) == '\r') { mut_p += 1 }
+            if mut_p < s.len() && s.byte(mut_p) == '"' { mut_p += 1 }
+            if mut_p + 4 <= s.len() && s[mut_p..mut_p + 4].clone() == "1308" {
+                let after = mut_p + 4
+                if after >= s.len() || !(s.byte(after) >= '0' && s.byte(after) <= '9') {
+                    return true
+                }
+            }
+        }
+        mut_search = idx + 6
+    }
+}
+
+fn match_allowance_reached(s: str) -> bool {
+    let starts = ["reached your monthly ", "reached today's "]
+    for prefix in starts {
+        let mut_search: u64 = 0
+        loop {
+            let idx = try { s.find_from(prefix, mut_search)? } catch { std.NotFound { .. } => break }
+            let rest = s[idx + prefix.len()..].clone()
+            if rest.contains("allowance") || rest.contains("limit") { return true }
+            mut_search = idx + prefix.len()
+        }
+    }
+    false
+}
+
+fn match_request_reason(s: str) -> bool {
+    let prefix = "request to "
+    let mut_search: u64 = 0
+    loop {
+        let idx = try { s.find_from(prefix, mut_search)? } catch { std.NotFound { .. } => return false }
+        let mut_p = idx + prefix.len()
+        let token_start = mut_p
+        while mut_p < s.len() && s.byte(mut_p) != ' ' && s.byte(mut_p) != '\t' && s.byte(mut_p) != '\n' && s.byte(mut_p) != '\r' { mut_p += 1 }
+        if mut_p > token_start {
+            let suffix = " failed, reason:"
+            if mut_p + suffix.len() <= s.len() && s[mut_p..mut_p + suffix.len()].clone() == suffix { return true }
+        }
+        mut_search = idx + prefix.len()
+    }
+}
+
+fn is_non_retryable_limit_error(s: str) -> bool {
+    let literals = [
+        "Gousagelimiterror", "freeusagelimiterror", "monthly usage limit reached", "available balance",
+        "insufficient_quota", "out of budget", "quota exceeded", "billing",
+        "subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    ]
+    // Case-insensitive literals (first two are lowered by lower()).
+    for lit in literals {
+        if s.contains(lower(lit)) { return true }
+    }
+    if match_code_1308(s) { return true }
+    if match_allowance_reached(s) { return true }
+    if s.contains("monthly google ai ultra allowance reached") { return true }
+    if s.contains("is not available on the google ai ultra plan") { return true }
+    false
+}
+
+fn is_retryable_error_pattern(s: str) -> bool {
+    let literals = [
+        "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand",
+        "model is at capacity", "admission ceiling", "too many requests", "rate increased too quickly",
+        "exceeded request buffer limit while retrying upstream", "unable to forward upstream",
+        "upstream_stream_read_error", "stream was interrupted", "other side closed", "fetch failed",
+        "getaddrinfo", "connection reset by peer", "enotfound", "eai_again", "reset before headers",
+        "socket hang up", "socket connection was closed", "timeout", "terminated",
+        "schema_enforcement_failed", "ended without", "stream ended before message_stop",
+        "stream ended before a terminal response event", "http2 request did not get a response",
+        "provider finish_reason: error", "provider stopped with: error",
+        "provider stopped with: malformed_response", "returned an empty response",
+        "stopped before completing the response", "stream disconnected before completion",
+        "cut short after the reply had begun", "ended the response before it was complete",
+        "connection to the provider was reset", "reported a failure while generating the response",
+        "pending stream has been canceled", "retry delay", "you can retry your request",
+        "try your request again", "please retry your request", "repeat the request later",
+        "resourceexhausted", "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+    ]
+    for lit in literals {
+        if s.contains(lit) { return true }
+    }
+    if s.starts_with("throttling error:") { return true }
+    if contains_opt2(s, "rate", "limit") { return true }
+    if has_boundary_status(s) { return true }
+    if contains_opt4(s, "service", "is", "temporarily", "unavailable") { return true }
+    if contains_opt3(s, "service", "temporarily", "unavailable") { return true }
+    if contains_opt2(s, "service", "unavailable") { return true }
+    if contains_opt4(s, "provider", "is", "temporarily", "unavailable") { return true }
+    if contains_opt3(s, "provider", "temporarily", "unavailable") { return true }
+    if contains_opt2(s, "server", "error") { return true }
+    if contains_opt2(s, "internal", "error") { return true }
+    if contains_opt3(s, "provider", "returned", "error") { return true }
+    if contains_opt4(s, "provider", "returned", "an", "error") { return true }
+    if match_type_api_error(s) { return true }
+    if contains_opt3(s, "upstream", "request", "failed") { return true }
+    if s.contains("http2 stream failed") || s.contains("http/2 stream failed") { return true }
+    if contains_opt4(s, "upstream", "sse", "stream", "failed") { return true }
+    if contains_opt2(s, "network", "error") { return true }
+    if contains_opt2(s, "connection", "error") { return true }
+    if contains_opt2(s, "connection", "refused") { return true }
+    if contains_opt2(s, "connection", "lost") { return true }
+    if contains_opt2(s, "connection", "closed") { return true }
+    if match_request_reason(s) { return true }
+    if has_boundary_code(s, ["ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"]) { return true }
+    if contains_opt2(s, "upstream", "connect") { return true }
+    if s.contains("timed out") || s.contains("time out") { return true }
+    if contains_opt2(s, "websocket", "closed") { return true }
+    if contains_opt2(s, "websocket", "error") { return true }
+    if contains_opt4(s, "websocket", "connection", "limit", "reached") { return true }
+    false
+}
+
+/// isRetryableAssistantError(message): stopReason error + errorMessage non-empty + classification.
+pub fn is_retryable_assistant_error(message_json: str) -> bool {
+    let m = jparse(message_json)
+    if v_str(m.clone(), "stopReason") != "error" { return false }
+    let msg = v_str(m, "errorMessage")
+    if msg.len() == 0 { return false }
+    let s = lower(msg)
+    if is_non_retryable_limit_error(s.clone()) { return false }
+    is_retryable_error_pattern(s)
+}
+
+/// retryDelayMs(policy, attempt): capped exponential delay, safe-integer saturated.
+pub fn retry_delay_ms(policy_json: str, attempt: i64) -> f64 {
+    let p = jparse(policy_json)
+    let base = v_f64(p.clone(), "baseDelayMs", 0.0)
+    let exp = if attempt - 1 > 0 { attempt - 1 } else { 0 }
+    let mut_delay = base
+    let e: i64 = 0
+    while e < exp {
+        mut_delay = mut_delay * 2.0
+        if mut_delay > MAX_SAFE_INTEGER_F64 { mut_delay = MAX_SAFE_INTEGER_F64; break }
+        e += 1
+    }
+    if !(mut_delay == mut_delay) || mut_delay > MAX_SAFE_INTEGER_F64 { mut_delay = MAX_SAFE_INTEGER_F64 }
+    let has_cap = p.get_view("maxAgentDelayMs") is .Some(_) && !json_get(p.clone(), "maxAgentDelayMs").is_null()
+    let cap = if has_cap { v_f64(p, "maxAgentDelayMs", DEFAULT_MAX_AGENT_RETRY_DELAY_MS) } else { DEFAULT_MAX_AGENT_RETRY_DELAY_MS }
+    if mut_delay < cap { mut_delay } else { cap }
+}
+
+/// retryAssistantCall simulation seam over exact upstream loop semantics.
+/// scenario: {policy, responses:[message...], signal?:{aborted}, abortDuringSleep?:bool,
+///            callbacks?:{scheduled,attemptStart,finished}}. Always records which callbacks fired.
+pub fn retry_assistant_call(scenario_json: str) -> str {
+    let sc = jparse(scenario_json)
+    let policy = sc.get_view("policy") ?? std.json.Value.Null
+    let enabled = v_bool(policy.clone(), "enabled", false)
+    let max_attempts: i64 = if enabled { v_f64(policy.clone(), "maxRetries", 0.0).to_i64() } else { 0 }
+    let responses = sc.get_view("responses") ?? std.json.Value.Null
+    let signal = sc.get_view("signal") ?? std.json.Value.Null
+    let abort_during_sleep = v_bool(sc.clone(), "abortDuringSleep", false)
+    let callbacks = sc.get_view("callbacks") ?? std.json.Value.Null
+    let cb_scheduled = v_bool(callbacks.clone(), "onRetryScheduled", false)
+    let cb_attempt_start = v_bool(callbacks.clone(), "onRetryAttemptStart", false)
+    let cb_finished = v_bool(callbacks.clone(), "onRetryFinished", false)
+    let events = std.text.with_capacity(256)
+    events.push("[")
+    let first_ev = true
+    let produce_calls: u64 = 0
+    let mut_attempt: i64 = 0
+    let has_last_retry = false
+    let last_retry_attempt: i64 = 0
+    let last_retry_error = "".clone()
+    let mut_response = "null".clone()
+    let mut_idx: u64 = 0
+    loop {
+        produce_calls += 1
+        if mut_idx < responses.len() {
+            mut_response = std.json.Value.encode((responses.at_view(mut_idx) ?? std.json.Value.Null).to_owned())
+        }
+        mut_idx += 1
+        let resp = jparse(mut_response.clone())
+        let stop = v_str(resp.clone(), "stopReason")
+        if stop == "aborted" {
+            if has_last_retry && cb_finished {
+                if !first_ev { events.push(",") }
+                first_ev = false
+                events.push("{\"kind\":\"finished\",\"success\":false,\"attempt\":")
+                events.push("${last_retry_attempt}")
+                events.push("}")
+            }
+            let out = std.text.with_capacity(mut_response.len() + events.len() + 128)
+            out.push("{\"response\":")
+            out.push(mut_response)
+            out.push(",\"produceCalls\":")
+            out.push_u64(produce_calls)
+            out.push(",\"events\":")
+            out.push(events)
+            out.push("]}")
+            return out
+        }
+        if stop != "error" {
+            if has_last_retry && cb_finished {
+                if !first_ev { events.push(",") }
+                first_ev = false
+                events.push("{\"kind\":\"finished\",\"success\":true,\"attempt\":")
+                events.push("${last_retry_attempt}")
+                events.push("}")
+            }
+            let out = std.text.with_capacity(mut_response.len() + events.len() + 128)
+            out.push("{\"response\":")
+            out.push(mut_response)
+            out.push(",\"produceCalls\":")
+            out.push_u64(produce_calls)
+            out.push(",\"events\":")
+            out.push(events)
+            out.push("]}")
+            return out
+        }
+        let retryable = is_retryable_assistant_error(mut_response.clone())
+        if mut_attempt >= max_attempts || !retryable {
+            if has_last_retry && cb_finished {
+                if !first_ev { events.push(",") }
+                first_ev = false
+                events.push("{\"kind\":\"finished\",\"success\":false,\"attempt\":")
+                events.push("${last_retry_attempt}")
+                events.push(",\"finalError\":")
+                events.push(std.json.encode(v_str(resp.clone(), "errorMessage")))
+                events.push("}")
+            }
+            let out = std.text.with_capacity(mut_response.len() + events.len() + 128)
+            out.push("{\"response\":")
+            out.push(mut_response)
+            out.push(",\"produceCalls\":")
+            out.push_u64(produce_calls)
+            out.push(",\"events\":")
+            out.push(events)
+            out.push("]}")
+            return out
+        }
+        mut_attempt += 1
+        has_last_retry = true
+        last_retry_attempt = mut_attempt
+        let last_error0 = v_str(resp.clone(), "errorMessage")
+        let last_error = if last_error0.len() > 0 { last_error0 } else { "Unknown error".clone() }
+        let delay = retry_delay_ms(std.json.Value.encode(policy.to_owned()), mut_attempt)
+        if cb_scheduled {
+            if !first_ev { events.push(",") }
+            first_ev = false
+            events.push("{\"kind\":\"scheduled\",\"attempt\":")
+            events.push("${mut_attempt}")
+            events.push(",\"maxAttempts\":")
+            events.push("${max_attempts}")
+            events.push(",\"delayMs\":")
+            std.text.push_f64_shortest_compact(mut events, delay)
+            events.push(",\"error\":")
+            events.push(std.json.encode(last_error.clone()))
+            events.push("}")
+        }
+        // Re-arm loop state: treat sleep abort.
+        if abort_during_sleep || v_bool(signal.clone(), "aborted", false) {
+            if cb_finished {
+                if !first_ev { events.push(",") }
+                first_ev = false
+                events.push("{\"kind\":\"finished\",\"success\":false,\"attempt\":")
+                events.push("${mut_attempt}")
+                events.push(",\"finalError\":")
+                events.push(std.json.encode(last_error.clone()))
+                events.push("}")
+            }
+            // Return aborted message: rest minus errorMessage, stopReason aborted.
+            let upd = json_set_key(resp, "stopReason", std.json.Value.Str { value: "aborted".clone() })
+            let rm = json_remove_key(upd, "errorMessage")
+            let out = std.text.with_capacity(std.json.Value.encode(rm.clone()).len() + events.len() + 128)
+            out.push("{\"response\":")
+            out.push(std.json.Value.encode(rm))
+            out.push(",\"produceCalls\":")
+            out.push_u64(produce_calls)
+            out.push(",\"events\":")
+            out.push(events)
+            out.push("]}")
+            return out
+        }
+        if cb_attempt_start {
+            if !first_ev { events.push(",") }
+            first_ev = false
+            events.push("{\"kind\":\"attemptStart\"}")
+        }
+    }
+    "{}".clone()
+}
+
+// ============================================================================
+// utils/node-http-proxy.ts
+// ============================================================================
+
+pub const UNSUPPORTED_PROXY_PROTOCOL_MESSAGE: str =
+    "Unsupported proxy protocol. SOCKS and PAC proxy URLs are not supported; use an HTTP or HTTPS proxy URL."
+
+pub struct ProxyUrlParts {
+    scheme: str = ""
+    authority: str = ""
+    hostname: str = ""
+    port: u64 = 0
+    has_port: bool = false
+    path: str = ""
+    query: str = ""
+    fragment: str = ""
+}
+
+fn parse_proxy_target_url(raw: str) -> ProxyUrlParts {
+    let empty = ProxyUrlParts {}
+    let s = raw.trim()
+    let sep = try { s.find("://")? } catch { std.NotFound { .. } => return empty }
+    if sep == 0 { return empty }
+    let scheme = lower(s[0..sep].clone())
+    let rest = s[sep + 3..].clone()
+    let auth_end: u64 = rest.len()
+    for ch in ["/", "?", "#"] {
+        try {
+            let idx = rest.find(ch)?
+            if idx < auth_end { auth_end = idx }
+        } catch { std.NotFound { .. } => () }
+    }
+    let authority = rest[0..auth_end].clone()
+    let after = rest[auth_end..].clone()
+    let path_end: u64 = after.len()
+    for ch in ["?", "#"] {
+        try {
+            let idx = after.find(ch)?
+            if idx < path_end { path_end = idx }
+        } catch { std.NotFound { .. } => () }
+    }
+    let path = after[0..path_end].clone()
+    let query = ""
+    let fragment = ""
+    try {
+        let qidx = after.find("?")?
+        let qrest = after[qidx + 1..].clone()
+        let hidx = try { qrest.find("#")? } catch { std.NotFound { .. } => qrest.len() }
+        query = qrest[0..hidx].clone()
+        if hidx < qrest.len() { fragment = qrest[hidx + 1..].clone() }
+    } catch { std.NotFound { .. } => () }
+    try {
+        if query.len() == 0 {
+            let fidx = after.find("#")?
+            fragment = after[fidx + 1..].clone()
+        }
+    } catch { std.NotFound { .. } => () }
+    // host portion after optional userinfo@
+    let hostport = authority.clone()
+    let at_pos = hostport.find("@") ?? std.u64.MAX
+    if at_pos != std.u64.MAX {
+        hostport = hostport[at_pos + 1..].clone()
+    }
+    let mut_hostname = hostport.clone()
+    let mut_port: u64 = 0
+    let mut_has_port = false
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? std.u64.MAX
+        if close != std.u64.MAX {
+            mut_hostname = hostport[0..close + 1].clone()
+            if close + 1 < hostport.len() && hostport.byte(close + 1) == ':' {
+                let p = hostport[close + 2..].clone()
+                let parsed = std.text.parse_u64(p) catch { _ => 0u64 }
+                mut_port = parsed
+                mut_has_port = true
+            }
+        }
+    } else {
+        let colon = hostport.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            mut_hostname = hostport[0..colon].clone()
+            let p = hostport[colon + 1..].clone()
+            let parsed = std.text.parse_u64(p) catch { _ => 0u64 }
+            mut_port = parsed
+            mut_has_port = true
+        }
+    }
+    ProxyUrlParts {
+        scheme,
+        authority,
+        hostname: lower(mut_hostname),
+        port: mut_port,
+        has_port: mut_has_port,
+        path,
+        query,
+        fragment,
+    }
+}
+
+fn default_proxy_port(scheme: str) -> u64 {
+    if scheme == "ftp" { 21u64 }
+    else if scheme == "gopher" { 70u64 }
+    else if scheme == "http" || scheme == "ws" { 80u64 }
+    else if scheme == "https" || scheme == "wss" { 443u64 }
+    else { 0u64 }
+}
+
+fn proxy_env_json_value(env: std.json.Value, key: str) -> str {
+    if !env.is_object() { return "" }
+    if env.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) && s.len() > 0 { return s }
+    }
+    ""
+}
+
+fn get_proxy_env(key: str, env_json: str) -> str needs { std.sys.Env } {
+    let env = jparse(env_json)
+    let lower_key = lower(key)
+    let upper_key = std.text.ascii_upper_str(key.clone())
+    let a = proxy_env_json_value(env.clone(), lower_key.clone())
+    if a.len() > 0 { return a }
+    let b = proxy_env_json_value(env.clone(), upper_key.clone())
+    if b.len() > 0 { return b }
+    if std.sys.Env.var_non_empty(lower_key) is .Some(v) { return v }
+    if std.sys.Env.var_non_empty(upper_key) is .Some(v) { return v }
+    "".clone()
+}
+
+fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+struct NoProxyEntry {
+    ok: bool = false
+    host: str = ""
+    port: u64 = 0
+}
+
+fn parse_no_proxy_entry(entry: str) -> NoProxyEntry {
+    let trimmed = lower(entry.trim().clone())
+    if trimmed.len() == 0 { return NoProxyEntry {} }
+    if trimmed.starts_with("[") {
+        let close = trimmed.find("]") ?? std.u64.MAX
+        if close != std.u64.MAX {
+            let host = trimmed[1..close].clone()
+            let rest = trimmed[close + 1..].clone()
+            if rest.starts_with(":") {
+                let port = std.text.parse_u64(rest[1..].clone()) catch { _ => 0u64 }
+                return NoProxyEntry { ok: true, host, port }
+            }
+            return NoProxyEntry { ok: true, host, port: 0 }
+        }
+    }
+    // >2 colon-separated parts means bare IPv6.
+    let colon_count: u64 = 0
+    let mut_i: u64 = 0
+    while mut_i < trimmed.len() {
+        if trimmed.byte(mut_i) == ':' { colon_count += 1 }
+        mut_i += 1
+    }
+    if colon_count > 1 { return NoProxyEntry { ok: true, host: trimmed, port: 0 } }
+    if colon_count == 1 {
+        let colon = trimmed.find(":") ?? std.u64.MAX
+        let host = trimmed[0..colon].clone()
+        let port_text = trimmed[colon + 1..].clone()
+        if port_text.len() > 0 && port_text.byte(0) >= '0' && port_text.byte(0) <= '9' {
+            let parsed_port: Option<u64> = try { .Some(std.text.parse_u64(port_text)?) } catch { _ => .None }
+            if parsed_port is .Some(port) {
+                return NoProxyEntry { ok: true, host, port }
+            }
+        }
+    }
+    NoProxyEntry { ok: true, host: trimmed, port: 0 }
+}
+
+fn split_no_proxy(no_proxy: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let mut_cur = std.text.with_capacity(32)
+    let i: u64 = 0
+    while i < no_proxy.len() {
+        let b = no_proxy.byte(i)
+        let is_sep = b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+        if is_sep {
+            out.push(mut_cur.clone())
+            mut_cur = std.text.with_capacity(32)
+        } else {
+            if no_proxy.is_char_boundary(i) {
+                let d = std.text.decode_char(no_proxy.clone(), i)
+                mut_cur.push(no_proxy[i..i + d.len].clone())
+            }
+        }
+        i += 1
+    }
+    out.push(mut_cur)
+    out
+}
+
+fn should_proxy_hostname(hostname: str, port: u64, env_json: str) -> bool needs { std.sys.Env } {
+    let no_proxy = lower(get_proxy_env("no_proxy", env_json))
+    if no_proxy.len() == 0 { return true }
+    if no_proxy == "*" { return false }
+    let normalized_target = strip_brackets(lower(hostname))
+    let entries = split_no_proxy(no_proxy)
+    for entry in entries {
+        let parsed = parse_no_proxy_entry(entry)
+        if !parsed.ok { continue }
+        if parsed.port != 0 && parsed.port != port { continue }
+        let mut_domain = strip_brackets(parsed.host)
+        if mut_domain.starts_with("*.") {
+            mut_domain = mut_domain[2..].clone()
+        } else if mut_domain.starts_with(".") || mut_domain.starts_with("*") {
+            mut_domain = mut_domain[1..].clone()
+        }
+        if mut_domain.len() == 0 { continue }
+        if normalized_target == mut_domain { return false }
+        if normalized_target.ends_with(".${mut_domain}") { return false }
+    }
+    true
+}
+
+fn get_proxy_for_url(target_url: str, env_json: str) -> str needs { std.sys.Env } {
+    let parsed = parse_proxy_target_url(target_url)
+    if parsed.scheme.len() == 0 || parsed.authority.len() == 0 { return "" }
+    let protocol = parsed.scheme.clone()
+    let hostname = strip_brackets(parsed.hostname)
+    let url_port = if parsed.has_port && parsed.port != 0 { parsed.port } else { default_proxy_port(protocol.clone()) }
+    if !should_proxy_hostname(hostname, url_port, env_json.clone()) { return "" }
+    let mut_proxy = get_proxy_env("${protocol}_proxy", env_json.clone())
+    if mut_proxy.len() == 0 { mut_proxy = get_proxy_env("all_proxy", env_json) }
+    if mut_proxy.len() > 0 && !mut_proxy.contains("://") {
+        mut_proxy = "${protocol}://${mut_proxy}"
+    }
+    mut_proxy
+}
+
+fn normalize_url_string(parts: ProxyUrlParts) -> str {
+    let out = std.text.with_capacity(128)
+    out.push(parts.scheme.clone())
+    out.push("://")
+    // preserve userinfo if present
+    let auth_body = parts.authority.clone()
+    let at_pos = auth_body.find("@") ?? std.u64.MAX
+    if at_pos != std.u64.MAX {
+        out.push(auth_body[0..at_pos + 1].clone())
+    }
+    out.push(parts.hostname.clone())
+    if parts.has_port && parts.port != 0 && parts.port != default_proxy_port(parts.scheme.clone()) {
+        out.push(":")
+        out.push_u64(parts.port)
+    }
+    if parts.path.len() == 0 { out.push("/") } else { out.push(parts.path.clone()) }
+    if parts.query.len() > 0 { out.push("?${parts.query}") }
+    if parts.fragment.len() > 0 { out.push("#${parts.fragment}") }
+    out
+}
+
+/// resolveHttpProxyUrlForTarget(targetUrl, env?): Ok(None) when no proxy, Ok(Some(url)),
+/// Err(message) for invalid or unsupported proxy URLs.
+pub fn resolve_http_proxy_url_for_target(target_url: str, env_json: str) -> Result<Option<str>, str> needs { std.sys.Env } {
+    let proxy = get_proxy_for_url(target_url, env_json)
+    if proxy.len() == 0 { return Result.Ok(Option.None) }
+    let parts = parse_proxy_target_url(proxy.clone())
+    if parts.scheme.len() == 0 || parts.authority.len() == 0 || parts.hostname.len() == 0 {
+        let out = "Invalid proxy URL ${std.json.encode(proxy)}: Invalid URL"
+        return Result.Err(out)
+    }
+    if parts.scheme != "http" && parts.scheme != "https" {
+        return Result.Err("${UNSUPPORTED_PROXY_PROTOCOL_MESSAGE} Got ${parts.scheme}:")
+    }
+    Result.Ok(Option.Some(normalize_url_string(parts)))
+}
+
+// ============================================================================
+// utils/openrouter-finish-reason.ts
+// ============================================================================
+
+pub fn read_openrouter_native_finish_reason(choice_json: str) -> Option<str> {
+    let choice = jparse(choice_json)
+    if choice.get_view("native_finish_reason") is .Some(v) {
+        if v.as_str() is .Some(s) && s.len() > 0 { return .Some(s) }
+    }
+    .None
+}
+
+pub fn apply_openrouter_native_finish_reason(message_json: str, finish_reason: str, native_reason: str) -> str {
+    if native_reason == finish_reason { return message_json.clone() }
+    let mut_msg = jparse(message_json)
+    if !mut_msg.is_object() { return message_json.clone() }
+    mut_msg = json_set_key(mut_msg, "rawStopReason", std.json.Value.Str { value: "${finish_reason}.${native_reason}".clone() })
+    if v_str(mut_msg.clone(), "stopReason") == "error" {
+        let err = v_str(mut_msg.clone(), "errorMessage")
+        if err.len() > 0 {
+            mut_msg = json_set_key(mut_msg, "errorMessage", std.json.Value.Str { value: "${err} (native_finish_reason: ${native_reason})".clone() })
+        }
+    }
+    std.json.Value.encode(mut_msg)
+}
+
+pub fn flag_openrouter_empty_stop(message_json: str, native_reason: str) -> str {
+    let mut_msg = jparse(message_json)
+    if !mut_msg.is_object() { return message_json.clone() }
+    if v_str(mut_msg.clone(), "stopReason") != "stop" { return message_json.clone() }
+    if lower(native_reason) != "malformed_response" { return message_json.clone() }
+    let content = mut_msg.get_view("content") ?? std.json.Value.Null
+    let has_visible = content.is_array() && content.len() > 0 && {
+        let mut_found = false
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                let bt = v_str(block.clone(), "type")
+                if bt == "toolCall" { mut_found = true; break }
+                if bt == "text" && v_str(block.clone(), "text").trim().len() > 0 { mut_found = true; break }
+            }
+            i += 1
+        }
+        mut_found
+    }
+    if has_visible { return message_json.clone() }
+    mut_msg = json_set_key(mut_msg, "stopReason", std.json.Value.Str { value: "error".clone() })
+    mut_msg = json_set_key(mut_msg, "errorMessage", std.json.Value.Str { value: "OpenRouter returned an empty response (native_finish_reason: ${native_reason})".clone() })
+    std.json.Value.encode(mut_msg)
+}
+
+// ============================================================================
+// providers/openrouter-api.ts
+// ============================================================================
+
+fn parse_float_prefix(text: str) -> f64 {
+    let t = text.trim().clone()
+    if t.len() == 0 { return 0.0 / 0.0 }
+    let mut_i: u64 = 0
+    if t.byte(0) == '+' || t.byte(0) == '-' { mut_i = 1 }
+    let mut_digits = false
+    while mut_i < t.len() && t.byte(mut_i) >= '0' && t.byte(mut_i) <= '9' { mut_i += 1; mut_digits = true }
+    if mut_i < t.len() && t.byte(mut_i) == '.' {
+        mut_i += 1
+        while mut_i < t.len() && t.byte(mut_i) >= '0' && t.byte(mut_i) <= '9' { mut_i += 1; mut_digits = true }
+    }
+    if !mut_digits { return 0.0 / 0.0 }
+    if mut_i < t.len() && (t.byte(mut_i) == 'e' || t.byte(mut_i) == 'E') {
+        let mut_j = mut_i + 1
+        if mut_j < t.len() && (t.byte(mut_j) == '+' || t.byte(mut_j) == '-') { mut_j += 1 }
+        let dstart = mut_j
+        while mut_j < t.len() && t.byte(mut_j) >= '0' && t.byte(mut_j) <= '9' { mut_j += 1 }
+        if mut_j > dstart { mut_i = mut_j }
+    }
+    std.num.parse_f64(t[0..mut_i].clone()) ?? (0.0 / 0.0)
+}
+
+fn pricing_value(pricing: std.json.Value, key: str) -> Option<f64> {
+    if !pricing.is_object() { return .None }
+    let v = pricing.get_view(key) ?? std.json.Value.Null
+    if v.as_str() is .Some(s) {
+        return .Some(parse_float_prefix(s.clone()))
+    }
+    .None
+}
+
+fn per_million(pricing: std.json.Value, key: str, fallback: f64) -> f64 {
+    if pricing_value(pricing, key) is .Some(per_token) {
+        if per_token >= 0.0 && per_token == per_token {
+            let scaled = per_token * 1_000_000.0
+            let rounded = std.f64.floor(scaled * 1_000_000.0 + 0.5) / 1_000_000.0
+            return rounded
+        }
+    }
+    fallback
+}
+
+fn push_cost_base(mut out: str, pricing: std.json.Value) -> (f64, f64, f64, f64) {
+    let input = per_million(pricing.clone(), "prompt", 0.0)
+    let output = per_million(pricing.clone(), "completion", 0.0)
+    let cache_read = per_million(pricing.clone(), "input_cache_read", 0.0)
+    let cache_write = per_million(pricing.clone(), "input_cache_write", 0.0)
+    out.push("{\"input\":")
+    std.text.push_f64_shortest_compact(mut out, input)
+    out.push(",\"output\":")
+    std.text.push_f64_shortest_compact(mut out, output)
+    out.push(",\"cacheRead\":")
+    std.text.push_f64_shortest_compact(mut out, cache_read)
+    out.push(",\"cacheWrite\":")
+    std.text.push_f64_shortest_compact(mut out, cache_write)
+    (input, output, cache_read, cache_write)
+}
+
+pub fn open_router_cost(pricing_json: str) -> str {
+    let pricing = jparse(pricing_json)
+    let out = std.text.with_capacity(256)
+    let base = push_cost_base(mut out, pricing.clone())
+    let tiers_json = std.text.with_capacity(256)
+    tiers_json.push("[")
+    let mut_tier_count: u64 = 0
+    let overrides = if pricing.is_object() { json_get(pricing.clone(), "overrides") } else { std.json.Value.Null }
+    if overrides.is_array() {
+        let i: u64 = 0
+        while i < overrides.len() {
+            if overrides.at_view(i) is .Some(ov) {
+                let has_min = ov.get_view("min_prompt_tokens") is .Some(_)
+                let has_utc = ov.get_view("utc_start") is .Some(_) || ov.get_view("utc_end") is .Some(_) || ov.get_view("utc_days") is .Some(_)
+                if has_min && !has_utc {
+                    if mut_tier_count > 0 { tiers_json.push(",") }
+                    mut_tier_count += 1
+                    tiers_json.push("{\"inputTokensAbove\":")
+                    let min_v = json_get(ov.to_owned(), "min_prompt_tokens")
+                    tiers_json.push(std.json.Value.encode(min_v.clone()))
+                    tiers_json.push(",\"input\":")
+                    std.text.push_f64_shortest_compact(mut tiers_json, per_million(ov.clone(), "prompt", base.0))
+                    tiers_json.push(",\"output\":")
+                    std.text.push_f64_shortest_compact(mut tiers_json, per_million(ov.clone(), "completion", base.1))
+                    tiers_json.push(",\"cacheRead\":")
+                    std.text.push_f64_shortest_compact(mut tiers_json, per_million(ov.clone(), "input_cache_read", base.2))
+                    tiers_json.push(",\"cacheWrite\":")
+                    std.text.push_f64_shortest_compact(mut tiers_json, per_million(ov.clone(), "input_cache_write", base.3))
+                    tiers_json.push("}")
+                }
+            }
+            i += 1
+        }
+    }
+    tiers_json.push("]")
+    if mut_tier_count > 0 {
+        out.push(",\"tiers\":")
+        out.push(tiers_json)
+    }
+    out.push("}")
+    out
+}
+
+pub fn open_router_image_cost(pricing_json: str) -> str {
+    let pricing = jparse(pricing_json)
+    let cost = open_router_cost(pricing_json)
+    let has_image_output = pricing.is_object() && pricing.get_view("image_output") is .Some(_)
+    if !has_image_output { return cost }
+    let output_rate = v_f64(pricing.clone(), "output", 0.0)
+    // fallback is cost.output (already rounded base output rate)
+    let cost_v = jparse(cost.clone())
+    let fallback = v_f64(cost_v, "output", 0.0)
+    let image_rate = per_million(pricing, "image_output", fallback)
+    let out = std.text.with_capacity(cost.len() + 48)
+    out.push(cost[0..cost.len() - 1].clone())
+    out.push(",\"imageOutput\":")
+    std.text.push_f64_shortest_compact(mut out, image_rate)
+    out.push("}")
+    out
+}
+
+// ============================================================================
+// providers/openrouter-user-models.ts
+// ============================================================================
+
+pub const OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+
+fn trim_trailing_slashes(s: str) -> str {
+    let out = s.clone()
+    while out.len() > 0 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+fn json_truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_str() is .Some(s) { return s.len() > 0 }
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) ?? 0.0
+        return f != 0.0 && f == f
+    }
+    true
+}
+
+fn first_truthy_number(a: std.json.Value, b: std.json.Value, c: std.json.Value) -> Option<f64> {
+    if json_truthy(a.clone()) {
+        if a.as_f64() is .Some(f) { return .Some(f) }
+        if a.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+        if a.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    }
+    if json_truthy(b.clone()) {
+        if b.as_f64() is .Some(f) { return .Some(f) }
+        if b.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+        if b.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    }
+    if json_truthy(c.clone()) {
+        if c.as_f64() is .Some(f) { return .Some(f) }
+        if c.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+        if c.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    }
+    .None
+}
+
+/// Pure /models/user response application.
+pub fn apply_openrouter_user_models(catalog_json: str, status: u64, body: str) -> Result<str, str> {
+    if status == 401u64 || status == 403u64 || status == 404u64 {
+        return Result.Ok(catalog_json.clone())
+    }
+    if status < 200u64 || status >= 300u64 {
+        return Result.Err("OpenRouter model list request failed: ${status}")
+    }
+    let parsed = jparse(body)
+    if !parsed.is_object() {
+        return Result.Err("Invalid OpenRouter model list response")
+    }
+    let data = parsed.get_view("data") ?? std.json.Value.Null
+    if !data.is_array() {
+        return Result.Err("Invalid OpenRouter model list response")
+    }
+    // allowed map id -> entry
+    let allowed_keys = std.buf.new<str>()
+    let allowed_vals = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < data.len() {
+        if data.at_view(i) is .Some(entry) {
+            if entry.is_object() {
+                if entry.get_view("id") is .Some(idv) {
+                    if idv.as_str() is .Some(id) {
+                        let mut_found = false
+                        let k: u64 = 0
+                        while k < allowed_keys.len() {
+                            if allowed_keys[k] == id {
+                                std.buf.set(mut allowed_vals, k, entry.to_owned())
+                                mut_found = true
+                                break
+                            }
+                            k += 1
+                        }
+                        if !mut_found {
+                            std.buf.push(mut allowed_keys, id.clone())
+                            std.buf.push(mut allowed_vals, entry.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let catalog = jparse(catalog_json)
+    if !catalog.is_array() { return Result.Ok(catalog_json.clone()) }
+    let out = std.text.with_capacity(catalog_json.len() + 128)
+    out.push("[")
+    let first_out = true
+    let ci: u64 = 0
+    while ci < catalog.len() {
+        let model = catalog.at_view(ci) ?? std.json.Value.Null
+        let mtype = v_str(model.clone(), "type")
+        let is_chat = mtype.len() == 0 || mtype == "chat"
+        if !is_chat {
+            if !first_out { out.push(",") }
+            first_out = false
+            out.push(std.json.Value.encode(model.to_owned()))
+            ci += 1
+            continue
+        }
+        let model_id = v_str(model.clone(), "id")
+        let mut_entry = std.json.Value.Null
+        let mut_has = false
+        let k: u64 = 0
+        while k < allowed_keys.len() {
+            if allowed_keys[k] == model_id {
+                mut_entry = allowed_vals[k].clone()
+                mut_has = true
+                break
+            }
+            k += 1
+        }
+        if !mut_has {
+            ci += 1
+            continue
+        }
+        let top = json_get(mut_entry.clone(), "top_provider")
+        let top_ctx = if top.is_object() { json_get(top.clone(), "context_length") } else { std.json.Value.Null }
+        let entry_ctx = json_get(mut_entry.clone(), "context_length")
+        let model_ctx = json_get(model.to_owned(), "contextWindow")
+        let top_max = if top.is_object() { json_get(top.clone(), "max_completion_tokens") } else { std.json.Value.Null }
+        let model_max = json_get(model.to_owned(), "maxTokens")
+        let first_ctx = top_ctx;
+        let updated = model.to_owned()
+        if first_truthy_number(first_ctx, entry_ctx, model_ctx) is .Some(cw) {
+            let n = std.text.with_capacity(24)
+            std.text.push_f64_shortest_compact(mut n, cw)
+            updated = json_set_key(updated, "contextWindow", std.json.Value.Number { value: std.json.Number { text: n } })
+        }
+        if first_truthy_number(top_max, model_max, std.json.Value.Null) is .Some(mt) {
+            let n = std.text.with_capacity(24)
+            std.text.push_f64_shortest_compact(mut n, mt)
+            updated = json_set_key(updated, "maxTokens", std.json.Value.Number { value: std.json.Number { text: n } })
+        }
+        if mut_entry.get_view("pricing") is .Some(pricing) {
+            if json_truthy(pricing.to_owned()) {
+                let cost_json = open_router_cost(std.json.Value.encode(pricing.to_owned()))
+                updated = json_set_key(updated, "cost", jparse(cost_json))
+            }
+        }
+        if !first_out { out.push(",") }
+        first_out = false
+        out.push(std.json.Value.encode(updated))
+        ci += 1
+    }
+    out.push("]")
+    Result.Ok(out)
+}
+
+/// personalizeOpenRouterCatalog(catalog, context): fetches `${baseUrl}/models/user` with the credential.
+pub fn personalize_openrouter_catalog(catalog_json: str, context_json: str) -> Result<str, str> needs { http.Client, std.sys.Clock } {
+    let ctx = jparse(context_json)
+    let cred = ctx.get_view("credential") ?? std.json.Value.Null
+    let key = if cred.is_object() {
+        if v_str(cred.clone(), "type") == "oauth" {
+            v_str(cred.clone(), "access")
+        } else {
+            v_str(cred, "key")
+        }
+    } else { "".clone() }
+    if key.len() == 0 { return Result.Ok(catalog_json.clone()) }
+    let base_raw = ctx.get_view("baseUrl") ?? std.json.Value.Null
+    let base = if base_raw.is_null() { OPENROUTER_BASE_URL.clone() } else if base_raw.as_str() is .Some(s) { s.clone() } else { "".clone() }
+    let url = "${trim_trailing_slashes(base)}/models/user"
+    let r0 = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 15_000u64 }).with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    let r0d = match pi_providers.utils.with_fetch_default_headers(r0) {
+        .Ok(r) => r,
+        .Err(_) => return Result.Err("Invalid OpenRouter model list request header"),
+    }
+    let r1 = try { r0d.with_header("accept", "application/json")? } catch { _ => return Result.Err("Invalid OpenRouter model list request header") }
+    let r2 = try { r1.with_header("authorization", "Bearer ${key}")? } catch { _ => return Result.Err("Invalid OpenRouter model list request header") }
+    let exec: Result<http.ClientResponse, str> = try { Result.Ok(http.Client.execute(r2)?) } catch { e => Result.Err(e.describe()) }
+    match exec {
+        .Err(msg) => Result.Err("OpenRouter model list request failed: ${msg}"),
+        .Ok(resp) => {
+            let status = resp.status.to_u64()
+            let raw = resp.bytes().to_vec()
+            let body = std.text.from_utf8_lossy(raw.view_of())
+            apply_openrouter_user_models(catalog_json, status, body)
+        },
+    }
+}
+
+// ============================================================================
+// utils/provider-retry.ts — retryProviderRequest
+// ============================================================================
+
+fn header_get_ci(headers: std.json.Value, name: str) -> Option<str> {
+    if !headers.is_object() { return .None }
+    let target = lower(name)
+    if headers is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if lower(keys[i].clone()) == target {
+                if values[i].as_str() is .Some(s) { return .Some(s) }
+                return .None
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+fn provider_error_field(error_json: str, key: str) -> Option<std.json.Value> {
+    let e = jparse(error_json)
+    if !e.is_object() { return .None }
+    if e.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+fn provider_error_is_provider_error(error_json: str) -> bool {
+    let e = jparse(error_json)
+    if !e.is_object() { return false }
+    if e.get_view("providerError") is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    // An Error with status/headers properties.
+    return json_has_key(e.clone(), "status") || json_has_key(e, "headers")
+}
+
+fn provider_error_status(error_json: str) -> (bool, u64) {
+    let e = jparse(error_json)
+    if e.is_object() {
+        if e.get_view("status") is .Some(v) {
+            if v.is_null() { return (false, 0u64) }
+            if v.as_u64() is .Some(u) { return (true, u) }
+            if v.as_f64() is .Some(f) { return (true, f.to_u64()) }
+            if v.as_i64() is .Some(i) { return (true, i.to_u64()) }
+            return (false, 0u64)
+        }
+    }
+    (false, 0u64)
+}
+
+fn provider_error_headers_json(error_json: str) -> std.json.Value {
+    let e = jparse(error_json)
+    let h = json_get(e, "headers")
+    if h.is_object() { h } else {
+        std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    }
+}
+
+fn provider_error_message(error_json: str) -> str {
+    let e = jparse(error_json)
+    let m = v_str(e, "message")
+    if m.len() > 0 { return m }
+    "Error".clone()
+}
+
+fn validate_server_retry_delay(delay_ms: f64, max_retry_delay_ms: f64, has_max: bool, provider_message: str) -> Result<f64, str> {
+    let max_delay = if has_max { max_retry_delay_ms } else { 60000.0 }
+    if max_delay > 0.0 && delay_ms > max_delay {
+        let secs = (delay_ms / 1000.0).ceil()
+        let maxs = (max_delay / 1000.0).ceil()
+        let secs_s = std.text.with_capacity(16); std.text.push_f64_shortest_compact(mut secs_s, secs)
+        let maxs_s = std.text.with_capacity(16); std.text.push_f64_shortest_compact(mut maxs_s, maxs)
+        return Result.Err("Server requested ${secs_s}s retry delay (max: ${maxs_s}s). ${provider_message}")
+    }
+    Result.Ok(delay_ms)
+}
+
+fn get_provider_retry_delay_ms(error_json: str, retry_index: u64, max_delay_ms: f64, has_max: bool, random_value: f64, now_ms: f64) -> Result<f64, str> {
+    let headers = provider_error_headers_json(error_json.clone())
+    let msg = provider_error_message(error_json)
+    if header_get_ci(headers.clone(), "retry-after-ms") is .Some(raw) {
+        if raw.len() > 0 {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim().clone())?) } catch { _ => .None }
+            if parsed is .Some(v) {
+                if v == v && v != 1.0 / 0.0 && v != -1.0 / 0.0 {
+                    return validate_server_retry_delay(v, max_delay_ms, has_max, msg)
+                }
+            }
+        }
+    }
+    if header_get_ci(headers, "retry-after") is .Some(raw) {
+        if raw.len() > 0 {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim().clone())?) } catch { _ => .None }
+            let delay = if parsed is .None || (parsed is .Some(v) && v != v) {
+                // Date.parse(retryAfter) - Date.now()
+                let secs = pi_providers.oauth.parse_http_date_seconds(raw.clone())
+                (secs.to_f64() * 1000.0) - now_ms
+            } else {
+                (parsed ?? 0.0) * 1000.0
+            }
+            if delay == delay && delay != 1.0 / 0.0 && delay != -1.0 / 0.0 {
+                return validate_server_retry_delay(delay, max_delay_ms, has_max, msg)
+            }
+        }
+    }
+    let exp = if retry_index < 10u64 { retry_index.to_i32() } else { 10i32 }
+    let mut_base = 0.5 * (2.0f64).pow(exp.to_f64())
+    if mut_base > 8.0 { mut_base = 8.0 }
+    let delay = mut_base * 1000.0 * (1.0 - random_value * 0.25)
+    Result.Ok(delay)
+}
+
+/// retryProviderRequest simulation seam.
+/// scenario: {maxRetries?, maxRetryDelayMs?, signal?:{aborted}, noRetryStatuses?:[n],
+///   onErrorResponse?:bool, onErrorResponseThrows?:bool, abortAfterError?:bool,
+///   abortDuringSleep?:bool, random?:number, nowMs?:number,
+///   attempts:[{ok:true,value} | {error:{...}}]}
+pub fn retry_provider_request(scenario_json: str) -> str {
+    let sc = jparse(scenario_json)
+    let options = if sc.get_view("options") is .Some(o) && o.is_object() { o.to_owned() } else { sc.clone() }
+    let max_retries = v_u64(options.clone(), "maxRetries", 0u64)
+    let mut_retries_remaining = max_retries
+    let has_max = options.get_view("maxRetryDelayMs") is .Some(mv) && !mv.is_null()
+    let max_delay = v_f64(options.clone(), "maxRetryDelayMs", 60000.0)
+    let random_value = v_f64(options.clone(), "random", 0.0)
+    let now_ms = v_f64(options.clone(), "nowMs", 0.0)
+    let on_error_response = v_bool(options.clone(), "onErrorResponse", false)
+    let on_error_throws = v_bool(options.clone(), "onErrorResponseThrows", false)
+    let abort_after_error = v_bool(options.clone(), "abortAfterError", false)
+    let abort_during_sleep = v_bool(options.clone(), "abortDuringSleep", false)
+    let no_retry = if options.get_view("noRetryStatuses") is .Some(nr) && nr.is_array() { nr.to_owned() } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+    let attempts = if options.get_view("attempts") is .Some(_) { json_get(options.clone(), "attempts") } else { json_get(sc.clone(), "attempts") }
+    let signal = if options.get_view("signal") is .Some(s) { s.to_owned() } else { std.json.Value.Null }
+    let mut_aborted = signal.is_object() && v_bool(signal.clone(), "aborted", false)
+    let responses = std.text.with_capacity(128)
+    responses.push("[")
+    let mut_first_resp = true
+    let sleeps = std.text.with_capacity(128)
+    sleeps.push("[")
+    let mut_first_sleep = true
+    let mut_calls: u64 = 0
+    let mut_attempt_index: u64 = 0
+    let result_buf = std.text.with_capacity(256)
+    let mut_ok = false
+    let mut_result = "null".clone()
+    let mut_error = "null".clone()
+    loop {
+        if mut_attempt_index < attempts.len() {
+            // continue
+        } else {
+            break
+        }
+        mut_calls += 1
+        let attempt = (attempts.at_view(mut_attempt_index) ?? std.json.Value.Null).to_owned()
+        mut_attempt_index += 1
+        // reset abort_after_error semantics per scenario (one-shot)
+        if v_bool(attempt.clone(), "ok", false) {
+            mut_ok = true
+            mut_result = std.json.Value.encode(json_get(attempt, "value"))
+            break
+        }
+        let error = json_get(attempt.clone(), "error")
+        let error_json = std.json.Value.encode(error.clone())
+        if mut_aborted || (abort_after_error && mut_attempt_index == 1u64) {
+            mut_aborted = true
+            mut_ok = false
+            mut_error = "{\"name\":\"AbortError\",\"message\":\"Request aborted\"}".clone()
+            break
+        }
+        let is_prov_err = provider_error_is_provider_error(error_json.clone())
+        let (has_status, status) = provider_error_status(error_json.clone());
+        if is_prov_err && has_status && on_error_response {
+            if on_error_throws {
+                mut_ok = false
+                mut_error = "{\"name\":\"Error\",\"message\":\"callback failed\"}".clone()
+                break
+            }
+            if !mut_first_resp { responses.push(",") }
+            mut_first_resp = false
+            responses.push("{\"status\":")
+            responses.push_u64(status)
+            responses.push(",\"headers\":")
+            responses.push(std.json.Value.encode(provider_error_headers_json(error_json.clone())))
+            responses.push("}")
+        }
+        let mut_retryable = true
+        if is_prov_err {
+            let headers = provider_error_headers_json(error_json.clone())
+            if header_get_ci(headers.clone(), "x-should-retry") is .Some(v) {
+                if v == "true" { mut_retryable = true }
+                else if v == "false" { mut_retryable = false }
+                else if !has_status { mut_retryable = true }
+                else { mut_retryable = status == 408u64 || status == 409u64 || status == 429u64 || status >= 500u64 }
+            } else if !has_status {
+                mut_retryable = true
+            } else {
+                mut_retryable = status == 408u64 || status == 409u64 || status == 429u64 || status >= 500u64
+            }
+        }
+        let mut_no_retry_status = false
+        if has_status {
+            let i: u64 = 0
+            while i < no_retry.len() {
+                if no_retry.at_view(i) is .Some(v) {
+                    if v.as_u64() is .Some(u) && u == status { mut_no_retry_status = true }
+                    if v.as_f64() is .Some(f) && f.to_u64() == status { mut_no_retry_status = true }
+                }
+                i += 1
+            }
+        }
+        if mut_retries_remaining == 0 || !is_prov_err || !mut_retryable || mut_no_retry_status {
+            mut_ok = false
+            mut_error = error_json
+            break
+        }
+        let retry_index = max_retries - mut_retries_remaining
+        mut_retries_remaining -= 1
+        match get_provider_retry_delay_ms(error_json.clone(), retry_index, max_delay, has_max, random_value, now_ms) {
+            .Err(emsg) => {
+                let out = std.text.with_capacity(emsg.len() + 128)
+                out.push("{\"name\":\"Error\",\"message\":")
+                out.push(std.json.encode(emsg))
+                out.push("}")
+                mut_error = out
+                mut_ok = false
+                break
+            },
+            .Ok(delay) => {
+                if !mut_first_sleep { sleeps.push(",") }
+                mut_first_sleep = false
+                std.text.push_f64_shortest_compact(mut sleeps, delay)
+                if abort_during_sleep {
+                    mut_aborted = true
+                    mut_ok = false
+                    mut_error = "{\"name\":\"AbortError\",\"message\":\"Request aborted\"}".clone()
+                    break
+                }
+            },
+        }
+    }
+    responses.push("]")
+    sleeps.push("]")
+    if mut_aborted && mut_error == "null" {
+        mut_error = "{\"name\":\"AbortError\",\"message\":\"Request aborted\"}".clone()
+    }
+    if !mut_ok && mut_error == "null" {
+        // Ran out of scripted attempts; model a non-Error value rejection.
+        mut_error = "{\"name\":\"Error\",\"message\":\"No more scripted attempts\"}".clone()
+    }
+    result_buf.push("{\"ok\":")
+    result_buf.push(if mut_ok { "true" } else { "false" })
+    result_buf.push(",\"calls\":")
+    result_buf.push_u64(mut_calls)
+    result_buf.push(",\"responses\":")
+    result_buf.push(responses)
+    result_buf.push(",\"sleeps\":")
+    result_buf.push(sleeps)
+    if mut_ok {
+        result_buf.push(",\"result\":")
+        result_buf.push(mut_result)
+        result_buf.push(",\"error\":null")
+    } else {
+        result_buf.push(",\"result\":null,\"error\":")
+        result_buf.push(mut_error)
+    }
+    result_buf.push("}")
+    result_buf
+}

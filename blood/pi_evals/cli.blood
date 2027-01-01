@@ -1,0 +1,613 @@
+/// Port of pi packages/evals/src/cli.ts (v1.12.0, commit 145f6b3a).
+namespace pi_evals.cli
+
+pub struct CliError {
+    pub message: str,
+}
+
+fn jstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+fn jbool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+fn ju64(n: u64) -> std.json.Value {
+    .from_u64(n)
+}
+
+fn jnull() -> std.json.Value {
+    .Null
+}
+
+fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) }
+    std.json.Value.List { items: b }
+}
+
+fn jlist_str(items: Vec<str>) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() { arr.push(jstr(items[i].clone())) }
+    jlist(arr)
+}
+
+fn parse_json_or_null(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is std.json.Value.Object { .. } {
+        match v.get_view(key) {
+            .Some(x) => return .Some(x.to_owned()),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+fn jget_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match jget(v, key) {
+        .Some(x) => if x.as_str() is .Some(s) { s } else { fallback.clone() },
+        .None => fallback,
+    }
+}
+
+fn value_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if v is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+fn current_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(p) => if p.is_empty() { ".".clone() } else { p },
+        .None => ".".clone(),
+    }
+}
+
+fn normalize_abs(path: str) -> str {
+    let parts = path.split("/")
+    let out: Vec<str> = Vec.new<str>()
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if out.len() > 0 { try { let _ = out.pop()? } catch { std.NotFound { .. } => {} } }
+            continue
+        }
+        out.push(p.clone())
+    }
+    let s = ""
+    for p in out {
+        s.push("/")
+        s.push(p)
+    }
+    if s.is_empty() { "/".clone() } else { s }
+}
+
+fn resolve_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return normalize_abs(path) }
+    normalize_abs(std.path.join(current_dir(), path))
+}
+
+fn sha256_hex(s: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(digest)
+}
+
+fn random_uuid() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? []
+    if bytes.len() < 16 { return "00000000-0000-4000-8000-000000000000".clone() }
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8].clone()}-${hex[8..12].clone()}-4${hex[13..16].clone()}-8${hex[17..20].clone()}-${hex[20..32].clone()}"
+}
+
+fn artifact_run_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let iso = std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "-")
+    "${iso}_${random_uuid()}"
+}
+
+pub fn package_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PI_EVALS_PACKAGE_ROOT") {
+        .Some(p) => if p.is_empty() { resolve_path(".") } else { resolve_path(p) },
+        .None => resolve_path("."),
+    }
+}
+
+fn parse_js_number_f64(text: str) -> Result<f64, CliError> {
+    let t = text.trim()
+    if t.is_empty() { return .Ok(0.0) }
+    let lower = std.text.ascii_lower_str(t)
+    if lower == "nan" { return .Ok(std.f64.NAN) }
+    if lower == "infinity" || lower == "+infinity" { return .Ok(std.f64.INFINITY) }
+    if lower == "-infinity" { return .Ok(-std.f64.INFINITY) }
+    if lower.starts_with("0x") {
+        let body = t[2..].clone()
+        try {
+            let n = std.num.parse_u64_radix(body, 16)?
+            return .Ok(n.to_f64())
+        } catch { _ => return .Err(CliError { message: "Runs per variant must be a positive integer." }) }
+    }
+    try {
+        let x = std.num.parse_f64(t)?
+        .Ok(x)
+    } catch {
+        std.Malformed { .. } => .Err(CliError { message: "Runs per variant must be a positive integer." }),
+    }
+}
+
+fn parse_runs_per_variant(text: Option<str>) -> Result<u64, CliError> {
+    let configured = match text {
+        .Some(s) => s.trim(),
+        .None => return .Ok(1u64),
+    }
+    if configured.is_empty() { return .Ok(1u64) }
+    let f = parse_js_number_f64(configured.clone())?
+    if f.is_nan() || f.is_infinite() || f < 1.0 || f > 9007199254740991.0 || f != std.f64.floor(f) {
+        return .Err(CliError { message: "Runs per variant must be a positive integer." })
+    }
+    .Ok(f.to_u64())
+}
+
+fn is_filter_option(argument: str) -> bool {
+    argument == "-t" || argument == "--testNamePattern"
+}
+
+fn is_runner_option(name: str) -> bool {
+    name == "--provider" || name == "--model" || name == "--runs-per-variant"
+}
+
+pub fn parse_eval_cli(args_json: str, env_json: str) -> str fails { CliError } {
+    let args_v = parse_json_or_null(args_json)
+    let env = parse_json_or_null(env_json)
+    let args: Vec<str> = Vec.new<str>()
+    if args_v is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                args.push(s)
+            } else {
+                fail CliError { message: "Invalid eval argument." }
+            }
+        }
+    } else {
+        fail CliError { message: "Invalid eval arguments." }
+    }
+    let provider: Option<str> = Option.None
+    let model: Option<str> = Option.None
+    let runs_text: Option<str> = Option.None
+    let mut_provider = provider
+    let mut_model = model
+    let mut_runs_text = runs_text
+    let mut_cli_selected = false
+    let requested_files: Vec<str> = Vec.new<str>()
+    let discovery_args: Vec<str> = Vec.new<str>()
+    let mut_index: u64 = 0
+    while mut_index < args.len() {
+        let argument = args[mut_index].clone()
+        if argument.ends_with(".docs.eval.ts") {
+            requested_files.push(argument)
+            mut_index += 1
+            continue
+        }
+        if is_filter_option(argument.clone()) {
+            if mut_index + 1 >= args.len() || args[mut_index + 1].is_empty() {
+                fail CliError { message: "Missing value for ${argument}." }
+            }
+            let value = args[mut_index + 1].clone()
+            discovery_args.push(argument)
+            discovery_args.push(value)
+            mut_index += 2
+            continue
+        }
+        if argument.starts_with("--testNamePattern=") {
+            if argument.len() == "--testNamePattern=".len() {
+                fail CliError { message: "Missing value for --testNamePattern." }
+            }
+            discovery_args.push(argument)
+            mut_index += 1
+            continue
+        }
+        let equals: Option<u64> = try { .Some(argument.find("=")?) } catch { std.NotFound { .. } => Option.None }
+        let name = match equals { .Some(eq) => argument[0..eq].clone(), .None => argument.clone() }
+        if is_runner_option(name.clone()) {
+            let has_eq = equals is .Some(_)
+            let value_opt: Option<str> = if has_eq {
+                let eq = match equals { .Some(e) => e, .None => 0 }
+                Option.Some(argument[eq + 1..argument.len()].clone())
+            } else if mut_index + 1 < args.len() {
+                Option.Some(args[mut_index + 1].clone())
+            } else {
+                Option.None
+            }
+            let value = match value_opt {
+                .Some(v) => {
+                    if v.is_empty() || (!has_eq && v.starts_with("-")) {
+                        fail CliError { message: "Missing value for ${name}." }
+                    }
+                    v
+                },
+                .None => fail CliError { message: "Missing value for ${name}." },
+            }
+            if name == "--provider" { mut_provider = Option.Some(value) }
+            else if name == "--model" { mut_model = Option.Some(value) }
+            else { mut_runs_text = Option.Some(value) }
+            if name != "--runs-per-variant" { mut_cli_selected = true }
+            if !has_eq { mut_index += 2 } else { mut_index += 1 }
+            continue
+        }
+        fail CliError { message: "Unsupported eval argument: ${argument}" }
+    }
+    let mut_provider_trim: Option<str> = match mut_provider {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { Option.None } else { Option.Some(t) }
+        },
+        .None => Option.None,
+    }
+    let mut_model_trim: Option<str> = match mut_model {
+        .Some(m) => {
+            let t = m.trim()
+            if t.is_empty() { Option.None } else { Option.Some(t) }
+        },
+        .None => Option.None,
+    }
+    if mut_cli_selected {
+        if mut_provider_trim is .None || mut_model_trim is .None {
+            fail CliError { message: "CLI model selection requires both --provider and --model." }
+        }
+    } else {
+        let envp: Option<str> = match jget(env.clone(), "PI_PROVIDER") {
+            .Some(v) => if v.as_str() is .Some(s) { Option.Some(s.trim()) } else { Option.None },
+            .None => Option.None,
+        }
+        let envm: Option<str> = match jget(env.clone(), "PI_MODEL") {
+            .Some(v) => if v.as_str() is .Some(s) { Option.Some(s.trim()) } else { Option.None },
+            .None => Option.None,
+        }
+        mut_provider_trim = match envp { .Some(s) => if s.is_empty() { Option.None } else { Option.Some(s) }, .None => Option.None }
+        mut_model_trim = match envm { .Some(s) => if s.is_empty() { Option.None } else { Option.Some(s) }, .None => Option.None }
+        if mut_provider_trim.is_some() != mut_model_trim.is_some() {
+            fail CliError { message: "Set both PI_PROVIDER and PI_MODEL, or neither." }
+        }
+    }
+    let env_runs: Option<str> = match jget(env, "PI_EVAL_RUNS_PER_VARIANT") {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let configured = match mut_runs_text { .Some(s) => Option.Some(s), .None => env_runs }
+    let runs_per_variant = parse_runs_per_variant(configured)?
+    let b = std.json.object()
+    match mut_provider_trim { .Some(p) => b.push("provider", jstr(p)), .None => b.push("provider", jnull()) }
+    match mut_model_trim { .Some(m) => b.push("model", jstr(m)), .None => b.push("model", jnull()) }
+    b.push("runsPerVariant", ju64(runs_per_variant))
+    b.push("requestedFiles", jlist_str(requested_files))
+    b.push("discoveryArgs", jlist_str(discovery_args))
+    std.json.encode(b.finish())
+}
+
+fn container_path(pkg_root: str, path: str) -> str fails { CliError } {
+    let absolute = normalize_abs(if path.starts_with("/") { path.clone() } else { std.path.join(pkg_root.clone(), path) })
+    let root_norm = normalize_abs(pkg_root.clone())
+    let rel = if absolute == root_norm {
+        "".clone()
+    } else if absolute.starts_with("${root_norm}/") {
+        absolute[root_norm.len() + 1..].clone()
+    } else if root_norm == "/" {
+        absolute[1..].clone()
+    } else {
+        "../${if absolute.starts_with("/") { absolute[1..].clone() } else { absolute.clone() }}"
+    }
+    if rel.starts_with("..") {
+        fail CliError { message: "Eval file must be inside ${pkg_root}: ${path}" }
+    }
+    rel.replace("\\", "/")
+}
+
+pub fn container_path_json(pkg_root: str, path: str) -> str {
+    try { std.json.encode(container_path(pkg_root, path)?) } catch { CliError { message } => "{\"error\":${std.json.encode(message)}}".clone() }
+}
+
+fn normalize_discovered_file(path: str) -> str fails { CliError } {
+    let prefix = "/repo/packages/evals/"
+    if !path.starts_with(prefix) {
+        fail CliError { message: "Discovered eval path is outside the container package: ${path}" }
+    }
+    path[prefix.len()..].clone()
+}
+
+fn compare_discovery(left: Vec<pi_evals.plan.DiscoveredEvalCase>, right: Vec<pi_evals.plan.DiscoveredEvalCase>) -> () fails { CliError } {
+    let lid: Vec<str> = Vec.new<str>()
+    for c in left {
+        let norm = normalize_discovered_file(c.file)?
+        lid.push("[${std.json.encode(c.full_name)},${std.json.encode(norm)}]")
+    }
+    let rid: Vec<str> = Vec.new<str>()
+    for c in right {
+        let norm = normalize_discovered_file(c.file)?
+        rid.push("[${std.json.encode(c.full_name)},${std.json.encode(norm)}]")
+    }
+    lid.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    rid.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let ltxt = "[${std.text.join(lid, ",")}]"
+    let rtxt = "[${std.text.join(rid, ",")}]"
+    if ltxt != rtxt {
+        fail CliError { message: "Documentation variants discovered different eval cases." }
+    }
+}
+
+fn glob_docs_evals(pkg_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let base = std.path.join(pkg_root.clone(), "evals")
+    let exists = try { std.sys.Fs.exists(base.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return out }
+    walk_evals(base, "evals".clone(), mut out)
+    out
+}
+
+fn walk_evals(dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let child_rel = "${rel_prefix}/${e.name}"
+        let child_path = std.path.join(dir.clone(), e.name.clone())
+        if e.kind == .Dir {
+            walk_evals(child_path, child_rel, mut out)
+        } else if e.kind == .File && e.name.ends_with(".docs.eval.ts") {
+            out.push(child_rel)
+        }
+    }
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "Failed to write ${path}" },
+    }
+}
+
+fn stdout_line(text: str) needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn build_images_safe() -> str needs { std.sys.Process, std.sys.Env, pi_evals.docker.EvalDockerPosix } fails { CliError } {
+    try {
+        pi_evals.docker.build_images()?
+    } catch {
+        pi_evals.docker.DockerError { message } => fail CliError { message: message },
+    }
+}
+
+fn require_auth_safe(provider: str) -> str needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    try {
+        pi_evals.docker.require_eval_auth_file(provider)?
+    } catch {
+        pi_evals.docker.DockerError { message } => fail CliError { message: message },
+    }
+}
+
+fn discover_safe(context_json: str, variant: str, files_json: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, pi_evals.docker.EvalDockerPosix } fails { CliError } {
+    try {
+        pi_evals.docker.discover_cases(context_json, variant, files_json, args_json)?
+    } catch {
+        pi_evals.docker.DockerError { message } => fail CliError { message: message },
+    }
+}
+
+fn run_task_safe(context_json: str, task_json: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, pi_evals.docker.EvalDockerPosix } fails { CliError } {
+    try {
+        pi_evals.docker.run_task(context_json, task_json)?
+    } catch {
+        pi_evals.docker.DockerError { message } => fail CliError { message: message },
+    }
+}
+
+fn map_cases(cases: Vec<pi_evals.plan.DiscoveredEvalCase>) -> Vec<pi_evals.plan.DiscoveredEvalCase> fails { CliError } {
+    let out: Vec<pi_evals.plan.DiscoveredEvalCase> = Vec.new<pi_evals.plan.DiscoveredEvalCase>()
+    for c in cases {
+        out.push(pi_evals.plan.DiscoveredEvalCase {
+            file: normalize_discovered_file(c.file)?,
+            full_name: c.full_name.clone(),
+            eval_set: c.eval_set.clone(),
+            case_id: c.case_id.clone(),
+        })
+    }
+    out
+}
+
+fn cases_protocol_json(cases: Vec<pi_evals.plan.DiscoveredEvalCase>) -> std.json.Value {
+    let arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for c in cases {
+        let b = std.json.object()
+        b.push("evalSet", jstr(c.eval_set))
+        b.push("caseId", jstr(c.case_id))
+        b.push("file", jstr(c.file))
+        arr.push(b.finish())
+    }
+    jlist(arr)
+}
+
+fn parse_env_for_current() -> str needs { std.sys.Env } {
+    let b = std.json.object()
+    match std.sys.Env.var("PI_PROVIDER") { .Some(v) => b.push("PI_PROVIDER", jstr(v)), .None => {} }
+    match std.sys.Env.var("PI_MODEL") { .Some(v) => b.push("PI_MODEL", jstr(v)), .None => {} }
+    match std.sys.Env.var("PI_EVAL_RUNS_PER_VARIANT") { .Some(v) => b.push("PI_EVAL_RUNS_PER_VARIANT", jstr(v)), .None => {} }
+    std.json.encode(b.finish())
+}
+
+fn cli_impl(args_json: str, env_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, pi_evals.docker.EvalDockerPosix } fails { CliError } {
+    let options_json = parse_eval_cli(args_json, env_json)?
+    let cli = parse_json_or_null(options_json)
+    let provider_opt: Option<str> = match jget(cli.clone(), "provider") { .Some(v) => v.as_str(), .None => Option.None }
+    let model_opt: Option<str> = match jget(cli.clone(), "model") { .Some(v) => v.as_str(), .None => Option.None }
+    if provider_opt is .None || model_opt is .None {
+        fail CliError { message: "Set PI_PROVIDER and PI_MODEL, or pass --provider and --model." }
+    }
+    let provider = match provider_opt { .Some(v) => v, .None => "" }
+    let model = match model_opt { .Some(v) => v, .None => "" }
+    let model_identity = "${provider}/${model}"
+    let pkg_root = package_root()
+    let requested = match jget(cli.clone(), "requestedFiles") { .Some(v) => value_strings(v), .None => Vec.new<str>() }
+    let raw_files: Vec<str> = Vec.new<str>()
+    if requested.len() > 0 {
+        for f in requested { raw_files.push(f.clone()) }
+    } else {
+        for f in glob_docs_evals(pkg_root.clone()) { raw_files.push(f.clone()) }
+    }
+    let files: Vec<str> = Vec.new<str>()
+    for f in raw_files {
+        files.push(container_path(pkg_root.clone(), f)?)
+    }
+    files.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if files.len() == 0 {
+        fail CliError { message: "No documentation eval files were selected." }
+    }
+    for f in files.clone() {
+        if !f.ends_with(".docs.eval.ts") {
+            fail CliError { message: "Documentation runner cannot execute non-doc eval: ${f}" }
+        }
+    }
+    let artifact_directory = std.path.join(std.path.join(pkg_root.clone(), ".eval"), artifact_run_id())
+    try { std.sys.Fs.make_dir_all(artifact_directory.clone())? } catch { std.sys.IoError { .. } => fail CliError { message: "Failed to create artifact directory." } }
+    let auth_path = require_auth_safe(provider.clone())?
+    let images_json = build_images_safe()?
+    let images = parse_json_or_null(images_json.clone())
+    let wd = jget(images.clone(), "without_docs")
+    let wi = jget(images.clone(), "with_docs")
+    let wd_id = match wd { .Some(v) => jget_str(v, "id", ""), .None => "" }
+    let wi_id = match wi { .Some(v) => jget_str(v, "id", ""), .None => "" }
+    if wd_id == wi_id {
+        fail CliError { message: "Documentation variants resolved to the same image." }
+    }
+    let runs_per_variant = match jget(cli.clone(), "runsPerVariant") { .Some(v) => v.as_u64() ?? 1, .None => 1u64 }
+    let docker = pi_evals.docker.create_docker_context(images_json.clone(), artifact_directory.clone(), auth_path, provider.clone(), model.clone(), runs_per_variant)
+    let files_json = std.json.encode(jlist_str(files.clone()))
+    let discovery_args_json = std.json.encode(jlist_str(match jget(cli, "discoveryArgs") { .Some(v) => value_strings(v), .None => Vec.new<str>() }))
+    let variants: [str; 2] = ["without_docs", "with_docs"]
+    let d0_path = discover_safe(docker.clone(), variants[0].clone(), files_json.clone(), discovery_args_json.clone())?
+    let d1_path = discover_safe(docker.clone(), variants[1].clone(), files_json.clone(), discovery_args_json.clone())?
+    let d0_text = try { std.sys.Fs.read_text(d0_path)? } catch { std.sys.IoError { .. } => fail CliError { message: "Failed to read discovered cases." }, std.Malformed { .. } => fail CliError { message: "Failed to read discovered cases." } }
+    let d1_text = try { std.sys.Fs.read_text(d1_path)? } catch { std.sys.IoError { .. } => fail CliError { message: "Failed to read discovered cases." }, std.Malformed { .. } => fail CliError { message: "Failed to read discovered cases." } }
+    let d0_cases = try { pi_evals.plan.parse_discovered_cases(d0_text)? } catch { pi_evals.plan.EvalError { message } => fail CliError { message } }
+    let d1_cases = try { pi_evals.plan.parse_discovered_cases(d1_text)? } catch { pi_evals.plan.EvalError { message } => fail CliError { message } }
+    compare_discovery(d0_cases.clone(), d1_cases)?
+    let cases = map_cases(d0_cases)?
+    if cases.len() == 0 {
+        fail CliError { message: "No documentation eval cases matched the selection." }
+    }
+    let tasks = try { pi_evals.plan.create_task_plan(cases.clone(), model_identity.clone(), runs_per_variant)? } catch { pi_evals.plan.EvalError { message } => fail CliError { message } }
+    let tasks_json = pi_evals.plan.tasks_json(tasks.clone())
+    let tasks_val = parse_json_or_null(tasks_json.clone())
+    let protocol_b = std.json.object()
+    protocol_b.push("schemaVersion", ju64(1))
+    protocol_b.push("model", jstr(model_identity.clone()))
+    protocol_b.push("runsPerVariant", ju64(runs_per_variant))
+    protocol_b.push("images", images)
+    protocol_b.push("files", jlist_str(files.clone()))
+    protocol_b.push("cases", cases_protocol_json(cases.clone()))
+    protocol_b.push("tasks", tasks_val)
+    let protocol = protocol_b.finish()
+    let protocol_text = std.json.encode(protocol.clone())
+    let protocol_digest = sha256_hex(protocol_text)
+    let protocol_out = std.json.object()
+    if protocol is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { protocol_out.push(keys[i].clone(), values[i].clone()) }
+    }
+    protocol_out.push("protocolDigest", jstr(protocol_digest.clone()))
+    write_text(std.path.join(artifact_directory.clone(), "protocol.json"), "${std.json.encode_pretty(protocol_out.finish())}\n")?
+    write_text(std.path.join(artifact_directory.clone(), "expected-runs.json"), "${std.json.encode_pretty(tasks_val)}\n")?
+    let observations: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for index in 0..tasks.len() {
+        let task = tasks[index].clone()
+        stdout_line("\n[${index + 1}/${tasks.len()}] ${task.eval_set} > ${task.case_id} | ${task.variant} | ${task.model} | run ${task.run_number}")
+        let task_json = std.json.encode(pi_evals.plan.task_to_json(task.clone()))
+        let report_path = run_task_safe(docker.clone(), task_json.clone())?
+        let obs_json = match report_path {
+            .Some(rp) => pi_evals.report.read_task_observation_json(task_json, rp, artifact_directory.clone()),
+            .None => pi_evals.report.errored_observation_json(task_json),
+        }
+        let obs_val = parse_json_or_null(obs_json)
+        observations.push(obs_val)
+        let obs_lines: Vec<str> = Vec.new<str>()
+        for o in observations.clone() { obs_lines.push(std.json.encode(o)) }
+        write_text(std.path.join(artifact_directory.clone(), "observations.jsonl"), "${std.text.join(obs_lines, "\n")}\n")?
+    }
+    let observations_json = std.json.encode(jlist(observations))
+    let report = pi_evals.report.summarize_eval_observations_json(protocol_digest.clone(), tasks_json.clone(), observations_json)
+    let report_text = pi_evals.report.format_eval_comparison_report_json(report.clone())
+    write_text(std.path.join(artifact_directory.clone(), "report.json"), "${std.json.encode_pretty(parse_json_or_null(report.clone()))}\n")?
+    write_text(std.path.join(artifact_directory.clone(), "report.txt"), "${report_text}\n")?
+    stdout_line("\n${report_text}")
+    stdout_line("\nArtifacts: ${artifact_directory}")
+    let report_val = parse_json_or_null(report)
+    let blocked_count = match jget(report_val, "blockedPairs") {
+        .Some(std.json.Value.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    let b = std.json.object()
+    b.push("ok", jbool(true))
+    b.push("artifactDirectory", jstr(artifact_directory))
+    b.push("protocolDigest", jstr(protocol_digest))
+    b.push("tasks", ju64(tasks.len()))
+    b.push("blockedPairs", ju64(blocked_count))
+    b.push("exitCode", ju64(if blocked_count > 0 { 1u64 } else { 0u64 }))
+    std.json.encode(b.finish())
+}
+
+pub fn run_cli(args_json: str, env_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, pi_evals.docker.EvalDockerPosix } fails { CliError } {
+    cli_impl(args_json, env_json)?
+}
+
+pub fn run_cli_safe(args_json: str, env_json: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, pi_evals.docker.EvalDockerPosix } {
+    try {
+        cli_impl(args_json, env_json)?
+    } catch {
+        CliError { message } => {
+            let b = std.json.object()
+            b.push("ok", jbool(false))
+            b.push("error", jstr(message))
+            b.push("exitCode", ju64(1))
+            std.json.encode(b.finish())
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide {
+        std.mem.Arena,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+        pi_evals.docker.EvalDockerPosix,
+        pi_evals.harness.EvalEnvProc,
+        pi_evals.harness.EvalPosixProc,
+    } {
+        let all = std.os.args()
+        if all.len() >= 3 && all[1] == "--utility" {
+            let out = pi_evals.utility_dispatch.dispatch_utility_json(all[2].clone())
+            stdout_line(out)
+            return 0
+        }
+        let argv: Vec<str> = Vec.new<str>()
+        for i in 0..all.len() { argv.push(all[i].clone()) }
+        let args_json = std.json.encode(jlist_str(argv))
+        let env_json = parse_env_for_current()
+        let result = run_cli_safe(args_json, env_json)
+        let v = parse_json_or_null(result)
+        let ok = match jget(v.clone(), "ok") { .Some(x) => x.as_bool() ?? false, .None => false }
+        if !ok {
+            let msg = jget_str(v.clone(), "error", "Eval failed")
+            try { let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: ${msg}\n"))? } catch { std.sys.IoError { .. } => {} }
+            return 1
+        }
+        let code = match jget(v, "exitCode") { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+        code.to_u8()
+    }
+}

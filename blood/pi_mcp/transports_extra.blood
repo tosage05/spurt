@@ -1,0 +1,494 @@
+/// Exact port of packages/mcp/src/transports/lines.ts and pipe.ts framing/lifecycle state machines.
+namespace pi_mcp.transports_extra
+
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const DEFAULT_MAX_STDERR_BYTES: u64 = 64 * 1024
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000
+
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+fn vu64(v: std.json.Value, key: str, default_v: u64) -> u64 {
+    match vget(v, key) {
+        .Some(.Number { value }) => std.num.parse_u64(value.text) catch { _ => default_v },
+        _ => default_v,
+    }
+}
+
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+
+fn compact(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jstr(value),
+        .List { items } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() { parts.push(compact(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..keys.len() { parts.push("${jstr(keys[i].clone())}:${compact(values[i].clone())}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { (b - '0') } else if b >= 'a' && b <= 'f' { (b - 'a' + 10) } else if b >= 'A' && b <= 'F' { (b - 'A' + 10) } else { 0 }
+}
+
+fn hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i + 1 < bs.len {
+        let hi = hex_nibble(bs[i]).to_u64()
+        let lo = hex_nibble(bs[i + 1]).to_u64()
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+fn hex_encode(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..(b >> 4) + 1].clone())
+        out.push(digits[(b & 15)..(b & 15) + 1].clone())
+    }
+    out
+}
+
+fn bytes_to_str_lossy(bytes: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() { b.push_byte(bytes[i]) }
+    let raw = b.to_str() catch { std.Malformed { .. } => "" }
+    // std.text.from_utf8_lossy expects str? Existing code used from_utf8_lossy(b.to_str() ?? "")
+    std.text.from_utf8_lossy(raw)
+}
+
+fn copy_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+fn is_space_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c }
+
+fn string_trim_empty(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let cp = d.c.to_u64()
+        let ws = cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c || cp == 0xa0 || cp == 0xfeff || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+        if !ws { return false }
+        i += d.len
+    }
+    true
+}
+
+// Above helper not used; build state directly in functions to keep JSON shapes explicit.
+
+fn make_state_json(max_msg: u64, max_err: u64, pending: Vec<u8>, stderr_b: Vec<u8>) -> str {
+    "{\"stdoutPendingHex\":${jstr(hex_encode(pending))},\"stderrHex\":${jstr(hex_encode(stderr_b))},\"maxMessageBytes\":${max_msg},\"maxStderrBytes\":${max_err}}"
+}
+
+/// `new JsonRpcLineReader({maxMessageBytes?, maxStderrBytes?})` state.
+pub fn line_reader_new_json(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let max_msg = DEFAULT_MAX_MESSAGE_BYTES
+    let max_err = DEFAULT_MAX_STDERR_BYTES
+    if is_obj(opts.clone()) {
+        if vget(opts.clone(), "maxMessageBytes") is .Some(.Number { value: mv }) {
+            max_msg = std.num.parse_u64(mv.text.clone()) catch { _ => max_msg }
+        }
+        if vget(opts.clone(), "maxStderrBytes") is .Some(.Number { value: mv }) {
+            max_err = std.num.parse_u64(mv.text.clone()) catch { _ => max_err }
+        }
+    }
+    let pending: Vec<u8> = Vec.new()
+    let stderr_b: Vec<u8> = Vec.new()
+    make_state_json(max_msg, max_err, pending, stderr_b)
+}
+
+/// `JsonRpcLineReader.readStdout(chunk)` -> `{state,messages,errors}`.
+pub fn line_reader_read_stdout_json(state_json: str, chunk_hex: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let max_msg = vu64(state.clone(), "maxMessageBytes", DEFAULT_MAX_MESSAGE_BYTES)
+    let max_err = vu64(state.clone(), "maxStderrBytes", DEFAULT_MAX_STDERR_BYTES)
+    let pending = hex_decode(vstr(state.clone(), "stdoutPendingHex") ?? "")
+    let stderr_b = hex_decode(vstr(state, "stderrHex") ?? "")
+    let chunk = hex_decode(chunk_hex)
+    let msgs: Vec<str> = Vec.new()
+    let errs: Vec<str> = Vec.new()
+    let exceed_msg = "MCP stdio message exceeds ${max_msg} bytes"
+    let start: u64 = 0
+    while true {
+        let nl: i64 = -1
+        let scan = start
+        while scan < chunk.len() {
+            if chunk[scan] == 0x0a { nl = scan.to_i64(); break }
+            scan += 1
+        }
+        if nl < 0 {
+            if start < chunk.len() {
+                for j in start..chunk.len() { pending.push(chunk[j]) }
+            }
+            if pending.len() > max_msg {
+                pending.clear()
+                errs.push(exceed_msg.clone())
+            }
+            break
+        }
+        let nl_u = nl.to_u64()
+        let line: Vec<u8> = Vec.new()
+        if pending.len() > 0 {
+            for j in 0..pending.len() { line.push(pending[j]) }
+            pending.clear()
+        }
+        for j in start..nl_u { line.push(chunk[j]) }
+        start = nl_u + 1
+        if line.len() > max_msg {
+            errs.push(exceed_msg.clone())
+            continue
+        }
+        // JS line.toString("utf8") replaces invalid sequences; then strips one trailing CR.
+        let text = bytes_to_str_lossy(copy_bytes(line))
+        if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+        if string_trim_empty(text.clone()) { continue }
+        let parsed = parse_opt(text.clone())
+        if parsed is .None {
+            errs.push("Unexpected token in JSON".clone())
+            continue
+        }
+        let v = parsed ?? .Null
+        let wrapper_raw = pi_mcp.mcp_extra.parse_json_rpc_message_json(compact(v.clone()))
+        let wrapper = parse_opt(wrapper_raw) ?? .Null
+        if vbool(wrapper.clone(), "ok") ?? false {
+            msgs.push(compact(v))
+        } else {
+            let emsg = vstr(wrapper, "message") ?? "Invalid JSON-RPC message"
+            errs.push(emsg)
+        }
+    }
+    let out = std.json.object()
+    out.push("state", .Str { value: make_state_json(max_msg, max_err, pending, stderr_b) })
+    out.push("messages", parse_opt("[${std.text.join(msgs, ",")}]") ?? .Null)
+    let err_vals: Vec<str> = Vec.new()
+    for i in 0..errs.len() { err_vals.push(jstr(errs[i].clone())) }
+    out.push("errors", parse_opt("[${std.text.join(err_vals, ",")}]") ?? .Null)
+    compact(out.finish())
+}
+
+/// `JsonRpcLineReader.readStderr(chunk)` -> `{state,stderrChunk}`.
+pub fn line_reader_read_stderr_json(state_json: str, chunk_hex: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let max_msg = vu64(state.clone(), "maxMessageBytes", DEFAULT_MAX_MESSAGE_BYTES)
+    let max_err = vu64(state.clone(), "maxStderrBytes", DEFAULT_MAX_STDERR_BYTES)
+    let pending = hex_decode(vstr(state.clone(), "stdoutPendingHex") ?? "")
+    let stderr_b = hex_decode(vstr(state, "stderrHex") ?? "")
+    let chunk = hex_decode(chunk_hex)
+    for j in 0..chunk.len() { stderr_b.push(chunk[j]) }
+    if stderr_b.len() > max_err {
+        let keep: Vec<u8> = Vec.new()
+        let start = stderr_b.len() - max_err
+        for j in start..stderr_b.len() { keep.push(stderr_b[j]) }
+        stderr_b.clear()
+        for j in 0..keep.len() { stderr_b.push(keep[j]) }
+    }
+    let decoded = bytes_to_str_lossy(copy_bytes(chunk))
+    let out = std.json.object()
+    out.push("state", .Str { value: make_state_json(max_msg, max_err, pending, stderr_b) })
+    out.push("stderrChunk", .Str { value: decoded })
+    compact(out.finish())
+}
+
+/// `JsonRpcLineReader.end()` -> `{state,errors}`.
+pub fn line_reader_end_json(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let max_msg = vu64(state.clone(), "maxMessageBytes", DEFAULT_MAX_MESSAGE_BYTES)
+    let max_err = vu64(state.clone(), "maxStderrBytes", DEFAULT_MAX_STDERR_BYTES)
+    let pending = hex_decode(vstr(state.clone(), "stdoutPendingHex") ?? "")
+    let stderr_b = hex_decode(vstr(state, "stderrHex") ?? "")
+    let errs: Vec<str> = Vec.new()
+    if pending.len() > 0 {
+        let text = bytes_to_str_lossy(copy_bytes(pending.clone()))
+        if !string_trim_empty(text) {
+            errs.push("MCP stdio server closed with an incomplete JSON-RPC message".clone())
+        }
+    }
+    let empty: Vec<u8> = Vec.new()
+    let out = std.json.object()
+    out.push("state", .Str { value: make_state_json(max_msg, max_err, empty, stderr_b) })
+    let err_vals: Vec<str> = Vec.new()
+    for i in 0..errs.len() { err_vals.push(jstr(errs[i].clone())) }
+    out.push("errors", parse_opt("[${std.text.join(err_vals, ",")}]") ?? .Null)
+    compact(out.finish())
+}
+
+/// Current bounded stderr tail decoded as UTF-8 lossy.
+pub fn line_reader_stderr(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let stderr_b = hex_decode(vstr(state, "stderrHex") ?? "")
+    bytes_to_str_lossy(stderr_b)
+}
+
+// ---------------------------------------------------------------------------
+// PipeTransport lifecycle state
+// ---------------------------------------------------------------------------
+
+/// Create a pipe transport state from options JSON (`maxMessageBytes`, `maxStderrBytes`).
+pub fn pipe_new_json(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? .Null
+    let line_state = line_reader_new_json(options_json)
+    let out = std.json.object()
+    out.push("options", opts)
+    out.push("lines", .Str { value: line_state })
+    out.push("started", .Bool { value: false })
+    out.push("closed", .Bool { value: false })
+    out.push("ended", .Bool { value: false })
+    out.push("hasPipe", .Bool { value: false })
+    out.push("closedWhileStarting", .Bool { value: false })
+    out.push("written", parse_opt("[]") ?? .Null)
+    out.push("errors", parse_opt("[]") ?? .Null)
+    out.push("messages", parse_opt("[]") ?? .Null)
+    out.push("closedEmitted", .Bool { value: false })
+    out.push("actions", parse_opt("[]") ?? .Null)
+    compact(out.finish())
+}
+
+fn action_json(kind: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("action", .Str { value: kind.clone() })
+    o.finish()
+}
+
+fn append_action(state: std.json.Value, action: str) -> std.json.Value {
+    let actions = vget(state.clone(), "actions") ?? .Null
+    let b = std.buf.new<std.json.Value>()
+    if actions is .List { items } { for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) } }
+    std.buf.push(mut b, action_json(action))
+    pi_base.types.obj_set(state, "actions", pi_base.types.jlist(b))
+}
+
+fn append_str_list(state: std.json.Value, key: str, text: str) -> std.json.Value {
+    let arr = vget(state.clone(), key) ?? .Null
+    let b = std.buf.new<std.json.Value>()
+    if arr is .List { items } { for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) } }
+    std.buf.push(mut b, .Str { value: text.clone() })
+    pi_base.types.obj_set(state, key, pi_base.types.jlist(b))
+}
+
+fn append_value_list(state: std.json.Value, key: str, items_v: std.json.Value) -> std.json.Value {
+    let existing = vget(state.clone(), key) ?? .Null
+    let b = std.buf.new<std.json.Value>()
+    if existing is .List { items } { for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) } }
+    if items_v is .List { items } { for i in 0..items.len() { std.buf.push(mut b, items[i].clone()) } }
+    pi_base.types.obj_set(state, key, pi_base.types.jlist(b))
+}
+
+/// Request `start()`: validates flags and returns action `open` or error.
+pub fn pipe_start_json(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    if vbool(state.clone(), "started") ?? false {
+        return "{\"ok\":false,\"message\":\"MCP pipe transport already started\",\"state\":${compact(state)}}"
+    }
+    if vbool(state.clone(), "closed") ?? false {
+        return "{\"ok\":false,\"message\":\"MCP connection closed\",\"code\":\"connection_closed\",\"state\":${compact(state)}}"
+    }
+    let next = pi_base.types.obj_set(state.clone(), "started", .Bool { value: true })
+    let next2 = append_action(next, "open")
+    "{\"ok\":true,\"action\":\"open\",\"state\":${compact(next2)}}"
+}
+
+/// Program opened: returns action `kill` and closed error if transport closed while starting.
+pub fn pipe_opened_json(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    if vbool(state.clone(), "closed") ?? false {
+        let next = pi_base.types.obj_set(state.clone(), "hasPipe", .Bool { value: false })
+        let next2 = append_action(next, "close")
+        return "{\"ok\":false,\"message\":\"MCP connection closed\",\"code\":\"connection_closed\",\"actions\":[\"close\"],\"state\":${compact(next2)}}"
+    }
+    let next = pi_base.types.obj_set(state, "hasPipe", .Bool { value: true })
+    let next2 = append_action(next, "started")
+    "{\"ok\":true,\"state\":${compact(next2)}}"
+}
+
+fn update_lines(state: std.json.Value, lines_json: str) -> std.json.Value {
+    pi_base.types.obj_set(state, "lines", .Str { value: lines_json.clone() })
+}
+
+fn parse_str_array(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if v is .List { items } {
+        for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
+    }
+    out
+}
+
+/// Feed stdout bytes (hex); returns line reader events `{state,messages,errors}`.
+pub fn pipe_stdout_json(state_json: str, chunk_hex: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let lines = vstr(state.clone(), "lines") ?? ""
+    let r = parse_opt(line_reader_read_stdout_json(lines, chunk_hex)) ?? .Null
+    let new_lines = vstr(r.clone(), "state") ?? lines
+    let msgs_v = vget(r.clone(), "messages") ?? .Null
+    let errs_v = vget(r, "errors") ?? .Null
+    let next = update_lines(state, new_lines)
+    let next2 = append_value_list(next, "messages", msgs_v.clone())
+    let next3 = append_value_list(next2, "errors", errs_v.clone())
+    let out = std.json.object()
+    out.push("state", next3)
+    out.push("messages", msgs_v)
+    out.push("errors", errs_v)
+    compact(out.finish())
+}
+
+pub fn pipe_stderr_json(state_json: str, chunk_hex: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let lines = vstr(state.clone(), "lines") ?? ""
+    let r = parse_opt(line_reader_read_stderr_json(lines, chunk_hex)) ?? .Null
+    let new_lines = vstr(r.clone(), "state") ?? lines
+    let next = update_lines(state, new_lines)
+    let out = std.json.object()
+    out.push("state", next)
+    out.push("stderrChunk", .Str { value: vstr(r, "stderrChunk") ?? "" })
+    compact(out.finish())
+}
+
+pub fn pipe_stderr_text(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    line_reader_stderr(vstr(state, "lines") ?? "")
+}
+
+/// `send(message)`: returns written line or connection-closed error.
+pub fn pipe_send_json(state_json: str, message_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    let has_pipe = vbool(state.clone(), "hasPipe") ?? false
+    if !has_pipe || (vbool(state.clone(), "closed") ?? false) || (vbool(state.clone(), "ended") ?? false) {
+        let out = std.json.object()
+        out.push("ok", .Bool { value: false })
+        out.push("code", .Str { value: "connection_closed" })
+        out.push("message", .Str { value: "MCP connection closed" })
+        out.push("state", state)
+        return compact(out.finish())
+    }
+    let msg = parse_opt(message_json) ?? .Null
+    let line = "${compact(msg)}\n"
+    let next = append_str_list(state, "written", line.clone())
+    let out = std.json.object()
+    out.push("ok", .Bool { value: true })
+    out.push("written", .Str { value: line })
+    out.push("state", next)
+    compact(out.finish())
+}
+
+/// Program exited (success or failure). An error is reported before close unless close() caused it.
+pub fn pipe_exit_json(state_json: str, error_message: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    if vbool(state.clone(), "ended") ?? false {
+        let out = std.json.object()
+        out.push("state", state)
+        out.push("errors", parse_opt("[]") ?? .Null)
+        out.push("actions", parse_opt("[]") ?? .Null)
+        return compact(out.finish())
+    }
+    let next = pi_base.types.obj_set(state.clone(), "ended", .Bool { value: true })
+    let lines = vstr(state.clone(), "lines") ?? ""
+    let end_r = parse_opt(line_reader_end_json(lines)) ?? .Null
+    let next_lines = vstr(end_r.clone(), "state") ?? lines
+    next = update_lines(next, next_lines)
+    let errs: Vec<str> = Vec.new()
+    if error_message.len() > 0 && !(vbool(state.clone(), "closed") ?? false) {
+        errs.push(error_message.clone())
+        next = append_str_list(next, "errors", error_message.clone())
+    }
+    let end_errs = parse_str_array(vget(end_r, "errors") ?? .Null)
+    for i in 0..end_errs.len() {
+        errs.push(end_errs[i].clone())
+        next = append_str_list(next, "errors", end_errs[i].clone())
+    }
+    let actions: Vec<str> = Vec.new()
+    if !(vbool(state.clone(), "closedEmitted") ?? false) {
+        actions.push("close".clone())
+        next = pi_base.types.obj_set(next, "closedEmitted", .Bool { value: true })
+    }
+    let out = std.json.object()
+    out.push("state", next)
+    let ev: Vec<str> = Vec.new()
+    for i in 0..errs.len() { ev.push(jstr(errs[i].clone())) }
+    out.push("errors", parse_opt("[${std.text.join(ev, ",")}]") ?? .Null)
+    let av: Vec<str> = Vec.new()
+    for i in 0..actions.len() { av.push(jstr(actions[i].clone())) }
+    out.push("actions", parse_opt("[${std.text.join(av, ",")}]") ?? .Null)
+    compact(out.finish())
+}
+
+/// `close()`: returns action `closeStdin` (wait for exit), or immediate close event if never started.
+pub fn pipe_close_json(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    if vbool(state.clone(), "closed") ?? false {
+        let out = std.json.object()
+        out.push("ok", .Bool { value: true })
+        out.push("actions", parse_opt("[]") ?? .Null)
+        out.push("state", state)
+        return compact(out.finish())
+    }
+    let next = pi_base.types.obj_set(state.clone(), "closed", .Bool { value: true })
+    let has_pipe = vbool(state.clone(), "hasPipe") ?? false
+    let ended = vbool(state.clone(), "ended") ?? false
+    let actions: Vec<str> = Vec.new()
+    if !has_pipe {
+        if !(vbool(state.clone(), "closedEmitted") ?? false) {
+            actions.push("closeEvent".clone())
+            next = pi_base.types.obj_set(next, "closedEmitted", .Bool { value: true })
+        }
+    } else if !ended {
+        actions.push("closeStdin".clone())
+        next = append_action(next, "closeStdin")
+    }
+    let out = std.json.object()
+    out.push("ok", .Bool { value: true })
+    let av: Vec<str> = Vec.new()
+    for i in 0..actions.len() { av.push(jstr(actions[i].clone())) }
+    out.push("actions", parse_opt("[${std.text.join(av, ",")}]") ?? .Null)
+    out.push("state", next)
+    compact(out.finish())
+}
+
+/// Timer expiry after closeStdin while the program has not exited: kill it.
+pub fn pipe_close_timeout_json(state_json: str) -> str {
+    let state = parse_opt(state_json) ?? .Null
+    if vbool(state.clone(), "closed") ?? false {
+        if !(vbool(state.clone(), "ended") ?? false) {
+            let next = append_action(state.clone(), "close")
+            let out = std.json.object()
+            out.push("ok", .Bool { value: true })
+            out.push("action", .Str { value: "close" })
+            out.push("state", next)
+            return compact(out.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("ok", .Bool { value: true })
+    out.push("action", .Str { value: "none" })
+    out.push("state", state)
+    compact(out.finish())
+}

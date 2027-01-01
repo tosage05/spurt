@@ -1,0 +1,413 @@
+namespace pi_agent
+
+// ============================================================================
+// Token estimation (compaction.ts / utils.ts)
+// ============================================================================
+
+pub fn estimate_content_chars(content: std.json.Value) -> u64 {
+    if content.as_str() is .Some(s) { return utf16_len(s) }
+    let chars: u64 = 0
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            let b = items[i]
+            let t = j_get_str(b, "type", "")
+            if t == "text" {
+                chars += utf16_len(j_get_str(b, "text", ""))
+            } else if t == "image" {
+                chars += 4800
+            }
+        }
+    }
+    chars
+}
+
+pub fn estimate_message_tokens(msg: std.json.Value) -> u64 {
+    let role = j_get_str(msg, "role", "")
+    let chars: u64 = 0
+    if role == "system" {
+        let c = estimate_content_chars(j_get(msg, "content"))
+        if j_get(msg, "sections") is std.json.Value.Object { keys, values } {
+            for i in 0..values.len() {
+                if values[i].as_str() is .Some(s) { c += utf16_len(s) }
+            }
+        }
+        if j_get(msg, "toolsAdded").is_array() {
+            c += utf16_len(std.json.encode(j_get(msg, "toolsAdded")))
+        }
+        return (c + 3) / 4
+    } else if role == "user" {
+        chars = estimate_content_chars(j_get(msg, "content"))
+    } else if role == "assistant" {
+        if j_get(msg, "content") is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                let b = items[i]
+                let t = j_get_str(b, "type", "")
+                if t == "text" {
+                    chars += utf16_len(j_get_str(b, "text", ""))
+                } else if t == "thinking" {
+                    chars += utf16_len(j_get_str(b, "thinking", ""))
+                } else if t == "toolCall" {
+                    chars += utf16_len(j_get_str(b, "name", ""))
+                    chars += utf16_len(std.json.encode(j_get(b, "arguments")))
+                }
+            }
+        }
+    } else if role == "toolResult" || role == "custom" {
+        chars = estimate_content_chars(j_get(msg, "content"))
+    } else if role == "bashExecution" {
+        if !j_get_bool(msg, "excludeFromContext", false) {
+            chars = utf16_len(j_get_str(msg, "command", "")) + utf16_len(j_get_str(msg, "output", ""))
+        }
+    } else if role == "branchSummary" || role == "compactionSummary" {
+        chars = utf16_len(j_get_str(msg, "summary", ""))
+    }
+    (chars + 3) / 4
+}
+
+pub fn calculate_context_tokens(usage: std.json.Value) -> u64 {
+    let total = j_get_u64(usage, "totalTokens", 0)
+    if total > 0 { return total }
+    j_get_u64(usage, "input", 0) + j_get_u64(usage, "output", 0) + j_get_u64(usage, "cacheRead", 0) + j_get_u64(usage, "cacheWrite", 0)
+}
+
+pub fn estimate_context_tokens(messages: Vec<std.json.Value>) -> u64 {
+    // Find last assistant message with valid usage.
+    let last_idx: i64 = -1
+    let last_usage: u64 = 0
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if j_get_str(m, "role", "") == "assistant" {
+            let sr = j_get_str(m, "stopReason", "")
+            if sr != "aborted" && sr != "error" {
+                let u = j_get(m, "usage")
+                let t = calculate_context_tokens(u)
+                if t > 0 {
+                    last_idx = i.to_i64()
+                    last_usage = t
+                }
+            }
+        }
+    }
+    if last_idx < 0 {
+        let sum: u64 = 0
+        for i in 0..messages.len() { sum += estimate_message_tokens(messages[i]) }
+        return sum
+    }
+    let idx = last_idx.to_u64()
+    let total = last_usage
+    for i in (idx + 1)..messages.len() { total += estimate_message_tokens(messages[i]) }
+    total
+}
+
+// ============================================================================
+// Conversation serialization (compaction/utils.ts)
+// ============================================================================
+
+pub fn content_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s }
+    let out = ""
+    if content is std.json.Value.List { items } {
+        for i in 0..items.len() {
+            if j_get_str(items[i], "type", "") == "text" {
+                if out.len() > 0 { out.push("\n") }
+                out.push(j_get_str(items[i], "text", ""))
+            }
+        }
+    }
+    out
+}
+
+pub fn slice_head_chars_comp(s: str, max_chars: u64) -> str {
+    slice_head_utf16(s, max_chars)
+}
+
+pub fn truncate_for_summary(text: str, max_chars: u64) -> str {
+    let total = utf16_len(text)
+    if total <= max_chars { return text.clone() }
+    let omitted = total - max_chars
+    let out = slice_head_chars_comp(text, max_chars)
+    out.push("\n\n[... $omitted more characters truncated]")
+    out
+}
+
+pub fn serialize_conversation(messages: Vec<std.json.Value>) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let role = j_get_str(m, "role", "")
+        if role == "user" {
+            let c = content_text(j_get(m, "content"))
+            if c.len() > 0 {
+                let s = "[User]: "
+                s.push(c)
+                parts.push(s)
+            }
+        } else if role == "assistant" {
+            let calls: Vec<str> = Vec.new<str>()
+            let has_text = false
+            let content = j_get(m, "content")
+            if content is std.json.Value.List { items } {
+                for k in 0..items.len() {
+                    let b = items[k]
+                    let t = j_get_str(b, "type", "")
+                    if t == "text" { has_text = true }
+                    else if t == "toolCall" {
+                        let call = j_get_str(b, "name", "")
+                        call.push("(")
+                        let args = j_get(b, "arguments")
+                        if args is std.json.Value.Object { keys, values } {
+                            for j in 0..keys.len() {
+                                if j > 0 { call.push(", ") }
+                                call.push(keys[j].clone())
+                                call.push("=")
+                                call.push(std.json.encode(values[j]))
+                            }
+                        }
+                        call.push(")")
+                        calls.push(call)
+                    }
+                }
+            }
+            if has_text {
+                let c = content_text(j_get(m, "content"))
+                if c.len() > 0 {
+                    let s = "[Assistant]: "
+                    s.push(c)
+                    parts.push(s)
+                }
+            }
+            if calls.len() > 0 {
+                let s = "[Assistant tool calls]: "
+                for k in 0..calls.len() {
+                    if k > 0 { s.push("; ") }
+                    s.push(calls[k].clone())
+                }
+                parts.push(s)
+            }
+        } else if role == "toolResult" {
+            let c = content_text(j_get(m, "content"))
+            if c.len() > 0 {
+                let s = "[Tool result]: "
+                s.push(truncate_for_summary(c, 2000))
+                parts.push(s)
+            }
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+// ============================================================================
+// File operation tracking
+// ============================================================================
+
+pub fn extract_file_ops(messages: Vec<std.json.Value>) -> (Vec<str>, Vec<str>) {
+    let read_set: Map<str, bool> = Map.new()
+    let written_set: Map<str, bool> = Map.new()
+    let edited_set: Map<str, bool> = Map.new()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let role = j_get_str(m.clone(), "role", "")
+        if role == "toolResult" {
+            if m.clone().get_view("nestedCalls") is .Some(nc) {
+                let calls = j_get(nc.to_owned(), "calls")
+                if calls is std.json.Value.List { items } {
+                    for k in 0..items.len() {
+                        let c = items[k].clone()
+                        let name = j_get_str(c.clone(), "name", "")
+                        let path = j_get_str(j_get(c, "arguments"), "path", "")
+                        if path == "" { continue }
+                        if name == "read" { read_set.insert(path.clone(), true) }
+                        else if name == "write" { written_set.insert(path.clone(), true) }
+                        else if name == "edit" { edited_set.insert(path.clone(), true) }
+                    }
+                }
+            }
+            continue
+        }
+        if role != "assistant" { continue }
+        let content = j_get(m, "content")
+        if content is std.json.Value.List { items } {
+            for k in 0..items.len() {
+                let b = items[k]
+                if j_get_str(b, "type", "") != "toolCall" { continue }
+                let name = j_get_str(b, "name", "")
+                let args = j_get(b, "arguments")
+                let path = j_get_str(args, "path", "")
+                if path == "" { continue }
+                if name == "read" { read_set.insert(path.clone(), true) }
+                else if name == "write" { written_set.insert(path.clone(), true) }
+                else if name == "edit" { edited_set.insert(path.clone(), true) }
+            }
+        }
+    }
+    // modified = edited union written
+    let modified: Vec<str> = Vec.new<str>()
+    let keys_w = written_set.keys_view()
+    for i in 0..keys_w.len() {
+        let k = keys_w[i].clone()
+        if !modified.contains(k.clone()) { modified.push(k) }
+    }
+    let keys_e = edited_set.keys_view()
+    for i in 0..keys_e.len() {
+        let k = keys_e[i].clone()
+        if !modified.contains(k.clone()) { modified.push(k) }
+    }
+    modified.sort_by { a, b => a.cmp(b) }
+    let read_only: Vec<str> = Vec.new<str>()
+    let keys_r = read_set.keys_view()
+    for i in 0..keys_r.len() {
+        let k = keys_r[i].clone()
+        if !modified.contains(k.clone()) { read_only.push(k) }
+    }
+    read_only.sort_by { a, b => a.cmp(b) }
+    (read_only, modified)
+}
+
+pub fn format_file_ops(read_files: Vec<str>, modified_files: Vec<str>) -> str {
+    let sections: Vec<str> = Vec.new<str>()
+    if read_files.len() > 0 {
+        let s = "<read-files>\n"
+        s.push(std.text.join(read_files, "\n"))
+        s.push("\n</read-files>")
+        sections.push(s)
+    }
+    if modified_files.len() > 0 {
+        let s = "<modified-files>\n"
+        s.push(std.text.join(modified_files, "\n"))
+        s.push("\n</modified-files>")
+        sections.push(s)
+    }
+    if sections.len() == 0 { return "" }
+    let out = "\n\n"
+    out.push(std.text.join(sections, "\n\n"))
+    out
+}
+
+// ============================================================================
+// Compaction
+// ============================================================================
+
+fn is_cut_point_message(msg: std.json.Value) -> bool {
+    let role = j_get_str(msg, "role", "")
+    role == "user" || role == "assistant" || role == "bashExecution" || role == "custom" || role == "branchSummary" || role == "compactionSummary"
+}
+
+pub fn build_checkpoint_summary(history: Vec<std.json.Value>, tokens_before: u64) -> str {
+    let conv = truncate_for_summary(serialize_conversation(history), 2000)
+    let n = history.len()
+    let out = "## Goal\nContinue the task from the compacted conversation below. Earlier context was summarized during automatic context management.\n\n## Constraints & Preferences\n- (none)\n\n## Progress\n### Done\n- [x] $n earlier messages were processed\n\n### In Progress\n- [ ] Continue the current work from the retained messages\n\n### Blocked\n- (none)\n\n## Key Decisions\n- **Checkpoint**: reconstructed from the transcript\n\n## Next Steps\n1. Continue the task using the retained recent messages\n\n## Critical Context\n"
+    out.push(conv)
+    out
+}
+
+pub fn compact_messages_json(messages_json: str, max_tokens: u64) -> str needs { std.sys.Clock } {
+    let parsed = try { std.json.Value.parse(messages_json)? } catch { _ => std.json.Value.Null }
+    let messages: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if parsed is std.json.Value.List { items } {
+        for i in 0..items.len() { messages.push(items[i].clone()) }
+    }
+    let tokens_before = estimate_context_tokens(messages)
+    // preserve leading system messages
+    let system_msgs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let start_idx: u64 = 0
+    for i in 0..messages.len() {
+        if j_get_str(messages[i], "role", "") == "system" {
+            system_msgs.push(messages[i].clone())
+            start_idx = i + 1
+        } else { break }
+    }
+    // valid cut points
+    let valid: Vec<u64> = Vec.new<u64>()
+    for i in start_idx..messages.len() {
+        if is_cut_point_message(messages[i]) { valid.push(i) }
+    }
+    let cut_index: u64 = start_idx
+    let has_cut = false
+    if valid.len() > 0 {
+        let acc: u64 = 0
+        let i: u64 = messages.len()
+        while i > start_idx {
+            i = i - 1
+            let t = estimate_message_tokens(messages[i])
+            if t == 0 { continue }
+            acc += t
+            if acc >= max_tokens {
+                // nearest valid >= i
+                let picked = valid[valid.len() - 1]
+                for k in 0..valid.len() {
+                    if valid[k] >= i { picked = valid[k]; break }
+                }
+                cut_index = picked
+                has_cut = true
+                break
+            }
+        }
+        if !has_cut {
+            // budget larger than all: cut at first valid (compacts everything)
+            let _ = cut_index
+        }
+    }
+    // Determine history to summarize: messages from start_idx to cut_index (the cut point starts kept tail)
+    // If no valid cut points or cut_index == start_idx, nothing to compact.
+    if valid.len() == 0 || (cut_index <= start_idx) {
+        let b = std.json.object()
+        b.push("messages", parsed)
+        b.push("summary", j_str(""))
+        b.push("tokensBefore", j_u64(tokens_before))
+        b.push("tokensAfter", j_u64(tokens_before))
+        return b.finish().encode()
+    }
+    let history: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in start_idx..cut_index { history.push(messages[i].clone()) }
+    if history.len() == 0 {
+        let b = std.json.object()
+        b.push("messages", parsed)
+        b.push("summary", j_str(""))
+        b.push("tokensBefore", j_u64(tokens_before))
+        b.push("tokensAfter", j_u64(tokens_before))
+        return b.finish().encode()
+    }
+    let summary_base = build_checkpoint_summary(history, tokens_before)
+    let (read_files, modified_files) = extract_file_ops(history)
+    let file_tags = format_file_ops(read_files, modified_files)
+    let summary = summary_base.clone()
+    summary.push(file_tags)
+    // Build output messages
+    let out_items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..system_msgs.len() { out_items.push(system_msgs[i].clone()) }
+    let cb = std.json.object()
+    cb.push("role", j_str("compactionSummary"))
+    cb.push("summary", j_str(summary.clone()))
+    cb.push("tokensBefore", j_u64(tokens_before))
+    cb.push("timestamp", j_u64(now_ms_comp()))
+    out_items.push(cb.finish())
+    for i in cut_index..messages.len() { out_items.push(messages[i].clone()) }
+    let tokens_after = estimate_context_tokens(out_items)
+    let out_arr = j_arr(out_items)
+    let b = std.json.object()
+    b.push("messages", out_arr)
+    b.push("summary", j_str(summary))
+    b.push("tokensBefore", j_u64(tokens_before))
+    b.push("tokensAfter", j_u64(tokens_after))
+    b.finish().encode()
+}
+
+pub fn now_ms_comp() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+// ============================================================================
+// Public estimate helpers
+// ============================================================================
+
+pub fn estimate_tokens_json(message_json: str) -> u64 {
+    let v = try { std.json.Value.parse(message_json)? } catch { _ => std.json.Value.Null }
+    estimate_message_tokens(v)
+}
+
+pub fn should_compact_json(context_tokens: u64, context_window: u64, reserve_tokens: u64, enabled: bool) -> bool {
+    if !enabled { return false }
+    if context_window < reserve_tokens { return true }
+    if context_window == reserve_tokens { return context_tokens > 0 }
+    context_tokens > context_window - reserve_tokens
+}

@@ -1,0 +1,284 @@
+namespace pi_agent
+
+test "upstream agent loop and identity symbols" {
+    let id = parse_json_or_null(default_agent_identity())
+    assert j_get_str(j_get(id.clone(), "attribution"), "name", "") == "pi"
+    assert j_get_str(id, "client", "") == "pi-agent-core"
+    assert queue_mode()[0] == "all" && queue_mode()[1] == "one-at-a-time"
+    assert agent_options("", "") .contains("\"toolExecution\":\"parallel\"")
+    assert agent_options("", "{\"toolExecution\":\"sequential\"}").contains("\"toolExecution\":\"sequential\"")
+    let empty = parse_json_or_null(agent_loop_continue("{\"messages\":[]}"))
+    assert !j_get_bool(empty.clone(), "ok", true)
+    assert j_get_str(empty, "error", "") == "Cannot continue: no messages in context"
+    let assistant = parse_json_or_null(agent_loop_continue("{\"messages\":[{\"role\":\"assistant\"}]}"))
+    assert j_get_str(assistant, "error", "") == "Cannot continue from message role: assistant"
+    let ok = parse_json_or_null(agent_loop_continue("{\"messages\":[{\"role\":\"user\"}]}"))
+    assert j_get_bool(ok, "ok", false)
+    let q1 = parse_json_or_null(agent_pending_queue("enqueue", "one-at-a-time", "[]", "{\"n\":1}"))
+    let q2 = parse_json_or_null(agent_pending_queue("enqueue", "one-at-a-time", std.json.encode(j_get(q1, "queue")), "{\"n\":2}"))
+    let drained = parse_json_or_null(agent_pending_queue("drain", "one-at-a-time", std.json.encode(j_get(q2.clone(), "queue")), ""))
+    let dmsgs = j_get(drained.clone(), "messages")
+    let dlen: u64 = 0
+    if dmsgs is std.json.Value.List { items } { dlen = items.len() }
+    assert dlen == 1
+    assert j_get(drained.clone(), "messages").encode().contains("1")
+    let all = parse_json_or_null(agent_pending_queue("drain", "all", std.json.encode(j_get(q2, "queue")), ""))
+    assert j_get(all.clone(), "messages").len() == 2
+    assert j_get_bool(all, "hasItems", true) == false
+    let set = set_default_stream_fn("{}", "\"fn\"")
+    let got = parse_json_or_null(get_default_stream_fn(set))
+    assert j_get_bool(got.clone(), "ok", false) && j_get_str(got, "streamFn", "") == "fn"
+    let unset = set_default_stream_fn(set, "null")
+    assert !j_get_bool(parse_json_or_null(get_default_stream_fn(unset)), "ok", true)
+    assert !j_get_bool(parse_json_or_null(get_default_stream_fn("{}")), "ok", true)
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert parse_json_or_null(stream_proxy("{}", "{}", "{}")).encode().contains("Proxy URL")
+    }
+}
+
+test "upstream messages conversion" {
+    assert COMPACTION_SUMMARY_PREFIX.contains("The conversation history before this point was compacted")
+    assert BRANCH_SUMMARY_SUFFIX == "</summary>"
+    let bm = parse_json_or_null(create_branch_summary_message("sum", "id1", "2026-01-01T00:00:00.000Z"))
+    assert j_get_str(bm.clone(), "role", "") == "branchSummary"
+    assert j_get_u64(bm, "timestamp", 0) == 1767225600000
+    let cm = parse_json_or_null(create_compaction_summary_message("s", 12, "2026-01-01T00:00:00.000Z"))
+    assert j_get_str(cm.clone(), "role", "") == "compactionSummary"
+    assert j_get_u64(cm, "tokensBefore", 0) == 12
+    let custom = parse_json_or_null(create_custom_message("note", "\"hi\"", true, "{\"a\":1}", "2026-01-01T00:00:00.000Z"))
+    assert j_get_str(custom.clone(), "role", "") == "custom"
+    assert j_get_bool(custom, "display", false)
+    let bash = "{\"role\":\"bashExecution\",\"command\":\"echo hi\",\"output\":\"hi\",\"exitCode\":2,\"cancelled\":false,\"truncated\":true,\"fullOutputPath\":\"/tmp/x\",\"timestamp\":5}"
+    let text = bash_execution_to_text(bash)
+    assert text.contains("Ran `echo hi`") && text.contains("Command exited with code 2") && text.contains("Full output: /tmp/x")
+    assert bash_truncation_note("{\"fullOutputError\":\"disk full\"}") == "Output truncated. Could not save the full output: disk full"
+    assert bash_truncation_note("{}") == "Output truncated"
+    let excluded = "{\"role\":\"bashExecution\",\"command\":\"x\",\"output\":\"y\",\"excludeFromContext\":true,\"timestamp\":5}"
+    let llm = convert_to_llm("[${bash},${excluded},{\"role\":\"compactionSummary\",\"summary\":\"old\",\"timestamp\":6},{\"role\":\"custom\",\"content\":\"hey\",\"timestamp\":7},{\"role\":\"assistant\",\"content\":[],\"timestamp\":8}]")
+    let parsed = parse_json_or_null(llm)
+    if parsed is std.json.Value.List { items } {
+        assert items.len() == 4
+        assert j_get_str(items[0].clone(), "role", "") == "user"
+        assert content_text(j_get(items[0].clone(), "content")).contains("Ran `echo hi`")
+        assert content_text(j_get(items[1].clone(), "content")).contains(COMPACTION_SUMMARY_PREFIX)
+        assert content_text(j_get(items[2].clone(), "content")) == "hey"
+    } else { assert false }
+}
+
+test "upstream output guard render utils and system prompt" {
+    let st = take_over_stdout("{}")
+    assert is_stdout_taken_over(st.clone())
+    let st2 = take_over_stdout(st.clone())
+    assert is_stdout_taken_over(st2)
+    assert !is_stdout_taken_over("{}")
+    let hp = link_path("A", "x.txt", "/tmp", true)
+    assert hp.contains("]8;;file:///tmp/x.txt")
+    assert link_path("A", "x.txt", "/tmp", false) == "A"
+    let short = format_tool_call_with_args("bash", "{\"command\":\"ls\",\"timeout\":5}", false)
+    assert short.contains("command=\"ls\"") && short.contains("timeout=5")
+    let expanded = format_tool_call_with_args("bash", "{\"command\":\"ls\"}", true)
+    assert expanded == "bash\n  command: ls"
+    let timer = parse_json_or_null(start_tool_timer("{}", true, 1000))
+    assert j_get_u64(timer.clone(), "startedAt", 0) == 1000
+    assert tool_timer_text(std.json.encode(timer.clone()), true, false, "null", 2500).contains("Elapsed 1.5s")
+    assert tool_timer_text(std.json.encode(timer), false, false, "{\"ms\":4200}", 9999).contains("Took 4.2s")
+    assert invalid_arg_text() == "[invalid arg]"
+    assert render_tool_path(false, "", "/", "", false) == "[invalid arg]"
+    assert render_tool_path(true, "", "/", "", false) == "..."
+    let norm = parse_json_or_null(normalize_build_system_prompt_options("{\"cwd\":\"/w\"}"))
+    assert j_get_str(norm.clone(), "appendSystemPrompt", "x") == ""
+    assert j_get_str(j_get(norm.clone(), "selectedTools"), "", "") == ""
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let st1 = parse_json_or_null(build_system_prompt_state("{\"cwd\":\"/w\",\"customPrompt\":\"hello\"}"))
+        assert j_get_str(st1.clone(), "content", "x") == ""
+        let sections = j_get(st1.clone(), "sections")
+        assert j_get_str(sections.clone(), "preamble", "") == "hello"
+        assert j_get_str(sections.clone(), "cwd", "").contains("/w")
+        let forced = parse_json_or_null(build_system_prompt_state("{\"cwd\":\"/w\",\"forceSystemPrompt\":\"EXACT\"}"))
+        assert j_get_str(forced, "content", "") == "EXACT"
+    }
+    let patch = parse_json_or_null(diff_system_prompt_sections("{\"a\":\"1\",\"b\":\"2\"}", "{\"a\":\"1\",\"c\":\"3\"}"))
+    assert j_get_str(patch.clone(), "c", "") == "3"
+    assert j_get(patch.clone(), "b") is std.json.Value.Null
+    assert diff_system_prompt_sections("{\"a\":\"1\"}", "{\"a\":\"1\"}") == "null"
+}
+
+test "upstream compaction helpers and branch summary" {
+    let ds = parse_json_or_null(default_compaction_settings())
+    assert j_get_bool(ds.clone(), "enabled", false) && j_get_u64(ds, "reserveTokens", 0) == 16384
+    let entries = "[{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"usage\":{\"totalTokens\":10}}},{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"totalTokens\":42}}}]"
+    let usage = parse_json_or_null(get_last_assistant_usage(entries))
+    assert j_get_u64(usage, "totalTokens", 0) == 42
+    assert get_last_assistant_usage("[]") == "null"
+    assert (parse_json_or_null(get_summarization_failure("{\"stopReason\":\"error\",\"errorMessage\":\"boom\"}", "Summarization")).as_str() ?? "") == "Summarization failed: boom"
+    assert (parse_json_or_null(get_summarization_failure("{\"stopReason\":\"length\"}", "Summarization")).as_str() ?? "").contains("incomplete")
+    assert get_summarization_failure("{\"stopReason\":\"stop\"}", "Summarization") == "null"
+    let comp_entries = "[{\"id\":\"e1\",\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"timestamp\":1}},{\"id\":\"e2\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"world\"}],\"timestamp\":2}},{\"id\":\"e3\",\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"bye\"}],\"timestamp\":3}}]"
+    let cut = parse_json_or_null(find_cut_point(comp_entries, 0, 3, 1))
+    assert j_get_u64(cut.clone(), "firstKeptEntryIndex", 99) < 3
+    let small_settings = "{\"enabled\":true,\"reserveTokens\":16384,\"keepRecentTokens\":1}"
+    let prep = parse_json_or_null(prepare_compaction(comp_entries, small_settings))
+    assert j_get_str(prep.clone(), "firstKeptEntryId", "") != ""
+    assert j_get(prep.clone(), "messagesToSummarize") is std.json.Value.List { items } && items.len() > 0
+    // mock summarization call
+    let req = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\",\"timestamp\":1}],\"model\":\"m\",\"provider\":\"p\",\"api\":\"openai-completions\",\"baseUrl\":\"http://x\",\"mockResponses\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"SUMMARY\"}],\"stopReason\":\"stop\",\"usage\":{\"input\":3,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":5}}]}"
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let gs = parse_json_or_null(generate_summary(req))
+        assert j_get_bool(gs.clone(), "ok", false) && j_get_str(gs, "text", "") == "SUMMARY"
+        let gs2 = parse_json_or_null(generate_summary_with_usage(req))
+        assert j_get_bool(gs2.clone(), "ok", false) && j_get_u64(j_get(gs2, "usage"), "totalTokens", 0) == 5
+    }
+    // branch collect entries
+    let session = "[{\"id\":\"a\",\"parentId\":null},{\"id\":\"b\",\"parentId\":\"a\"},{\"id\":\"c\",\"parentId\":\"b\"}]"
+    let coll = parse_json_or_null(collect_entries_for_branch_summary(session, "c", "a"))
+    assert j_get_str(coll.clone(), "commonAncestorId", "") == "a"
+    assert j_get(coll, "entries") is std.json.Value.List { items } && items.len() == 2
+    let b_entries = "[{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"branch hi\",\"timestamp\":1}}]"
+    let bopts = "{\"model\":{\"id\":\"m\",\"provider\":\"p\",\"api\":\"openai-completions\",\"contextWindow\":100000},\"provider\":\"p\",\"api\":\"openai-completions\",\"mockResponses\":[\"Branch summary\"]}"
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let br = parse_json_or_null(generate_branch_summary(b_entries, bopts))
+        assert j_get_str(br.clone(), "summary", "").contains("The user explored a different conversation branch")
+        assert j_get_str(br, "summary", "").contains("Branch summary")
+    }
+}
+
+test "upstream session runtime event bus and extensions core" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let services = parse_json_or_null(create_agent_session_services("{\"cwd\":\"/w\",\"agentDir\":\"/a\",\"extensionFlagValues\":{\"bogus\":true,\"needs\":true},\"registeredFlags\":{\"needs\":{\"type\":\"string\"}},\"registeredFlagValues\":{}}"))
+        let diags = j_get(services.clone(), "diagnostics")
+        assert diags is std.json.Value.List { items } && items.len() == 2
+        assert j_get_str(services, "cwd", "") == "/w"
+    }
+    let runtime = parse_json_or_null(create_agent_session_runtime("{\"services\":{\"cwd\":\"/w\"},\"session\":{\"id\":\"s\"},\"diagnostics\":[{\"type\":\"warning\",\"message\":\"m1\"},{\"type\":\"warning\",\"message\":\"m2\"}]}"))
+    let take1 = parse_json_or_null(agent_session_runtime_take_unreported_diagnostics(std.json.encode(runtime)))
+    assert j_get(take1.clone(), "diagnostics") is std.json.Value.List { items: d1 } && d1.len() == 2
+    let take2 = parse_json_or_null(agent_session_runtime_take_unreported_diagnostics(std.json.encode(j_get(take1, "state"))))
+    assert j_get(take2, "diagnostics") is std.json.Value.List { items: d2 } && d2.len() == 0
+    let nav = parse_json_or_null(resolve_tree_navigation_target("{\"id\":\"e\",\"type\":\"message\",\"parentId\":\"p\",\"message\":{\"role\":\"user\",\"content\":\"txt\"}}"))
+    assert j_get_str(nav.clone(), "newLeafId", "") == "p" && j_get_str(nav, "editorText", "") == "txt"
+    let cnav = parse_json_or_null(resolve_tree_navigation_target("{\"id\":\"e\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"x\"}}"))
+    assert j_get_str(cnav, "newLeafId", "") == "e"
+    let bus = create_event_bus()
+    let bus2 = event_bus_on(bus, "chan", "sub1")
+    let emitted = parse_json_or_null(event_bus_emit_json(bus2, "chan", "{\"x\":1}"))
+    assert j_get(emitted, "delivered") is std.json.Value.List { items } && items.len() == 1
+    let mm = parse_json_or_null(load_extension_from_factory("{\"path\":\"<inline>\",\"handlers\":{\"session_start\":[]}}", "/w", "{}", "<inline>"))
+    assert j_get_str(j_get(mm, "extension"), "path", "") == "<inline>"
+    let bad = parse_json_or_null(load_extension_from_factory("null", "/w", "{}", "/x.ts"))
+    assert j_get_str(bad, "error", "").contains("does not export a valid factory")
+    let rt = parse_json_or_null(create_extension_runtime())
+    assert extension_runtime_assert_active(std.json.encode(rt.clone())) == "OK"
+    let stale = extension_runtime_invalidate(std.json.encode(rt), "")
+    assert extension_runtime_assert_active(stale).contains("ERROR:")
+    assert clear_extension_cache("{}").contains("\"generation\":1")
+    assert define_tool("{\"name\":\"t\",\"parameters\":{\"type\":\"object\"}}").contains("\"name\":\"t\"")
+    assert define_tool("{\"name\":\"t\"}").contains("error")
+    assert is_bash_tool_result("{\"toolName\":\"bash\"}") && !is_read_tool_result("{\"toolName\":\"bash\"}")
+    assert is_tool_call_event_type("edit", "{\"toolName\":\"edit\"}")
+    let wrapped = parse_json_or_null(wrap_registered_tools("[{\"definition\":{\"name\":\"a\"}},{\"definition\":{\"name\":\"b\"}}]", "{\"mode\":\"tui\"}"))
+    assert wrapped is std.json.Value.List { items } && items.len() == 2
+    let sh = parse_json_or_null(extension_runner_create("[{\"path\":\"e\",\"handlers\":{\"session_shutdown\":[{}]}}]", "tui", "/w"))
+    let em = parse_json_or_null(emit_session_shutdown_event(std.json.encode(sh), "{\"type\":\"session_shutdown\"}"))
+    assert j_get_bool(em, "emitted", false)
+    let pt = parse_json_or_null(emit_project_trust_event("{\"extensions\":[{\"path\":\"e\",\"handlers\":{\"project_trust\":[{\"trusted\":\"undecided\"},{\"trusted\":\"yes\",\"remember\":true}]}}]}", "{}", "{}"))
+    assert j_get_str(j_get(pt, "result"), "trusted", "") == "yes"
+}
+
+test "upstream codemode and mcp extensions surface" {
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    assert create_jiti("lazy", "{\"moduleCache\":false}").contains("lazy")
+    assert VIRTUAL_MODULES.contains("@earendil-works/pi-agent-core")
+    assert CODEMODE_TOOL_NAME == "codemode" && CODEMODE_STORE_ENTRY_TYPE == "codemode-store"
+    assert codemode_schema().contains("\"code\"")
+    let branch = "[{\"type\":\"custom\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"a\":1,\"b\":2},\"delete\":[]}},{\"type\":\"custom\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"b\":3},\"delete\":[\"a\"]}}]"
+    let store = parse_json_or_null(read_codemode_store(branch))
+    assert j_get_u64(store.clone(), "b", 0) == 3
+    assert store.get_view("a") is .None
+    let decl = parse_json_or_null(to_codemode_declaration("{\"name\":\"read\",\"description\":\"Read\",\"parameters\":{\"type\":\"object\"}}", "[\"g1\"]"))
+    assert j_get_str(decl.clone(), "description", "").contains("- g1")
+    assert j_get(decl.clone(), "outputSchema").encode().contains("string")
+    let callable = parse_json_or_null(get_codemode_callable_tools("[{\"name\":\"codemode\"},{\"name\":\"read\"}]"))
+    assert callable is std.json.Value.List { items } && items.len() == 1
+    let section = parse_json_or_null(create_codemode_section("[{\"name\":\"read\",\"exposure\":\"codemode\"},{\"name\":\"ls\",\"exposure\":\"direct\"}]", "[]", "[\"ls\"]", "only", 1000))
+    assert (section.as_str() ?? "") != ""
+    let def = parse_json_or_null(create_codemode_tool_definition("{\"models\":true}"))
+    assert j_get_str(def.clone(), "name", "") == "codemode" && j_get_str(def, "exposure", "") == "model-only"
+    let ext = parse_json_or_null(create_codemode_extension("{\"mode\":\"only\",\"inlineBudget\":10}"))
+    assert j_get_str(ext, "mode", "") == "only"
+    let exec_res = parse_json_or_null(execute_codemode("{\"input\":{\"code\":\"return 1\"},\"sandbox\":{\"ok\":true,\"output\":[{\"type\":\"text\",\"text\":\"1\"}],\"startedAtMs\":1000,\"endedAtMs\":2000,\"calls\":[]}}"))
+    assert !j_get_bool(exec_res.clone(), "isError", true)
+    assert content_text(j_get(exec_res, "content")).contains("Wall time 1.0 seconds")
+    let fail_res = parse_json_or_null(execute_codemode("{\"input\":{\"code\":\"x\"},\"sandbox\":{\"ok\":false,\"errorMessage\":\"bad\",\"output\":[],\"calls\":[{\"name\":\"read\",\"status\":\"error\"}]}}"))
+    assert j_get_bool(fail_res.clone(), "isError", false)
+    assert content_text(j_get(fail_res, "content")).contains("Script error:\nbad")
+    // MCP servers section
+    assert MCP_SERVERS_SECTION == "mcp_servers" && MAX_SERVERS_SECTION_CHARS == 4096
+    let listing = "[{\"entry\":{\"name\":\"docs\",\"config\":{\"exposure\":\"codemode\",\"description\":\"Docs server\\nsecond\"}},\"connection\":{\"instructions\":\"\"}},{\"entry\":{\"name\":\"zz\",\"config\":{\"exposure\":\"direct\"}}},{\"entry\":{\"name\":\"aa\",\"config\":{\"exposure\":\"deferred\",\"toolExposure\":{\"x\":\"codemode\"}}}}]"
+    let sec = parse_json_or_null(render_servers_section(listing)).as_str() ?? ""
+    assert sec.starts_with("MCP servers whose tools are not declared to you.")
+    let idx_aa = sec.find("mcp__aa (codemode)") ?? 999
+    let idx_docs = sec.find("mcp__docs (codemode)") ?? 999
+    assert idx_aa < idx_docs && sec.contains("mcp__docs (codemode): Docs server")
+    assert render_servers_section("[]") == "null"
+    let log = format_mcp_log_message("srv", "{\"level\":\"warn\",\"logger\":\"x\",\"data\":\"a\\nb\"}", "2026-01-01T00:00:00.000Z")
+    assert log == "2026-01-01T00:00:00.000Z [srv] warn x: a\n    b\n"
+    let rtools = parse_json_or_null(create_mcp_resource_tool_definitions("codemode", "[]"))
+    if rtools is std.json.Value.List { items } {
+        assert items.len() == 3
+        assert j_get_str(items[0].clone(), "name", "") == "list_mcp_resources"
+        assert j_get_str(items[0].clone(), "exposure", "") == "deferred"
+    } else { assert false }
+    assert built_in_extensions().contains("llama.cpp") && built_in_extensions().contains("codemode")
+    assert llama_extension().contains("\"command\":\"llama\"")
+    assert normalize_llama_server_url("127.0.0.1:1234") == "http://127.0.0.1:1234"
+    let cls = parse_json_or_null(classify_llama_models("[{\"id\":\"m1\",\"status\":{\"value\":\"loaded\"}},{\"id\":\"m2\",\"status\":{\"value\":\"unloaded\"}}]"))
+    assert cls is std.json.Value.List { items } && j_get_str(items[0].clone(), "kind", "") == "loaded"
+    assert llama_model_rank("loaded") == 0 && llama_model_label("loaded").contains("loaded")
+    assert DEFAULT_LLAMA_SERVER_URL == "http://127.0.0.1:9931"
+    // discovery and loading from temp workspace
+    let dir = "/tmp/pi-agent-upstream-ext-test"
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    try { std.sys.Fs.make_dir_all("${dir}/.pi/extensions")? } catch { _ => {} }
+    let ext_file = "${dir}/.pi/extensions/e.ts"
+    try { std.sys.Fs.write(ext_file, std.bytes.of_str("{\"path\":\"e\",\"handlers\":{}}"))? } catch { _ => {} }
+    let discovered = parse_json_or_null(discover_and_load_extensions("[]", dir, "${dir}/agent"))
+    let dexts = j_get(discovered.clone(), "extensions")
+    if dexts is std.json.Value.List { items } {
+        assert items.len() == 1
+        assert j_get_str(items[0].clone(), "path", "").ends_with("e.ts")
+    } else { assert false }
+    let missing = parse_json_or_null(load_extensions("[\"/definitely/missing.ts\"]", "/tmp", "{}"))
+    assert j_get(missing, "errors") is std.json.Value.List { items: errs } && errs.len() == 1
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+test "upstream tool aliases and compaction utils surface" {
+    assert bash_tool_system_prompt_contribution().contains("Execute bash commands")
+    assert j_get_str(parse_json_or_null(create_bash_tool_definition("{}")), "name", "") == "bash"
+    assert j_get_str(parse_json_or_null(create_edit_tool_definition("{}")), "name", "") == "edit"
+    assert j_get_str(parse_json_or_null(create_read_tool_definition("{}")), "name", "") == "read"
+    assert all_tool_names().contains("tool_search")
+    let defs = parse_json_or_null(create_read_only_tool_definitions("{}"))
+    if defs is std.json.Value.List { items } { assert items.len() == 4 } else { assert false }
+    assert create_all_tool_renderers().contains("\"bash\"")
+    assert with_built_in_renderers("{\"custom\":{}}").contains("\"custom\"")
+    assert wrap_tool_definitions("[{\"name\":\"a\",\"parameters\":{}}]").contains("a")
+    let ops = create_file_ops()
+    let ops2 = parse_json_or_null(extract_file_ops_from_message(ops, "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"a.txt\"}},{\"type\":\"toolCall\",\"name\":\"edit\",\"arguments\":{\"path\":\"b.txt\"}}]}"))
+    let ops3 = parse_json_or_null(extract_file_ops_from_message(std.json.encode(ops2), "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"b.txt\"}}]}"))
+    let lists = parse_json_or_null(compute_file_lists(std.json.encode(ops3)))
+    assert j_get(lists.clone(), "readFiles") is std.json.Value.List { items } && items.len() == 1 && j_get_str(items[0].clone(), "", "") == ""
+    assert j_get(lists.clone(), "readFiles").encode().contains("a.txt")
+    assert j_get(lists.clone(), "modifiedFiles").encode().contains("b.txt")
+    assert format_file_operations("[\"a\"]", "[\"b\"]").contains("<read-files>\na\n</read-files>")
+    assert j_get_str(parse_json_or_null(create_default_transport("{\"url\":\"https://x\"}")), "kind", "") == "streamable-http"
+    assert get_mcp_tool_exposure("{\"exposure\":\"codemode\",\"toolExposure\":{\"t\":\"direct\"}}", "t") == "direct"
+    assert to_tool_exposure("codemode") == "deferred"
+    assert j_get_str(parse_json_or_null(create_mcp_tool_definition("{\"server\":\"s\",\"tool\":{\"name\":\"t\",\"description\":\"D\"},\"exposure\":\"direct\"}")), "name", "") == "t"
+    assert j_get_str(parse_json_or_null(create_tool_search_tool_definition("{}")), "name", "") == "tool_search"
+    assert mcp_exposure_of_tool("direct") == "direct"
+    provide { std.sys.Host, pi_agent.ToolEnvLive, std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert j_get_str(parse_json_or_null(execute_bash_with_operations("printf ok", "/tmp", "{}")), "output", "") == "ok"
+    }
+}

@@ -1,0 +1,2764 @@
+/// pi_tui.terminal — raw terminal handling, key parsing, stdin sequence buffering,
+/// ANSI text metrics, wheel-scroll acceleration and shared JSON helpers.
+/// Canonical Blood 0.0.28 port of packages/tui/src/{terminal,stdin-buffer,keys,
+/// wheel-scroll,terminal-colors,program-status,program-resume,utils}.ts.
+namespace pi_tui.terminal
+
+// =============================================================================
+// JSON & text helpers (shared by sibling pi_tui files)
+// =============================================================================
+
+/// Quote arbitrary UTF-8 text as a JSON string.
+pub fn jquote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '"' => b.push_str("\\\""),
+            '\\' => b.push_str("\\\\"),
+            '\n' => b.push_str("\\n"),
+            '\r' => b.push_str("\\r"),
+            '\t' => b.push_str("\\t"),
+            8 => b.push_str("\\b"),
+            12 => b.push_str("\\f"),
+            _ => {
+                if c < 32 {
+                    b.push_str("\\u00")
+                    b.push_byte(std.enc.hex_digit_lower((c >> 4).to_u64()))
+                    b.push_byte(std.enc.hex_digit_lower((c & 15).to_u64()))
+                } else {
+                    b.push_byte(c)
+                }
+            }
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+/// Parse JSON, returning Null on malformed input.
+pub fn jparse(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch {
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn jget(v: std.json.Value, k: str) -> std.json.Value {
+    v.get(k) ?? std.json.Value.Null
+}
+
+pub fn jstr(v: std.json.Value, k: str) -> str {
+    let f = jget(v, k)
+    if f.is_str() { f.as_str() ?? "" }
+    else if f.is_null() { "" }
+    else { f.encode() }
+}
+
+pub fn jbool(v: std.json.Value, k: str) -> bool {
+    jget(v, k).as_bool() ?? false
+}
+
+pub fn ju64(v: std.json.Value, k: str) -> u64 {
+    jget(v, k).as_u64() ?? 0
+}
+
+pub fn jf64(v: std.json.Value, k: str) -> f64 {
+    jget(v, k).as_f64() ?? 0.0
+}
+
+pub fn jarr(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    let f = jget(v, k)
+    if !f.is_array() { return [] }
+    let out: Vec<std.json.Value> = []
+    let idx: u64 = 0
+    while idx < f.len() {
+        out.push(f.at(idx) ?? std.json.Value.Null)
+        idx += 1
+    }
+    out
+}
+
+/// Convert a JSON array `Value` into a vector of values.
+pub fn jvalues(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    let idx: u64 = 0
+    while idx < v.len() {
+        out.push(v.at(idx) ?? std.json.Value.Null)
+        idx += 1
+    }
+    out
+}
+
+pub fn jstr_arr(v: std.json.Value, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in jarr(v, k) {
+        if e.is_str() {
+            out.push(e.as_str() ?? "")
+        }
+    }
+    out
+}
+
+pub fn jnum(n: u64) -> str {
+    "${n}"
+}
+
+pub fn jobj(pairs: Vec<(str, str)>) -> str {
+    let out = "{"
+    let first = true
+    for p in pairs {
+        if !first { out.push(",") }
+        first = false
+        out.push(jquote(p.0))
+        out.push(":")
+        out.push(p.1)
+    }
+    out.push("}")
+    out
+}
+
+pub fn jstr_arr_encode(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for it in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(jquote(it))
+    }
+    out.push("]")
+    out
+}
+
+/// Encode a vector of already-JSON-encoded values as a JSON array.
+pub fn jraw_arr_encode(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for it in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(it)
+    }
+    out.push("]")
+    out
+}
+
+pub fn jstr_field(move name: str, val: str) -> (str, str) {
+    (name, jquote(val))
+}
+
+pub fn jnum_field(move name: str, val: u64) -> (str, str) {
+    (name, "${val}")
+}
+
+pub fn jbool_field(move name: str, val: bool) -> (str, str) {
+    (name, if val { "true" } else { "false" })
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s.trim()) ?? fallback
+}
+
+/// Parse a decimal floating-point number (upstream `Number.parseFloat` subset).
+pub fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return fallback }
+    let neg = false
+    let at: u64 = 0
+    if t.starts_with("+") || t.starts_with("-") {
+        neg = t.starts_with("-")
+        at = 1
+    }
+    let int_part = ""
+    while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' {
+        int_part.push(t[at..at + 1])
+        at += 1
+    }
+    let frac_part = ""
+    if at < t.len() && t.byte(at) == '.' {
+        at += 1
+        while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' {
+            frac_part.push(t[at..at + 1])
+            at += 1
+        }
+    }
+    if int_part.is_empty() && frac_part.is_empty() { return fallback }
+    let exp: i64 = 0
+    if at < t.len() && (t.byte(at) == 'e' || t.byte(at) == 'E') {
+        at += 1
+        let eneg = false
+        if at < t.len() && (t.byte(at) == '+' || t.byte(at) == '-') {
+            eneg = t.byte(at) == '-'
+            at += 1
+        }
+        let es = ""
+        while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' {
+            es.push(t[at..at + 1])
+            at += 1
+        }
+        if !es.is_empty() {
+            exp = (std.num.parse_u64(es) ?? 0).to_i64()
+            if eneg { exp = 0 - exp }
+        }
+    }
+    let digits = "${int_part}${frac_part}"
+    let v = (std.num.parse_u64(digits) ?? 0).to_f64()
+    let scale = frac_part.len().to_i64() - exp
+    let r = v
+    if scale > 0 {
+        let i: i64 = 0
+        while i < scale { r = r / 10.0; i += 1 }
+    } else if scale < 0 {
+        let i: i64 = 0
+        while i > scale { r = r * 10.0; i -= 1 }
+    }
+    if neg { 0.0 - r } else { r }
+}
+
+// =============================================================================
+// ANSI colors & display metrics
+// =============================================================================
+
+pub fn sgr(code: str, text: str) -> str {
+    "\x1b[${code}m${text}\x1b[0m"
+}
+
+/// Upstream chalk attribute closures use specific closing SGR codes, not `\x1b[0m`.
+pub fn bold(text: str) -> str { "\x1b[1m${text}\x1b[22m" }
+pub fn dim(text: str) -> str { "\x1b[2m${text}\x1b[22m" }
+pub fn italic(text: str) -> str { "\x1b[3m${text}\x1b[23m" }
+pub fn underline(text: str) -> str { "\x1b[4m${text}\x1b[24m" }
+pub fn inverse(text: str) -> str { "\x1b[7m${text}\x1b[27m" }
+
+pub fn fg_rgb(r: u8, g: u8, b: u8, text: str) -> str {
+    "\x1b[38;2;${r};${g};${b}m${text}\x1b[0m"
+}
+
+pub fn bg_rgb(r: u8, g: u8, b: u8, text: str) -> str {
+    "\x1b[48;2;${r};${g};${b}m${text}\x1b[0m"
+}
+
+pub fn repeat(s: str, n: u64) -> str {
+    std.text.repeat(s, n)
+}
+
+/// Strip ANSI escape sequences (CSI, OSC, DCS, single-char ESC) from text.
+pub fn ansi_strip(s: str) -> str {
+    let dst = std.bytes.Bytes.with_capacity(s.len())
+    let pending: ansi.Pending = .None
+    let _ = ansi.strip_into(std.bytes.of_str(s), mut pending, .All, mut dst)
+    dst.to_str() ?? ""
+}
+
+priv fn is_combining(cp: u32) -> bool {
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+}
+
+priv fn is_wide(cp: u32) -> bool {
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2329 && cp <= 0x232a) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f1e6 && cp <= 0x1f1ff) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+}
+
+const ZERO_WIDTH_RANGES: [(u32, u32); 343] = [
+    (0x0, 0x1f),
+    (0x7f, 0x9f),
+    (0xad, 0xad),
+    (0x300, 0x36f),
+    (0x483, 0x489),
+    (0x591, 0x5bd),
+    (0x5bf, 0x5bf),
+    (0x5c1, 0x5c2),
+    (0x5c4, 0x5c5),
+    (0x5c7, 0x5c7),
+    (0x600, 0x605),
+    (0x610, 0x61a),
+    (0x61c, 0x61c),
+    (0x64b, 0x65f),
+    (0x670, 0x670),
+    (0x6d6, 0x6dd),
+    (0x6df, 0x6e4),
+    (0x6e7, 0x6e8),
+    (0x6ea, 0x6ed),
+    (0x70f, 0x70f),
+    (0x711, 0x711),
+    (0x730, 0x74a),
+    (0x7a6, 0x7b0),
+    (0x7eb, 0x7f3),
+    (0x7fd, 0x7fd),
+    (0x816, 0x819),
+    (0x81b, 0x823),
+    (0x825, 0x827),
+    (0x829, 0x82d),
+    (0x859, 0x85b),
+    (0x890, 0x891),
+    (0x897, 0x89f),
+    (0x8ca, 0x903),
+    (0x93a, 0x93c),
+    (0x93e, 0x94f),
+    (0x951, 0x957),
+    (0x962, 0x963),
+    (0x981, 0x983),
+    (0x9bc, 0x9bc),
+    (0x9be, 0x9c4),
+    (0x9c7, 0x9c8),
+    (0x9cb, 0x9cd),
+    (0x9d7, 0x9d7),
+    (0x9e2, 0x9e3),
+    (0x9fe, 0x9fe),
+    (0xa01, 0xa03),
+    (0xa3c, 0xa3c),
+    (0xa3e, 0xa42),
+    (0xa47, 0xa48),
+    (0xa4b, 0xa4d),
+    (0xa51, 0xa51),
+    (0xa70, 0xa71),
+    (0xa75, 0xa75),
+    (0xa81, 0xa83),
+    (0xabc, 0xabc),
+    (0xabe, 0xac5),
+    (0xac7, 0xac9),
+    (0xacb, 0xacd),
+    (0xae2, 0xae3),
+    (0xafa, 0xaff),
+    (0xb01, 0xb03),
+    (0xb3c, 0xb3c),
+    (0xb3e, 0xb44),
+    (0xb47, 0xb48),
+    (0xb4b, 0xb4d),
+    (0xb55, 0xb57),
+    (0xb62, 0xb63),
+    (0xb82, 0xb82),
+    (0xbbe, 0xbc2),
+    (0xbc6, 0xbc8),
+    (0xbca, 0xbcd),
+    (0xbd7, 0xbd7),
+    (0xc00, 0xc04),
+    (0xc3c, 0xc3c),
+    (0xc3e, 0xc44),
+    (0xc46, 0xc48),
+    (0xc4a, 0xc4d),
+    (0xc55, 0xc56),
+    (0xc62, 0xc63),
+    (0xc81, 0xc83),
+    (0xcbc, 0xcbc),
+    (0xcbe, 0xcc4),
+    (0xcc6, 0xcc8),
+    (0xcca, 0xccd),
+    (0xcd5, 0xcd6),
+    (0xce2, 0xce3),
+    (0xcf3, 0xcf3),
+    (0xd00, 0xd03),
+    (0xd3b, 0xd3c),
+    (0xd3e, 0xd44),
+    (0xd46, 0xd48),
+    (0xd4a, 0xd4d),
+    (0xd57, 0xd57),
+    (0xd62, 0xd63),
+    (0xd81, 0xd83),
+    (0xdca, 0xdca),
+    (0xdcf, 0xdd4),
+    (0xdd6, 0xdd6),
+    (0xdd8, 0xddf),
+    (0xdf2, 0xdf3),
+    (0xe31, 0xe31),
+    (0xe34, 0xe3a),
+    (0xe47, 0xe4e),
+    (0xeb1, 0xeb1),
+    (0xeb4, 0xebc),
+    (0xec8, 0xece),
+    (0xf18, 0xf19),
+    (0xf35, 0xf35),
+    (0xf37, 0xf37),
+    (0xf39, 0xf39),
+    (0xf3e, 0xf3f),
+    (0xf71, 0xf84),
+    (0xf86, 0xf87),
+    (0xf8d, 0xf97),
+    (0xf99, 0xfbc),
+    (0xfc6, 0xfc6),
+    (0x102b, 0x103e),
+    (0x1056, 0x1059),
+    (0x105e, 0x1060),
+    (0x1062, 0x1064),
+    (0x1067, 0x106d),
+    (0x1071, 0x1074),
+    (0x1082, 0x108d),
+    (0x108f, 0x108f),
+    (0x109a, 0x109d),
+    (0x115f, 0x1160),
+    (0x135d, 0x135f),
+    (0x1712, 0x1715),
+    (0x1732, 0x1734),
+    (0x1752, 0x1753),
+    (0x1772, 0x1773),
+    (0x17b4, 0x17d3),
+    (0x17dd, 0x17dd),
+    (0x180b, 0x180f),
+    (0x1885, 0x1886),
+    (0x18a9, 0x18a9),
+    (0x1920, 0x192b),
+    (0x1930, 0x193b),
+    (0x1a17, 0x1a1b),
+    (0x1a55, 0x1a5e),
+    (0x1a60, 0x1a7c),
+    (0x1a7f, 0x1a7f),
+    (0x1ab0, 0x1add),
+    (0x1ae0, 0x1aeb),
+    (0x1b00, 0x1b04),
+    (0x1b34, 0x1b44),
+    (0x1b6b, 0x1b73),
+    (0x1b80, 0x1b82),
+    (0x1ba1, 0x1bad),
+    (0x1be6, 0x1bf3),
+    (0x1c24, 0x1c37),
+    (0x1cd0, 0x1cd2),
+    (0x1cd4, 0x1ce8),
+    (0x1ced, 0x1ced),
+    (0x1cf4, 0x1cf4),
+    (0x1cf7, 0x1cf9),
+    (0x1dc0, 0x1dff),
+    (0x200b, 0x200f),
+    (0x202a, 0x202e),
+    (0x2060, 0x2064),
+    (0x2066, 0x206f),
+    (0x20d0, 0x20f0),
+    (0x2cef, 0x2cf1),
+    (0x2d7f, 0x2d7f),
+    (0x2de0, 0x2dff),
+    (0x302a, 0x302f),
+    (0x3099, 0x309a),
+    (0x3164, 0x3164),
+    (0xa66f, 0xa672),
+    (0xa674, 0xa67d),
+    (0xa69e, 0xa69f),
+    (0xa6f0, 0xa6f1),
+    (0xa802, 0xa802),
+    (0xa806, 0xa806),
+    (0xa80b, 0xa80b),
+    (0xa823, 0xa827),
+    (0xa82c, 0xa82c),
+    (0xa880, 0xa881),
+    (0xa8b4, 0xa8c5),
+    (0xa8e0, 0xa8f1),
+    (0xa8ff, 0xa8ff),
+    (0xa926, 0xa92d),
+    (0xa947, 0xa953),
+    (0xa980, 0xa983),
+    (0xa9b3, 0xa9c0),
+    (0xa9e5, 0xa9e5),
+    (0xaa29, 0xaa36),
+    (0xaa43, 0xaa43),
+    (0xaa4c, 0xaa4d),
+    (0xaa7b, 0xaa7d),
+    (0xaab0, 0xaab0),
+    (0xaab2, 0xaab4),
+    (0xaab7, 0xaab8),
+    (0xaabe, 0xaabf),
+    (0xaac1, 0xaac1),
+    (0xaaeb, 0xaaef),
+    (0xaaf5, 0xaaf6),
+    (0xabe3, 0xabea),
+    (0xabec, 0xabed),
+    (0xfb1e, 0xfb1e),
+    (0xfe00, 0xfe0f),
+    (0xfe20, 0xfe2f),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff9, 0xfffb),
+    (0x101fd, 0x101fd),
+    (0x102e0, 0x102e0),
+    (0x10376, 0x1037a),
+    (0x10a01, 0x10a03),
+    (0x10a05, 0x10a06),
+    (0x10a0c, 0x10a0f),
+    (0x10a38, 0x10a3a),
+    (0x10a3f, 0x10a3f),
+    (0x10ae5, 0x10ae6),
+    (0x10d24, 0x10d27),
+    (0x10d69, 0x10d6d),
+    (0x10eab, 0x10eac),
+    (0x10efa, 0x10eff),
+    (0x10f46, 0x10f50),
+    (0x10f82, 0x10f85),
+    (0x11000, 0x11002),
+    (0x11038, 0x11046),
+    (0x11070, 0x11070),
+    (0x11073, 0x11074),
+    (0x1107f, 0x11082),
+    (0x110b0, 0x110ba),
+    (0x110bd, 0x110bd),
+    (0x110c2, 0x110c2),
+    (0x110cd, 0x110cd),
+    (0x11100, 0x11102),
+    (0x11127, 0x11134),
+    (0x11145, 0x11146),
+    (0x11173, 0x11173),
+    (0x11180, 0x11182),
+    (0x111b3, 0x111c0),
+    (0x111c9, 0x111cc),
+    (0x111ce, 0x111cf),
+    (0x1122c, 0x11237),
+    (0x1123e, 0x1123e),
+    (0x11241, 0x11241),
+    (0x112df, 0x112ea),
+    (0x11300, 0x11303),
+    (0x1133b, 0x1133c),
+    (0x1133e, 0x11344),
+    (0x11347, 0x11348),
+    (0x1134b, 0x1134d),
+    (0x11357, 0x11357),
+    (0x11362, 0x11363),
+    (0x11366, 0x1136c),
+    (0x11370, 0x11374),
+    (0x113b8, 0x113c0),
+    (0x113c2, 0x113c2),
+    (0x113c5, 0x113c5),
+    (0x113c7, 0x113ca),
+    (0x113cc, 0x113d0),
+    (0x113d2, 0x113d2),
+    (0x113e1, 0x113e2),
+    (0x11435, 0x11446),
+    (0x1145e, 0x1145e),
+    (0x114b0, 0x114c3),
+    (0x115af, 0x115b5),
+    (0x115b8, 0x115c0),
+    (0x115dc, 0x115dd),
+    (0x11630, 0x11640),
+    (0x116ab, 0x116b7),
+    (0x1171d, 0x1172b),
+    (0x1182c, 0x1183a),
+    (0x11930, 0x11935),
+    (0x11937, 0x11938),
+    (0x1193b, 0x1193e),
+    (0x11940, 0x11940),
+    (0x11942, 0x11943),
+    (0x119d1, 0x119d7),
+    (0x119da, 0x119e0),
+    (0x119e4, 0x119e4),
+    (0x11a01, 0x11a0a),
+    (0x11a33, 0x11a39),
+    (0x11a3b, 0x11a3e),
+    (0x11a47, 0x11a47),
+    (0x11a51, 0x11a5b),
+    (0x11a8a, 0x11a99),
+    (0x11b60, 0x11b67),
+    (0x11c2f, 0x11c36),
+    (0x11c38, 0x11c3f),
+    (0x11c92, 0x11ca7),
+    (0x11ca9, 0x11cb6),
+    (0x11d31, 0x11d36),
+    (0x11d3a, 0x11d3a),
+    (0x11d3c, 0x11d3d),
+    (0x11d3f, 0x11d45),
+    (0x11d47, 0x11d47),
+    (0x11d8a, 0x11d8e),
+    (0x11d90, 0x11d91),
+    (0x11d93, 0x11d97),
+    (0x11ef3, 0x11ef6),
+    (0x11f00, 0x11f01),
+    (0x11f03, 0x11f03),
+    (0x11f34, 0x11f3a),
+    (0x11f3e, 0x11f42),
+    (0x11f5a, 0x11f5a),
+    (0x13430, 0x13440),
+    (0x13447, 0x13455),
+    (0x1611e, 0x1612f),
+    (0x16af0, 0x16af4),
+    (0x16b30, 0x16b36),
+    (0x16f4f, 0x16f4f),
+    (0x16f51, 0x16f87),
+    (0x16f8f, 0x16f92),
+    (0x16fe4, 0x16fe4),
+    (0x16ff0, 0x16ff1),
+    (0x1bc9d, 0x1bc9e),
+    (0x1bca0, 0x1bca3),
+    (0x1cf00, 0x1cf2d),
+    (0x1cf30, 0x1cf46),
+    (0x1d165, 0x1d169),
+    (0x1d16d, 0x1d182),
+    (0x1d185, 0x1d18b),
+    (0x1d1aa, 0x1d1ad),
+    (0x1d242, 0x1d244),
+    (0x1da00, 0x1da36),
+    (0x1da3b, 0x1da6c),
+    (0x1da75, 0x1da75),
+    (0x1da84, 0x1da84),
+    (0x1da9b, 0x1da9f),
+    (0x1daa1, 0x1daaf),
+    (0x1e000, 0x1e006),
+    (0x1e008, 0x1e018),
+    (0x1e01b, 0x1e021),
+    (0x1e023, 0x1e024),
+    (0x1e026, 0x1e02a),
+    (0x1e08f, 0x1e08f),
+    (0x1e130, 0x1e136),
+    (0x1e2ae, 0x1e2ae),
+    (0x1e2ec, 0x1e2ef),
+    (0x1e4ec, 0x1e4ef),
+    (0x1e5ee, 0x1e5ef),
+    (0x1e6e3, 0x1e6e3),
+    (0x1e6e6, 0x1e6e6),
+    (0x1e6ee, 0x1e6ef),
+    (0x1e6f5, 0x1e6f5),
+    (0x1e8d0, 0x1e8d6),
+    (0x1e944, 0x1e94a),
+    (0xe0000, 0xe0fff),
+]
+const SPACING_MARK_RANGES: [(u32, u32); 193] = [
+    (0x65f, 0x65f),
+    (0x903, 0x903),
+    (0x93b, 0x93b),
+    (0x93e, 0x940),
+    (0x949, 0x94c),
+    (0x94e, 0x94f),
+    (0x982, 0x983),
+    (0x9be, 0x9c0),
+    (0x9c7, 0x9c8),
+    (0x9cb, 0x9cc),
+    (0x9d7, 0x9d7),
+    (0xa03, 0xa03),
+    (0xa3e, 0xa40),
+    (0xa83, 0xa83),
+    (0xabe, 0xac0),
+    (0xac9, 0xac9),
+    (0xacb, 0xacc),
+    (0xb02, 0xb03),
+    (0xb3e, 0xb3e),
+    (0xb40, 0xb40),
+    (0xb47, 0xb48),
+    (0xb4b, 0xb4c),
+    (0xb57, 0xb57),
+    (0xbbe, 0xbbf),
+    (0xbc1, 0xbc2),
+    (0xbc6, 0xbc8),
+    (0xbca, 0xbcc),
+    (0xbd7, 0xbd7),
+    (0xc01, 0xc03),
+    (0xc41, 0xc44),
+    (0xc82, 0xc83),
+    (0xcbe, 0xcbe),
+    (0xcc0, 0xcc4),
+    (0xcc7, 0xcc8),
+    (0xcca, 0xccb),
+    (0xcd5, 0xcd6),
+    (0xcf3, 0xcf3),
+    (0xd02, 0xd03),
+    (0xd3e, 0xd40),
+    (0xd46, 0xd48),
+    (0xd4a, 0xd4c),
+    (0xd57, 0xd57),
+    (0xd82, 0xd83),
+    (0xdcf, 0xdd1),
+    (0xdd8, 0xddf),
+    (0xdf2, 0xdf3),
+    (0xf3e, 0xf3f),
+    (0xf7f, 0xf7f),
+    (0x102b, 0x102c),
+    (0x1031, 0x1031),
+    (0x1033, 0x1035),
+    (0x1038, 0x1038),
+    (0x103a, 0x103e),
+    (0x1056, 0x1057),
+    (0x1062, 0x1064),
+    (0x1067, 0x106d),
+    (0x1083, 0x1084),
+    (0x1087, 0x108c),
+    (0x108f, 0x108f),
+    (0x109a, 0x109c),
+    (0x1715, 0x1715),
+    (0x17b6, 0x17b6),
+    (0x17be, 0x17c5),
+    (0x17c7, 0x17c8),
+    (0x1923, 0x1926),
+    (0x1929, 0x192b),
+    (0x1930, 0x1931),
+    (0x1933, 0x1938),
+    (0x1a19, 0x1a1a),
+    (0x1a55, 0x1a55),
+    (0x1a57, 0x1a57),
+    (0x1a61, 0x1a61),
+    (0x1a63, 0x1a64),
+    (0x1a6d, 0x1a72),
+    (0x1b04, 0x1b04),
+    (0x1b35, 0x1b35),
+    (0x1b3b, 0x1b3b),
+    (0x1b3d, 0x1b41),
+    (0x1b43, 0x1b44),
+    (0x1b82, 0x1b82),
+    (0x1ba1, 0x1ba1),
+    (0x1ba6, 0x1ba7),
+    (0x1baa, 0x1baa),
+    (0x1be7, 0x1be7),
+    (0x1bea, 0x1bec),
+    (0x1bee, 0x1bee),
+    (0x1bf2, 0x1bf3),
+    (0x1c24, 0x1c2b),
+    (0x1c34, 0x1c35),
+    (0x1ce1, 0x1ce1),
+    (0x1cf7, 0x1cf7),
+    (0xa823, 0xa824),
+    (0xa827, 0xa827),
+    (0xa880, 0xa881),
+    (0xa8b4, 0xa8c3),
+    (0xa952, 0xa953),
+    (0xa983, 0xa983),
+    (0xa9b4, 0xa9b5),
+    (0xa9ba, 0xa9bb),
+    (0xa9be, 0xa9c0),
+    (0xaa2f, 0xaa30),
+    (0xaa33, 0xaa34),
+    (0xaa4d, 0xaa4d),
+    (0xaa7b, 0xaa7b),
+    (0xaa7d, 0xaa7d),
+    (0xaaeb, 0xaaeb),
+    (0xaaee, 0xaaef),
+    (0xaaf5, 0xaaf5),
+    (0xabe3, 0xabe4),
+    (0xabe6, 0xabe7),
+    (0xabe9, 0xabea),
+    (0xabec, 0xabec),
+    (0x11000, 0x11000),
+    (0x11002, 0x11002),
+    (0x11082, 0x11082),
+    (0x110b0, 0x110b2),
+    (0x110b7, 0x110b8),
+    (0x1112c, 0x1112c),
+    (0x11145, 0x11146),
+    (0x11182, 0x11182),
+    (0x111b3, 0x111b5),
+    (0x111bf, 0x111c0),
+    (0x111ce, 0x111ce),
+    (0x1122c, 0x1122e),
+    (0x11232, 0x11233),
+    (0x11235, 0x11235),
+    (0x112e0, 0x112e2),
+    (0x11302, 0x11303),
+    (0x1133e, 0x1133f),
+    (0x11341, 0x11344),
+    (0x11347, 0x11348),
+    (0x1134b, 0x1134d),
+    (0x11357, 0x11357),
+    (0x11362, 0x11363),
+    (0x113b8, 0x113ba),
+    (0x113c2, 0x113c2),
+    (0x113c5, 0x113c5),
+    (0x113c7, 0x113ca),
+    (0x113cc, 0x113cd),
+    (0x113cf, 0x113cf),
+    (0x11435, 0x11437),
+    (0x11440, 0x11441),
+    (0x11445, 0x11445),
+    (0x114b0, 0x114b2),
+    (0x114b9, 0x114b9),
+    (0x114bb, 0x114be),
+    (0x114c1, 0x114c1),
+    (0x115af, 0x115b1),
+    (0x115b8, 0x115bb),
+    (0x115be, 0x115be),
+    (0x11630, 0x11632),
+    (0x1163b, 0x1163c),
+    (0x1163e, 0x1163e),
+    (0x116ac, 0x116ac),
+    (0x116ae, 0x116af),
+    (0x116b6, 0x116b6),
+    (0x1171e, 0x1171e),
+    (0x11720, 0x11721),
+    (0x11726, 0x11726),
+    (0x1182c, 0x1182e),
+    (0x11838, 0x11838),
+    (0x11930, 0x11935),
+    (0x11937, 0x11938),
+    (0x1193d, 0x1193d),
+    (0x11940, 0x11940),
+    (0x11942, 0x11942),
+    (0x119d1, 0x119d3),
+    (0x119dc, 0x119df),
+    (0x119e4, 0x119e4),
+    (0x11a39, 0x11a39),
+    (0x11a57, 0x11a58),
+    (0x11a97, 0x11a97),
+    (0x11b61, 0x11b61),
+    (0x11b65, 0x11b65),
+    (0x11b67, 0x11b67),
+    (0x11c2f, 0x11c2f),
+    (0x11c3e, 0x11c3e),
+    (0x11ca9, 0x11ca9),
+    (0x11cb1, 0x11cb1),
+    (0x11cb4, 0x11cb4),
+    (0x11d8a, 0x11d8e),
+    (0x11d93, 0x11d94),
+    (0x11d96, 0x11d96),
+    (0x11ef5, 0x11ef6),
+    (0x11f03, 0x11f03),
+    (0x11f34, 0x11f35),
+    (0x11f3e, 0x11f3f),
+    (0x11f41, 0x11f41),
+    (0x1612a, 0x1612c),
+    (0x16f51, 0x16f87),
+    (0x16ff0, 0x16ff1),
+    (0x1d165, 0x1d166),
+    (0x1d16d, 0x1d172),
+]
+const MARK_RANGES: [(u32, u32); 327] = [
+    (0x300, 0x36f),
+    (0x483, 0x489),
+    (0x591, 0x5bd),
+    (0x5bf, 0x5bf),
+    (0x5c1, 0x5c2),
+    (0x5c4, 0x5c5),
+    (0x5c7, 0x5c7),
+    (0x610, 0x61a),
+    (0x64b, 0x65f),
+    (0x670, 0x670),
+    (0x6d6, 0x6dc),
+    (0x6df, 0x6e4),
+    (0x6e7, 0x6e8),
+    (0x6ea, 0x6ed),
+    (0x711, 0x711),
+    (0x730, 0x74a),
+    (0x7a6, 0x7b0),
+    (0x7eb, 0x7f3),
+    (0x7fd, 0x7fd),
+    (0x816, 0x819),
+    (0x81b, 0x823),
+    (0x825, 0x827),
+    (0x829, 0x82d),
+    (0x859, 0x85b),
+    (0x897, 0x89f),
+    (0x8ca, 0x8e1),
+    (0x8e3, 0x903),
+    (0x93a, 0x93c),
+    (0x93e, 0x94f),
+    (0x951, 0x957),
+    (0x962, 0x963),
+    (0x981, 0x983),
+    (0x9bc, 0x9bc),
+    (0x9be, 0x9c4),
+    (0x9c7, 0x9c8),
+    (0x9cb, 0x9cd),
+    (0x9d7, 0x9d7),
+    (0x9e2, 0x9e3),
+    (0x9fe, 0x9fe),
+    (0xa01, 0xa03),
+    (0xa3c, 0xa3c),
+    (0xa3e, 0xa42),
+    (0xa47, 0xa48),
+    (0xa4b, 0xa4d),
+    (0xa51, 0xa51),
+    (0xa70, 0xa71),
+    (0xa75, 0xa75),
+    (0xa81, 0xa83),
+    (0xabc, 0xabc),
+    (0xabe, 0xac5),
+    (0xac7, 0xac9),
+    (0xacb, 0xacd),
+    (0xae2, 0xae3),
+    (0xafa, 0xaff),
+    (0xb01, 0xb03),
+    (0xb3c, 0xb3c),
+    (0xb3e, 0xb44),
+    (0xb47, 0xb48),
+    (0xb4b, 0xb4d),
+    (0xb55, 0xb57),
+    (0xb62, 0xb63),
+    (0xb82, 0xb82),
+    (0xbbe, 0xbc2),
+    (0xbc6, 0xbc8),
+    (0xbca, 0xbcd),
+    (0xbd7, 0xbd7),
+    (0xc00, 0xc04),
+    (0xc3c, 0xc3c),
+    (0xc3e, 0xc44),
+    (0xc46, 0xc48),
+    (0xc4a, 0xc4d),
+    (0xc55, 0xc56),
+    (0xc62, 0xc63),
+    (0xc81, 0xc83),
+    (0xcbc, 0xcbc),
+    (0xcbe, 0xcc4),
+    (0xcc6, 0xcc8),
+    (0xcca, 0xccd),
+    (0xcd5, 0xcd6),
+    (0xce2, 0xce3),
+    (0xcf3, 0xcf3),
+    (0xd00, 0xd03),
+    (0xd3b, 0xd3c),
+    (0xd3e, 0xd44),
+    (0xd46, 0xd48),
+    (0xd4a, 0xd4d),
+    (0xd57, 0xd57),
+    (0xd62, 0xd63),
+    (0xd81, 0xd83),
+    (0xdca, 0xdca),
+    (0xdcf, 0xdd4),
+    (0xdd6, 0xdd6),
+    (0xdd8, 0xddf),
+    (0xdf2, 0xdf3),
+    (0xe31, 0xe31),
+    (0xe34, 0xe3a),
+    (0xe47, 0xe4e),
+    (0xeb1, 0xeb1),
+    (0xeb4, 0xebc),
+    (0xec8, 0xece),
+    (0xf18, 0xf19),
+    (0xf35, 0xf35),
+    (0xf37, 0xf37),
+    (0xf39, 0xf39),
+    (0xf3e, 0xf3f),
+    (0xf71, 0xf84),
+    (0xf86, 0xf87),
+    (0xf8d, 0xf97),
+    (0xf99, 0xfbc),
+    (0xfc6, 0xfc6),
+    (0x102b, 0x103e),
+    (0x1056, 0x1059),
+    (0x105e, 0x1060),
+    (0x1062, 0x1064),
+    (0x1067, 0x106d),
+    (0x1071, 0x1074),
+    (0x1082, 0x108d),
+    (0x108f, 0x108f),
+    (0x109a, 0x109d),
+    (0x135d, 0x135f),
+    (0x1712, 0x1715),
+    (0x1732, 0x1734),
+    (0x1752, 0x1753),
+    (0x1772, 0x1773),
+    (0x17b4, 0x17d3),
+    (0x17dd, 0x17dd),
+    (0x180b, 0x180d),
+    (0x180f, 0x180f),
+    (0x1885, 0x1886),
+    (0x18a9, 0x18a9),
+    (0x1920, 0x192b),
+    (0x1930, 0x193b),
+    (0x1a17, 0x1a1b),
+    (0x1a55, 0x1a5e),
+    (0x1a60, 0x1a7c),
+    (0x1a7f, 0x1a7f),
+    (0x1ab0, 0x1add),
+    (0x1ae0, 0x1aeb),
+    (0x1b00, 0x1b04),
+    (0x1b34, 0x1b44),
+    (0x1b6b, 0x1b73),
+    (0x1b80, 0x1b82),
+    (0x1ba1, 0x1bad),
+    (0x1be6, 0x1bf3),
+    (0x1c24, 0x1c37),
+    (0x1cd0, 0x1cd2),
+    (0x1cd4, 0x1ce8),
+    (0x1ced, 0x1ced),
+    (0x1cf4, 0x1cf4),
+    (0x1cf7, 0x1cf9),
+    (0x1dc0, 0x1dff),
+    (0x20d0, 0x20f0),
+    (0x2cef, 0x2cf1),
+    (0x2d7f, 0x2d7f),
+    (0x2de0, 0x2dff),
+    (0x302a, 0x302f),
+    (0x3099, 0x309a),
+    (0xa66f, 0xa672),
+    (0xa674, 0xa67d),
+    (0xa69e, 0xa69f),
+    (0xa6f0, 0xa6f1),
+    (0xa802, 0xa802),
+    (0xa806, 0xa806),
+    (0xa80b, 0xa80b),
+    (0xa823, 0xa827),
+    (0xa82c, 0xa82c),
+    (0xa880, 0xa881),
+    (0xa8b4, 0xa8c5),
+    (0xa8e0, 0xa8f1),
+    (0xa8ff, 0xa8ff),
+    (0xa926, 0xa92d),
+    (0xa947, 0xa953),
+    (0xa980, 0xa983),
+    (0xa9b3, 0xa9c0),
+    (0xa9e5, 0xa9e5),
+    (0xaa29, 0xaa36),
+    (0xaa43, 0xaa43),
+    (0xaa4c, 0xaa4d),
+    (0xaa7b, 0xaa7d),
+    (0xaab0, 0xaab0),
+    (0xaab2, 0xaab4),
+    (0xaab7, 0xaab8),
+    (0xaabe, 0xaabf),
+    (0xaac1, 0xaac1),
+    (0xaaeb, 0xaaef),
+    (0xaaf5, 0xaaf6),
+    (0xabe3, 0xabea),
+    (0xabec, 0xabed),
+    (0xfb1e, 0xfb1e),
+    (0xfe00, 0xfe0f),
+    (0xfe20, 0xfe2f),
+    (0x101fd, 0x101fd),
+    (0x102e0, 0x102e0),
+    (0x10376, 0x1037a),
+    (0x10a01, 0x10a03),
+    (0x10a05, 0x10a06),
+    (0x10a0c, 0x10a0f),
+    (0x10a38, 0x10a3a),
+    (0x10a3f, 0x10a3f),
+    (0x10ae5, 0x10ae6),
+    (0x10d24, 0x10d27),
+    (0x10d69, 0x10d6d),
+    (0x10eab, 0x10eac),
+    (0x10efa, 0x10eff),
+    (0x10f46, 0x10f50),
+    (0x10f82, 0x10f85),
+    (0x11000, 0x11002),
+    (0x11038, 0x11046),
+    (0x11070, 0x11070),
+    (0x11073, 0x11074),
+    (0x1107f, 0x11082),
+    (0x110b0, 0x110ba),
+    (0x110c2, 0x110c2),
+    (0x11100, 0x11102),
+    (0x11127, 0x11134),
+    (0x11145, 0x11146),
+    (0x11173, 0x11173),
+    (0x11180, 0x11182),
+    (0x111b3, 0x111c0),
+    (0x111c9, 0x111cc),
+    (0x111ce, 0x111cf),
+    (0x1122c, 0x11237),
+    (0x1123e, 0x1123e),
+    (0x11241, 0x11241),
+    (0x112df, 0x112ea),
+    (0x11300, 0x11303),
+    (0x1133b, 0x1133c),
+    (0x1133e, 0x11344),
+    (0x11347, 0x11348),
+    (0x1134b, 0x1134d),
+    (0x11357, 0x11357),
+    (0x11362, 0x11363),
+    (0x11366, 0x1136c),
+    (0x11370, 0x11374),
+    (0x113b8, 0x113c0),
+    (0x113c2, 0x113c2),
+    (0x113c5, 0x113c5),
+    (0x113c7, 0x113ca),
+    (0x113cc, 0x113d0),
+    (0x113d2, 0x113d2),
+    (0x113e1, 0x113e2),
+    (0x11435, 0x11446),
+    (0x1145e, 0x1145e),
+    (0x114b0, 0x114c3),
+    (0x115af, 0x115b5),
+    (0x115b8, 0x115c0),
+    (0x115dc, 0x115dd),
+    (0x11630, 0x11640),
+    (0x116ab, 0x116b7),
+    (0x1171d, 0x1172b),
+    (0x1182c, 0x1183a),
+    (0x11930, 0x11935),
+    (0x11937, 0x11938),
+    (0x1193b, 0x1193e),
+    (0x11940, 0x11940),
+    (0x11942, 0x11943),
+    (0x119d1, 0x119d7),
+    (0x119da, 0x119e0),
+    (0x119e4, 0x119e4),
+    (0x11a01, 0x11a0a),
+    (0x11a33, 0x11a39),
+    (0x11a3b, 0x11a3e),
+    (0x11a47, 0x11a47),
+    (0x11a51, 0x11a5b),
+    (0x11a8a, 0x11a99),
+    (0x11b60, 0x11b67),
+    (0x11c2f, 0x11c36),
+    (0x11c38, 0x11c3f),
+    (0x11c92, 0x11ca7),
+    (0x11ca9, 0x11cb6),
+    (0x11d31, 0x11d36),
+    (0x11d3a, 0x11d3a),
+    (0x11d3c, 0x11d3d),
+    (0x11d3f, 0x11d45),
+    (0x11d47, 0x11d47),
+    (0x11d8a, 0x11d8e),
+    (0x11d90, 0x11d91),
+    (0x11d93, 0x11d97),
+    (0x11ef3, 0x11ef6),
+    (0x11f00, 0x11f01),
+    (0x11f03, 0x11f03),
+    (0x11f34, 0x11f3a),
+    (0x11f3e, 0x11f42),
+    (0x11f5a, 0x11f5a),
+    (0x13440, 0x13440),
+    (0x13447, 0x13455),
+    (0x1611e, 0x1612f),
+    (0x16af0, 0x16af4),
+    (0x16b30, 0x16b36),
+    (0x16f4f, 0x16f4f),
+    (0x16f51, 0x16f87),
+    (0x16f8f, 0x16f92),
+    (0x16fe4, 0x16fe4),
+    (0x16ff0, 0x16ff1),
+    (0x1bc9d, 0x1bc9e),
+    (0x1cf00, 0x1cf2d),
+    (0x1cf30, 0x1cf46),
+    (0x1d165, 0x1d169),
+    (0x1d16d, 0x1d172),
+    (0x1d17b, 0x1d182),
+    (0x1d185, 0x1d18b),
+    (0x1d1aa, 0x1d1ad),
+    (0x1d242, 0x1d244),
+    (0x1da00, 0x1da36),
+    (0x1da3b, 0x1da6c),
+    (0x1da75, 0x1da75),
+    (0x1da84, 0x1da84),
+    (0x1da9b, 0x1da9f),
+    (0x1daa1, 0x1daaf),
+    (0x1e000, 0x1e006),
+    (0x1e008, 0x1e018),
+    (0x1e01b, 0x1e021),
+    (0x1e023, 0x1e024),
+    (0x1e026, 0x1e02a),
+    (0x1e08f, 0x1e08f),
+    (0x1e130, 0x1e136),
+    (0x1e2ae, 0x1e2ae),
+    (0x1e2ec, 0x1e2ef),
+    (0x1e4ec, 0x1e4ef),
+    (0x1e5ee, 0x1e5ef),
+    (0x1e6e3, 0x1e6e3),
+    (0x1e6e6, 0x1e6e6),
+    (0x1e6ee, 0x1e6ef),
+    (0x1e6f5, 0x1e6f5),
+    (0x1e8d0, 0x1e8d6),
+    (0x1e944, 0x1e94a),
+    (0xe0100, 0xe01ef),
+]
+
+priv fn is_zw_cp(cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ZERO_WIDTH_RANGES.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cp < ZERO_WIDTH_RANGES[mid].0 { hi = mid }
+        else if cp > ZERO_WIDTH_RANGES[mid].1 { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn in_sm_ranges(cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = SPACING_MARK_RANGES.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cp < SPACING_MARK_RANGES[mid].0 { hi = mid }
+        else if cp > SPACING_MARK_RANGES[mid].1 { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn in_mark_ranges(cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = MARK_RANGES.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cp < MARK_RANGES[mid].0 { hi = mid }
+        else if cp > MARK_RANGES[mid].1 { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+/// Upstream `ansiCodeLength` for CSI/OSC/APC escape sequences (utils.ts).
+priv fn ansi_code_len(s: str, pos: u64) -> u64 {
+    if pos >= s.len() || s.byte(pos) != 0x1b { return 0 }
+    if pos + 1 >= s.len() { return 0 }
+    let next = s.byte(pos + 1)
+    if next == '[' {
+        let j = pos + 2
+        while j < s.len() {
+            let c = s.byte(j)
+            if c == 'm' || c == 'G' || c == 'K' || c == 'H' || c == 'J' { return j + 1 - pos }
+            j += 1
+        }
+        return 0
+    }
+    if next == ']' || next == '_' {
+        let j = pos + 2
+        while j < s.len() {
+            let c = s.byte(j)
+            if c == 7 { return j + 1 - pos }
+            if c == 0x1b && j + 1 < s.len() && s.byte(j + 1) == '\\' { return j + 2 - pos }
+            j += 1
+        }
+        return 0
+    }
+    0
+}
+
+/// Codepoints of a UTF-8 string.
+priv fn codepoints(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        out.push(std.text.Char(d.c))
+        at += d.len
+    }
+    out
+}
+
+/// Width of a single terminal-spacing codepoint using stdlib East Asian Width.
+priv fn scalar_width(cp: std.text.Char) -> u64 {
+    if cp < 32 || (cp >= 0x7f && cp < 0xa0) { return 0 }
+    if in_sm_ranges(cp) { return 1 }
+    if is_zw_cp(cp) { return 0 }
+    // Upstream `string-width` treats East Asian Ambiguous arrows, checks and box/block drawing as 1 cell.
+    if (cp >= 0x2190 && cp <= 0x21ff) || (cp >= 0x2500 && cp <= 0x259f) ||
+        (cp >= 0x2700 && cp <= 0x27bf) {
+        return 1
+    }
+    std.text.char_width(cp)
+}
+
+/// UAX #29 grapheme extend codepoints (Intl.Segmenter compatible).
+pub fn is_grapheme_extend(cp: u32) -> bool {
+    is_zw_cp(cp) || in_mark_ranges(cp) || is_combining(cp) || in_sm_ranges(cp) || cp == 0x20e3
+}
+
+/// End byte offset of the grapheme cluster starting at char boundary `start`.
+pub fn next_grapheme_end(s: str, start: u64) -> u64 {
+    if start >= s.len() { return s.len() }
+    let d = std.text.decode_char(s, start)
+    let cp0 = d.c
+    let end = start + d.len
+    if cp0 == 0x0d && end < s.len() && s.byte(end) == 0x0a { end += 1 }
+    let ri = cp0 >= 0x1f1e6 && cp0 <= 0x1f1ff
+    while end < s.len() {
+        let e = std.text.decode_char(s, end)
+        let c = e.c
+        if ri && c >= 0x1f1e6 && c <= 0x1f1ff {
+            end += e.len
+            ri = false
+            continue
+        }
+        ri = false
+        if c == 0x200d {
+            end += e.len
+            if end < s.len() { end += std.text.decode_char(s, end).len }
+            continue
+        }
+        if is_grapheme_extend(c) {
+            end += e.len
+            continue
+        }
+        break
+    }
+    end
+}
+
+/// Start byte offset of the grapheme cluster containing cursor `at`.
+pub fn prev_grapheme_start(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let pos: u64 = 0
+    let last: u64 = 0
+    while pos < at {
+        last = pos
+        pos = next_grapheme_end(s, pos)
+        if pos >= at { return last }
+    }
+    last
+}
+
+/// Exact upstream `clusterWidth` (packages/tui/src/utils.ts): grapheme width including
+/// RGI emoji, Indic conjuncts, Myanmar/Thai spacing marks and regional indicators.
+pub fn cluster_width(g: str) -> u64 {
+    if g.is_empty() { return 0 }
+    let cps = codepoints(g)
+    if cps.is_empty() { return 0 }
+    let all_sm = true
+    for cp in cps {
+        if !in_sm_ranges(cp) { all_sm = false; break }
+    }
+    if all_sm { return cps.len() }
+    let all_zw = true
+    for cp in cps {
+        if !is_zw_cp(cp) { all_zw = false; break }
+    }
+    if all_zw { return 0 }
+    // Emoji clusters (RGI_Emoji) occupy two cells.
+    let has_emoji = false
+    for cp in cps {
+        if (cp >= 0x1f000 && cp <= 0x1fbff) || (cp >= 0x2600 && cp <= 0x26ff) ||
+            (cp >= 0x2300 && cp <= 0x23ff) || cp == 0xfe0f || cp == 0x200d {
+            has_emoji = true
+            break
+        }
+    }
+    if has_emoji { return 2 }
+    let base: std.text.Char = 0
+    let base_idx: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < cps.len() {
+        if !is_zw_cp(cps[i]) {
+            base = cps[i]
+            base_idx = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found { return 0 }
+    if base >= 0x1f1e6 && base <= 0x1f1ff { return 2 }
+    let w = scalar_width(base)
+    let follows_mark = false
+    let j = base_idx + 1
+    while j < cps.len() {
+        let cp = cps[j]
+        if in_sm_ranges(cp) {
+            w += 1
+            follows_mark = false
+        } else if in_mark_ranges(cp) {
+            follows_mark = true
+        } else if !is_zw_cp(cp) && (follows_mark || (cp >= 0xff00 && cp <= 0xffef)) {
+            w += scalar_width(cp)
+            follows_mark = false
+        } else if !is_zw_cp(cp) && (cp == 0x0e33 || cp == 0x0eb3) {
+            w += 1
+            follows_mark = false
+        } else if !is_zw_cp(cp) {
+            follows_mark = false
+        }
+        j += 1
+    }
+    w
+}
+
+/// Visible cell width of a UTF-8 string, ignoring ANSI escapes (upstream `visibleWidth`).
+/// Tabs count as 3 cells; grapheme clusters use `cluster_width`.
+pub fn vis_width(s: str) -> u64 {
+    let clean = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let len = ansi_code_len(s, at)
+        if len > 0 {
+            at += len
+            continue
+        }
+        if s.byte(at) == '\t' {
+            clean.push("   ")
+            at += 1
+            continue
+        }
+        let d = std.text.decode_char(s, at)
+        clean.push(s[at..at + d.len])
+        at += d.len
+    }
+    let w: u64 = 0
+    let p: u64 = 0
+    while p < clean.len() {
+        let next = std.text.next_grapheme(clean, p)
+        w += cluster_width(clean[p..next])
+        p = next
+    }
+    w
+}
+
+/// OSC 8 hyperlink close sequence active in `prefix`, or "" (upstream `getActiveOsc8Close`).
+priv fn active_osc8_close(prefix: str) -> str {
+    let open = "\x1b]8;"
+    let close_bel = "\x1b]8;;\x07"
+    let close_st = "\x1b]8;;\x1b\\"
+    let last_open: i64 = -1
+    let last_close: i64 = -1
+    let i: u64 = 0
+    while i < prefix.len() {
+        let alen = ansi_code_len(prefix, i)
+        if alen > 0 {
+            let code = prefix[i..i + alen]
+            if code.starts_with(open) {
+                if code == close_bel || code == close_st { last_close = i.to_i64() }
+                else { last_open = i.to_i64() }
+            }
+            i += alen
+        } else {
+            i += 1
+        }
+    }
+    if last_open > last_close {
+        let at = last_open.to_u64()
+        if prefix[at..].ends_with("\x1b\\") { close_st } else { close_bel }
+    } else {
+        ""
+    }
+}
+
+/// Finalize a truncated result exactly like upstream `finalizeTruncatedResult`.
+priv fn finalize_truncated(prefix: str, prefix_width: u64, ellipsis: str, ellipsis_width: u64, max_width: u64, pad: bool) -> str {
+    let out = prefix.clone()
+    out.push(active_osc8_close(prefix))
+    out.push("\x1b[0m")
+    if !ellipsis.is_empty() {
+        out.push(ellipsis)
+        out.push("\x1b[0m")
+    }
+    if pad {
+        let left = max_width - prefix_width - ellipsis_width
+        if left > 0 { out.push(repeat(" ", left)) }
+    }
+    out
+}
+
+/// Truncate an ANSI-styled string to `max_width` visible cells (upstream `truncateToWidth`).
+pub fn truncate_to_width(s: str, max_width: u64, ellipsis: str) -> str {
+    truncate_to_width_padded(s, max_width, ellipsis, false)
+}
+
+/// Upstream `truncateToWidth(text, maxWidth, ellipsis, pad)` with optional full-width padding.
+pub fn truncate_to_width_padded(s: str, max_width: u64, ellipsis: str, pad: bool) -> str {
+    if max_width == 0 { return "" }
+    if s.is_empty() { return if pad { repeat(" ", max_width) } else { "" } }
+    let el_w = vis_width(ellipsis)
+    if el_w >= max_width {
+        let text_w = vis_width(s)
+        if text_w <= max_width {
+            return if pad { "${s}${repeat(" ", max_width - text_w)}" } else { s }
+        }
+        let clipped = clip_plain_to_width(ellipsis, max_width)
+        if clipped.1 == 0 { return if pad { repeat(" ", max_width) } else { "" } }
+        return finalize_truncated("", 0, clipped.0, clipped.1, max_width, pad)
+    }
+    let target = max_width - el_w
+    let result = ""
+    let pending = ""
+    let visible_so_far: u64 = 0
+    let kept: u64 = 0
+    let keep_prefix = true
+    let overflowed = false
+    let exhausted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let alen = ansi_code_len(s, i)
+        if alen > 0 {
+            pending.push(s[i..i + alen])
+            i += alen
+            continue
+        }
+        if s.byte(i) == '\t' {
+            if keep_prefix && kept + 3 <= target {
+                result.push(pending.clone())
+                pending = ""
+                result.push("\t")
+                kept += 3
+            } else {
+                keep_prefix = false
+                pending = ""
+            }
+            visible_so_far += 3
+            if visible_so_far > max_width { overflowed = true; break }
+            i += 1
+            continue
+        }
+        let next = std.text.next_grapheme(s, i)
+        let seg = s[i..next]
+        let cw = cluster_width(seg)
+        if keep_prefix && kept + cw <= target {
+            result.push(pending.clone())
+            pending = ""
+            result.push(seg)
+            kept += cw
+        } else {
+            keep_prefix = false
+            pending = ""
+        }
+        visible_so_far += cw
+        if visible_so_far > max_width { overflowed = true; break }
+        i = next
+    }
+    exhausted = !overflowed
+    if !overflowed && exhausted {
+        return if pad { "${s}${repeat(" ", max_width - visible_so_far)}" } else { s.clone() }
+    }
+    finalize_truncated(result, kept, ellipsis, el_w, max_width, pad)
+}
+
+/// Clip a plain (no ANSI) string to at most `max_width` cells.
+priv fn clip_plain_to_width(s: str, max_width: u64) -> (str, u64) {
+    let out = ""
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let next = std.text.next_grapheme(s, i)
+        let seg = s[i..next]
+        let cw = cluster_width(seg)
+        if w + cw > max_width { break }
+        out.push(seg)
+        w += cw
+        i = next
+    }
+    (out, w)
+}
+
+/// Extract a range of visible columns `[start_col, start_col+length)` (upstream `sliceByColumn`).
+pub fn slice_by_column(line: str, start_col: u64, length: u64) -> str {
+    if length == 0 { return "" }
+    let end_col = start_col + length
+    let out = ""
+    let pending = ""
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let alen = ansi_code_len(line, i)
+        if alen > 0 {
+            let code = line[i..i + alen]
+            if col >= start_col && col < end_col {
+                out.push(pending.clone())
+                out.push(code)
+                pending = ""
+            } else if col < start_col && !code.starts_with("\x1b_") {
+                pending.push(code)
+            }
+            i += alen
+            continue
+        }
+        let next = std.text.next_grapheme(line, i)
+        let seg = line[i..next]
+        let cw = if line.byte(i) == '\t' { 3 } else { cluster_width(seg) }
+        if col >= start_col && col < end_col && col + cw <= end_col {
+            out.push(pending.clone())
+            out.push(seg)
+            pending = ""
+        }
+        col += cw
+        i = next
+        if col >= end_col { break }
+    }
+    out
+}
+
+/// Pad a string with spaces to `width` visible cells (truncating if wider).
+pub fn pad_to_width(s: str, width: u64) -> str {
+    truncate_to_width_padded(s, width, "", true)
+}
+
+/// Sanitize control chars for single-line status display.
+pub fn sanitize_line(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        if !s.is_char_boundary(at) {
+            at += 1
+            continue
+        }
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if cp < 32 || cp == 127 {
+            out.push(" ")
+        } else {
+            out.push(s[at..at + d.len])
+        }
+        at += d.len
+    }
+    out.trim()
+}
+
+// =============================================================================
+// Raw mode / size / I/O — canonical std.sys.Tty + std.sys.Stdio services
+// =============================================================================
+
+
+/// Upstream `tui-alt-screen.ts` startup + `terminal.ts` capability/color queries.
+const ENTER_SEQUENCE: str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c\x1b[?25l\x1b]10;?\x07\x1b]11;?\x07\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]4;2;?\x07\x1b]4;3;?\x07\x1b]4;4;?\x07\x1b]4;5;?\x07\x1b]4;6;?\x07\x1b]4;7;?\x07\x1b]4;8;?\x07\x1b]4;9;?\x07\x1b]4;10;?\x07\x1b]4;11;?\x07\x1b]4;12;?\x07\x1b]4;13;?\x07\x1b]4;14;?\x07\x1b]4;15;?\x07\x1b[c"
+
+/// Upstream exit restore: synchronized output, mouse/paste/Kitty pop, alt-screen exit, cursor.
+const EXIT_SEQUENCE: str = "\x1b[?2026l\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[<u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0m"
+
+const ENTER_NO_ALT: str = "\x1b[?2004h\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c\x1b[?25l\x1b]10;?\x07\x1b]11;?\x07\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]4;2;?\x07\x1b]4;3;?\x07\x1b]4;4;?\x07\x1b]4;5;?\x07\x1b]4;6;?\x07\x1b]4;7;?\x07\x1b]4;8;?\x07\x1b]4;9;?\x07\x1b]4;10;?\x07\x1b]4;11;?\x07\x1b]4;12;?\x07\x1b]4;13;?\x07\x1b]4;14;?\x07\x1b]4;15;?\x07\x1b[c"
+
+const EXIT_NO_ALT: str = "\x1b[?2026l\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[<u\x1b[?25h\x1b[0m"
+
+/// Enter raw mode and enable bracketed paste + Kitty keyboard protocol query.
+/// Returns JSON `{ok, mode, error}`. Needs `std.sys.Tty` and `std.sys.Stdio`.
+pub fn terminal_enter() -> str needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    terminal_enter_with_alt(true)
+}
+
+/// Upstream `parseTerminalColorSchemeReport` (`terminal-colors.ts:85-91`):
+/// OSC `?997;1n` -> "dark", `?997;2n` -> "light" (possibly repeated).
+pub fn parse_terminal_color_scheme_report(data: str) -> str {
+    let body = data.clone()
+    let last = ""
+    while body.starts_with("\x1b[?997;1n") || body.starts_with("\x1b[?997;2n") {
+        if body.starts_with("\x1b[?997;1n") { last = "dark" } else { last = "light" }
+        body = body[9..].clone()
+    }
+    if !body.is_empty() { return "" }
+    last
+}
+
+/// Active agent directory (`--agent-dir` / `PI_CODING_AGENT_DIR`, else `$HOME/.pi/agent`).
+priv fn tty_agent_dir() -> str needs { std.sys.Env } {
+    pi_tui.theme.agent_dir("")
+}
+
+/// Per-process hidden TTY state (OSC 10/11/4 replies), keyed by PID.
+priv fn tty_state_path() -> str needs { std.sys.Env } {
+    let pid = std.os.current_pid()
+    "${tty_agent_dir()}/.tty-colors-${pid}.json"
+}
+
+pub fn tty_osc_state_load() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.read_text(tty_state_path()) catch { _ => "{}" }
+}
+
+/// Reported color-scheme from OSC `?997;1|2n` (upstream `consumeTerminalColorSchemeReport`).
+pub fn tty_reported_scheme_load() -> str needs { std.sys.Env, std.sys.Fs } {
+    jstr(jparse(tty_osc_state_load()), "scheme")
+}
+
+priv fn tty_osc_state_save(s: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = std.sys.Fs.write(tty_state_path(), std.bytes.of_str(s)) catch { _ => () }
+}
+
+/// Per-process hidden TTY live-render state, used by post-exit main-screen restoration.
+priv fn tty_live_state_path() -> str needs { std.sys.Env } {
+    "${tty_agent_dir()}/.tty-live-${std.os.current_pid()}.json"
+}
+
+pub fn tty_save_live_state(state_json: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = std.sys.Fs.write(tty_live_state_path(), std.bytes.of_str(state_json)) catch { _ => () }
+}
+
+pub fn tty_load_live_state() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.read_text(tty_live_state_path()) catch { _ => "{}" }
+}
+
+priv fn tty_cursor_path() -> str needs { std.sys.Env } {
+    "${tty_agent_dir()}/.tty-cursor-${std.os.current_pid()}.txt"
+}
+
+pub fn tty_save_cursor_addr(addr: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = std.sys.Fs.write(tty_cursor_path(), std.bytes.of_str(addr)) catch { _ => () }
+}
+
+pub fn tty_load_cursor_addr() -> str needs { std.sys.Env, std.sys.Fs } {
+    let a = std.sys.Fs.read_text(tty_cursor_path()) catch { _ => "" }
+    if a.is_empty() { "21;1".clone() } else { a.trim() }
+}
+
+priv fn tty_frame_path() -> str needs { std.sys.Env } {
+    "${tty_agent_dir()}/.tty-frame-${std.os.current_pid()}.json"
+}
+
+pub fn tty_save_frame_lines(lines: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let _ = std.sys.Fs.write(tty_frame_path(), std.bytes.of_str(jstr_arr_encode(lines))) catch { _ => () }
+}
+
+pub fn tty_load_frame_lines() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(tty_frame_path()) catch { _ => "[]" }
+    let out: Vec<str> = []
+    for v in jvalues(jparse(raw)) {
+        if v.is_str() { out.push(v.as_str() ?? "") }
+    }
+    out
+}
+
+priv fn tty_title() -> str needs { std.sys.Env, std.sys.Fs } {
+    let pwd = std.sys.Fs.resolve("/proc/self/cwd") catch { _ => (std.sys.Env.var("PWD") ?? "") }
+    if pwd.is_empty() { return "pi" }
+    let parts = pwd.split("/")
+    if parts.is_empty() { "pi" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn tty_system_notifications_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let settings = std.sys.Fs.read_text("${tty_agent_dir()}/settings.json") catch { _ => "" }
+    let v = jparse(settings)
+    jstr(v, "theme") == "system"
+}
+
+priv fn terminal_enter_sequence(alt_screen: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = if alt_screen { ENTER_SEQUENCE } else { ENTER_NO_ALT }
+    let scheme = if tty_system_notifications_enabled() { "\x1b[?2031h" } else { "" }
+    let with_scheme = base.replace("\x1b[?25l\x1b]10;?", "\x1b[?25l${scheme}\x1b]10;?")
+    "${with_scheme}\x1b[>4;2m\x1b]0;π - ${tty_title()}\x07"
+}
+
+/// Enter raw mode; `alt_screen=false` is used by upstream first-time setup in main screen.
+pub fn terminal_enter_with_alt(alt_screen: bool) -> str needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    tty_osc_state_save("{}")
+    let seq = terminal_enter_sequence(alt_screen)
+    let fd = std.os.from_raw(0)
+    let mode = std.sys.Tty.raw_mode(fd) catch {
+        _ => {
+            let _ = std.os.into_raw(move fd)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(seq)) catch { _ => () }
+            return jobj([jbool_field("ok", false), jstr_field("error", "raw_mode failed")])
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    // Store the saved TtyMode in a process-pinned box and return its handle.
+    let saved = std.hot.box_new<std.sys.TtyMode>(mode)
+    tty_osc_state_save(jobj([jnum_field("saved", saved), jbool_field("alt", alt_screen)]))
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(seq)) catch {
+        _ => ()
+    }
+    jobj([jbool_field("ok", true), jbool_field("raw", true), jnum_field("saved", saved)])
+}
+
+priv fn mode_byte(words: [u64; 9], at: u64) -> u64 {
+    (words[at / 8] >> ((at % 8) * 8)) & 0xff
+}
+
+priv fn set_mode_byte(move words: [u64; 9], at: u64, val: u64) -> [u64; 9] {
+    let idx = at / 8
+    let shift = (at % 8) * 8
+    let mask = 0xffu64 << shift
+    words[idx] = (words[idx] & ~mask) | ((val & 0xff) << shift)
+    words
+}
+
+priv fn mode_u32(words: [u64; 9], at: u64) -> u64 {
+    mode_byte(words, at) | (mode_byte(words, at + 1) << 8) |
+    (mode_byte(words, at + 2) << 16) | (mode_byte(words, at + 3) << 24)
+}
+
+priv fn set_mode_u32(move words: [u64; 9], at: u64, val: u64) -> [u64; 9] {
+    let i: u64 = 0
+    while i < 4 {
+        words = set_mode_byte(words, at + i, (val >> (i * 8)) & 0xff)
+        i += 1
+    }
+    words
+}
+
+/// Apply cfmakeraw + VMIN=0/VTIME=`tenths` in one TCSETSF so stdin reads time out
+/// instead of blocking, letting the TUI poll TIOCGWINSZ for pure SIGWINCH redraws.
+pub fn terminal_set_read_timeout(saved: u64, tenths: u64) -> str needs { std.sys.Tty, std.sys.Stdio, std.os.Libc } {
+    let result = "busy"
+    match std.hot.try_box_claim<std.sys.TtyMode>(saved) {
+        .Claimed { value } => {
+            let words = value.words
+            if std.os.target() is .Linux {
+                words = set_mode_u32(words, 0, mode_u32(words, 0) & ~0x05ebu64)
+                words = set_mode_u32(words, 4, mode_u32(words, 4) & ~0x1u64)
+                words = set_mode_u32(words, 8, (mode_u32(words, 8) & ~0x130u64) | 0x30u64)
+                words = set_mode_u32(words, 12, mode_u32(words, 12) & ~0x808bu64)
+                words = set_mode_byte(words, 22, tenths & 0xff)
+                words = set_mode_byte(words, 23, 0)
+            }
+            let fd = std.os.from_raw(0)
+            let r = try {
+                std.sys.Tty.restore(fd, std.sys.TtyMode { words })?
+                "ok"
+            } catch { _ => "fail" }
+            let _ = std.os.into_raw(move fd)
+            std.hot.box_put(saved, value)
+            result = r
+        },
+        .Invalid => result = "invalid",
+        .Busy => result = "busy",
+    }
+    result
+}
+
+/// Restore the terminal mode saved by `terminal_enter`, disable paste/Kitty, show cursor.
+pub fn terminal_exit(saved: u64) needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    terminal_exit_with_alt(saved, true)
+}
+
+/// Exact upstream SIGTERM / exit cleanup sequence plus post-exit main-screen frame.
+pub fn terminal_cleanup_sequence(alt_screen: bool, restore_title: bool) -> str needs { std.sys.Tty, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let scheme_off = if tty_system_notifications_enabled() { "\x1b[?2031l" } else { "" }
+    let title_seq = "\x1b]0;π - ${tty_title()}\x07"
+    // Upstream SIGTERM shutdown writes the title once before restore; normal exit restores it after.
+    let prefix = if restore_title { "${scheme_off}\x1b[<u\x1b[>4;0m" } else { "${title_seq}${scheme_off}\x1b[<u\x1b[>4;0m" }
+    let size = terminal_size()
+    let cols = ju64(jparse(size.clone()), "cols")
+    let rows = ju64(jparse(size), "rows")
+    // On signal shutdown upstream closes active overlays with a final alt-screen frame.
+    let live = tty_load_live_state()
+    let lv = jparse(live.clone())
+    let live_cfg = jstr(lv.clone(), "config")
+    let final_redraw = ""
+    let cursor = tty_load_cursor_addr()
+    let dlg = jget(lv.clone(), "dialog").encode()
+    let acv = jbool(jget(lv.clone(), "autocomplete"), "visible")
+    let etext = jstr(jget(lv.clone(), "editor"), "text")
+    let curparts = tty_load_cursor_addr().split(";")
+    let saved_col = if curparts.len() > 1 { pi_tui.terminal.ju64(jparse("{\"c\":${curparts[1]}}"), "c") } else { 1 }
+    let need_final = !jbool(lv.clone(), "helpExpanded") && ((!dlg.is_empty() && dlg != "null") || acv || saved_col != pi_tui.terminal.vis_width(etext) + 1)
+    if !restore_title && !live_cfg.is_empty() && live_cfg != "null" && need_final {
+        let clean = jobj([
+            ("editor", jobj([pi_tui.terminal.jstr_field("text", etext.clone()), pi_tui.terminal.jnum_field("cursor", etext.len())])),
+            pi_tui.terminal.jbool_field("firstRun", false),
+            pi_tui.terminal.jstr_field("contextFile", jstr(lv.clone(), "contextFile")),
+            pi_tui.terminal.jstr_field("gitBranch", jstr(lv.clone(), "gitBranch")),
+            ("theme", jget(lv.clone(), "theme").encode()),
+            ("dialog", "null"),
+            ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
+            ("messages", jget(lv.clone(), "messages").encode()),
+            ("pending", jget(lv.clone(), "pending").encode()),
+            ("status", "{\"text\":\"\"}"),
+            ("approval", "null"),
+            ("scrollY", jget(lv.clone(), "scrollY").encode()),
+            ("wheel", jget(lv.clone(), "wheel").encode()),
+            ("frames", "[]"),
+            ("actions", "[]"),
+            ("config", jquote(live_cfg)),
+            pi_tui.terminal.jstr_field("mode", "chat"),
+            pi_tui.terminal.jbool_field("running", false),
+            ("spinnerFrame", "0"),
+            ("error", "\"\""),
+            ("busy", "false"),
+            pi_tui.terminal.jnum_field("contextPercent", 0),
+            ("helpExpanded", "false"),
+            ("hotkeysVisible", "false"),
+            ("liveChatChildren", jquote(jstr(lv.clone(), "liveChatChildren"))),
+            ("liveUserLine", jquote(jstr(lv.clone(), "liveUserLine"))),
+            ("liveErrorHead", jquote(jstr(lv.clone(), "liveErrorHead"))),
+            ("liveErrorHint", jquote(jstr(lv.clone(), "liveErrorHint"))),
+        ])
+        let prev = tty_load_frame_lines()
+        let th = pi_tui.interactive.interactive_theme(clean.clone())
+        let next = pi_tui.tty_render.frame_lines(clean.clone(), cols, rows, th)
+        final_redraw = pi_tui.tty_render.render_diff(prev, next, false, clean, cols, rows)
+        let ed = jparse(jstr(lv.clone(), "editor"))
+        let etext = jstr(ed.clone(), "text")
+        let ecol = pi_tui.terminal.vis_width(etext) + 1
+        cursor = "${rows - 3};${ecol}"
+    }
+    let post = pi_tui.tty_render.post_exit_frame(cols, rows)
+    let alt_restore = if alt_screen {
+        "\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l"
+    } else {
+        ""
+    }
+    let title = if restore_title { title_seq.clone() } else { "".clone() }
+    let cparts = cursor.split(";")
+    let col = if cparts.len() > 1 { cparts[1].clone() } else { "1".clone() }
+    let cursor_frame = if final_redraw.is_empty() { "\x1b[?2026h\x1b[${cursor}H\x1b[?25l\x1b[?2026l" } else { "" }
+    "${prefix}${final_redraw}${cursor_frame}\x1b[?2026h\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?2026l\x1b[?25h\x1b[?2004l${alt_restore}\x1b[?2026h\x1b[0m\x1b]8;;\x07${post}\x1b[?2026l\x1b[3A\x1b[${col}G\x1b[?25l \x1b[4B\r\n\x1b[?25h\x1b[?2004l${title}"
+}
+
+/// Called from `terminal_read_chunk` when the runtime's SIGTERM latch fires.
+pub fn tty_handle_sigterm() needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let st = tty_osc_state_load()
+    let v = jparse(st)
+    let saved = ju64(v, "saved")
+    let alt = jbool(v, "alt")
+    terminal_exit_with_alt(saved, alt)
+    std.os.exit(0)
+}
+
+pub fn terminal_exit_with_alt(saved: u64, alt_screen: bool) needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    terminal_exit_with_alt_title(saved, alt_screen, false)
+}
+
+pub fn terminal_exit_with_alt_title(saved: u64, alt_screen: bool, restore_title: bool) needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(terminal_cleanup_sequence(alt_screen, restore_title))) catch {
+        _ => ()
+    }
+    match std.hot.try_box_into_inner<std.sys.TtyMode>(saved) {
+        .Some(mode) => {
+            let fd = std.os.from_raw(0)
+            let _ = std.sys.Tty.restore(fd, mode) catch {
+                _ => ()
+            }
+            let _ = std.os.into_raw(move fd)
+        },
+        .None => (),
+    }
+    tty_osc_state_save("{}")
+    match std.hot.try_box_into_inner<std.sys.TtyMode>(saved) {
+        .Some(mode) => {
+            let fd = std.os.from_raw(0)
+            let _ = std.sys.Tty.restore(fd, mode) catch {
+                _ => ()
+            }
+            let _ = std.os.into_raw(move fd)
+        },
+        .None => (),
+    }
+}
+
+/// Query terminal dimensions via TIOCGWINSZ; fall back to COLUMNS/LINES or 80x24.
+pub fn terminal_size() -> str needs { std.sys.Tty, std.sys.Env, std.os.Libc } {
+    let fd = std.os.from_raw(1)
+    let got = std.sys.Tty.winsize(fd) catch {
+        _ => {
+            let _ = std.os.into_raw(move fd)
+            return jobj([
+                jnum_field("cols", parse_env_u64("COLUMNS", 80)),
+                jnum_field("rows", parse_env_u64("LINES", 24)),
+            ])
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    let cols = got.cols.to_u64()
+    let rows = got.rows.to_u64()
+    jobj([
+        jnum_field("cols", if cols > 0 { cols } else { parse_env_u64("COLUMNS", 80) }),
+        jnum_field("rows", if rows > 0 { rows } else { parse_env_u64("LINES", 24) }),
+    ])
+}
+
+priv fn parse_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_u64_or(v, fallback),
+        .None => fallback,
+    }
+}
+
+pub fn escape_timeout_ms() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("SSH_CONNECTION").is_some() || std.sys.Env.var("SSH_TTY").is_some() {
+        100
+    } else {
+        10
+    }
+}
+
+pub const BRACKETED_PASTE_START: str = "\x1b[200~"
+pub const BRACKETED_PASTE_END: str = "\x1b[201~"
+
+/// Apply OSC 10/11/4 color replies and OSC `?997;1|2n` color-scheme reports from raw
+/// stdin to the hidden TTY state. Returns the reported scheme (empty when none).
+priv fn apply_osc_replies(chunk: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let scheme = parse_terminal_color_scheme_report(chunk)
+    let (seqs, _) = stdin_scan_sequences(chunk)
+    let st = tty_osc_state_load()
+    let v = jparse(st)
+    let fg = jget(v.clone(), "fg")
+    let bg = jget(v.clone(), "bg")
+    let pal = jget(v.clone(), "palette")
+    let prev_scheme = jstr(v.clone(), "scheme")
+    let eff_scheme = if scheme.is_empty() { prev_scheme } else { scheme.clone() }
+    let changed = !scheme.is_empty()
+    for s in seqs {
+        let parsed = jparse(parse_osc_color_response(s))
+        let target = jstr(parsed, "target")
+        if target.is_empty() { continue }
+        let rgb = jobj([
+            jnum_field("r", ju64(parsed, "r")),
+            jnum_field("g", ju64(parsed, "g")),
+            jnum_field("b", ju64(parsed, "b")),
+        ])
+        if target == "foreground" {
+            fg = jparse(rgb)
+            changed = true
+        } else if target == "background" {
+            bg = jparse(rgb)
+            changed = true
+        } else {
+            let idx = std.text.parse_u64(target) catch { _ => 255 }
+            if idx < 16 {
+                // Store palette entries in a JSON object keyed by index.
+                pal = set_palette_entry(pal, idx, rgb)
+                changed = true
+            }
+        }
+    }
+    if !changed { return "" }
+    let palette_arr: Vec<str> = []
+    let i: u64 = 0
+    while i < 16 {
+        let entry = jget(pal, "${i}")
+        palette_arr.push(if entry.is_null() { "null" } else { entry.encode() })
+        i += 1
+    }
+    tty_osc_state_save(jobj([
+        ("fg", fg.encode()),
+        ("bg", bg.encode()),
+        ("palette", jraw_arr_encode(palette_arr)),
+        jstr_field("scheme", eff_scheme),
+    ]))
+    scheme
+}
+
+priv fn set_palette_entry(pal: std.json.Value, idx: u64, move rgb: str) -> std.json.Value {
+    let obj = pal.encode()
+    let pairs: Vec<(str, str)> = []
+    match pal {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != "${idx}" { pairs.push((keys[i].clone(), values[i].encode())) }
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    pairs.push(("${idx}".clone(), rgb))
+    let _ = obj
+    jparse(jobj(pairs))
+}
+
+/// Read one chunk of raw input from stdin (UTF-8 lossy). Empty string means EOF.
+pub fn terminal_read_chunk(max_bytes: u64) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let cap = if max_bytes == 0 { 4096 } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let n = std.sys.Stdio.read_in(mut buf) catch {
+        _ => 0
+    }
+    if n == 0 { return "" }
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    // Upstream `handleTerminalInput` consumes pure OSC `?997;1|2n` reports before
+    // forwarding stdin to any key listener.
+    let scheme = apply_osc_replies(s)
+    if !scheme.is_empty() { return "" }
+    s
+}
+
+pub fn terminal_write(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s)) catch {
+        _ => ()
+    }
+}
+
+priv fn all_digits(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Extract complete raw escape sequences from `buf`, leaving any partial tail.
+/// Preserves OSC/DCS/APC terminators (BEL / ESC \\) exactly as upstream StdinBuffer.
+priv fn stdin_scan_sequences(buf: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < buf.len() {
+        if !buf.is_char_boundary(i) { break }
+        if buf.byte(i) != 0x1b {
+            let d = std.text.decode_char(buf, i)
+            out.push(buf[i..i + d.len].clone())
+            i += d.len
+            continue
+        }
+        if i + 1 >= buf.len() { break }
+        let next = buf.byte(i + 1)
+        if next == '[' {
+            let j = i + 2
+            while j < buf.len() && buf.byte(j) >= 0x20 && buf.byte(j) <= 0x3f { j += 1 }
+            while j < buf.len() && buf.byte(j) >= 0x20 && buf.byte(j) <= 0x2f { j += 1 }
+            if j >= buf.len() { break }
+            let final_b = buf.byte(j)
+            if final_b < 0x40 || final_b > 0x7e {
+                out.push("\x1b")
+                i += 1
+                continue
+            }
+            let seq = buf[i..j + 1].clone()
+            if seq.starts_with("\x1b[<") {
+                let parts = seq[3..seq.len() - 1].clone().split(";")
+                let mouse_ok = (seq.ends_with("M") || seq.ends_with("m")) && parts.len() == 3
+                if mouse_ok {
+                    for p in parts {
+                        if !all_digits(p) { mouse_ok = false }
+                    }
+                }
+                if !mouse_ok { break }
+            }
+            out.push(move seq)
+            i = j + 1
+            continue
+        }
+        if next == 'O' {
+            if i + 2 >= buf.len() { break }
+            out.push(buf[i..i + 3].clone())
+            i += 3
+            continue
+        }
+        if next == ']' || next == 'P' || next == '_' {
+            let j = i + 2
+            let term_len: u64 = 0
+            while j < buf.len() {
+                let c = buf.byte(j)
+                if c == 7 {
+                    term_len = 1
+                    break
+                }
+                if c == 0x1b && j + 1 < buf.len() && buf.byte(j + 1) == '\\' {
+                    term_len = 2
+                    break
+                }
+                j += 1
+            }
+            if term_len == 0 { break }
+            out.push(buf[i..j + term_len].clone())
+            i = j + term_len
+            continue
+        }
+        if next == 'M' {
+            if i + 5 >= buf.len() { break }
+            out.push(buf[i..i + 6].clone())
+            i += 6
+            continue
+        }
+        let d = std.text.decode_char(buf, i + 1)
+        let candidate = buf[i..i + 1 + d.len].clone()
+        // WezTerm ESC ESC [ ...: emit lone ESC and let the second ESC start the CSI.
+        if candidate == "\x1b\x1b" && i + 2 < buf.len() {
+            let nb = buf.byte(i + 2)
+            if nb == '[' || nb == ']' || nb == 'O' || nb == 'P' || nb == '_' {
+                out.push("\x1b")
+                i += 1
+                continue
+            }
+        }
+        out.push(candidate)
+        i += 1 + d.len
+    }
+    (out, buf[i..].clone())
+}
+
+/// Split raw stdin into complete terminal sequences: single keys, escape sequences,
+/// bracketed pastes and mouse reports. Returns JSON `{sequences, pending}`.
+/// Paste events are emitted as parsed key JSON `{key:"paste", seq:...}`.
+pub fn stdin_buffer_process(raw: str, pending: str) -> str {
+    // Pending starting with BRACKETED_PASTE_START encodes an unterminated paste.
+    if pending.starts_with(BRACKETED_PASTE_START) {
+        let pb = "${pending[BRACKETED_PASTE_START.len()..]}${raw}"
+        let idx = pb.find(BRACKETED_PASTE_END) ?? {
+            return jobj([
+                ("sequences", "[]"),
+                jstr_field("pending", "${BRACKETED_PASTE_START}${pb}"),
+            ])
+        }
+        let out: Vec<str> = [paste_event_json(pb[0..idx].clone())]
+        let rest = pb[idx + BRACKETED_PASTE_END.len()..].clone()
+        let (more, rem) = stdin_scan_sequences(rest)
+        for s in more { out.push(s.clone()) }
+        return jobj([("sequences", jstr_arr_encode(out)), jstr_field("pending", rem)])
+    }
+    let buf = "${pending}${raw}"
+    let si = buf.find(BRACKETED_PASTE_START) ?? {
+        let (out, rem) = stdin_scan_sequences(buf)
+        return jobj([("sequences", jstr_arr_encode(out)), jstr_field("pending", rem)])
+    }
+    let (pre, _) = stdin_scan_sequences(buf[0..si].clone())
+    let pb = buf[si + BRACKETED_PASTE_START.len()..].clone()
+    let ei = pb.find(BRACKETED_PASTE_END) ?? {
+        return jobj([
+            ("sequences", jstr_arr_encode(pre)),
+            jstr_field("pending", "${BRACKETED_PASTE_START}${pb}"),
+        ])
+    }
+    let out: Vec<str> = pre.clone()
+    out.push(paste_event_json(pb[0..ei].clone()))
+    let rest = pb[ei + BRACKETED_PASTE_END.len()..].clone()
+    let (more, rem) = stdin_scan_sequences(rest)
+    for s in more { out.push(s.clone()) }
+    jobj([("sequences", jstr_arr_encode(out)), jstr_field("pending", rem)])
+}
+
+priv fn paste_event_json(content: str) -> str {
+    jobj([
+        jstr_field("key", "paste"),
+        jstr_field("name", "paste"),
+        jbool_field("ctrl", false),
+        jbool_field("alt", false),
+        jbool_field("shift", false),
+        jstr_field("seq", content),
+    ])
+}
+
+/// Parse an OSC 10/11/4 color reply -> JSON `{target, r, g, b}` or `{}`.
+/// Upstream `terminal-colors.ts`: accepts `rgb:ffff/ffff/ffff`, `#rrggbb` and
+/// 16-bit `#rrrrggggbbbb` channel forms, BEL or ST terminator.
+pub fn parse_osc_color_response(data: str) -> str {
+    if !data.starts_with("\x1b]") { return "{}" }
+    let term = if data.ends_with("\x07") {
+        "\x07"
+    } else if data.ends_with("\x1b\\") {
+        "\x1b\\"
+    } else {
+        return "{}"
+    }
+    let body = data[2..data.len() - term.len()].clone()
+    let semi = body.rfind(";") ?? { return "{}" }
+    let target_raw = body[0..semi].clone()
+    let value = body[semi + 1..].clone().trim().clone()
+    let target = ""
+    if target_raw == "10" {
+        target = "foreground"
+    } else if target_raw == "11" {
+        target = "background"
+    } else if target_raw.len() >= 3 && target_raw.starts_with("4;") && all_digits(target_raw[2..].clone()) {
+        target = target_raw[2..].clone()
+    } else {
+        return "{}"
+    }
+    let rgb = parse_osc_color_value(value)
+    match rgb {
+        .Some((r, g, b)) => jobj([
+            jstr_field("target", target),
+            jnum_field("r", r),
+            jnum_field("g", g),
+            jnum_field("b", b),
+        ]),
+        .None => "{}",
+    }
+}
+
+priv fn parse_osc_color_value(value: str) -> Option<(u64, u64, u64)> {
+    if value.starts_with("#") {
+        let hex = value[1..].clone()
+        if hex.len() == 6 {
+            return parse_rgb_hex_channels(hex[0..2].clone(), hex[2..4].clone(), hex[4..6].clone())
+        }
+        if hex.len() == 12 {
+            return parse_osc_16bit_channels(hex)
+        }
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(value.clone())
+    let rgb_value = if lower.starts_with("rgb:") { value[4..].clone() }
+        else if lower.starts_with("rgba:") { value[5..].clone() }
+        else { value.clone() }
+    let parts = rgb_value.split("/")
+    if parts.len() != 3 { return .None }
+    match osc_channel_value(parts[0]) {
+        .Some(r) => match osc_channel_value(parts[1]) {
+            .Some(g) => match osc_channel_value(parts[2]) {
+                .Some(b) => .Some((r, g, b)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_osc_16bit_channels(hex: str) -> Option<(u64, u64, u64)> {
+    match osc_channel_value(hex[0..4].clone()) {
+        .Some(r) => match osc_channel_value(hex[4..8].clone()) {
+            .Some(g) => match osc_channel_value(hex[8..12].clone()) {
+                .Some(b) => .Some((r, g, b)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn osc_channel_value(channel: str) -> Option<u64> {
+    if channel.is_empty() || !is_hex_str(channel) { return .None }
+    let max_val: u64 = 16
+    let i: u64 = 1
+    while i < channel.len() {
+        max_val = max_val * 16
+        i += 1
+    }
+    let denom = (max_val - 1).to_f64()
+    if denom <= 0.0 { return .None }
+    let parsed = parse_hex_u64(channel)
+    .Some(((parsed.to_f64() / denom) * 255.0 + 0.5).floor().to_u64())
+}
+
+priv fn parse_rgb_hex_channels(r: str, g: str, b: str) -> Option<(u64, u64, u64)> {
+    if !is_hex_str(r) || !is_hex_str(g) || !is_hex_str(b) { return .None }
+    .Some((parse_hex_u8(r), parse_hex_u8(g), parse_hex_u8(b)))
+}
+
+priv fn is_hex_str(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let n = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else { (c - 'A' + 10).to_u64() }
+        v = v * 16 + n
+        i += 1
+    }
+    v
+}
+
+priv fn parse_hex_u8(s: str) -> u64 {
+    parse_hex_u64(s)
+}
+
+// =============================================================================
+// Key parsing (legacy + Kitty CSI-u + modifyOtherKeys + mouse + paste)
+// =============================================================================
+
+/// Parse one raw terminal sequence into `{key,name,ctrl,alt,shift,seq}`.
+/// `key` is a canonical pi KeyId (e.g. "ctrl+c", "alt+b", "up", "shift+tab",
+/// "mouseWheelUp", "mouseWheelDown", "paste").
+pub fn key_parse(bytes: str) -> str {
+    // Bracketed paste
+    if bytes.starts_with(BRACKETED_PASTE_START) && bytes.ends_with(BRACKETED_PASTE_END) {
+        let content = bytes[BRACKETED_PASTE_START.len()..bytes.len() - BRACKETED_PASTE_END.len()].clone()
+        return jobj([
+            jstr_field("key", "paste"),
+            jstr_field("name", "paste"),
+            jbool_field("ctrl", false),
+            jbool_field("alt", false),
+            jbool_field("shift", false),
+            jstr_field("seq", content),
+        ])
+    }
+
+    // SGR mouse wheel: ESC[<64;x;yM (down), ESC[<65;x;yM (up)
+    if bytes.starts_with("\x1b[<") && (bytes.ends_with("M") || bytes.ends_with("m")) {
+        let parts = bytes[3..bytes.len() - 1].clone().split(";")
+        if parts.len() == 3 {
+            let cb = parse_u64_or(parts[0], 0)
+            let col = parse_u64_or(parts[1], 0)
+            let row = parse_u64_or(parts[2], 0)
+            let pressed = bytes.ends_with("M")
+            let key = match cb {
+                64 => "mouseWheelUp",
+                65 => "mouseWheelDown",
+                _ => if pressed { "mousePress" } else { "mouseRelease" },
+            }
+            return jobj([
+                jstr_field("key", key),
+                jstr_field("name", key),
+                jbool_field("ctrl", (cb & 4) != 0),
+                jbool_field("alt", (cb & 2) != 0),
+                jbool_field("shift", (cb & 1) != 0),
+                jnum_field("col", col),
+                jnum_field("row", row),
+                jbool_field("pressed", pressed),
+                jstr_field("seq", ""),
+            ])
+        }
+    }
+
+    // Kitty keyboard protocol CSI-u: ESC[<cp>[:<shifted>[:<base>]][;mod[:event]]u
+    if bytes.starts_with("\x1b[") && bytes.ends_with("u") {
+        let body = bytes[2..bytes.len() - 1].clone()
+        let parts = body.split(";")
+        let cp_part = parts[0].split(":")
+        let cp = parse_u64_or(cp_part[0], 0)
+        let modbits = if parts.len() > 1 {
+            let raw = parse_u64_or(parts[1].split(":")[0], 1)
+            if raw > 0 { raw - 1 } else { 0 }
+        } else {
+            0
+        }
+        // Kitty modifier bits (0-indexed after -1): 1=shift, 2=alt, 4=ctrl, 8=super
+        let ctrl = (modbits & 4) != 0
+        let alt = (modbits & 2) != 0
+        let shift = (modbits & 1) != 0
+        if cp >= 32 && cp != 127 && !ctrl && !alt && cp <= 0x10ffff {
+            return jstr_key(std.text.from_scalar(cp.to_u32()), "", false, false, shift, bytes)
+        }
+        let mapped = kitty_codepoint_key(cp)
+        if !mapped.is_empty() {
+            let key = named_with_mods(mapped, ctrl, alt, shift)
+            return jstr_key(key, mapped, ctrl, alt, shift, bytes)
+        }
+        if cp >= 32 && cp != 127 && cp <= 0x10ffff {
+            let ch = std.text.from_scalar(cp.to_u32())
+            let base = if shift { std.text.ascii_lower_str(ch) } else { ch }
+            let key = base.clone()
+            if ctrl { key = "ctrl+${key}" }
+            if alt { key = "alt+${key}" }
+            if shift { key = "shift+${key}" }
+            return jstr_key(key, base, ctrl, alt, shift, bytes)
+        }
+    }
+
+    // modifyOtherKeys: ESC[27;<mod>;<cp>~
+    if bytes.starts_with("\x1b[27;") && bytes.ends_with("~") {
+        let parts = bytes[5..bytes.len() - 1].clone().split(";")
+        if parts.len() == 2 {
+            let raw = parse_u64_or(parts[0], 1)
+            let modbits = if raw > 0 { raw - 1 } else { 0 }
+            let cp = parse_u64_or(parts[1], 0)
+            let ctrl = (modbits & 4) != 0
+            let alt = (modbits & 2) != 0
+            let shift = (modbits & 1) != 0
+            if cp >= 32 && cp != 127 && !ctrl && !alt && cp <= 0x10ffff {
+                return jstr_key(std.text.from_scalar(cp.to_u32()), "", false, false, shift, bytes)
+            }
+            let mapped = kitty_codepoint_key(cp)
+            if !mapped.is_empty() {
+                let key = mapped.clone()
+                if ctrl { key = "ctrl+${key}" }
+                if alt { key = "alt+${key}" }
+                if shift { key = "shift+${key}" }
+                return jstr_key(key, mapped, ctrl, alt, shift, bytes)
+            }
+        }
+    }
+
+    let legacy = legacy_sequence(bytes)
+    if !legacy.is_empty() {
+        return parse_named_key(legacy, bytes)
+    }
+
+    if bytes.len() == 1 {
+        let c = bytes.byte(0)
+        if c == 0x1b { return jstr_key("escape", "escape", false, false, false, bytes) }
+        if c == '\t' { return jstr_key("tab", "tab", false, false, false, bytes) }
+        if c == '\r' || c == '\n' { return jstr_key("enter", "enter", false, false, false, bytes) }
+        if c == 0x7f || c == 8 { return jstr_key("backspace", "backspace", false, false, false, bytes) }
+        if c == 0 { return jstr_key("ctrl+space", "space", true, false, false, bytes) }
+        if c == 0x1c { return jstr_key("ctrl+\\", "\\", true, false, false, bytes) }
+        if c == 0x1d { return jstr_key("ctrl+]", "]", true, false, false, bytes) }
+        if c == 0x1f { return jstr_key("ctrl+-", "-", true, false, false, bytes) }
+        if c >= 1 && c <= 26 {
+            let letter = "abcdefghijklmnopqrstuvwxyz"[c.to_u64() - 1..c.to_u64()]
+            return jstr_key("ctrl+${letter}", letter, true, false, false, bytes)
+        }
+        if c >= 32 && c <= 126 {
+            return jstr_key(bytes, bytes, false, false, false, bytes)
+        }
+    }
+
+    if bytes.len() == 2 && bytes.byte(0) == 0x1b {
+        let c = bytes.byte(1)
+        if c >= 1 && c <= 26 {
+            let letter = "abcdefghijklmnopqrstuvwxyz"[c.to_u64() - 1..c.to_u64()]
+            return jstr_key("ctrl+alt+${letter}", letter, true, true, false, bytes)
+        }
+        if c == 0x7f || c == 8 {
+            return jstr_key("alt+backspace", "backspace", false, true, false, bytes)
+        }
+        if c == '\r' { return jstr_key("alt+enter", "enter", false, true, false, bytes) }
+        if c == ' ' { return jstr_key("alt+space", "space", false, true, false, bytes) }
+        if c == 'b' || c == 'B' { return jstr_key("alt+left", "left", false, true, false, bytes) }
+        if c == 'f' || c == 'F' { return jstr_key("alt+right", "right", false, true, false, bytes) }
+        if c == 'p' || c == 'P' { return jstr_key("alt+up", "up", false, true, false, bytes) }
+        if c == 'n' || c == 'N' { return jstr_key("alt+down", "down", false, true, false, bytes) }
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+            let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+            let ch = std.text.from_scalar(lower.to_u32())
+            return jstr_key("alt+${ch}", ch, false, true, false, bytes)
+        }
+    }
+
+    if !bytes.is_empty() && !bytes.contains("\x1b") {
+        return jstr_key(bytes, bytes, false, false, false, bytes)
+    }
+    jstr_key("", "", false, false, false, bytes)
+}
+
+/// Upstream `formatKeyNameWithModifiers`: modifier order shift, ctrl, alt.
+priv fn named_with_mods(base: str, ctrl: bool, alt: bool, shift: bool) -> str {
+    let key = base.clone()
+    if shift { key = "shift+${key}" }
+    if ctrl { key = "ctrl+${key}" }
+    if alt { key = "alt+${key}" }
+    key
+}
+
+priv fn jstr_key(key: str, name: str, ctrl: bool, alt: bool, shift: bool, seq: str) -> str {
+    jobj([
+        jstr_field("key", key),
+        jstr_field("name", name),
+        jbool_field("ctrl", ctrl),
+        jbool_field("alt", alt),
+        jbool_field("shift", shift),
+        ("seq", jquote(seq)),
+    ])
+}
+
+priv fn parse_named_plain(spec: str, seq: str) -> str {
+    jstr_key(spec, spec, false, false, false, seq)
+}
+
+priv fn parse_named_key(spec: str, seq: str) -> str {
+    let bar = spec.find("|") ?? { return parse_named_plain(spec, seq) }
+    let mods = spec[0..bar]
+    let base = spec[bar + 1..]
+    let ctrl = mods.contains("ctrl")
+    let alt = mods.contains("alt")
+    let shift = mods.contains("shift")
+    let key = base.clone()
+    if ctrl { key = "ctrl+${key}" }
+    if alt { key = "alt+${key}" }
+    if shift { key = "shift+${key}" }
+    jstr_key(key, base, ctrl, alt, shift, seq)
+}
+
+priv fn kitty_codepoint_key(cp: u64) -> str {
+    if cp == 13 || cp == 10 { return "enter" }
+    if cp == 9 { return "tab" }
+    if cp == 127 || cp == 8 { return "backspace" }
+    if cp == 27 { return "escape" }
+    if cp == 57352 { return "up" }
+    if cp == 57353 { return "down" }
+    if cp == 57354 { return "right" }
+    if cp == 57351 { return "left" }
+    if cp == 57348 { return "home" }
+    if cp == 57349 { return "end" }
+    if cp == 57366 { return "delete" }
+    if cp == 57367 { return "insert" }
+    if cp == 57363 { return "pageUp" }
+    if cp == 57364 { return "pageDown" }
+    if cp >= 57369 && cp <= 57380 {
+        return "f${cp - 57368}"
+    }
+    ""
+}
+
+priv fn legacy_sequence(s: str) -> str {
+    match s {
+        "\x1b[A" => "up",
+        "\x1b[B" => "down",
+        "\x1b[C" => "right",
+        "\x1b[D" => "left",
+        "\x1bOA" => "up",
+        "\x1bOB" => "down",
+        "\x1bOC" => "right",
+        "\x1bOD" => "left",
+        "\x1b[H" | "\x1bOH" | "\x1b[1~" => "home",
+        "\x1b[F" | "\x1bOF" | "\x1b[4~" => "end",
+        "\x1b[Z" => "shift|tab",
+        "\x1b[2~" => "insert",
+        "\x1b[3~" => "delete",
+        "\x1b[5~" => "pageUp",
+        "\x1b[6~" => "pageDown",
+        "\x1b[a" => "shift|up",
+        "\x1b[b" => "shift|down",
+        "\x1b[c" => "shift|right",
+        "\x1b[d" => "shift|left",
+        "\x1bOa" => "ctrl|up",
+        "\x1bOb" => "ctrl|down",
+        "\x1bOc" => "ctrl|right",
+        "\x1bOd" => "ctrl|left",
+        "\x1b[5$" => "shift|pageUp",
+        "\x1b[6$" => "shift|pageDown",
+        "\x1b[7$" => "shift|home",
+        "\x1b[8$" => "shift|end",
+        "\x1bOP" | "\x1b[11~" | "\x1b[[A" => "f1",
+        "\x1b[OQ" | "\x1b[12~" | "\x1b[[B" => "f2",
+        "\x1b[OR" | "\x1b[13~" | "\x1b[[C" => "f3",
+        "\x1b[OS" | "\x1b[14~" | "\x1b[[D" => "f4",
+        "\x1b[15~" | "\x1b[[E" => "f5",
+        "\x1b[17~" => "f6",
+        "\x1b[18~" => "f7",
+        "\x1b[19~" => "f8",
+        "\x1b[20~" => "f9",
+        "\x1b[21~" => "f10",
+        "\x1b[23~" => "f11",
+        "\x1b[24~" => "f12",
+        "\x1bOM" => "enter",
+        "\x1b[E" | "\x1bOE" => "clear",
+        _ => "",
+    }
+}
+
+/// Check whether a parsed key JSON matches one or more pipe-separated pi KeyIds.
+pub fn key_matches(parsed_json: str, key_id: str) -> bool {
+    let v = jparse(parsed_json)
+    let key = jstr(v, "key")
+    if key.is_empty() { return false }
+    let ctrl = jbool(v, "ctrl")
+    let alt = jbool(v, "alt")
+    let shift = jbool(v, "shift")
+    let name = jstr(v, "name")
+    for cand in key_id.split("|") {
+        let c = cand.trim()
+        if c.is_empty() { continue }
+        if c == key { return true }
+        let have_ctrl = false
+        let have_alt = false
+        let have_shift = false
+        let base = c.clone()
+        loop {
+            if base.starts_with("ctrl+") {
+                have_ctrl = true
+                base = base[5..].clone()
+            } else if base.starts_with("alt+") {
+                have_alt = true
+                base = base[4..].clone()
+            } else if base.starts_with("shift+") {
+                have_shift = true
+                base = base[6..].clone()
+            } else {
+                break
+            }
+        }
+        if base.eq_ignore_ascii_case(name) &&
+            ctrl == have_ctrl && alt == have_alt && shift == have_shift {
+            return true
+        }
+    }
+    false
+}
+
+// =============================================================================
+// Wheel scroll accelerator (packages/tui/src/wheel-scroll.ts + 0.0.28 smooth semantics)
+// =============================================================================
+
+const BURST_GAP_MS: u64 = 5
+const GESTURE_GAP_MS: u64 = 200
+const REFERENCE_GAP_MS: u64 = 100
+const MAX_AUTO_LINES: u64 = 6
+
+/// State JSON: `{lines:"auto"|number, lastTime, lastDirection, averageGap, carry, accelerate}`.
+/// Exact upstream `WheelScrollAccelerator` state (packages/tui/src/wheel-scroll.ts).
+pub fn wheel_state_new(auto_mode: bool) -> str {
+    wheel_state_with(if auto_mode { "auto" } else { "3" }, true)
+}
+
+/// Construct an accelerator with an explicit line count (`"auto"` or a whole number) and acceleration flag.
+pub fn wheel_state_with(lines: str, accelerate: bool) -> str {
+    jobj([
+        jstr_field("lines", lines),
+        jnum_field("lastTime", std.u64.MAX),
+        jnum_field("lastDirection", 0),
+        ("averageGap", "0.0"),
+        ("carry", "0.0"),
+        jbool_field("accelerate", accelerate),
+    ])
+}
+
+/// Return `{lines:u64, state:str}` for a wheel event at `now_ms` with direction -1/1.
+/// Exact port of `WheelScrollAccelerator.next`: fixed lines ignore timing; auto mode follows
+/// velocity with fractional carry, burst gap 5 ms, gesture gap 200 ms, cap 6 lines.
+pub fn wheel_next(move state_json: str, direction: i64, now_ms: u64) -> str {
+    let v = jparse(state_json)
+    let lines_mode = jstr(v, "lines")
+    let accelerate = jbool(v, "accelerate")
+    if lines_mode != "auto" {
+        let n = parse_u64_or(lines_mode, 1)
+        return jobj([jnum_field("lines", if n > 0 { n } else { 1 }), ("state", jquote(state_json))])
+    }
+    if !accelerate {
+        return jobj([jnum_field("lines", 1), ("state", jquote(state_json))])
+    }
+    let last_time = ju64(v, "lastTime")
+    let last_dir = jget(v, "lastDirection").as_i64() ?? 0
+    let has_last = last_time != std.u64.MAX
+    let gap = if has_last && now_ms >= last_time { now_ms - last_time } else { std.u64.MAX }
+    let same_gesture = direction == last_dir && gap <= GESTURE_GAP_MS
+    let avg_gap = jf64(v, "averageGap")
+    let carry = jf64(v, "carry")
+    let result: u64 = 1
+    let new_avg = avg_gap
+    let new_carry = carry
+    if same_gesture && gap >= BURST_GAP_MS {
+        new_avg = if avg_gap == 0.0 { gap.to_f64() } else { (avg_gap + gap.to_f64()) / 2.0 }
+        let lines = min_f64(MAX_AUTO_LINES.to_f64(), max_f64(1.0, REFERENCE_GAP_MS.to_f64() / new_avg)) + carry
+        let whole = lines.floor()
+        new_carry = lines - whole
+        result = whole.to_u64()
+    } else if !same_gesture {
+        new_avg = 0.0
+        new_carry = 0.0
+    }
+    let new_state = jobj([
+        jstr_field("lines", "auto"),
+        jnum_field("lastTime", now_ms),
+        ("lastDirection", "${direction}"),
+        ("averageGap", "${new_avg}"),
+        ("carry", "${new_carry}"),
+        jbool_field("accelerate", accelerate),
+    ])
+    jobj([jnum_field("lines", result), ("state", jquote(new_state))])
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// Exact 0.0.28 `motion.WheelCurve.Chromium` ease (`cubic-bezier(0.42, 0, 0.58, 1)`):
+/// evaluates `motion.WheelEase.new(from, to, scale, .Chromium)` at normalized time `t`.
+pub fn wheel_ease_value(from: f64, to: f64, t: f64) -> f64 {
+    if t <= 0.0 { return from }
+    if t >= 1.0 { return to }
+    let param = wheel_bezier_solve(t, 0.42, 0.58)
+    let y = wheel_bezier_coord(param, 0.0, 1.0)
+    from + (to - from) * y
+}
+
+priv fn wheel_bezier_coord(t: f64, p1: f64, p2: f64) -> f64 {
+    let s = 1.0 - t
+    3.0 * s * t * (s * p1 + t * p2) + t * t * t
+}
+
+priv fn wheel_bezier_rate(t: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    let a = 1.0 - c - b
+    (3.0 * a * t + 2.0 * b) * t + c
+}
+
+priv fn wheel_bezier_solve(u: f64, x1: f64, x2: f64) -> f64 {
+    if !(u > 0.0) { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let mut_t = u
+    let i: u64 = 0
+    while i < 8 {
+        let coord = wheel_bezier_coord(mut_t, x1, x2)
+        if coord == u { return mut_t }
+        let rate = wheel_bezier_rate(mut_t, x1, x2)
+        if rate.abs() < 1.0e-6 { break }
+        let step = (coord - u) / rate
+        mut_t = mut_t - step
+        if !(mut_t >= 0.0 && mut_t <= 1.0) { break }
+        let gap = if mut_t < 1.0 - mut_t { mut_t } else { 1.0 - mut_t }
+        if step.abs() <= 1.0e-12 * gap { return mut_t }
+        i += 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = 1.0f64.to_bits()
+    let bits = lo
+    while hi - bits > 1 {
+        let mid_bits = bits + ((hi - bits) >> 1)
+        let mid = std.f64.from_bits(mid_bits)
+        let coord = wheel_bezier_coord(mid, x1, x2)
+        if coord == u { return mid }
+        if coord < u { bits = mid_bits } else { hi = mid_bits }
+    }
+    let lo_t = std.f64.from_bits(bits)
+    let hi_t = std.f64.from_bits(hi)
+    if (wheel_bezier_coord(lo_t, x1, x2) - u).abs() <= (wheel_bezier_coord(hi_t, x1, x2) - u).abs() {
+        lo_t
+    } else {
+        hi_t
+    }
+}
+
+// =============================================================================
+// Program status / resume (OSC 7501, SIGWINCH resume)
+// =============================================================================
+
+pub const PROGRAM_STATUS_QUERY: str = "\x1b]7501;?\x1b\\"
+pub const PROGRAM_PROGRESS_ACTIVE: str = "\x1b]9;4;3\x07"
+pub const PROGRAM_PROGRESS_CLEAR: str = "\x1b]9;4;0\x07"
+pub const ALT_SCREEN_ENTER: str = "\x1b[?1049h"
+pub const ALT_SCREEN_EXIT: str = "\x1b[?1049l"
+pub const HIDE_CURSOR: str = "\x1b[?25l"
+pub const SHOW_CURSOR: str = "\x1b[?25h"
+pub const CLEAR_SCREEN: str = "\x1b[2J\x1b[H"
+
+pub fn format_program_status(kind: str, detail: str) -> str {
+    "\x1b]7501;${kind}${if detail.is_empty() { "" } else { ":${detail}" }}\x07"
+}
+
+pub fn is_program_status_reply(data: str) -> bool {
+    data.starts_with("\x1b]7501;") && (data.ends_with("\x07") || data.ends_with("\x1b\\"))
+}

@@ -1,0 +1,772 @@
+/// F4 derived tests from upstream packages/ai tests for newly ported capabilities:
+/// image/classifier catalogs, media APIs, OAuth flows, cache warming, utilities/overflow/estimation,
+/// provider auth/compat helpers.
+namespace pi_providers.f4_port_tests
+
+priv fn pj(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return f }
+        if x.as_u64() is .Some(u) { return u.to_f64() }
+    }
+    0.0
+}
+
+test "image and classifier catalogs match upstream model counts and accessors" {
+    let imgs = pj(pi_providers.catalog_types.image_models_json())
+    assert imgs.is_array()
+    assert imgs.len() == 92u64
+    let clfs = pj(pi_providers.catalog_types.classifier_models_json())
+    assert clfs.is_array()
+    assert clfs.len() == 122u64
+    let img_provs = pj(pi_providers.catalog_types.get_image_providers())
+    assert img_provs.len() == 2u64
+    let flux = pj(pi_providers.catalog_types.get_image_model("openrouter", "black-forest-labs/flux-3-1-image"))
+    assert jstr(flux, "type") == "image"
+    assert jstr(flux, "api") == "openrouter-images"
+    let jev = pj(pi_providers.catalog_types.get_classifier_model("typesafe", "jev-latest"))
+    assert jstr(jev, "type") == "classifier"
+    assert jstr(jev, "api") == "typesafe-system-one"
+    assert jnum(jev, "contextWindow") == 64000.0
+    let im_models = pj(pi_providers.catalog_types.get_image_models("openrouter"))
+    assert im_models.len() > 60u64
+    let cf_models = pj(pi_providers.catalog_types.get_classifier_models("cloudflare-workers-ai"))
+    assert cf_models.len() > 0u64
+    let missing = pj(pi_providers.catalog_types.get_image_model("openrouter", "nope"))
+    assert missing == .Null
+    assert pi_providers.images.has_image_api("pi-image")
+    assert pi_providers.images.has_image_api("openrouter-images")
+    assert !pi_providers.images.has_image_api("bogus")
+    assert pi_providers.classifiers.has_classifier_api("typesafe-system-one")
+    assert pi_providers.classifiers.has_classifier_api("llama-cpp-classify")
+    assert !pi_providers.classifiers.has_classifier_api("bogus")
+    // flattenModelCatalog groups by type and id
+    let groups = r#"{"api1":{"chat:a":{"type":"chat","id":"a","name":"A"},"image:b":{"type":"image","id":"b","name":"B"}},"api2":{"classifier:c":{"type":"classifier","id":"c","name":"C"}}}"#
+    let flat_img = pj(pi_providers.catalog_types.flatten_model_catalog(groups, "image"))
+    assert flat_img.is_object()
+    assert flat_img.get_view("b") is .Some(_)
+    let flat_chat = pj(pi_providers.catalog_types.flatten_model_catalog(groups, "chat"))
+    assert flat_chat.get_view("a") is .Some(_)
+    let flat_clf = pj(pi_providers.catalog_types.flatten_model_catalog(groups, "classifier"))
+    assert flat_clf.get_view("c") is .Some(_)
+}
+
+test "Pi Image posts canonical request and trusts provider cost" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/image", 200, r#"{"output":[{"type":"text","text":"Here is your fox."},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"usage":{"input":15,"output":1290,"cacheRead":0,"cacheWrite":0,"reasoning":200,"imageOutput":1000,"totalTokens":1305,"cost":{"input":0.0000045,"output":0.003225,"cacheRead":0,"cacheWrite":0,"total":0.0032295,"totalFromProvider":true}},"responseId":"gen-img-1"}"#)
+        let model = r#"{"type":"image","id":"nano-banana","name":"Nano Banana","api":"pi-image","provider":"radius","baseUrl":"https://radius.example/v1","input":["text","image"],"output":["image","text"],"cost":{"input":0.3,"output":2.5,"cacheRead":0.03,"cacheWrite":0.083333}}"#
+        let context = r#"{"input":[{"type":"text","text":"A red fox in the snow"}]}"#
+        let opts = r#"{"apiKey":"radius-key","aspectRatio":"16:9","size":"2K","sessionId":"sess-1","metadata":{"tag":"demo"}}"#
+        let out = pi_providers.images.generate_pi_image(model, context, opts)
+        let v = pj(out)
+        assert jstr(v, "stopReason") == "stop"
+        assert jstr(v, "responseId") == "gen-img-1"
+        assert jstr(v, "provider") == "radius"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].url == "https://radius.example/v1/image"
+        let body = sent[0u64].body
+        let body_text = match body { http.ClientBody.Json { data } => data.clone(), http.ClientBody.Text { data } => data.clone(), _ => "" }
+        let req = pj(body_text)
+        assert jstr(req, "model") == "nano-banana"
+        let ropts = req.get_view("options") ?? std.json.Value.Null
+        assert jstr(ropts, "aspectRatio") == "16:9"
+        assert jstr(ropts, "sessionId") == "sess-1"
+        let usage = v.get_view("usage") ?? std.json.Value.Null
+        assert jnum(usage, "reasoning") == 200.0
+        assert jnum(usage, "imageOutput") == 1000.0
+        let cost = usage.get_view("cost") ?? std.json.Value.Null
+        assert jbool(cost, "totalFromProvider")
+        assert jnum(cost, "total") > 0.00322 && jnum(cost, "total") < 0.00324
+    }
+}
+
+test "Pi Image computes cost without reported cost and rejects bad blocks/images" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/image", 200, r#"{"output":[{"type":"image","data":"AAAA","mimeType":"image/png"}],"usage":{"input":1000,"output":2000,"cacheRead":0,"cacheWrite":0,"totalTokens":3000}}"#)
+        let model = r#"{"type":"image","id":"m","api":"pi-image","provider":"radius","baseUrl":"https://radius.example/v1","input":["text"],"output":["image"],"cost":{"input":0.3,"output":2.5,"cacheRead":0,"cacheWrite":0}}"#
+        let ctx = r#"{"input":[{"type":"text","text":"x"}]}"#
+        let out = pj(pi_providers.images.generate_pi_image(model, ctx, r#"{"apiKey":"k"}"#))
+        let usage = out.get_view("usage") ?? std.json.Value.Null
+        let cost = usage.get_view("cost") ?? std.json.Value.Null
+        assert jnum(cost, "input") > 0.000299 && jnum(cost, "input") < 0.000301
+        assert jnum(cost, "output") > 0.00499 && jnum(cost, "output") < 0.00501
+        assert usage.get_view("reasoning") is .None
+        // text-only model rejects image input before sending
+        http.ClientStubCtrl.clear_requests()
+        let ctx_img = r#"{"input":[{"type":"image","data":"AAAA","mimeType":"image/png"}]}"#
+        let bad = pj(pi_providers.images.generate_pi_image(model, ctx_img, r#"{"apiKey":"k"}"#))
+        assert jstr(bad, "stopReason") == "error"
+        assert jstr(bad, "errorMessage").contains("does not support image input")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "OpenRouter Images request shape and parsing failures" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v1/images", 200, r#"{"created":1790885807,"data":[{"b64_json":"ZmFrZS1wbmc=","media_type":"image/png"}],"usage":{"prompt_tokens":12,"completion_tokens":4175,"total_tokens":4187,"cost":0.041}}"#)
+        let model = r#"{"type":"image","id":"black-forest-labs/flux-3-image","name":"FLUX 3 Image","api":"openrouter-images","provider":"openrouter","baseUrl":"https://openrouter.ai/api/v1","input":["text","image"],"output":["image"],"cost":{"input":0,"output":0,"imageOutput":9.82,"cacheRead":0,"cacheWrite":0}}"#
+        let ctx = r#"{"input":[{"type":"text","text":"Generate a dog"},{"type":"image","mimeType":"image/jpeg","data":"/9j/4AAQ"}]}"#
+        let out = pj(pi_providers.images.generate_openrouter_images(model, ctx, r#"{"apiKey":"test","aspectRatio":"16:9","size":"2K"}"#))
+        assert jstr(out, "stopReason") == "stop"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0u64].url == "https://openrouter.ai/api/v1/images"
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        assert jstr(req, "model") == "black-forest-labs/flux-3-image"
+        assert jstr(req, "prompt") == "Generate a dog"
+        assert jstr(req, "response_format") == "b64_json"
+        assert jstr(req, "aspect_ratio") == "16:9"
+        assert jstr(req, "resolution") == "2K"
+        let refs = req.get_view("input_references") ?? std.json.Value.Null
+        assert refs.len() == 1u64
+        let usage = out.get_view("usage") ?? std.json.Value.Null
+        assert jnum(usage, "input") == 12.0
+        assert jnum(usage, "output") == 4175.0
+        let cost = usage.get_view("cost") ?? std.json.Value.Null
+        assert jbool(cost, "totalFromProvider")
+        assert jnum(cost, "total") == 0.041
+        assert usage.get_view("imageOutput") is .None
+    }
+}
+
+test "OpenRouter chat images maps modalities/image_config and finish errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"id":"img-1","usage":{"prompt_tokens":12,"completion_tokens":34,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"finish_reason":"stop","message":{"content":"Here is your image.","images":[{"image_url":"data:image/png;base64,ZmFrZS1wbmc="}]}}]}"#)
+        let model = r#"{"type":"image","id":"google/gemini-3.1-flash-image-preview","api":"openrouter-chat-images","provider":"openrouter","baseUrl":"https://openrouter.ai/api/v1","input":["text","image"],"output":["text","image"],"cost":{"input":0.015,"output":0.03,"cacheRead":0,"cacheWrite":0}}"#
+        let ctx = r#"{"input":[{"type":"text","text":"Generate a dog"}]}"#
+        let out = pj(pi_providers.images.generate_openrouter_chat_images(model, ctx, r#"{"apiKey":"test"}"#))
+        assert jstr(out, "stopReason") == "stop"
+        assert jstr(out, "responseId") == "img-1"
+        let output = out.get_view("output") ?? std.json.Value.Null
+        assert output.len() == 2u64
+        let sent = http.ClientStubCtrl.requests()
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        assert jbool(req, "stream") == false
+        let mods = req.get_view("modalities") ?? std.json.Value.Null
+        assert mods.len() == 2u64
+        // finish_reason error with native reason
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, r#"{"id":"g","choices":[{"finish_reason":"error","native_finish_reason":"IMAGE_SAFETY","message":{"role":"assistant","content":null}}]}"#)
+        let err = pj(pi_providers.images.generate_openrouter_chat_images(model, ctx, r#"{"apiKey":"test"}"#))
+        assert jstr(err, "stopReason") == "error"
+        assert jstr(err, "errorMessage") == "Provider finish_reason: error (native_finish_reason: IMAGE_SAFETY)"
+    }
+}
+
+test "TypeSafe System One and OpenRouter image routing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/systemone", 200, r#"{"answers":{"category":{"type":"choice","choice":"success","probabilities":{"success":0.9,"failure":0.1},"confidence":0.8},"satisfaction":{"type":"score","score":2,"confidence":0.7},"approved":{"type":"noul","noul":0.95}},"usage":{"input_tokens":308,"output_tokens":23}}"#)
+        let model = r#"{"type":"classifier","id":"jev-latest","api":"typesafe-system-one","provider":"typesafe","baseUrl":"https://api.typesafe.ai/v1/","input":["text"],"cost":{"input":0.042,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":64000}"#
+        let ctx = r#"{"state":{"text":"ok"},"questions":{"category":{"type":"choice","instructions":"Classify","criteria":{"success":"Successful","failure":"Failed"}},"satisfaction":{"type":"score","instructions":"Score","criteria":["low","neutral","high"]},"approved":{"type":"bool","instructions":"Approve?","criteria":{"true":"Approval","false":"No approval"}}}}"#
+        let out = pj(pi_providers.classifiers.classify_system_one("typesafe-system-one", model, ctx, r#"{"apiKey":"secret","maxRetries":0}"#))
+        assert jstr(out, "stopReason") == "stop"
+        let ans = out.get_view("answers") ?? std.json.Value.Null
+        let approved = ans.get_view("approved") ?? std.json.Value.Null
+        assert jstr(approved, "type") == "bool"
+        assert jnum(approved, "probability") == 0.95
+        let usage = out.get_view("usage") ?? std.json.Value.Null
+        assert jnum(usage, "input") == 308.0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0u64].url == "https://api.typesafe.ai/v1/systemone"
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        let questions = req.get_view("questions") ?? std.json.Value.Null
+        let aq = questions.get_view("approved") ?? std.json.Value.Null
+        assert jstr(aq, "type") == "noul"
+    }
+}
+
+test "System One images assets and OpenRouter state-image-urls" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/systemone", 200, r#"{"answers":{"approved":{"type":"noul","noul":0.9}}}"#)
+        let model = r#"{"type":"classifier","id":"jev-latest","api":"typesafe-system-one","provider":"typesafe","baseUrl":"https://api.typesafe.ai/v1","input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":64000}"#
+        let ctx = r#"{"state":{"a":1},"questions":{"approved":{"type":"bool","instructions":"x","criteria":{"true":"","false":""}}},"images":[{"type":"image","data":"cG5n","mimeType":"image/png"}]}"#
+        let out = pj(pi_providers.classifiers.classify_system_one("typesafe-system-one", model, ctx, r#"{"apiKey":"secret","maxRetries":0}"#))
+        assert jstr(out, "stopReason") == "stop"
+        let sent = http.ClientStubCtrl.requests()
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        let state = req.get_view("state") ?? std.json.Value.Null
+        assert state.len() == 2u64
+        let assets = req.get_view("assets") ?? std.json.Value.Null
+        let asset = assets.get_view("<image-1>") ?? std.json.Value.Null
+        assert jstr(asset, "format") == "png"
+        assert jstr(asset, "data_base64") == "cG5n"
+        assert sent[0u64].headers.get("typesafe-danger-zone-images") == .Some("true")
+    }
+}
+
+test "Cloudflare Workers AI System One envelope and errors" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/client/v4/accounts/a/ai/run", 200, r#"{"success":true,"errors":[],"result":{"state":"Completed","result":{"answers":{"approved":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"output_tokens":1}}}}"#)
+        let model = r#"{"type":"classifier","id":"typesafe/jev","api":"cloudflare-workers-ai-system-one","provider":"cloudflare-workers-ai","baseUrl":"https://api.cloudflare.com/client/v4/accounts/a/ai","input":["text"],"cost":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":64000}"#
+        let ctx = r#"{"state":{"a":1},"questions":{"approved":{"type":"bool","instructions":"x","criteria":{"true":"","false":""}}}}"#
+        let out = pj(pi_providers.classifiers.classify_system_one("cloudflare-workers-ai-system-one", model, ctx, r#"{"apiKey":"k","maxRetries":0}"#))
+        assert jstr(out, "stopReason") == "stop"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0u64].url == "https://api.cloudflare.com/client/v4/accounts/a/ai/run"
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        assert jstr(req, "model") == "typesafe/jev"
+        assert req.get_view("input") is .Some(_)
+        // incomplete run
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/client/v4/accounts/a/ai/run", 200, r#"{"success":true,"errors":[],"result":{"state":"Queued","result":null}}"#)
+        let bad = pj(pi_providers.classifiers.classify_system_one("cloudflare-workers-ai-system-one", model, ctx, r#"{"apiKey":"k","maxRetries":0}"#))
+        assert jstr(bad, "stopReason") == "error"
+        assert jstr(bad, "errorMessage").contains("run did not complete (state: Queued)")
+    }
+}
+
+test "Pi Decision canonical protocol and validation" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/decision", 200, r#"{"answers":{"approved":{"type":"bool","probability":0.96},"sentiment":{"type":"choice","choice":"positive","probabilities":{"positive":0.95,"negative":0.05},"confidence":0.9},"urgency":{"type":"score","score":0.4,"confidence":0.8}},"usage":{"input":120,"output":3,"totalTokens":123,"cost":{"total":0.00011,"totalFromProvider":true}},"responseId":"gen-dec-1"}"#)
+        let model = r#"{"type":"classifier","id":"jev-latest","api":"pi-decision","provider":"radius","baseUrl":"https://radius.example/v1","input":["text"],"cost":{"input":0.5,"output":1.5,"cacheRead":0,"cacheWrite":0},"contextWindow":262144}"#
+        let ctx = r#"{"state":{"message":"ship it"},"questions":{"approved":{"type":"bool","instructions":"Approve?","criteria":{"true":"yes","false":"no"}},"sentiment":{"type":"choice","instructions":"Tone?","criteria":{"positive":"P","negative":"N"}},"urgency":{"type":"score","instructions":"Urgency?","criteria":["low","medium","high"]}}}"#
+        let out = pj(pi_providers.classifiers.classify_pi_decision(model, ctx, r#"{"apiKey":"radius-key","sessionId":"sess-1","maxRetries":0}"#))
+        assert jstr(out, "stopReason") == "stop"
+        assert jstr(out, "responseId") == "gen-dec-1"
+        let sent = http.ClientStubCtrl.requests()
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        assert jstr(req, "model") == "jev-latest"
+        let ropts = req.get_view("options") ?? std.json.Value.Null
+        assert jstr(ropts, "sessionId") == "sess-1"
+        let usage = out.get_view("usage") ?? std.json.Value.Null
+        let cost = usage.get_view("cost") ?? std.json.Value.Null
+        assert jbool(cost, "totalFromProvider")
+        assert jnum(cost, "total") == 0.00011
+        // unknown choice rejection
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/decision", 200, r#"{"answers":{"approved":{"type":"bool","probability":0.9},"sentiment":{"type":"choice","choice":"invented","probabilities":{"positive":0.9,"negative":0.1},"confidence":0.8},"urgency":{"type":"score","score":1,"confidence":0.5}}}"#)
+        let bad = pj(pi_providers.classifiers.classify_pi_decision(model, ctx, r#"{"apiKey":"k","maxRetries":0}"#))
+        assert jstr(bad, "stopReason") == "error"
+        assert jstr(bad, "errorMessage").contains("unknown choice \"invented\"")
+    }
+}
+
+test "OpenAI Decisions maps questions/answers and handles images and refusal" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/decisions", 200, r#"{"model":"gpt-6-luna","answers":[{"type":"predicate","name":"approved","probability":0.95},{"type":"score","name":"satisfaction","score":1.8,"confidence":0.7},{"type":"choice","name":"category","choice":"success","probabilities":[{"value":"success","probability":0.9},{"value":"failure","probability":0.1}],"confidence":0.8}],"usage":{"input_tokens":164,"output_tokens":0}}"#)
+        let model = r#"{"type":"classifier","id":"gpt-6-luna","api":"openai-decisions","provider":"openai","baseUrl":"https://api.openai.com/v1","input":["text","image"],"cost":{"input":0.1,"output":0,"cacheRead":0,"cacheWrite":0,"tiers":[{"inputTokensAbove":272000,"input":0.2,"output":0,"cacheRead":0,"cacheWrite":0}]},"contextWindow":922000}"#
+        let ctx = r#"{"state":{"text":"thanks"},"questions":{"category":{"type":"choice","instructions":"Classify","criteria":{"success":"Successful","failure":""}},"satisfaction":{"type":"score","instructions":"Score","criteria":["low","neutral","high"]},"approved":{"type":"bool","instructions":"Approve?","criteria":{"true":"Approval","false":"No approval"}}}}"#
+        let out = pj(pi_providers.classifiers.classify_openai_decisions(model, ctx, r#"{"apiKey":"secret","maxRetries":0}"#))
+        assert jstr(out, "stopReason") == "stop"
+        let answers = out.get_view("answers") ?? std.json.Value.Null
+        assert jnum(answers.get_view("approved") ?? std.json.Value.Null, "probability") == 0.95
+        let sent = http.ClientStubCtrl.requests()
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req = pj(body)
+        assert jstr(req, "model") == "gpt-6-luna"
+        let input = req.get_view("input") ?? std.json.Value.Null
+        assert input.as_str() is .Some(_)
+        let qs = req.get_view("questions") ?? std.json.Value.Null
+        assert qs.len() == 3u64
+        let q2 = qs.at_view(2) ?? std.json.Value.Null
+        assert jstr(q2, "type") == "predicate"
+        assert jstr(q2, "instructions") == "Approve?\n\nTrue means: Approval\nFalse means: No approval"
+        // images produce input message with input_image
+        http.ClientStubCtrl.clear_requests()
+        let ctx_img = r#"{"state":{"text":"t"},"questions":{"approved":{"type":"bool","instructions":"x","criteria":{"true":"","false":""}}},"images":[{"type":"image","data":"aW1hZ2U=","mimeType":"image/png"}]}"#
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/decisions", 200, r#"{"answers":[{"type":"predicate","name":"approved","probability":0.5}]}"#)
+        let ok = pj(pi_providers.classifiers.classify_openai_decisions(model, ctx_img, r#"{"apiKey":"secret","maxRetries":0}"#))
+        assert jstr(ok, "stopReason") == "stop"
+        let body2 = match http.ClientStubCtrl.requests()[0u64].body { http.ClientBody.Json { data } => data.clone(), _ => "" }
+        let req2 = pj(body2)
+        let input2 = req2.get("input") ?? std.json.Value.Null
+        assert input2.is_array()
+        // refusal keeps billed usage
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/decisions", 200, r#"{"answers":[{"type":"refusal","name":"approved"}],"usage":{"input_tokens":10,"output_tokens":0}}"#)
+        let ctx_one = r#"{"state":{"text":"thanks"},"questions":{"approved":{"type":"bool","instructions":"Approve?","criteria":{"true":"Approval","false":"No approval"}}}}"#
+        let refused = pj(pi_providers.classifiers.classify_openai_decisions(model, ctx_one, r#"{"apiKey":"secret","maxRetries":0}"#))
+        assert jstr(refused, "stopReason") == "error"
+        assert jstr(refused, "errorMessage") == "OpenAI Decisions error: OpenAI Decisions refused to answer approved"
+        assert jnum(refused.get_view("usage") ?? std.json.Value.Null, "input") == 10.0
+    }
+}
+
+test "llama.cpp classifier rendering, probabilities and confidence" {
+    let ctx = r#"{"state":{"message":"Help!"},"questions":{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Payments","technical":"Bugs","sales":""}},"urgent":{"type":"bool","instructions":"Urgent?","criteria":{"true":"Needs help","false":"No pressure"}},"severity":{"type":"score","instructions":"How severe?","criteria":["low","medium","high"]}}}"#
+    let rendered = pj(pi_providers.classifiers.render_question(ctx, "team"))
+    let content = jstr(rendered, "content")
+    assert content.contains("Task: answer each of the following questions about the state.")
+    assert content.contains("State:\n{\n \"message\": \"Help!\"\n}")
+    assert content.contains("A. billing: Payments")
+    assert content.contains("Answer with one letter.")
+    let labels = rendered.get_view("labels") ?? std.json.Value.Null
+    assert labels.len() == 3u64
+    let keys = rendered.get_view("keys") ?? std.json.Value.Null
+    assert keys.len() == 3u64
+    assert pi_providers.classifiers.llama_server_root("http://127.0.0.1:9931/v1/") == "http://127.0.0.1:9931"
+    assert pi_providers.classifiers.llama_server_root("https://example.com/prefix/v1") == "https://example.com/prefix"
+    let probs = pj(pi_providers.classifiers.label_probabilities("[-1.5,-0.3,-3]", 1.0))
+    assert probs.len() == 3u64
+    let peak = pi_providers.classifiers.peak_confidence("[0.89,0.06,0.05]")
+    assert peak > 0.834 && peak < 0.836
+    let ans = pj(pi_providers.classifiers.answer_from_probabilities("{\"type\":\"score\",\"instructions\":\"\",\"criteria\":[\"a\",\"b\",\"c\"]}", "[\"0\",\"1\",\"2\"]", "[0.2,0.3,0.5]"))
+    assert jstr(ans, "type") == "score"
+    assert jnum(ans, "score") > 1.299 && jnum(ans, "score") < 1.301
+    assert jnum(ans, "confidence") > 0.0
+}
+
+test "OAuth flow metadata, PKCE, auth parsing and toAuth derivations" {
+    provide { std.sys.Random.Fixed } {
+        let flows = pj(pi_providers.oauth.flows_json())
+        assert flows.len() == 10u64
+        let pkce = pj(pi_providers.oauth.generate_pkce())
+        let verifier = jstr(pkce, "verifier")
+        let challenge = jstr(pkce, "challenge")
+        assert verifier.len() == 43u64
+        assert challenge.len() == 43u64
+        // SHA256 challenge derives from verifier deterministically
+        let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+        let dv: Vec<u8> = Vec.new()
+        let di: u64 = 0
+        while di < 32 { dv.push(digest[di]); di += 1 }
+        assert std.enc.base64_str(dv, std.enc.Base64.UrlNoPad) == challenge
+    }
+    let parsed = pj(pi_providers.oauth.parse_authorization_input("https://localhost:53692/callback?code=abc&state=xyz"))
+    assert jstr(parsed, "code") == "abc"
+    assert jstr(parsed, "state") == "xyz"
+    let parsed2 = pj(pi_providers.oauth.parse_authorization_input("abc#xyz"))
+    assert jstr(parsed2, "code") == "abc"
+    assert jstr(parsed2, "state") == "xyz"
+    let parsed3 = pj(pi_providers.oauth.parse_authorization_input("bare-code"))
+    assert jstr(parsed3, "code") == "bare-code"
+    assert pi_providers.oauth.trusted_http_url("https://example.com/a b") != "null"
+    assert pi_providers.oauth.trusted_http_url("file:///etc/passwd") == "null"
+    assert pi_providers.oauth.trusted_http_url("javascript:alert(1)") == "null"
+    let a1 = pj(pi_providers.oauth.to_auth_json("anthropic", r#"{"type":"oauth","access":"tok","refresh":"r","expires":0}"#))
+    assert jstr(a1, "apiKey") == "tok"
+    let k1 = pj(pi_providers.oauth.to_auth_json("kimi-coding", r#"{"type":"oauth","access":"tok","refresh":"r","expires":0}"#))
+    let kheaders = k1.get_view("headers") ?? std.json.Value.Null
+    assert jstr(kheaders, "Authorization") == "Bearer tok"
+    let g1 = pj(pi_providers.oauth.to_auth_json("github-copilot", r#"{"type":"oauth","access":"tid=abc;exp=123;proxy-ep=proxy.enterprise.example;rest","refresh":"r","expires":0}"#))
+    assert jstr(g1, "baseUrl") == "https://api.enterprise.example"
+    let g2 = pj(pi_providers.oauth.to_auth_json("github-copilot", r#"{"type":"oauth","access":"no-proxy-ep","refresh":"r","expires":0,"enterpriseUrl":"https://company.ghe.com"}"#))
+    assert jstr(g2, "baseUrl") == "https://copilot-api.company.ghe.com"
+    let g3 = pj(pi_providers.oauth.to_auth_json("github-copilot", r#"{"type":"oauth","access":"no-proxy-ep","refresh":"r","expires":0}"#))
+    assert jstr(g3, "baseUrl") == "https://api.individual.githubcopilot.com"
+    let redir_err = pi_providers.oauth.authorization_code_from_redirect("https://x/cb?state=bad&code=c", "Radius", "good")
+    assert redir_err.starts_with("__ERR__State mismatch")
+    let redir_ok = pi_providers.oauth.authorization_code_from_redirect("https://x/cb?state=good&code=c%20d", "Radius", "good")
+    assert redir_ok == "c d"
+}
+
+test "OAuth token exchange and refresh via stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#)
+        let out = pj(pi_providers.oauth.refresh("anthropic", r#"{"type":"oauth","access":"old","refresh":"old-r","expires":0}"#, pj("{}")))
+        assert jstr(out, "access") == "new-access"
+        assert jstr(out, "refresh") == "new-refresh"
+        assert jstr(out, "type") == "oauth"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0u64].url == "https://platform.claude.com/v1/oauth/token"
+        let body = match sent[0u64].body { http.ClientBody.Json { data } => data.clone(), http.ClientBody.Text { data } => data.clone(), _ => "" }
+        assert body.contains("\"grant_type\":\"refresh_token\"")
+        assert body.contains("\"refresh_token\":\"old-r\"")
+        assert !body.contains("scope")
+        // OpenRouter exchange yields permanent API key on stub endpoint path
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/api/v1/auth/keys", 200, r#"{"key":"or-permanent-key"}"#)
+        let or = pj(pi_providers.oauth.exchange_code("openrouter", "code1", "ver1", "", "http://localhost/cb", pj("{}")))
+        assert jstr(or, "access") == "or-permanent-key"
+        assert jstr(or, "refresh") == ""
+        // OpenRouter refresh keeps credential unchanged
+        let same = pi_providers.oauth.refresh("openrouter", r#"{"type":"oauth","access":"k","refresh":"","expires":9007199254740991}"#, pj("{}"))
+        let sv = pj(same)
+        assert jstr(sv, "access") == "k"
+    }
+}
+
+test "OAuth device flow state machine honors pending, slow_down and server interval" {
+    provide { std.sys.Random.Fixed } {
+        let st = pi_providers.oauth.device_flow_init(pj("2"), pj("30"), false)
+        let r1 = pj(pi_providers.oauth.device_flow_apply(st, r#"{"status":"pending"}"#))
+        assert jstr(r1, "action") == "wait"
+        assert jnum(r1, "waitMs") == 2000.0
+        let st2 = r1.get_view("state") ?? std.json.Value.Null
+        let r2 = pj(pi_providers.oauth.device_flow_apply(std.json.Value.encode(st2), r#"{"status":"slow_down"}"#))
+        assert jnum(r2, "waitMs") == 7000.0
+        let st3 = r2.get_view("state") ?? std.json.Value.Null
+        let r3 = pj(pi_providers.oauth.device_flow_apply(std.json.Value.encode(st3), r#"{"status":"slow_down","intervalSeconds":30}"#))
+        assert jnum(r3, "waitMs") == 30000.0
+        let done = pj(pi_providers.oauth.device_flow_apply(std.json.Value.encode(st3), r#"{"status":"complete","value":"token"}"#))
+        assert jstr(done, "action") == "complete"
+        assert jstr(done, "value") == "token"
+    }
+}
+
+test "OAuth landing page HTML exact" {
+    let html = pi_providers.oauth_page.oauth_success_html("Signed in to Foo. You may now close this page.")
+    assert !html.starts_with("<!doctype html>\n<html lang=\"en\"> ")
+    assert html.starts_with("<!doctype html>\n<html lang=\"en\">\n<head>")
+    assert html.ends_with("</body>\n</html>")
+    assert html.contains("<title>Authentication successful</title>")
+    assert html.contains("<div class=\"logo\"><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 800\" aria-hidden=\"true\">")
+    assert html.contains("<h1>Authentication successful</h1>")
+    assert html.contains("<p>Signed in to Foo. You may now close this page.</p>")
+    assert !html.contains("<div class=\"details\">")
+    let err = pi_providers.oauth_page.oauth_error_html("Auth failed", .Some("details <x> & 'y'"))
+    assert err.contains("<title>Authentication failed</title>")
+    assert err.contains("<div class=\"details\">details &lt;x&gt; &amp; &#39;y&#39;</div>")
+    assert pi_providers.oauth_page.escape_html("\"&<>'") == "&quot;&amp;&lt;&gt;&#39;"
+}
+
+test "cache warming timing, TTL, replayability and economics" {
+    assert pi_providers.cache_warming.get_cache_warming_delay_ms(300000) == 270000
+    assert pi_providers.cache_warming.get_cache_warming_delay_ms(60000) == 50000
+    assert pi_providers.cache_warming.get_cache_warming_delay_ms(10000) == -1
+    let adaptive = r#"{"api":"anthropic-messages","promptCache":{"short":300,"long":3600},"compat":{"forceAdaptiveThinking":true},"cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75}}"#
+    let budget = r#"{"api":"anthropic-messages","promptCache":{"short":300,"long":3600},"compat":{},"cost":{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":3.75}}"#
+    let openai = r#"{"api":"openai-responses","promptCache":{"short":86400},"cost":{"input":1,"output":2,"cacheRead":0.1,"cacheWrite":0}}"#
+    let unknown = r#"{"api":"openai-responses","cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}"#
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(adaptive, "{}") == 300000
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(adaptive, r#"{"cacheRetention":"long"}"#) == 3600000
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(adaptive, r#"{"cacheRetention":"none"}"#) == -1
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(adaptive, r#"{"env":{"PI_CACHE_RETENTION":"long"}}"#) == 3600000
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(openai, r#"{"cacheRetention":"long"}"#) == -1
+    assert pi_providers.cache_warming.get_prompt_cache_ttl_ms(unknown, "{}") == -1
+    assert !pi_providers.cache_warming.is_cache_warming_replayable(budget, r#"{"reasoning":"medium"}"#)
+    assert pi_providers.cache_warming.is_cache_warming_replayable(budget, "{}")
+    assert pi_providers.cache_warming.is_cache_warming_replayable(adaptive, r#"{"reasoning":"medium"}"#)
+    assert pi_providers.cache_warming.is_cache_warming_replayable(openai, r#"{"reasoning":"medium"}"#)
+    let d = pj(pi_providers.cache_warming.evaluate_cache_warming(adaptive, 100000.0, "streaming"))
+    assert jstr(d, "phase") == "streaming"
+    assert jbool(d, "economicsAvailable")
+    assert jstr(d, "action") == "warm"
+    let d2 = pj(pi_providers.cache_warming.evaluate_cache_warming(adaptive, 0.0, "idle"))
+    assert !jbool(d2, "economicsAvailable")
+    assert jstr(d2, "action") == "stop"
+    assert jnum(d2, "continuationProbability") == 0.15
+}
+
+test "context overflow detection mirrors upstream patterns" {
+    let e1 = r#"{"role":"assistant","stopReason":"error","errorMessage":"github-copilot API error (413): {\"message\":\"failed to parse request\"}","provider":"github-copilot"}"#
+    assert pi_providers.utils.is_context_overflow(e1, 1000000)
+    let e2 = r#"{"role":"assistant","stopReason":"error","errorMessage":"custom-provider API error (413): Payload Too Large","provider":"custom"}"#
+    assert pi_providers.utils.is_context_overflow(e2, 1000000)
+    let e3 = r#"{"role":"assistant","stopReason":"error","errorMessage":"4130 failed to parse request","provider":"x"}"#
+    assert !pi_providers.utils.is_context_overflow(e3, 1000000)
+    let e4 = r#"{"role":"assistant","stopReason":"error","errorMessage":"github-copilot API error (400): {\"message\":\"failed to parse request: invalid value 413\"}","provider":"github-copilot"}"#
+    assert !pi_providers.utils.is_context_overflow(e4, 1000000)
+    let p1 = r#"{"role":"assistant","stopReason":"error","errorMessage":"400 {\"error\":{\"type\":\"request_too_large\",\"message\":\"x\"}}","provider":"anthropic"}"#
+    assert pi_providers.utils.is_context_overflow(p1, 200000)
+    let p2 = r#"{"role":"assistant","stopReason":"error","errorMessage":"400 {\"code\":\"plugin_request_too_large\",\"message\":\"x\"}","provider":"x"}"#
+    assert !pi_providers.utils.is_context_overflow(p2, 200000)
+    let p3 = r#"{"role":"assistant","stopReason":"error","errorMessage":"400 Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens","provider":"x"}"#
+    assert pi_providers.utils.is_context_overflow(p3, 256000)
+    let p4 = r#"{"role":"assistant","stopReason":"error","errorMessage":"Throttling error: Too many tokens, please wait before trying again.","provider":"amazon-bedrock"}"#
+    assert !pi_providers.utils.is_context_overflow(p4, 200000)
+    let c1 = r#"{"role":"assistant","stopReason":"error","errorMessage":"400 status code (no body)","provider":"cerebras"}"#
+    assert pi_providers.utils.is_context_overflow(c1, 131072)
+    let c2 = r#"{"role":"assistant","stopReason":"error","errorMessage":"400 status code (no body)","provider":"opencode-go"}"#
+    assert !pi_providers.utils.is_context_overflow(c2, 131072)
+    let len1 = r#"{"role":"assistant","stopReason":"length","usage":{"input":58,"cacheRead":1048512,"output":0},"provider":"xiaomi"}"#
+    assert pi_providers.utils.is_context_overflow(len1, 1048576)
+    let len2 = r#"{"role":"assistant","stopReason":"length","usage":{"input":100,"cacheRead":0,"output":0}}"#
+    assert !pi_providers.utils.is_context_overflow(len2, 200000)
+    assert pi_providers.utils.is_recoverable_length(len2, 128000)
+    let len3 = r#"{"role":"assistant","stopReason":"length","usage":{"input":4062,"cacheRead":0,"output":1024}}"#
+    assert !pi_providers.utils.is_recoverable_length(len3, 1024)
+}
+
+test "context estimation and max tokens clamping" {
+    let ctx1 = r#"{"messages":[{"role":"assistant","content":[{"type":"text","text":"kept"}],"usage":{"input":2000,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":2000},"stopReason":"stop","timestamp":100},{"role":"user","content":"xxxxx","timestamp":200}]}"#
+    // 3500 x's -> 1000 tokens; use generated string not literal 5
+    let xs = std.text.with_capacity(3500)
+    let i: u64 = 0
+    while i < 3500 { xs.push("x"); i += 1 }
+    let ctx = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"kept\"}],\"usage\":{\"input\":2000,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2000},\"stopReason\":\"stop\",\"timestamp\":100},{\"role\":\"user\",\"content\":\"${xs}\",\"timestamp\":200}]}"
+    let e = pj(pi_providers.utils.estimate_context_tokens(ctx))
+    assert jnum(e, "tokens") == 3000.0
+    assert jnum(e, "usageTokens") == 2000.0
+    assert jnum(e, "trailingTokens") == 1000.0
+    assert jnum(e, "lastUsageIndex") == 0.0
+    let model = r#"{"id":"m","api":"openai-responses","provider":"openai","contextWindow":10000,"maxTokens":8000}"#
+    let clamp1 = pi_providers.utils.clamp_max_tokens_to_context(model, ctx, 8000)
+    assert clamp1 == 2904u64
+    let stale = r#"{"messages":[{"role":"system","content":"system","timestamp":0},{"role":"user","content":"summary","timestamp":200},{"role":"assistant","content":[{"type":"text","text":"kept"}],"usage":{"input":9500,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":9500},"stopReason":"stop","timestamp":100}]}"#
+    let e2 = pj(pi_providers.utils.estimate_context_tokens(stale))
+    assert jnum(e2, "usageTokens") == 0.0
+}
+
+test "shortHash matches upstream deterministic vectors" {
+    assert pi_providers.utils.short_hash("") == "k4n83c7h0j2b"
+    assert pi_providers.utils.short_hash("hello") == "1h6qa0qrowduu"
+    assert pi_providers.utils.short_hash("The quick brown fox") == "na9l2t124bi96"
+    assert pi_providers.utils.short_hash("🙈") == "kphsz0153ms3q"
+}
+
+test "model operations, thinking levels, headers and identity" {
+    let chat = r#"{"id":"a","name":"a","api":"test-chat","provider":"p","baseUrl":"https://example.test/v1"}"#
+    let image = r#"{"type":"image","id":"a","api":"test-chat","provider":"p"}"#
+    assert pi_providers.utils.get_model_type(chat) == "chat"
+    assert pi_providers.utils.get_model_type(image) == "image"
+    assert pi_providers.utils.has_api(chat, "test-chat")
+    assert !pi_providers.utils.has_api(image, "test-chat")
+    assert pi_providers.utils.models_are_equal(chat, r#"{"id":"a","type":"chat","provider":"p"}"#)
+    assert !pi_providers.utils.models_are_equal(chat, r#"{"type":"image","id":"a","provider":"p"}"#)
+    let gpt4o = pj(pi_providers.catalog.resolve_model("openai", "gpt-4o"))
+    assert jstr(gpt4o, "provider") == "openai"
+    let levels = pj(pi_providers.utils.get_supported_thinking_levels(r#"{"reasoning":false}"#))
+    assert levels.len() == 1u64
+    let gem = pj(pi_providers.catalog.resolve_model("google", "gemini-3.8-flash"))
+    let gl = pj(pi_providers.utils.get_supported_thinking_levels(std.json.Value.encode(gem)))
+    assert gl.len() == 3u64
+    let merged = pj(pi_providers.utils.provider_headers_to_record(r#"[null,{"Authorization":"Bearer model","X-Source":"model"},{"Authorization":"Bearer request","x-source":null}]"#))
+    assert jstr(merged, "Authorization") == "Bearer request"
+    assert merged.get_view("x-source") is .None
+    // normalize headers last wins case-insensitive
+    let merged2 = pj(pi_providers.utils.provider_headers_to_record(r#"[{"authorization":"Bearer model","X-Source":"model"},{"Authorization":"Bearer request","x-source":"request"}]"#))
+    assert jstr(merged2, "Authorization") == "Bearer request"
+    assert jstr(merged2, "x-source") == "request"
+    assert pi_providers.utils.merge_client_identity(r#"[{"userAgent":"short","version":"1"},{"client":"app","attribution":null}]"#) == r#"{"userAgent":"short","attribution":null,"version":"1","client":"app"}"#
+    assert pi_providers.utils.format_user_agent(r#"{"userAgent":"short"}"#) == "pi pi-ai"
+    let idh = pj(pi_providers.utils.get_identity_headers(r#"{"provider":"openai","baseUrl":"https://api.openai.com/v1"}"#, r#"{"attribution":{"name":"pi","url":"https://pi.dev","categories":["cli-agent"]}}"#))
+    assert jstr(idh, "User-Agent") == "pi/1.12.0 (linux; node/v26.7.0; x64)"
+    let attr = pj(pi_providers.utils.get_attribution_headers(r#"{"provider":"openrouter","baseUrl":"https://openrouter.ai/api/v1"}"#, r#"{"attribution":{"name":"pi","url":"https://pi.dev","categories":["cli-agent"]}}"#))
+    assert jstr(attr, "HTTP-Referer") == "https://pi.dev"
+    assert jstr(attr, "X-OpenRouter-Title") == "pi"
+    assert jstr(attr, "X-OpenRouter-Categories") == "cli-agent"
+    assert pi_providers.support.compare_providers(r#"{"id":"radius","name":"Radius"}"#, r#"{"id":"anthropic","name":"Anthropic"}"#) == -1
+    assert pi_providers.support.is_preferred_provider("radius")
+}
+
+test "env API keys, auth resolution and provider compat helpers" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai")
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "auth-tok")
+        std.sys.Env.Test.set("ANTHROPIC_OAUTH_TOKEN", "oauth-tok")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "api-key")
+        std.sys.Env.Test.set("GH_TOKEN", "gh")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "github")
+        std.sys.Env.Test.set("ZAI_CODING_CN_API_KEY", "zai-cn")
+        assert pi_providers.support.find_env_keys("anthropic", std.json.Value.Null) == r#"["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_OAUTH_TOKEN","ANTHROPIC_API_KEY"]"#
+        assert pi_providers.support.get_env_api_key_exact("anthropic", std.json.Value.Null, false) == "oauth-tok"
+        assert pi_providers.support.find_env_keys("github-copilot", std.json.Value.Null) == "null"
+        assert pi_providers.support.get_env_api_key_exact("github-copilot", std.json.Value.Null, false) == ""
+        assert pi_providers.support.get_env_api_key_exact("zai-coding-cn", std.json.Value.Null, false) == "zai-cn"
+        let anth = pj(pi_providers.support.resolve_anthropic_auth(std.json.Value.Null, "{\"type\":\"api_key\"}"))
+        let ah = anth.get_view("auth") ?? std.json.Value.Null
+        let ahheaders = ah.get_view("headers") ?? std.json.Value.Null
+        assert jstr(ahheaders, "Authorization") == "Bearer auth-tok"
+        let openai = pj(pi_providers.support.resolve_env_api_key_auth("openai", pj("[\"OPENAI_API_KEY\"]"), "{\"type\":\"api_key\"}"))
+        let oa = openai.get_view("auth") ?? std.json.Value.Null
+        assert jstr(oa, "apiKey") == "sk-openai"
+    let cf = pj(pi_providers.support.resolve_cloudflare_auth("ai-gateway", pj("{\"CLOUDFLARE_API_KEY\":\"k\",\"CLOUDFLARE_ACCOUNT_ID\":\"a\",\"CLOUDFLARE_GATEWAY_ID\":\"g\"}"), "{\"type\":\"api_key\"}"))
+    let cfh = (cf.get_view("auth") ?? std.json.Value.Null).get_view("headers") ?? std.json.Value.Null
+    assert jstr(cfh, "cf-aig-authorization") == "Bearer k"
+    let vertex = pj(pi_providers.support.resolve_vertex_auth(pj("{\"GOOGLE_CLOUD_API_KEY\":\"vk\"}"), "{\"type\":\"api_key\"}", false))
+    assert jstr(vertex.get_view("auth") ?? std.json.Value.Null, "apiKey") == "vk"
+    let bedrock = pj(pi_providers.support.resolve_bedrock_auth(pj("{\"AWS_BEARER_TOKEN_BEDROCK\":\"b\"}"), "{\"type\":\"api_key\"}"))
+    assert jstr(bedrock, "source") == "AWS_BEARER_TOKEN_BEDROCK"
+    assert pi_providers.support.normalize_radius_gateway_url("radius.example/") == "https://radius.example"
+    let cfg = r#"{"baseUrl":"https://r/v1","models":[{"id":"m","name":"M","reasoning":true,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0},"contextWindow":1000,"maxTokens":100},{"id":"bad"}]}"#
+    let san = pj(pi_providers.support.radius_sanitize_config(cfg))
+    let models = san.get_view("models") ?? std.json.Value.Null
+    assert models.len() == 1u64
+    let rmodels = pj(pi_providers.support.radius_models_from_config("radius", std.json.Value.encode(san)))
+    assert rmodels.len() == 1u64
+    assert jstr(rmodels.at_view(0) ?? std.json.Value.Null, "api") == "pi-messages"
+    assert pi_providers.support.resolve_cloudflare_model("https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai", pj(r#"{"CLOUDFLARE_ACCOUNT_ID":"acct"}"#)) == "https://api.cloudflare.com/client/v4/accounts/acct/ai"
+    assert pi_providers.support.with_opencode_session_header(r#"{"sessionId":"s1"}"#).contains("x-opencode-session")
+    let filtered = pj(pi_providers.support.filter_known_model_types(r#"[{"id":"a"},{"type":"image","id":"b"},{"type":"video","id":"c"}]"#))
+    assert filtered.len() == 2u64
+    let store1 = pi_providers.support.models_store_op("{\"entries\":{}}", "write", "p", r#"{"models":[]}"#, false)
+    let st1 = pj(store1)
+    let st1v = pj(std.json.Value.encode(st1.get("state") ?? std.json.Value.Null))
+    assert st1v.get_view("entries") is .Some(_)
+    let store2 = pi_providers.support.models_store_op(std.json.Value.encode(st1v), "read", "p", "{}", false)
+    let r2 = pj(store2).get_view("result") ?? std.json.Value.Null
+    assert (r2.get_view("models") ?? std.json.Value.Null).is_array()
+    let aborted = pj(pi_providers.support.models_store_op("{\"entries\":{}}", "read", "p", "{}", true))
+    assert jstr(aborted, "result") == "__ABORTED__"
+    }
+}
+
+test "Telemetry schema names and observe result bounds" {
+    let schema = pj(pi_providers.support.ai_telemetry_schema_json())
+    assert jnum(schema, "version") == 1.0
+    let spans = schema.get_view("spans") ?? std.json.Value.Null
+    assert spans.get_view("pi.ai.request") is .Some(_)
+    assert spans.get_view("pi.ai.poll") is .Some(_)
+    let metrics = schema.get_view("metrics") ?? std.json.Value.Null
+    assert metrics.len() == 4u64
+    let long_err = std.text.with_capacity(600)
+    let i: u64 = 0
+    while i < 600 { long_err.push("x"); i += 1 }
+    let res = pj(pi_providers.support.observe_result_json("test", "api", "model", "error", long_err, r#"{"input":1,"output":2,"cacheRead":3,"cacheWrite":4,"cost":{"total":0.5}}"#, "resp"))
+    let status = res.get_view("status") ?? std.json.Value.Null
+    assert jstr(status, "status") == "error"
+    let err = status.get_view("error") ?? std.json.Value.Null
+    assert jstr(err, "name") == "provider_error"
+    assert jstr(err, "message").len() == 500u64
+    let attrs = res.get_view("attributes") ?? std.json.Value.Null
+    assert jnum(attrs, "cost.total") == 0.5
+}
+
+test "transcript replay, system message text and tool state changes" {
+    let transcript = r#"{"messages":[{"role":"system","content":"base","sections":{"a":"<a>1</a>","b":"<b>1</b>"},"toolsAdded":[{"name":"first","description":"first tool","parameters":{}}],"timestamp":10},{"role":"user","content":"hello","timestamp":11},{"role":"system","content":"also do this","timestamp":12},{"role":"assistant","content":[{"type":"text","text":"ok"}],"timestamp":13},{"role":"system","content":"","sections":{"a":"<a>2</a>","b":null,"c":"<c>1</c>"},"toolsRemoved":[{"name":"first"}],"toolsAdded":[{"name":"second","description":"second tool","parameters":{}}],"timestamp":14}]}"#
+    let current = pj(pi_providers.utils.get_current_system_message(transcript))
+    assert jstr(current, "content") == "base\n\nalso do this"
+    assert jstr(current, "role") == "system"
+    assert jnum(current, "timestamp") == 10.0
+    let sections = current.get_view("sections") ?? std.json.Value.Null
+    assert jstr(sections, "a") == "<a>2</a>"
+    assert sections.get_view("b") is .None
+    assert jstr(sections, "c") == "<c>1</c>"
+    let tools_added = current.get_view("toolsAdded") ?? std.json.Value.Null
+    assert tools_added.len() == 1u64
+    assert jstr(tools_added.at_view(0) ?? std.json.Value.Null, "name") == "second"
+    assert pi_providers.utils.get_current_system_prompt(transcript) == "base\n\nalso do this\n\n<a>2</a>\n\n<c>1</c>"
+    let collapsed = pj(pi_providers.utils.collapse_system_messages(transcript))
+    let cmsgs = collapsed.get_view("messages") ?? std.json.Value.Null
+    assert cmsgs.len() == 3u64
+    assert jstr(cmsgs.at_view(0) ?? std.json.Value.Null, "role") == "system"
+    assert jstr(cmsgs.at_view(1) ?? std.json.Value.Null, "role") == "user"
+    assert jstr(cmsgs.at_view(2) ?? std.json.Value.Null, "role") == "assistant"
+    let leading = pj(transcript).get_view("messages") ?? std.json.Value.Null
+    let lead = leading.at_view(0) ?? std.json.Value.Null
+    assert pi_providers.utils.get_system_message_text(lead) == "base\n\n<a>1</a>\n\n<b>1</b>"
+    let upd = leading.at_view(4) ?? std.json.Value.Null
+    assert pi_providers.utils.render_system_message_update(upd) == "Updated system prompt section \"a\":\n\n<a>2</a>\n\nRemoved system prompt section \"b\".\n\nUpdated system prompt section \"c\":\n\n<c>1</c>"
+    assert pi_providers.utils.has_non_additive_tool_changes(transcript)
+    assert !pi_providers.utils.has_tool_redefinitions(transcript)
+    let previous = r#"[{"name":"a","description":"a tool","parameters":{}},{"name":"b","description":"b tool","parameters":{}}]"#
+    let current_tools = r#"[{"name":"b","description":"changed","parameters":{}},{"name":"c","description":"c tool","parameters":{}}]"#
+    let changes = pj(pi_providers.utils.get_tool_state_changes(previous, current_tools))
+    let added = changes.get_view("toolsAdded") ?? std.json.Value.Null
+    let removed = changes.get_view("toolsRemoved") ?? std.json.Value.Null
+    assert added.len() == 2u64
+    assert removed.len() == 2u64
+    // normalizeContext folds legacy prompt/tools
+    let normalized = pi_providers.utils.normalize_context(r#"{"systemPrompt":"be brief","tools":[{"name":"a","description":"a tool","parameters":{}}],"messages":[{"role":"user","content":"hi","timestamp":1}]}"#)
+    let nm = pj(normalized).get_view("messages") ?? std.json.Value.Null
+    assert nm.len() == 2u64
+    assert jstr(nm.at_view(0) ?? std.json.Value.Null, "role") == "system"
+    assert jstr(nm.at_view(0) ?? std.json.Value.Null, "content") == "be brief"
+}
+
+test "json repair and tool argument parsing match upstream cases" {
+    let repaired = pi_providers.utils.repair_json("{\"text\":\"\\url{x}\"}")
+    assert repaired == "{\"text\":\"\\\\url{x}\"}"
+    let parsed = pi_providers.utils.parse_streaming_json("{\"text\":\"\\url{x}\"}")
+    let pv = pj(parsed)
+    assert jstr(pv, "text") == "\\url{x}"
+    let parsed2 = pi_providers.utils.parse_streaming_json("{\"path\":\"a.tex\",\"content\":\"\\usepackage{x}\",\"mode\":\"w\"}")
+    assert jstr(pj(parsed2), "content") == "\\usepackage{x}"
+    let parsed3 = pi_providers.utils.parse_streaming_json("{\"text\":\"caf\\u00e9 \\url\"}")
+    assert jstr(pj(parsed3), "text") == "café \\url"
+    let parsed4 = pi_providers.utils.parse_streaming_json("{\"text\":\"ab\\u00")
+    assert jstr(pj(parsed4), "text") == "ab"
+    let tool = pi_providers.utils.parse_tool_call_arguments("{\"kind\":\"seek\",\"note\":\"\\url\"}")
+    assert jstr(pj(tool).get_view("arguments") ?? std.json.Value.Null, "note") == "\\url"
+    assert pi_providers.utils.parse_tool_call_arguments("") == "{\"arguments\":{}}"
+    let bad = pj(pi_providers.utils.parse_tool_call_arguments("{\"kind\":\"seek\",\"clipId\":\"clip-fl"))
+    assert (bad.get_view("arguments") ?? std.json.Value.Null).is_object()
+    assert jstr(bad, "argumentsError").contains("Received arguments:")
+    assert pi_providers.utils.parse_tool_call_arguments("[1,2]").contains("Tool arguments must be a JSON object")
+}
+
+test "transformMessages drops foreign thinking, normalizes IDs and adds synthetic results" {
+    let model = r#"{"id":"claude-sonnet-4.6","api":"anthropic-messages","provider":"github-copilot","input":["text","image"]}"#
+    let messages = r#"[{"role":"user","content":"run a command","timestamp":1},{"role":"assistant","content":[{"type":"toolCall","id":"call_123|fc_123","name":"bash","arguments":{"command":"ls"},"thoughtSignature":"encrypted"}],"api":"openai-responses","provider":"github-copilot","model":"gpt-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"stopReason":"toolUse","timestamp":2}]"#
+    let out = pj(pi_providers.transform.transform_messages(messages, model, "anthropic"))
+    assert out.len() == 3u64
+    let assistant = out.at_view(1) ?? std.json.Value.Null
+    let content = assistant.get_view("content") ?? std.json.Value.Null
+    let tc = content.at_view(0) ?? std.json.Value.Null
+    assert jstr(tc, "id") == "call_123_fc_123"
+    assert tc.get_view("thoughtSignature") is .None
+    let synthetic = out.at_view(2) ?? std.json.Value.Null
+    assert jstr(synthetic, "role") == "toolResult"
+    assert jstr(synthetic, "toolCallId") == "call_123_fc_123"
+    assert jstr(synthetic, "toolName") == "bash"
+    assert jbool(synthetic, "isError")
+    let syncontent = synthetic.get_view("content") ?? std.json.Value.Null
+    assert jstr(syncontent.at_view(0) ?? std.json.Value.Null, "text") == "No result provided"
+    // foreign thinking dropped, target thinking kept
+    let model_k = r#"{"id":"Kimi-K3","api":"openai-completions","provider":"sference","input":["text","image"]}"#
+    let msgs2 = r#"[{"role":"user","content":"q","timestamp":1},{"role":"assistant","content":[{"type":"thinking","thinking":"foreign","thinkingSignature":"reasoning_content"},{"type":"text","text":"answer"}],"api":"openai-completions","provider":"sference","model":"other","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"stopReason":"stop","timestamp":2}]"#
+    let out2 = pj(pi_providers.transform.transform_messages(msgs2, model_k, ""))
+    let a2 = out2.at_view(1) ?? std.json.Value.Null
+    let c2 = a2.get_view("content") ?? std.json.Value.Null
+    assert c2.len() == 1u64
+    assert jstr(c2.at_view(0) ?? std.json.Value.Null, "type") == "text"
+    // non-vision downgrade
+    let model_text = r#"{"id":"t","api":"openai-completions","provider":"p","input":["text"]}"#
+    let msgs3 = r#"[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image","data":"AA","mimeType":"image/png"},{"type":"image","data":"BB","mimeType":"image/png"}],"timestamp":1}]"#
+    let out3 = pj(pi_providers.transform.transform_messages(msgs3, model_text, ""))
+    let c3 = (out3.at_view(0) ?? std.json.Value.Null).get_view("content") ?? std.json.Value.Null
+    assert c3.len() == 2u64
+    assert jstr(c3.at_view(1) ?? std.json.Value.Null, "text") == "(image omitted: model does not support images)"
+}
+
+test "OAuth authorization URL builders and device authorization starts" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let anth = pj(pi_providers.oauth.build_authorization_url("anthropic", "state1", "chal1", "http://localhost:53692/callback", pj("{}")))
+        let aurl = jstr(anth, "url")
+        assert aurl.starts_with("https://claude.ai/oauth/authorize?")
+        assert aurl.contains("client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e")
+        assert aurl.contains("state=state1")
+        let codex = pj(pi_providers.oauth.build_authorization_url("openai-codex", "s", "c", "", pj("{\"agentName\":\"myapp\"}")))
+        assert jstr(codex, "url").contains("originator=myapp")
+        let chatgpt_err = pj(pi_providers.oauth.build_authorization_url("openai-chatgpt", "s", "c", "", pj("{}")))
+        assert jstr(chatgpt_err, "error").contains("device ID (UUID)")
+        let chatgpt = pj(pi_providers.oauth.build_authorization_url("openai-chatgpt", "s", "c", "", pj("{\"deviceId\":\"123e4567-e89b-12d3-a456-426614174000\",\"nonce\":\"n\"}")))
+        assert jstr(chatgpt, "url").contains("ext_agent_host_id=urn%3Auuid%3A123e4567-e89b-12d3-a456-426614174000")
+        let or = pj(pi_providers.oauth.build_authorization_url("openrouter", "", "ch", "http://localhost/cb", pj("{\"callbackUrl\":\"http://localhost/cb\"}")))
+        assert jstr(or, "url").contains("code_challenge=ch")
+        // xAI device start
+        http.ClientStubCtrl.on_post("/oauth2/device/code", 200, r#"{"device_code":"dc","user_code":"UC","verification_uri":"https://x.ai/device","verification_uri_complete":"https://x.ai/device?code=UC","interval":2,"expires_in":300}"#)
+        let dev = pj(pi_providers.oauth.start_device_authorization("xai", pj("{}")))
+        assert jstr(dev, "deviceCode") == "dc"
+        assert jstr(dev, "userCode") == "UC"
+        assert jstr(dev, "verificationUriComplete") == "https://x.ai/device?code=UC"
+        assert jnum(dev, "intervalSeconds") == 2.0
+        assert jnum(dev, "expiresInSeconds") == 300.0
+        // xAI poll pending and complete
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/oauth2/token", 400, r#"{"error":"authorization_pending"}"#)
+        let p1 = pj(pi_providers.oauth.poll_device_step("xai", std.json.Value.encode(dev), pj("{}")))
+        assert jstr(p1, "status") == "pending"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oauth2/token", 200, r#"{"access_token":"at","refresh_token":"rt","expires_in":3600}"#)
+        let p2 = pj(pi_providers.oauth.poll_device_step("xai", std.json.Value.encode(dev), pj("{}")))
+        assert jstr(p2, "status") == "complete"
+        let cred = p2.get_view("value") ?? std.json.Value.Null
+        assert jstr(cred, "access") == "at"
+        assert jstr(cred, "refresh") == "rt"
+        // GitHub copilot device start untrusted URI rejection
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/login/device/code", 200, r#"{"device_code":"d","user_code":"u","verification_uri":"file:///etc/passwd","expires_in":900}"#)
+        let bad = pj(pi_providers.oauth.start_device_authorization("github-copilot", pj("{}")))
+        assert jstr(bad, "error").contains("Invalid device code response")
+    }
+}

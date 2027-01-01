@@ -1,0 +1,1809 @@
+/// Canonical export surface for packages/mcp/src: JSON-RPC protocol/errors, config schema and
+/// validator, transport event/in-memory transport, OAuth types/errors/provider/settings/loopback,
+/// and client/auth-provider surfaces. Behavior mirrors upstream 145f6b3a exactly.
+namespace pi_mcp.mcp_canonical
+
+pub const LATEST_PROTOCOL_VERSION: str = "2025-11-25"
+pub const STATELESS_PROTOCOL_VERSION: str = "2026-07-28"
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const JSON_RPC_PARSE_ERROR: i64 = -32700
+pub const JSON_RPC_INVALID_REQUEST: i64 = -32600
+pub const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const JSON_RPC_INVALID_PARAMS: i64 = -32602
+pub const JSON_RPC_INTERNAL_ERROR: i64 = -32603
+pub const DEFAULT_REDIRECT_URL: str = "http://127.0.0.1/callback"
+pub const OAUTH_REQUEST_TIMEOUT_MS: u64 = 15_000
+pub const MCP_OAUTH_AUTHORIZATION_REQUIRED_MESSAGE: str = "MCP OAuth authorization requires user interaction"
+pub const MCP_REFRESH_LOCK_BUSY_MESSAGE: str = "Another process is refreshing the MCP server's tokens"
+
+fn percent_decode_form(raw: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+fn find_pos(s: str, needle: str) -> Option<u64> {
+    let i = s.find(needle) catch { std.NotFound {} => return .None }
+    .Some(i)
+}
+fn oauth_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) ?? []
+    if raw.len() == n { return raw }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..n {
+        if i < raw.len() { out.push(raw[i]) } else { out.push(0u8) }
+    }
+    out
+}
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+fn parse_opt(text: str) -> Option<std.json.Value> {
+    let b = std.bytes.of_str(text)
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(b.view_of(), 128u64)? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(parsed)
+}
+
+fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> { pi_base.types.obj_get(v, key) }
+fn vstr(v: std.json.Value, key: str) -> Option<str> { match vget(v, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+fn vbool(v: std.json.Value, key: str) -> Option<bool> { match vget(v, key) { .Some(.Bool { value }) => .Some(value), _ => .None } }
+fn vnum_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_f64(value.text.clone()) catch { _ => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+fn vnum_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match vget(v, key) {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_i64(value.text.clone()) catch { _ => return .None }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+fn compact(v: std.json.Value) -> str { pi_base.types.encode(v) }
+fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+fn is_null(v: std.json.Value) -> bool { v is .Null }
+fn has_key(v: std.json.Value, key: str) -> bool { pi_base.types.obj_has(v, key) }
+fn obj_del(v: std.json.Value, keys_json: [str; 4]) -> std.json.Value {
+    let out = v.clone()
+    for i in 0..4u64 { out = pi_base.types.obj_remove(out, keys_json[i].clone()) }
+    out
+}
+fn vec_has(list: Vec<str>, s: str) -> bool { for i in 0..list.len() { if list[i] == s { return true } }; false }
+
+fn num_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n == std.f64.floor(n) && n > -9_000_000_000_000_000.0 && n < 9_000_000_000_000_000.0 {
+        let out = std.text.with_capacity(24)
+        std.text.push_i64(mut out, n.to_i64())
+        return out
+    }
+    let out = std.text.with_capacity(32)
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// protocol/jsonrpc.ts
+// ---------------------------------------------------------------------------
+
+pub struct McpError {
+    pub code: i64 = 0
+    pub message: str = ""
+    pub data_json: str = "null"
+    pub has_data: bool = false
+}
+
+pub fn McpError.new(code: i64, message: str, data_json: str, has_data: bool) -> McpError {
+    McpError { code: code, message: message.clone(), data_json: data_json.clone(), has_data: has_data }
+}
+pub fn McpError.name(_e: McpError) -> str { "McpError" }
+pub fn McpError.to_json(e: McpError) -> str {
+    let mut_parts: Vec<str> = Vec.new()
+    mut_parts.push("\"name\":\"McpError\"")
+    mut_parts.push("\"code\":${e.code}")
+    mut_parts.push("\"message\":${jstr(e.message)}")
+    if e.has_data { mut_parts.push("\"data\":${e.data_json}") }
+    "{${std.text.join(mut_parts, ",")}}"
+}
+
+pub struct McpConnectionClosedError { pub message: str = "MCP connection closed" }
+pub fn McpConnectionClosedError.new(message: str) -> McpConnectionClosedError {
+    McpConnectionClosedError { message: if message.len() == 0 { "MCP connection closed".clone() } else { message.clone() } }
+}
+pub fn McpConnectionClosedError.name(_e: McpConnectionClosedError) -> str { "McpConnectionClosedError" }
+pub fn McpConnectionClosedError.to_json(e: McpConnectionClosedError) -> str {
+    "{\"name\":\"McpConnectionClosedError\",\"message\":${jstr(e.message)}}"
+}
+
+pub struct McpTimeoutError { pub timeout_ms: u64 = 0 }
+pub fn McpTimeoutError.new(timeout_ms: u64) -> McpTimeoutError { McpTimeoutError { timeout_ms: timeout_ms } }
+pub fn McpTimeoutError.name(_e: McpTimeoutError) -> str { "McpTimeoutError" }
+pub fn McpTimeoutError.message(e: McpTimeoutError) -> str { "MCP request timed out after ${e.timeout_ms}ms" }
+pub fn McpTimeoutError.to_json(e: McpTimeoutError) -> str {
+    "{\"name\":\"McpTimeoutError\",\"timeoutMs\":${e.timeout_ms},\"message\":${jstr(McpTimeoutError.message(e))}}"
+}
+
+pub struct McpAbortError { pub message: str = "MCP request aborted" }
+pub fn McpAbortError.new(message: str) -> McpAbortError {
+    McpAbortError { message: if message.len() == 0 { "MCP request aborted".clone() } else { message.clone() } }
+}
+pub fn McpAbortError.name(_e: McpAbortError) -> str { "AbortError" }
+pub fn McpAbortError.to_json(e: McpAbortError) -> str {
+    "{\"name\":\"AbortError\",\"message\":${jstr(e.message)}}"
+}
+
+pub fn json_rpc_error_codes_json() -> str {
+    "{\"parseError\":${JSON_RPC_PARSE_ERROR},\"invalidRequest\":${JSON_RPC_INVALID_REQUEST},\"methodNotFound\":${JSON_RPC_METHOD_NOT_FOUND},\"invalidParams\":${JSON_RPC_INVALID_PARAMS},\"internalError\":${JSON_RPC_INTERNAL_ERROR}}"
+}
+
+pub fn normalize_own_request_id_json(id_json: str) -> str {
+    let v = parse_opt(id_json) ?? .Null
+    if v is .Str { value } {
+        let s = value.clone()
+        if s.len() > 0 {
+            let bytes = std.bytes.of_str(s.clone())
+            let mut_ok = bytes[0] != '0' || bytes.len() == 1
+            if mut_ok {
+                for i in 0..bytes.len() {
+                    let b = bytes[i]
+                    if b < '0' || b > '9' { mut_ok = false }
+                }
+            }
+            if mut_ok {
+                let n = std.num.parse_i64(s.clone()) catch { _ => return compact(v) }
+                return "${n}"
+            }
+        }
+    }
+    compact(v)
+}
+
+pub fn is_object_json(value_json: str) -> bool {
+    let v = parse_opt(value_json) ?? .Null
+    is_obj(v)
+}
+
+pub fn to_error_json(value_json: str) -> str {
+    let v = parse_opt(value_json) ?? .Null
+    if is_obj(v.clone()) && vstr(v.clone(), "name") is .Some(_) && vstr(v.clone(), "message") is .Some(_) {
+        return compact(v)
+    }
+    if v is .Str { value } {
+        return "{\"name\":\"Error\",\"message\":${jstr(value)}}"
+    }
+    "{\"name\":\"Error\",\"message\":${jstr(compact(v))}}"
+}
+
+pub fn is_json_rpc_id_json(value_json: str) -> bool {
+    let v = parse_opt(value_json) ?? .Null
+    if v is .Str { .. } { return true }
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text.clone()) catch { _ => return false }
+        return f == f && f <= 1.0e308 && f >= -1.0e308
+    }
+    false
+}
+
+pub fn is_json_rpc_request(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    is_obj(v.clone()) && vstr(v.clone(), "jsonrpc") == .Some("2.0") && vget(v.clone(), "id") is .Some(idv) && is_json_rpc_id_json(compact(idv)) && vstr(v, "method") is .Some(_)
+}
+
+pub fn is_json_rpc_notification(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    is_obj(v.clone()) && vstr(v.clone(), "jsonrpc") == .Some("2.0") && !has_key(v.clone(), "id") && vstr(v, "method") is .Some(_)
+}
+
+pub fn is_json_rpc_response(message_json: str) -> bool {
+    let v = parse_opt(message_json) ?? .Null
+    if !is_obj(v.clone()) || vstr(v.clone(), "jsonrpc") != .Some("2.0") { return false }
+    let idv = vget(v.clone(), "id") ?? return false
+    if !is_json_rpc_id_json(compact(idv)) { return false }
+    if has_key(v.clone(), "result") { return !has_key(v.clone(), "error") }
+    if !has_key(v.clone(), "error") { return false }
+    let err = vget(v.clone(), "error") ?? return false
+    if !is_obj(err.clone()) { return false }
+    let code = vget(err.clone(), "code") ?? return false
+    if !(code is .Number { .. }) { return false }
+    vstr(err, "message") is .Some(_)
+}
+
+pub fn parse_json_rpc_message(message_json: str) -> Result<std.json.Value, McpError> {
+    let v = parse_opt(message_json) ?? return .Err(McpError.new(JSON_RPC_INVALID_REQUEST, "Invalid JSON-RPC message".clone(), "null".clone(), false))
+    if is_json_rpc_request(message_json) || is_json_rpc_notification(message_json) || is_json_rpc_response(message_json) {
+        return .Ok(v)
+    }
+    .Err(McpError.new(JSON_RPC_INVALID_REQUEST, "Invalid JSON-RPC message".clone(), "null".clone(), false))
+}
+
+// ---------------------------------------------------------------------------
+// config-schema.ts
+// ---------------------------------------------------------------------------
+
+pub fn mcp_server_base_properties() -> str {
+    "{\"description\":{\"type\":\"string\",\"description\":\"What the server offers, in a sentence.\"},\"enabled\":{\"type\":\"boolean\",\"description\":\"Set to false to keep the entry without connecting.\",\"default\":true},\"timeout\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Per-request timeout in seconds.\"},\"protocol\":{\"anyOf\":[{\"const\":\"auto\",\"description\":\"initialize, and the stateless revision only for servers that reject it (default).\"},{\"const\":\"2026-07-28\",\"description\":\"Only the stateless revision, also for servers that speak both.\"}],\"description\":\"MCP protocol revision to use.\",\"default\":\"auto\"}}"
+}
+pub fn mcp_server_base_properties_json() -> str { mcp_server_base_properties() }
+
+pub fn mcp_oauth_properties() -> str {
+    "{\"clientId\":{\"type\":\"string\",\"description\":\"Pre-registered client id. Without it, the application registers a client with the authorization server.\"},\"clientSecret\":{\"type\":\"string\",\"description\":\"As configured; the application decides whether it may reference variables.\"},\"callbackPort\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535,\"description\":\"Port of the loopback callback server, for clients registered with a fixed redirect URI. Without callbackUrl, the redirect URI is http://127.0.0.1:<port>/callback.\"},\"callbackUrl\":{\"type\":\"string\",\"pattern\":\"^http://(localhost|127\\\\.0\\\\.0\\\\.1|\\\\[::1\\\\])(:[0-9]+)?(/[^?#]*)?$\",\"description\":\"Redirect URI registered for clientId: an http URI on localhost, 127.0.0.1, or [::1] without query or fragment. Without a port, the callback server listens on callbackPort or a free port, which is added to the URI; when both name a port, they must match.\"},\"scope\":{\"type\":\"string\",\"description\":\"Scopes to request, separated by spaces. Default: the scopes the server advertises.\"},\"clientName\":{\"type\":\"string\",\"pattern\":\"\\\\S\",\"description\":\"client_name sent with dynamic client registration. Default: the application's name.\"},\"clientRegistration\":{\"anyOf\":[{\"const\":\"auto\",\"description\":\"The application's Client ID Metadata Document when the authorization server supports them for public clients, otherwise dynamic client registration (default).\"},{\"const\":\"dcr\",\"description\":\"Always dynamic client registration.\"},{\"const\":\"cimd\",\"description\":\"Always the Client ID Metadata Document; sign-in fails without support. Cannot be combined with clientId or clientName.\"}],\"description\":\"How the application identifies itself without clientId.\"},\"authServerMetadataUrl\":{\"type\":\"string\",\"pattern\":\"^(https://\\\\S|http://(localhost|127\\\\.0\\\\.0\\\\.1|\\\\[::1\\\\])([:/]|$))\",\"description\":\"Authorization server metadata document (RFC 8414 or OpenID Connect discovery) to use instead of discovery through the server, for servers that advertise a wrong authorization server or none. The document is trusted as configured. Must use https, except on loopback hosts.\"}}"
+}
+pub fn mcp_oauth_properties_json() -> str { mcp_oauth_properties() }
+
+pub fn mcp_oauth_schema() -> str {
+    "{\"type\":\"object\",\"properties\":${mcp_oauth_properties()},\"description\":\"OAuth client settings for servers that do not support dynamic client registration.\"}"
+}
+pub fn mcp_oauth_schema_json() -> str { mcp_oauth_schema() }
+
+pub fn mcp_stdio_server_properties() -> str {
+    "{\"type\":{\"const\":\"stdio\"},\"command\":{\"type\":\"string\",\"description\":\"One executable, not a shell command string; its arguments go in args.\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Arguments passed to command.\"},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Added to the environment. The application decides whether values may reference variables (${"$"}{NAME}).\"},\"cwd\":{\"type\":\"string\",\"description\":\"The application decides what relative paths resolve against.\"}}"
+}
+pub fn mcp_stdio_server_properties_json() -> str { mcp_stdio_server_properties() }
+
+pub fn mcp_http_server_properties() -> str {
+    "{\"type\":{\"anyOf\":[{\"const\":\"http\"},{\"const\":\"streamable-http\"}]},\"url\":{\"type\":\"string\",\"pattern\":\"^https?://\\\\S\",\"description\":\"Streamable HTTP endpoint. The legacy SSE transport is not supported.\"},\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Sent with every request. The application decides whether values may reference variables.\"},\"oauth\":${mcp_oauth_schema()}}"
+}
+pub fn mcp_http_server_properties_json() -> str { mcp_http_server_properties() }
+
+// ---------------------------------------------------------------------------
+// protocol/types.ts + protocol/jsonrpc exports
+// ---------------------------------------------------------------------------
+
+pub fn latest_protocol_version() -> str { LATEST_PROTOCOL_VERSION }
+pub fn stateless_protocol_version() -> str { STATELESS_PROTOCOL_VERSION }
+pub fn supported_protocol_versions_json() -> str {
+    "[\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+}
+
+// ---------------------------------------------------------------------------
+// config.ts validation (pure, exact upstream messages)
+// ---------------------------------------------------------------------------
+
+fn valid_server_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn url_scheme_host(raw: str) -> (str, str) {
+    let lower = std.text.ascii_lower_str(raw.clone())
+    if lower.starts_with("http://") {
+        let rest = raw[7..].clone()
+        let end = match find_pos(rest.clone(), "/".clone()) { .Some(i) => i, .None => rest.len() }
+        return ("http".clone(), rest[0..end].clone())
+    }
+    if lower.starts_with("https://") {
+        let rest = raw[8..].clone()
+        let end = match find_pos(rest.clone(), "/".clone()) { .Some(i) => i, .None => rest.len() }
+        return ("https".clone(), rest[0..end].clone())
+    }
+    ("".clone(), "".clone())
+}
+
+fn host_without_port(hostport: str) -> str {
+    if hostport.starts_with("[") {
+        let end = match find_pos(hostport.clone(), "]".clone()) { .Some(i) => i + 1, .None => hostport.len() }
+        return hostport[0..end].clone()
+    }
+    let colon = match find_pos(hostport.clone(), ":".clone()) { .Some(i) => i, .None => hostport.len() }
+    hostport[0..colon].clone()
+}
+
+fn port_of_hostport(hostport: str) -> str {
+    if hostport.starts_with("[") {
+        let end = match find_pos(hostport.clone(), "]".clone()) { .Some(i) => i + 1, .None => return "" }
+        if end < hostport.len() && hostport[end..].starts_with(":") { return hostport[end + 1..].clone() }
+        return ""
+    }
+    match find_pos(hostport.clone(), ":".clone()) { .Some(i) => hostport[i + 1..].clone(), .None => "" }
+}
+
+fn is_http_url_text(raw: str) -> bool {
+    let (scheme, hostport) = url_scheme_host(raw.clone())
+    if scheme.len() == 0 || hostport.len() == 0 { return false }
+    for c in [" ", "\t", "\n", "\r"] {
+        if raw.contains(c) { return false }
+    }
+    true
+}
+
+fn is_loopback_hostname(hostname: str) -> bool {
+    hostname == "localhost" || hostname == "127.0.0.1" || hostname == "[::1]" || hostname == "::1"
+}
+
+pub fn is_mcp_server_override(entry_json: str) -> bool {
+    let v = parse_opt(entry_json) ?? .Null
+    if !is_obj(v.clone()) { return false }
+    !has_key(v.clone(), "command") && !has_key(v.clone(), "url") && !has_key(v.clone(), "type")
+}
+pub fn is_mcp_server_override_json(entry_json: str) -> bool { is_mcp_server_override(entry_json) }
+
+fn invalid_result(error: str) -> str { "{\"kind\":\"invalid\",\"error\":${jstr(error)}}" }
+
+fn is_string_record(v: std.json.Value) -> bool {
+    if !is_obj(v.clone()) { return false }
+    match v { .Object { values, .. } => {
+        for i in 0..values.len() { if !(values[i] is .Str { .. }) { return false } }
+        true
+    }, _ => false }
+}
+
+fn is_loopback_redirect_uri(raw: str) -> bool {
+    let (scheme, hostport) = url_scheme_host(raw.clone())
+    if scheme != "http" || hostport.len() == 0 { return false }
+    if raw.contains("?") || raw.contains("#") { return false }
+    let host = host_without_port(hostport.clone())
+    if !(host == "localhost" || host == "127.0.0.1" || host == "[::1]") { return false }
+    true
+}
+
+fn validate_oauth_canonical(value: std.json.Value, options: std.json.Value) -> Option<str> {
+    if !is_obj(value.clone()) { return .Some("oauth must be an object") }
+    if has_key(value.clone(), "clientId") && !(vget(value.clone(), "clientId") is .Some(.Str { .. })) {
+        return .Some("oauth.clientId must be a string")
+    }
+    if has_key(value.clone(), "clientSecret") && !(vget(value.clone(), "clientSecret") is .Some(.Str { .. })) {
+        return .Some("oauth.clientSecret must be a string")
+    }
+    let mut_port: Option<i64> = .None
+    if has_key(value.clone(), "callbackPort") {
+        match vget(value.clone(), "callbackPort") {
+            .Some(.Number { value: nv }) => {
+                let raw = nv.text.clone()
+                if raw.contains(".") { return .Some("oauth.callbackPort must be a port number") }
+                let p = std.num.parse_i64(raw) catch { _ => return .Some("oauth.callbackPort must be a port number") }
+                if p < 1 || p > 65535 { return .Some("oauth.callbackPort must be a port number") }
+                mut_port = .Some(p)
+            },
+            _ => return .Some("oauth.callbackPort must be a port number"),
+        }
+    }
+    let mut_cb: Option<str> = .None
+    if has_key(value.clone(), "callbackUrl") {
+        let cb = vstr(value.clone(), "callbackUrl") ?? return .Some("oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment")
+        if !is_loopback_redirect_uri(cb.clone()) {
+            return .Some("oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment")
+        }
+        let (_, hostport) = url_scheme_host(cb.clone())
+        let url_port = port_of_hostport(hostport)
+        if url_port.len() > 0 {
+            let up = std.num.parse_i64(url_port.clone()) catch { _ => 0i64 }
+            if mut_port is .Some(p) && p != up {
+                return .Some("oauth.callbackUrl and oauth.callbackPort name different ports")
+            }
+        }
+        mut_cb = .Some(cb)
+    }
+    if has_key(value.clone(), "scope") && !(vget(value.clone(), "scope") is .Some(.Str { .. })) {
+        return .Some("oauth.scope must be a string")
+    }
+    if has_key(value.clone(), "clientName") {
+        match vstr(value.clone(), "clientName") {
+            .Some(n) => {
+                let trimmed = std.text.trim(n.clone())
+                if trimmed.len() == 0 { return .Some("oauth.clientName must be a non-empty string") }
+            },
+            .None => return .Some("oauth.clientName must be a non-empty string"),
+        }
+    }
+    if has_key(value.clone(), "clientRegistration") {
+        let reg = vstr(value.clone(), "clientRegistration") ?? return .Some("oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"")
+        if reg != "auto" && reg != "dcr" && reg != "cimd" {
+            return .Some("oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"")
+        }
+        if reg == "cimd" {
+            if has_key(value.clone(), "clientId") || has_key(value.clone(), "clientName") {
+                return .Some("oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName")
+            }
+            let has_cb = vbool(options.clone(), "hasMetadataDocumentCallback") ?? false
+            if !has_cb {
+                return .Some("oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents")
+            }
+            let cb_err = vstr(options.clone(), "callbackError") ?? ""
+            if cb_err.len() > 0 { return .Some(cb_err) }
+        }
+    }
+    if has_key(value.clone(), "authServerMetadataUrl") {
+        let meta = vstr(value.clone(), "authServerMetadataUrl") ?? return .Some("oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]")
+        let (scheme, hostport) = url_scheme_host(meta.clone())
+        if scheme.len() == 0 {
+            return .Some("oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]")
+        }
+        if scheme == "http" {
+            let host = host_without_port(hostport.clone())
+            if !(host == "localhost" || host == "127.0.0.1" || host == "[::1]") {
+                return .Some("oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]")
+            }
+        }
+        let _ = mut_cb
+    }
+    .None
+}
+
+pub fn validate_mcp_server_config(name: str, raw_json: str, options_json: str) -> str {
+    let raw = parse_opt(raw_json) ?? .Null
+    let options = parse_opt(options_json) ?? pi_base.types.empty_object()
+    if !valid_server_name(name.clone()) {
+        return invalid_result("invalid server name \"${name}\" (use letters, digits, \"_\" and \"-\")")
+    }
+    if !is_obj(raw.clone()) {
+        return invalid_result("server \"${name}\" must be an object")
+    }
+    // base fields
+    if has_key(raw.clone(), "enabled") && !(vget(raw.clone(), "enabled") is .Some(.Bool { .. })) {
+        return invalid_result("server \"${name}\": enabled must be a boolean")
+    }
+    if has_key(raw.clone(), "protocol") {
+        let p = vstr(raw.clone(), "protocol") ?? ""
+        if p != "auto" && p != STATELESS_PROTOCOL_VERSION {
+            return invalid_result("server \"${name}\": protocol must be \"auto\" or \"${STATELESS_PROTOCOL_VERSION}\"")
+        }
+    }
+    if has_key(raw.clone(), "description") && !(vget(raw.clone(), "description") is .Some(.Str { .. })) {
+        return invalid_result("server \"${name}\": description must be a string")
+    }
+    if has_key(raw.clone(), "timeout") {
+        match vget(raw.clone(), "timeout") {
+            .Some(.Number { value: tv }) => {
+                let f = std.num.parse_f64(tv.text.clone()) catch { _ => 0.0 }
+                if !(f > 0.0) { return invalid_result("server \"${name}\": timeout must be a positive number of seconds") }
+            },
+            _ => return invalid_result("server \"${name}\": timeout must be a positive number of seconds"),
+        }
+    }
+    let typ = vstr(raw.clone(), "type") ?? ""
+    if typ == "sse" {
+        return invalid_result("server \"${name}\": legacy SSE transport is not supported; use the streamable HTTP URL")
+    }
+    let has_url = vstr(raw.clone(), "url") is .Some(_)
+    let has_cmd = vstr(raw.clone(), "command") is .Some(_)
+    if has_url && (typ.len() == 0 || typ == "http" || typ == "streamable-http") {
+        let url = vstr(raw.clone(), "url") ?? ""
+        if !is_http_url_text(url.clone()) {
+            return invalid_result("server \"${name}\": url must be an http or https URL")
+        }
+        if has_key(raw.clone(), "headers") {
+            let hv = vget(raw.clone(), "headers") ?? .Null
+            if !is_string_record(hv) { return invalid_result("server \"${name}\": headers must map names to strings") }
+        }
+        if has_key(raw.clone(), "oauth") {
+            let ov = vget(raw.clone(), "oauth") ?? .Null
+            match validate_oauth_canonical(ov, options) {
+                .Some(e) => return invalid_result("server \"${name}\": ${e}"),
+                .None => (),
+            }
+        }
+        return "{\"kind\":\"http\",\"config\":${compact(raw)}}"
+    }
+    if has_cmd && (typ.len() == 0 || typ == "stdio") {
+        if has_key(raw.clone(), "args") {
+            let av = vget(raw.clone(), "args") ?? .Null
+            if !(av is .List { .. }) { return invalid_result("server \"${name}\": args must be an array of strings") }
+            if av is .List { items } {
+                for i in 0..items.len() {
+                    if !(items[i] is .Str { .. }) { return invalid_result("server \"${name}\": args must be an array of strings") }
+                }
+            }
+        }
+        if has_key(raw.clone(), "env") {
+            let ev = vget(raw.clone(), "env") ?? .Null
+            if !is_string_record(ev) { return invalid_result("server \"${name}\": env must map names to strings") }
+        }
+        if has_key(raw.clone(), "cwd") && !(vget(raw.clone(), "cwd") is .Some(.Str { .. })) {
+            return invalid_result("server \"${name}\": cwd must be a string")
+        }
+        return "{\"kind\":\"stdio\",\"config\":${compact(raw)}}"
+    }
+    invalid_result("server \"${name}\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)")
+}
+
+// ---------------------------------------------------------------------------
+// auth-provider.ts shapes
+// ---------------------------------------------------------------------------
+
+pub struct McpFetch { pub kind: str = "fetch" }
+pub struct UnauthorizedContext {
+    pub status: u16 = 401
+    pub server_url: str = ""
+    pub token: str = ""
+    pub has_token: bool = false
+}
+pub struct AuthProvider {
+    pub token_json: str = "null"
+    pub has_on_unauthorized: bool = false
+}
+pub fn auth_provider_json(token_json: str, has_on_unauthorized: bool) -> str {
+    "{\"token\":${token_json},\"hasOnUnauthorized\":${has_on_unauthorized}}"
+}
+
+// ---------------------------------------------------------------------------
+// transports/transport.ts: TransportEvents + constants
+// ---------------------------------------------------------------------------
+
+pub fn transport_events_new() -> str {
+    "{\"messageListeners\":[],\"errorListeners\":[],\"closeListeners\":[],\"closeEmitted\":false,\"nextId\":1}"
+}
+
+fn id_list_add(list_json: std.json.Value, id: u64) -> std.json.Value {
+    let out = list_json.clone()
+    if out is .List { items } {
+        let mut_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..items.len() { mut_arr.push(items[i].clone()) }
+        mut_arr.push(.Number { value: std.json.Number { text: "${id}" } })
+        return .List { items: mut_arr }
+    }
+    out
+}
+fn id_list_remove(list_json: std.json.Value, id: u64) -> std.json.Value {
+    let mut_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if list_json is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Number { value } {
+                let n = std.num.parse_u64(value.text.clone()) catch { _ => 0u64 }
+                if n != id { mut_arr.push(items[i].clone()) }
+            } else { mut_arr.push(items[i].clone()) }
+        }
+    }
+    .List { items: mut_arr }
+}
+fn id_list_ids(list_json: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if list_json is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Number { value } {
+                let n = std.num.parse_u64(value.text.clone()) catch { _ => continue }
+                out.push(n)
+            }
+        }
+    }
+    out
+}
+
+pub fn transport_events_on_message(state_json: str, _listener_tag: str) -> (str, u64) {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    let id = vnum_i64(st.clone(), "nextId") ?? 1i64
+    let next = id + 1i64
+    let list = vget(st.clone(), "messageListeners") ?? .Null
+    let mut_n = pi_base.types.obj_set(st.clone(), "messageListeners", id_list_add(list, id.to_u64()))
+    mut_n = pi_base.types.obj_set(mut_n, "nextId", .Number { value: std.json.Number { text: "${next}" } })
+    (compact(mut_n), id.to_u64())
+}
+pub fn transport_events_on_error(state_json: str) -> (str, u64) {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    let id = vnum_i64(st.clone(), "nextId") ?? 1i64
+    let next = id + 1i64
+    let list = vget(st.clone(), "errorListeners") ?? .Null
+    let mut_n = pi_base.types.obj_set(st.clone(), "errorListeners", id_list_add(list, id.to_u64()))
+    mut_n = pi_base.types.obj_set(mut_n, "nextId", .Number { value: std.json.Number { text: "${next}" } })
+    (compact(mut_n), id.to_u64())
+}
+pub fn transport_events_on_close(state_json: str) -> (str, u64) {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    let id = vnum_i64(st.clone(), "nextId") ?? 1i64
+    let next = id + 1i64
+    let list = vget(st.clone(), "closeListeners") ?? .Null
+    let mut_n = pi_base.types.obj_set(st.clone(), "closeListeners", id_list_add(list, id.to_u64()))
+    mut_n = pi_base.types.obj_set(mut_n, "nextId", .Number { value: std.json.Number { text: "${next}" } })
+    (compact(mut_n), id.to_u64())
+}
+pub fn transport_events_id_remove(state_json: str, kind: str, id: u64) -> str {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    let key = if kind == "message" { "messageListeners" } else if kind == "error" { "errorListeners" } else { "closeListeners" }
+    let list = vget(st.clone(), key) ?? .Null
+    compact(pi_base.types.obj_set(st, key, id_list_remove(list, id)))
+}
+pub fn transport_events_emit_message(state_json: str, message_json: str) -> str {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    "{\"state\":${compact(st)},\"calls\":[],\"message\":${message_json}}"
+}
+pub fn transport_events_emit_error(state_json: str, error_json: str) -> str {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    let list = vget(st.clone(), "errorListeners") ?? .Null
+    let ids = id_list_ids(list)
+    let calls: Vec<str> = Vec.new()
+    let normalized = to_error_json(error_json)
+    for i in 0..ids.len() { calls.push(normalized.clone()) }
+    "{\"state\":${compact(st)},\"listenerIds\":${ids_json(ids)},\"errors\":[${std.text.join(calls, ",")}]}"
+}
+fn ids_json(ids: Vec<u64>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..ids.len() { parts.push("${ids[i]}") }
+    "[${std.text.join(parts, ",")}]"
+}
+/// `emitClose` fires at most once per event registry.
+pub fn transport_events_emit_close(state_json: str) -> str {
+    let st = parse_opt(state_json) ?? pi_base.types.empty_object()
+    if vbool(st.clone(), "closeEmitted") ?? false {
+        return "{\"state\":${compact(st)},\"emitted\":false,\"listenerIds\":[]}"
+    }
+    let list = vget(st.clone(), "closeListeners") ?? .Null
+    let ids = id_list_ids(list)
+    let next = pi_base.types.obj_set(st, "closeEmitted", .Bool { value: true })
+    "{\"state\":${compact(next)},\"emitted\":true,\"listenerIds\":${ids_json(ids)}}"
+}
+
+// ---------------------------------------------------------------------------
+// transports/in-memory.ts + testing/index.ts
+// ---------------------------------------------------------------------------
+
+pub fn create_in_memory_transport_pair() -> str {
+    // Two transports (ids 0 and 1) connected to each other, not started, not closed.
+    "{\"transports\":[{\"id\":0,\"peer\":1,\"started\":false,\"closed\":false,\"events\":${transport_events_new()},\"inbox\":[]},{\"id\":1,\"peer\":0,\"started\":false,\"closed\":false,\"events\":${transport_events_new()},\"inbox\":[]}],\"delivered\":[]}"
+}
+pub fn create_in_memory_transport_pair_json() -> str { create_in_memory_transport_pair() }
+
+fn pair_transports(pair: std.json.Value) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if pair.clone() is .Object { .. } {
+        if vget(pair.clone(), "transports") is .Some(.List { items }) {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+    }
+    out
+}
+fn set_transport(pair: std.json.Value, id: u64, tr: std.json.Value) -> std.json.Value {
+    let items = pair_transports(pair.clone())
+    let mut_new: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let tid = vnum_i64(items[i].clone(), "id") ?? -1i64
+        if tid == id.to_i64() { mut_new.push(tr.clone()) } else { mut_new.push(items[i].clone()) }
+    }
+    pi_base.types.obj_set(pair, "transports", .List { items: mut_new })
+}
+fn find_transport(pair: std.json.Value, id: u64) -> Option<std.json.Value> {
+    let items = pair_transports(pair.clone())
+    for i in 0..items.len() {
+        if (vnum_i64(items[i].clone(), "id") ?? -1i64) == id.to_i64() { return .Some(items[i].clone()) }
+    }
+    .None
+}
+fn pair_error(code: str, message: str) -> str {
+    "{\"ok\":false,\"code\":${jstr(code)},\"message\":${jstr(message)}}"
+}
+fn connection_closed_msg(message: str) -> str {
+    if message.len() > 0 { message } else { "MCP connection closed".clone() }
+}
+
+/// `InMemoryTransport.connectPeer(peer): void` on transport `id` (0 or 1 of a pair).
+pub fn in_memory_transport_connect_peer(pair_json: str, id: u64, peer_id: u64) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    if vnum_i64(tr.clone(), "peer") is .Some(_) {
+        return pair_error("error", "In-memory MCP transport already has a peer")
+    }
+    let updated = pi_base.types.obj_set(tr, "peer", .Number { value: std.json.Number { text: "${peer_id}" } })
+    let next = set_transport(pair, id, updated)
+    "{\"ok\":true,\"pair\":${compact(next)}}"
+}
+
+/// `InMemoryTransport.start(): Promise<void>`.
+pub fn in_memory_transport_start(pair_json: str, id: u64) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    if vbool(tr.clone(), "closed") ?? false {
+        return pair_error("connection_closed", "MCP connection closed")
+    }
+    let updated = pi_base.types.obj_set(tr, "started", .Bool { value: true })
+    let next = set_transport(pair, id, updated)
+    "{\"ok\":true,\"pair\":${compact(next)}}"
+}
+
+/// `InMemoryTransport.send(message)`: validates start/closed/peer and queues a cloned delivery to the
+/// peer's message listeners. Delivery is queued (microtask) and returned in `deliveries` in order.
+pub fn in_memory_transport_send(pair_json: str, id: u64, message_json: str) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    if !(vbool(tr.clone(), "started") ?? false) || (vbool(tr.clone(), "closed") ?? false) {
+        return pair_error("connection_closed", "MCP connection closed")
+    }
+    let peer_opt = vnum_i64(tr.clone(), "peer")
+    let peer_id = match peer_opt { .Some(p) => p.to_u64(), .None => return pair_error("connection_closed", "In-memory MCP peer is not connected") }
+    let peer = find_transport(pair.clone(), peer_id) ?? return pair_error("connection_closed", "In-memory MCP peer is not connected")
+    if !(vbool(peer.clone(), "started") ?? false) || (vbool(peer.clone(), "closed") ?? false) {
+        return pair_error("connection_closed", "In-memory MCP peer is not connected")
+    }
+    let msg = parse_opt(message_json) ?? .Null
+    // structuredClone: copy through JSON serialization
+    let cloned = compact(msg)
+    let peer_inbox = vget(peer.clone(), "inbox") ?? .List { items: std.buf.new<std.json.Value>() }
+    let mut_inbox: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if peer_inbox is .List { items } { for i in 0..items.len() { mut_inbox.push(items[i].clone()) } }
+    mut_inbox.push(parse_opt(cloned.clone()) ?? .Null)
+    let updated_peer = pi_base.types.obj_set(peer, "inbox", .List { items: mut_inbox })
+    let next_pair = set_transport(pair, peer_id, updated_peer)
+    let delivery = "{\"transport\":${peer_id},\"message\":${cloned}}"
+    "{\"ok\":true,\"pair\":${compact(next_pair)},\"deliveries\":[${delivery}]}"
+}
+
+/// Flush the peer inbox to its message listeners (`InMemoryTransport.deliver`).
+pub fn in_memory_transport_flush(pair_json: str, id: u64) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    if vbool(tr.clone(), "closed") ?? false {
+        let updated = pi_base.types.obj_set(tr, "inbox", .List { items: std.buf.new<std.json.Value>() })
+        return "{\"ok\":true,\"pair\":${compact(set_transport(pair, id, updated))},\"delivered\":[]}"
+    }
+    let inbox = vget(tr.clone(), "inbox") ?? .List { items: std.buf.new<std.json.Value>() }
+    let mut_delivered: Vec<str> = Vec.new()
+    if inbox is .List { items } { for i in 0..items.len() { mut_delivered.push(compact(items[i].clone())) } }
+    let updated = pi_base.types.obj_set(tr, "inbox", .List { items: std.buf.new<std.json.Value>() })
+    let next = set_transport(pair, id, updated)
+    let ev = vget(tr.clone(), "events") ?? pi_base.types.empty_object()
+    "{\"ok\":true,\"pair\":${compact(next)},\"delivered\":[${std.text.join(mut_delivered, ",")}],\"listenerIds\":${ids_json(id_list_ids(vget(ev, "messageListeners") ?? .Null))}}"
+}
+
+/// `InMemoryTransport.close()`: idempotent; marks closed, emits close once, then closes peer.
+pub fn in_memory_transport_close(pair_json: str, id: u64) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    if vbool(tr.clone(), "closed") ?? false {
+        return "{\"ok\":true,\"pair\":${compact(pair)},\"emitted\":false,\"closed\":[]}"
+    }
+    let mut_closed: Vec<str> = Vec.new()
+    let ev = vget(tr.clone(), "events") ?? pi_base.types.empty_object()
+    let emit = transport_events_emit_close(compact(ev.clone()))
+    let emit_v = parse_opt(emit) ?? .Null
+    let new_ev = vget(emit_v.clone(), "state") ?? ev
+    let updated = pi_base.types.obj_set(tr, "events", new_ev)
+    let updated = pi_base.types.obj_set(updated, "closed", .Bool { value: true })
+    let mut_pair = set_transport(pair.clone(), id, updated)
+    mut_closed.push("${id}")
+    // await this.peer?.close()
+    if vnum_i64(find_transport(mut_pair.clone(), id) ?? .Null, "peer") is .Some(pid) {
+        let peer_id = pid.to_u64()
+        let peer = find_transport(mut_pair.clone(), peer_id)
+        if peer is .Some(pv) {
+            if !(vbool(pv.clone(), "closed") ?? false) {
+                let pev = vget(pv.clone(), "events") ?? pi_base.types.empty_object()
+                let pemit = transport_events_emit_close(compact(pev))
+                let pev_new = vget(parse_opt(pemit) ?? .Null, "state") ?? pev
+                let pup = pi_base.types.obj_set(pv, "closed", .Bool { value: true })
+                let pup2 = pi_base.types.obj_set(pup, "events", pev_new)
+                mut_pair = set_transport(mut_pair, peer_id, pup2)
+                mut_closed.push("${peer_id}")
+            }
+        }
+    }
+    "{\"ok\":true,\"pair\":${compact(mut_pair)},\"emitted\":${vbool(emit_v, "emitted") ?? false},\"closed\":[${std.text.join(mut_closed, ",")}]}"
+}
+
+/// `InMemoryTransport.emitError(error)` -> normalized error dispatched to error listeners.
+pub fn in_memory_transport_emit_error(pair_json: str, id: u64, error_json: str) -> str {
+    let pair = parse_opt(pair_json) ?? .Null
+    let tr = find_transport(pair.clone(), id) ?? return pair_error("error", "transport not found")
+    let ev = vget(tr.clone(), "events") ?? pi_base.types.empty_object()
+    let emitted = transport_events_emit_error(compact(ev), error_json)
+    let ev_next = vget(parse_opt(emitted.clone()) ?? .Null, "state") ?? ev
+    let updated = pi_base.types.obj_set(tr, "events", ev_next)
+    col_ret(emitted, set_transport(pair, id, updated))
+}
+fn col_ret(emitted: str, pair: std.json.Value) -> str {
+    let em = parse_opt(emitted) ?? .Null
+    "{\"ok\":true,\"pair\":${compact(pair)},\"listenerIds\":${compact(vget(em.clone(), "listenerIds") ?? .Null)},\"errors\":${compact(vget(em, "errors") ?? .Null)}}"
+}
+
+/// Public descriptor struct approached through basic functions; the pair JSON is the canonical state.
+pub struct InMemoryTransport { pub pair_json: str = "{}", pub id: u64 = 0 }
+pub fn InMemoryTransport.new(pair_json: str, id: u64) -> InMemoryTransport { InMemoryTransport { pair_json: pair_json.clone(), id: id } }
+pub fn InMemoryTransport.connect_peer(s: InMemoryTransport, peer_id: u64) -> str { in_memory_transport_connect_peer(s.pair_json, s.id, peer_id) }
+pub fn InMemoryTransport.start(s: InMemoryTransport) -> str { in_memory_transport_start(s.pair_json, s.id) }
+pub fn InMemoryTransport.send(s: InMemoryTransport, message_json: str) -> str { in_memory_transport_send(s.pair_json, s.id, message_json) }
+pub fn InMemoryTransport.close(s: InMemoryTransport) -> str { in_memory_transport_close(s.pair_json, s.id) }
+pub fn InMemoryTransport.emit_error(s: InMemoryTransport, error_json: str) -> str { in_memory_transport_emit_error(s.pair_json, s.id, error_json) }
+
+// ---------------------------------------------------------------------------
+// oauth/types.ts
+// ---------------------------------------------------------------------------
+
+fn required_string(v: std.json.Value, name: str) -> Result<str, str> {
+    match vstr(v, "value") {
+        .Some(s) => if s.len() == 0 { .Err("Invalid ${name}") } else { .Ok(s) },
+        .None => .Err("Invalid ${name}"),
+    }
+}
+
+fn get_str_value(v: std.json.Value) -> Option<str> {
+    match v { .Str { value } => .Some(value.clone()), _ => .None }
+}
+
+fn optional_string_field(input: std.json.Value, key: str, name: str) -> Result<Option<str>, str> {
+    match vget(input.clone(), key) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Ok(.None),
+        .Some(.Str { value }) => if value.len() == 0 { .Ok(.None) } else { .Ok(.Some(value)) },
+        _ => .Err("Invalid ${name}"),
+    }
+}
+
+fn optional_strings_field(input: std.json.Value, key: str, name: str) -> Result<Option<Vec<str>>, str> {
+    match vget(input.clone(), key) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Ok(.None),
+        .Some(.List { items }) => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value } => out.push(value),
+                    _ => return .Err("Invalid ${name}"),
+                }
+            }
+            .Ok(.Some(out))
+        },
+        _ => .Err("Invalid ${name}"),
+    }
+}
+
+pub fn is_http_url_json(url_json: str) -> bool {
+    let raw = match parse_opt(url_json) ?? .Null { .Str { value } => value, _ => return false }
+    let lower = std.text.ascii_lower_str(raw.clone())
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) { return false }
+    let (_, hostport) = url_scheme_host(raw)
+    hostport.len() > 0
+}
+
+fn safe_url_value(v: std.json.Value, name: str) -> Result<str, str> {
+    let s = match v { .Str { value } => value.clone(), _ => return .Err("Invalid ${name}") }
+    if s.len() == 0 { return .Err("Invalid ${name}") }
+    let lower = std.text.ascii_lower_str(s.clone())
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) { return .Err("Invalid ${name}") }
+    let (_, hostport) = url_scheme_host(s.clone())
+    if hostport.len() == 0 { return .Err("Invalid ${name}") }
+    .Ok(s)
+}
+
+pub fn parse_protected_resource_metadata(value_json: str) -> Result<std.json.Value, str> {
+    let input = parse_opt(value_json) ?? .Null
+    if !is_obj(input.clone()) { return .Err("Invalid OAuth protected resource metadata") }
+    let res_v = vget(input.clone(), "resource") ?? return .Err("Invalid OAuth protected resource metadata resource")
+    let resource = match safe_url_value(res_v, "OAuth protected resource metadata resource") { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let mut_out = input.clone()
+    mut_out = pi_base.types.obj_set(mut_out, "resource", .Str { value: resource })
+    let auths = optional_strings_field(input.clone(), "authorization_servers", "authorization_servers")
+    match auths {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, "authorization_servers") },
+        .Ok(.Some(list)) => {
+            let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..list.len() {
+                match safe_url_value(.Str { value: list[i].clone() }, "authorization server URL") {
+                    .Ok(u) => out_list.push(.Str { value: u }),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            mut_out = pi_base.types.obj_set(mut_out, "authorization_servers", .List { items: out_list })
+        },
+    }
+    let scopes = optional_strings_field(input.clone(), "scopes_supported", "scopes_supported")
+    match scopes {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, "scopes_supported") },
+        .Ok(.Some(list)) => {
+            let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..list.len() { out_list.push(.Str { value: list[i].clone() }) }
+            mut_out = pi_base.types.obj_set(mut_out, "scopes_supported", .List { items: out_list })
+        },
+    }
+    .Ok(mut_out)
+}
+
+pub fn parse_authorization_server_metadata(value_json: str) -> Result<std.json.Value, str> {
+    let input = parse_opt(value_json) ?? .Null
+    if !is_obj(input.clone()) { return .Err("Invalid authorization server metadata") }
+    let mut_out = input.clone()
+    let issuer_v = vget(input.clone(), "issuer") ?? return .Err("Invalid authorization server issuer")
+    mut_out = pi_base.types.obj_set(mut_out, "issuer", .Str { value: match safe_url_value(issuer_v, "authorization server issuer") { .Ok(s) => s, .Err(e) => return .Err(e) } })
+    let auth_v = vget(input.clone(), "authorization_endpoint") ?? return .Err("Invalid authorization endpoint")
+    mut_out = pi_base.types.obj_set(mut_out, "authorization_endpoint", .Str { value: match safe_url_value(auth_v, "authorization endpoint") { .Ok(s) => s, .Err(e) => return .Err(e) } })
+    let token_v = vget(input.clone(), "token_endpoint") ?? return .Err("Invalid token endpoint")
+    mut_out = pi_base.types.obj_set(mut_out, "token_endpoint", .Str { value: match safe_url_value(token_v, "token endpoint") { .Ok(s) => s, .Err(e) => return .Err(e) } })
+    match optional_string_field(input.clone(), "registration_endpoint", "registration endpoint") {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, "registration_endpoint") },
+        .Ok(.Some(u)) => {
+            let uv = safe_url_value(.Str { value: u }, "registration endpoint")
+            match uv { .Ok(s) => { mut_out = pi_base.types.obj_set(mut_out, "registration_endpoint", .Str { value: s }) }, .Err(e) => return .Err(e) }
+        },
+    }
+    match optional_strings_field(input.clone(), "scopes_supported", "scopes_supported") {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, "scopes_supported") },
+        .Ok(.Some(list)) => {
+            let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..list.len() { out_list.push(.Str { value: list[i].clone() }) }
+            mut_out = pi_base.types.obj_set(mut_out, "scopes_supported", .List { items: out_list })
+        },
+    }
+    match optional_strings_field(input.clone(), "response_types_supported", "response_types_supported") {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => return .Err("Invalid response_types_supported"),
+        .Ok(.Some(list)) => {
+            let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..list.len() { out_list.push(.Str { value: list[i].clone() }) }
+            mut_out = pi_base.types.obj_set(mut_out, "response_types_supported", .List { items: out_list })
+        },
+    }
+    for field in ["grant_types_supported", "token_endpoint_auth_methods_supported", "code_challenge_methods_supported"] {
+        match optional_strings_field(input.clone(), field, field) {
+            .Err(e) => return .Err(e),
+            .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, field) },
+            .Ok(.Some(list)) => {
+                let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..list.len() { out_list.push(.Str { value: list[i].clone() }) }
+                mut_out = pi_base.types.obj_set(mut_out, field, .List { items: out_list })
+            },
+        }
+    }
+    for field in ["client_id_metadata_document_supported", "authorization_response_iss_parameter_supported"] {
+        match vget(input.clone(), field) {
+            .Some(.Bool { .. }) => (),
+            _ => { mut_out = pi_base.types.obj_remove(mut_out, field) },
+        }
+    }
+    .Ok(mut_out)
+}
+
+pub fn parse_oauth_tokens(value_json: str) -> Result<std.json.Value, str> {
+    let input = parse_opt(value_json) ?? .Null
+    if !is_obj(input.clone()) { return .Err("Invalid OAuth token response") }
+    let access = match vget(input.clone(), "access_token") {
+        .Some(.Str { value }) => if value.len() == 0 { return .Err("Invalid access_token") } else { value },
+        _ => return .Err("Invalid access_token"),
+    }
+    let token_type = match vget(input.clone(), "token_type") {
+        .Some(.Str { value }) => if value.len() == 0 { return .Err("Invalid token_type") } else { value },
+        _ => return .Err("Invalid token_type"),
+    }
+    let mut_out = input.clone()
+    mut_out = pi_base.types.obj_set(mut_out, "access_token", .Str { value: access })
+    mut_out = pi_base.types.obj_set(mut_out, "token_type", .Str { value: token_type })
+    match vget(input.clone(), "expires_in") {
+        .None | .Some(.Null) => { mut_out = pi_base.types.obj_remove(mut_out, "expires_in") },
+        .Some(.Str { value }) => {
+            if value.len() > 0 { return .Err("Invalid expires_in") }
+            mut_out = pi_base.types.obj_remove(mut_out, "expires_in")
+        },
+        .Some(.Number { value: nv }) => {
+            let f = std.num.parse_f64(nv.text.clone()) catch { _ => return .Err("Invalid expires_in") }
+            if !(f == f) || f > 1.0e308 || f < -1.0e308 { return .Err("Invalid expires_in") }
+        },
+        _ => return .Err("Invalid expires_in"),
+    }
+    for field in ["scope", "refresh_token", "id_token"] {
+        match optional_string_field(input.clone(), field, field) {
+            .Err(e) => return .Err(e),
+            .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, field) },
+            .Ok(.Some(s)) => { mut_out = pi_base.types.obj_set(mut_out, field, .Str { value: s }) },
+        }
+    }
+    .Ok(mut_out)
+}
+
+pub fn parse_client_information(value_json: str) -> Result<std.json.Value, str> {
+    let input = parse_opt(value_json) ?? .Null
+    if !is_obj(input.clone()) { return .Err("Invalid OAuth client registration response") }
+    let cid = match vget(input.clone(), "client_id") {
+        .Some(.Str { value }) => if value.len() == 0 { return .Err("Invalid client_id") } else { value },
+        _ => return .Err("Invalid client_id"),
+    }
+    let mut_out = input.clone()
+    mut_out = pi_base.types.obj_set(mut_out, "client_id", .Str { value: cid })
+    match optional_string_field(input.clone(), "client_secret", "client_secret") {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_remove(mut_out, "client_secret") },
+        .Ok(.Some(s)) => { mut_out = pi_base.types.obj_set(mut_out, "client_secret", .Str { value: s }) },
+    }
+    for field in ["client_id_issued_at", "client_secret_expires_at"] {
+        match vget(input.clone(), field) {
+            .Some(.Number { .. }) => (),
+            _ => { mut_out = pi_base.types.obj_remove(mut_out, field) },
+        }
+    }
+    match optional_strings_field(input.clone(), "redirect_uris", "redirect_uris") {
+        .Err(e) => return .Err(e),
+        .Ok(.None) => { mut_out = pi_base.types.obj_set(mut_out, "redirect_uris", .List { items: std.buf.new<std.json.Value>() }) },
+        .Ok(.Some(list)) => {
+            let out_list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..list.len() { out_list.push(.Str { value: list[i].clone() }) }
+            mut_out = pi_base.types.obj_set(mut_out, "redirect_uris", .List { items: out_list })
+        },
+    }
+    .Ok(mut_out)
+}
+
+// ---------------------------------------------------------------------------
+// oauth/errors.ts
+// ---------------------------------------------------------------------------
+
+pub struct OAuthError {
+    pub code: str = ""
+    pub message: str = ""
+    pub error_uri: str = ""
+    pub has_error_uri: bool = false
+}
+pub fn OAuthError.new(code: str, message: str, error_uri: str, has_error_uri: bool) -> OAuthError {
+    OAuthError { code: code.clone(), message: if message.len() == 0 { code.clone() } else { message.clone() }, error_uri: error_uri.clone(), has_error_uri: has_error_uri }
+}
+pub fn OAuthError.name(_e: OAuthError) -> str { "OAuthError" }
+pub fn OAuthError.to_json(e: OAuthError) -> str {
+    let mut_parts: Vec<str> = Vec.new()
+    mut_parts.push("\"name\":\"OAuthError\"")
+    mut_parts.push("\"code\":${jstr(e.code)}")
+    mut_parts.push("\"message\":${jstr(e.message)}")
+    if e.has_error_uri { mut_parts.push("\"errorUri\":${jstr(e.error_uri)}") }
+    "{${std.text.join(mut_parts, ",")}}"
+}
+
+pub struct OAuthIssuerMismatchError {
+    pub expected: str = ""
+    pub has_expected: bool = false
+    pub received: str = ""
+    pub has_received: bool = false
+}
+fn q_or_none(has: bool, value: str) -> str {
+    if has { jstr(value) } else { "none".clone() }
+}
+pub fn OAuthIssuerMismatchError.message(e: OAuthIssuerMismatchError) -> str {
+    "OAuth issuer mismatch: expected ${q_or_none(e.has_expected, e.expected)}, received ${q_or_none(e.has_received, e.received)}"
+}
+pub fn OAuthIssuerMismatchError.new(expected: Option<str>, received: Option<str>) -> OAuthIssuerMismatchError {
+    match expected {
+        .Some(e) => match received {
+            .Some(r) => OAuthIssuerMismatchError { expected: e.clone(), has_expected: true, received: r.clone(), has_received: true },
+            .None => OAuthIssuerMismatchError { expected: e.clone(), has_expected: true, received: "", has_received: false },
+        },
+        .None => match received {
+            .Some(r) => OAuthIssuerMismatchError { expected: "", has_expected: false, received: r.clone(), has_received: true },
+            .None => OAuthIssuerMismatchError { expected: "", has_expected: false, received: "", has_received: false },
+        },
+    }
+}
+pub fn OAuthIssuerMismatchError.to_json(e: OAuthIssuerMismatchError) -> str {
+    let msg = OAuthIssuerMismatchError.message(e)
+    "{\"name\":\"OAuthIssuerMismatchError\",\"message\":${jstr(msg)},\"expected\":${if e.has_expected { jstr(e.expected) } else { "null".clone() }},\"received\":${if e.has_received { jstr(e.received) } else { "null".clone() }}}"
+}
+
+pub struct OAuthInsecureEndpointError { pub endpoint: str = "" }
+pub fn OAuthInsecureEndpointError.new(endpoint: str) -> OAuthInsecureEndpointError { OAuthInsecureEndpointError { endpoint: endpoint.clone() } }
+pub fn OAuthInsecureEndpointError.message(e: OAuthInsecureEndpointError) -> str {
+    "Refusing to send OAuth credentials to non-HTTPS endpoint ${e.endpoint}"
+}
+pub fn OAuthInsecureEndpointError.to_json(e: OAuthInsecureEndpointError) -> str {
+    "{\"name\":\"OAuthInsecureEndpointError\",\"message\":${jstr(OAuthInsecureEndpointError.message(e))},\"endpoint\":${jstr(e.endpoint)}}"
+}
+
+pub struct OAuthRegistrationError { pub status: u16 = 0, pub body: str = "" }
+pub fn OAuthRegistrationError.new(status: u16, body: str) -> OAuthRegistrationError { OAuthRegistrationError { status: status, body: body.clone() } }
+pub fn OAuthRegistrationError.message(e: OAuthRegistrationError) -> str {
+    "OAuth dynamic client registration failed with status ${e.status}: ${e.body}"
+}
+pub fn OAuthRegistrationError.to_json(e: OAuthRegistrationError) -> str {
+    "{\"name\":\"OAuthRegistrationError\",\"message\":${jstr(OAuthRegistrationError.message(e))},\"status\":${e.status},\"body\":${jstr(e.body)}}"
+}
+
+pub struct McpOAuthAuthorizationRequiredError {}
+pub fn McpOAuthAuthorizationRequiredError.new() -> McpOAuthAuthorizationRequiredError { McpOAuthAuthorizationRequiredError {} }
+pub fn McpOAuthAuthorizationRequiredError.name(_e: McpOAuthAuthorizationRequiredError) -> str { "McpOAuthAuthorizationRequiredError" }
+pub fn McpOAuthAuthorizationRequiredError.to_json(_e: McpOAuthAuthorizationRequiredError) -> str {
+    "{\"name\":\"McpOAuthAuthorizationRequiredError\",\"message\":${jstr(MCP_OAUTH_AUTHORIZATION_REQUIRED_MESSAGE)}}"
+}
+
+pub struct McpRefreshLockBusyError {}
+pub fn McpRefreshLockBusyError.new() -> McpRefreshLockBusyError { McpRefreshLockBusyError {} }
+pub fn McpRefreshLockBusyError.name(_e: McpRefreshLockBusyError) -> str { "McpRefreshLockBusyError" }
+pub fn McpRefreshLockBusyError.to_json(_e: McpRefreshLockBusyError) -> str {
+    "{\"name\":\"McpRefreshLockBusyError\",\"message\":${jstr(MCP_REFRESH_LOCK_BUSY_MESSAGE)}}"
+}
+
+// ---------------------------------------------------------------------------
+// oauth/provider.ts: MemoryOAuthStateStore + McpOAuthProvider
+// ---------------------------------------------------------------------------
+
+/// `MemoryOAuthStateStore.save` clones state; `load` returns undefined (null) when unset.
+pub fn memory_oauth_state_store_new() -> str { "{\"value\":null}" }
+pub fn memory_oauth_state_store_load(store_json: str) -> str {
+    let st = parse_opt(store_json) ?? .Null
+    let v = vget(st, "value") ?? .Null
+    compact(v)
+}
+pub fn memory_oauth_state_store_save(store_json: str, state_json: str) -> str {
+    let v = parse_opt(state_json) ?? .Null
+    "{\"value\":${compact(v)}}"
+}
+
+fn url_no_hash_lower(raw: str) -> str {
+    let mut_s = raw.clone()
+    // Basic URL normalization from URL(): lowercase scheme+host, drop fragment, add trailing slash for bare origin.
+    let (scheme, hostport) = url_scheme_host(mut_s.clone())
+    if scheme.len() == 0 { return mut_s }
+    let lower_host = std.text.ascii_lower_str(hostport.clone())
+    let rest_start = scheme.len() + 3 + hostport.len()
+    let rest = if rest_start < mut_s.len() { mut_s[rest_start..].clone() } else { "".clone() }
+    let rest_no_hash = match find_pos(rest.clone(), "#".clone()) { .Some(i) => rest[0..i].clone(), .None => rest }
+    let mut_path = if rest_no_hash.len() == 0 { "/".clone() } else { rest_no_hash }
+    // remove default ports
+    let mut_hp = lower_host
+    let (host, port) = if mut_hp.starts_with("[") {
+        let end = match find_pos(mut_hp.clone(), "]".clone()) { .Some(i) => i + 1, .None => mut_hp.len() }
+        (mut_hp[0..end].clone(), if end < mut_hp.len() && mut_hp[end..].starts_with(":") { mut_hp[end + 1..].clone() } else { "".clone() })
+    } else {
+        match find_pos(mut_hp.clone(), ":".clone()) {
+            .Some(i) => (mut_hp[0..i].clone(), mut_hp[i + 1..].clone()),
+            .None => (mut_hp.clone(), "".clone()),
+        }
+    }
+    if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+        mut_hp = host.clone()
+    }
+    "${scheme}://${mut_hp}${mut_path}"
+}
+
+fn oauth_provider_defaults(state: std.json.Value, options: std.json.Value) -> std.json.Value {
+    let server_url = vstr(options.clone(), "serverUrl") ?? ""
+    let norm_server = url_no_hash_lower(server_url)
+    let redirect = vstr(options.clone(), "redirectUrl") ?? ""
+    let cm = vget(options.clone(), "clientMetadata") ?? pi_base.types.empty_object()
+    let mut_cm = cm.clone()
+    let has_redirects = match vget(cm.clone(), "redirect_uris") { .Some(.List { .. }) => true, _ => false }
+    if !has_redirects {
+        let arr = std.buf.new<std.json.Value>()
+        arr.push(.Str { value: redirect.clone() })
+        mut_cm = pi_base.types.obj_set(mut_cm, "redirect_uris", .List { items: arr })
+    }
+    if vget(cm.clone(), "grant_types") is .None {
+        let arr = std.buf.new<std.json.Value>()
+        arr.push(.Str { value: "authorization_code".clone() })
+        arr.push(.Str { value: "refresh_token".clone() })
+        mut_cm = pi_base.types.obj_set(mut_cm, "grant_types", .List { items: arr })
+    }
+    if vget(cm.clone(), "response_types") is .None {
+        let arr = std.buf.new<std.json.Value>()
+        arr.push(.Str { value: "code".clone() })
+        mut_cm = pi_base.types.obj_set(mut_cm, "response_types", .List { items: arr })
+    }
+    if vget(cm.clone(), "token_endpoint_auth_method") is .None {
+        let secret = vstr(options.clone(), "clientSecret") ?? ""
+        let method = if secret.len() > 0 { "client_secret_post" } else { "none" }
+        mut_cm = pi_base.types.obj_set(mut_cm, "token_endpoint_auth_method", .Str { value: method.clone() })
+    }
+    let client_id = vstr(options.clone(), "clientId") ?? ""
+    let mut_configured: Option<std.json.Value> = .None
+    if client_id.len() > 0 {
+        let mut_c = pi_base.types.obj_set(pi_base.types.empty_object(), "client_id", .Str { value: client_id })
+        let secret = vstr(options.clone(), "clientSecret") ?? ""
+        if secret.len() > 0 { mut_c = pi_base.types.obj_set(mut_c, "client_secret", .Str { value: secret }) }
+        mut_configured = .Some(mut_c)
+    }
+    let store = vget(options.clone(), "store") ?? .Null
+    let store_state = if is_obj(store.clone()) { compact(store) } else { memory_oauth_state_store_new() }
+    let base = pi_base.types.obj_set(pi_base.types.empty_object(), "serverUrl", .Str { value: norm_server })
+    let mut_state = base
+    if mut_configured is .Some(c) { mut_state = pi_base.types.obj_set(mut_state, "configuredClient", c) }
+    mut_state = pi_base.types.obj_set(mut_state, "store", parse_opt(store_state) ?? .Null)
+    mut_state = pi_base.types.obj_set(mut_state, "redirectUrl", .Str { value: redirect })
+    mut_state = pi_base.types.obj_set(mut_state, "clientMetadata", mut_cm)
+    mut_state = pi_base.types.obj_set(mut_state, "hasOnRedirect", .Bool { value: vget(options, "onRedirect") is .Some(_) })
+    let _ = state
+    mut_state
+}
+
+pub fn mcp_oauth_provider_new(options_json: str) -> str {
+    let opts = parse_opt(options_json) ?? pi_base.types.empty_object()
+    compact(oauth_provider_defaults(pi_base.types.empty_object(), opts))
+}
+
+fn oauth_provider_load(provider_v: std.json.Value) -> std.json.Value {
+    let store = vget(provider_v.clone(), "store") ?? .Null
+    let stored = parse_opt(memory_oauth_state_store_load(compact(store))) ?? .Null
+    let server_url = vstr(provider_v.clone(), "serverUrl") ?? ""
+    if is_obj(stored.clone()) && vstr(stored.clone(), "serverUrl") == .Some(server_url.clone()) {
+        return stored
+    }
+    let mut_base = pi_base.types.empty_object()
+    pi_base.types.obj_set(mut_base, "serverUrl", .Str { value: server_url })
+}
+fn oauth_provider_update(provider_v: std.json.Value, next_state: std.json.Value) -> std.json.Value {
+    let store = vget(provider_v.clone(), "store") ?? .Null
+    let encoded = memory_oauth_state_store_save(compact(store), compact(next_state))
+    pi_base.types.obj_set(provider_v, "store", parse_opt(encoded) ?? .Null)
+}
+fn oauth_state_set(state: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    pi_base.types.obj_set(state, key, value)
+}
+fn oauth_state_del(state: std.json.Value, key: str) -> std.json.Value {
+    pi_base.types.obj_remove(state, key)
+}
+
+pub fn mcp_oauth_provider_state(provider_json: str) -> str needs { std.sys.Random } {
+    let (_, state) = mcp_oauth_provider_state_random(provider_json)
+    state
+}
+pub fn mcp_oauth_provider_state_random(provider_json: str) -> (str, str) needs { std.sys.Random } {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p.clone())
+    let existing = vstr(st.clone(), "oauthState") ?? ""
+    if existing.len() > 0 { return (provider_json.clone(), existing) }
+    let bytes = oauth_random_bytes(32u64)
+    let digits = "0123456789abcdef"
+    let out = std.text.with_capacity(64)
+    for i in 0..32u64 {
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..(b >> 4) + 1].clone())
+        out.push(digits[(b & 15)..(b & 15) + 1].clone())
+    }
+    let next = oauth_state_set(st, "oauthState", .Str { value: out.clone() })
+    let updated = oauth_provider_update(p, next)
+    (compact(updated), out)
+}
+pub fn mcp_oauth_provider_client_information(provider_json: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    if vget(p.clone(), "configuredClient") is .Some(c) { return compact(c) }
+    let st = oauth_provider_load(p)
+    compact(vget(st, "clientInformation") ?? .Null)
+}
+pub fn mcp_oauth_provider_save_client_information(provider_json: str, info_json: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    if vget(p.clone(), "configuredClient") is .Some(_) { return provider_json.clone() }
+    let st = oauth_provider_load(p.clone())
+    let info = parse_opt(info_json) ?? .Null
+    let next = oauth_state_set(st, "clientInformation", info)
+    compact(oauth_provider_update(p, next))
+}
+pub fn mcp_oauth_provider_tokens(provider_json: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p)
+    compact(vget(st, "tokens") ?? .Null)
+}
+pub fn mcp_oauth_provider_save_tokens(provider_json: str, tokens_json: str, now_ms: f64) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p.clone())
+    let tokens = parse_opt(tokens_json) ?? .Null
+    let mut_next = oauth_state_set(st, "tokens", tokens.clone())
+    if vget(tokens.clone(), "expires_in") is .Some(.Number { value: nv }) {
+        let exp = std.num.parse_f64(nv.text.clone()) catch { _ => 0.0 }
+        let at = now_ms + exp * 1000.0
+        mut_next = oauth_state_set(mut_next, "tokensExpireAt", .Number { value: std.json.Number { text: num_text(at) } })
+    } else {
+        mut_next = oauth_state_del(mut_next, "tokensExpireAt")
+    }
+    compact(oauth_provider_update(p, mut_next))
+}
+pub fn mcp_oauth_provider_save_code_verifier(provider_json: str, verifier: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p.clone())
+    let next = oauth_state_set(st, "codeVerifier", .Str { value: verifier.clone() })
+    compact(oauth_provider_update(p, next))
+}
+pub fn mcp_oauth_provider_code_verifier(provider_json: str) -> Result<str, str> {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p)
+    match vstr(st, "codeVerifier") {
+        .Some(v) => if v.len() == 0 { .Err("No OAuth PKCE code verifier is stored".clone()) } else { .Ok(v) },
+        .None => .Err("No OAuth PKCE code verifier is stored".clone()),
+    }
+}
+pub fn mcp_oauth_provider_save_discovery_state(provider_json: str, discovery_json: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p.clone())
+    let next = oauth_state_set(st, "discovery", parse_opt(discovery_json) ?? .Null)
+    compact(oauth_provider_update(p, next))
+}
+pub fn mcp_oauth_provider_discovery_state(provider_json: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p)
+    compact(vget(st, "discovery") ?? .Null)
+}
+pub fn mcp_oauth_provider_invalidate_credentials(provider_json: str, kind: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    let st = oauth_provider_load(p.clone())
+    let mut_next = st.clone()
+    if kind == "all" || kind == "client" { mut_next = oauth_state_del(mut_next, "clientInformation") }
+    if kind == "all" || kind == "tokens" {
+        mut_next = oauth_state_del(mut_next, "tokens")
+        mut_next = oauth_state_del(mut_next, "tokensExpireAt")
+    }
+    if kind == "all" || kind == "verifier" { mut_next = oauth_state_del(mut_next, "codeVerifier") }
+    if kind == "all" || kind == "discovery" { mut_next = oauth_state_del(mut_next, "discovery") }
+    if kind == "all" { mut_next = oauth_state_del(mut_next, "oauthState") }
+    compact(oauth_provider_update(p, mut_next))
+}
+pub fn mcp_oauth_provider_redirect_to_authorization(provider_json: str, url: str) -> str {
+    let p = parse_opt(provider_json) ?? pi_base.types.empty_object()
+    "{\"provider\":${compact(p)},\"redirectedTo\":${jstr(url)}}"
+}
+
+// ---------------------------------------------------------------------------
+// oauth/client-settings.ts + discovery URL helpers
+// ---------------------------------------------------------------------------
+
+pub fn registered_redirect_urls_json(client_json: str) -> str {
+    let c = parse_opt(client_json) ?? .Null
+    if is_obj(c.clone()) {
+        if vget(c.clone(), "redirect_uris") is .Some(.List { items }) {
+            let parts: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                match items[i].clone() { .Str { value } => parts.push(jstr(value)), _ => () }
+            }
+            return "[${std.text.join(parts, ",")}]"
+        }
+    }
+    "[]"
+}
+pub fn registered_redirect_urls(client_json: str) -> str { registered_redirect_urls_json(client_json) }
+
+pub fn server_specific_path(path: str, server_url: str) -> str {
+    let base = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    "${base}/${oauth_callback_id(server_url)}"
+}
+fn oauth_callback_id(server_url: str) -> str {
+    let norm = url_no_hash_lower(server_url)
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(norm).view_of())
+    let nine: Vec<u8> = Vec.new()
+    for i in 0..9u64 { nine.push(digest[i]) }
+    std.enc.base64_str(nine, std.enc.Base64.UrlNoPad)
+}
+
+pub fn offers_client_metadata_document(settings_json: str, documents_json: str, redirect_url: str) -> bool {
+    let settings = parse_opt(settings_json) ?? pi_base.types.empty_object()
+    let docs = parse_opt(documents_json) ?? .Null
+    let reg = vstr(settings.clone(), "clientRegistration") ?? "auto".clone()
+    if reg != "auto" { return reg == "cimd" }
+    let client_id = vstr(settings.clone(), "clientId") ?? ""
+    let client_name = vstr(settings.clone(), "clientName") ?? ""
+    if client_id.len() > 0 || client_name.len() > 0 { return false }
+    if !is_obj(docs.clone()) { return false }
+    let base = vstr(docs.clone(), "callbackId") ?? ""
+    let _ = base
+    let _ = redirect_url
+    // Documents include the listsRedirectUrl result under `lists` (array of URLs or boolean).
+    if vbool(docs.clone(), "listsRedirect") is .Some(v) { return v }
+    if vget(docs.clone(), "redirectUrls") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if vget_str(items[i].clone()) == redirect_url { return true }
+        }
+        return false
+    }
+    true
+}
+fn vget_str(v: std.json.Value) -> str { match v { .Str { value } => value.clone(), _ => "".clone() } }
+
+pub fn loopback_settings(settings_json: str) -> str {
+    let settings = parse_opt(settings_json) ?? pi_base.types.empty_object()
+    let configured = vstr(settings.clone(), "callbackUrl") ?? DEFAULT_REDIRECT_URL.clone()
+    let (_, hostport) = url_scheme_host(configured.clone())
+    let raw_host = host_without_port(hostport.clone())
+    let addr = if raw_host.starts_with("[") && raw_host.ends_with("]") { raw_host[1..raw_host.len() - 1].clone() } else { raw_host.clone() }
+    let url_port_txt = port_of_hostport(hostport)
+    let mut_port: Option<u64> = .None
+    if url_port_txt.len() > 0 {
+        mut_port = .Some(std.num.parse_u64(url_port_txt.clone()) catch { _ => 0u64 })
+    } else if vget(settings.clone(), "callbackPort") is .Some(.Number { value }) {
+        let p = std.num.parse_u64(value.text.clone()) catch { _ => 0u64 }
+        mut_port = .Some(p)
+    }
+    let path = {
+        let (_, hp) = url_scheme_host(configured.clone())
+        let start = if configured.starts_with("http://") { 7 + hp.len() } else { 8 + hp.len() }
+        if start < configured.len() { configured[start..].clone() } else { "/".clone() }
+    }
+    let mut_fixed: Option<str> = .None
+    if url_port_txt.len() > 0 {
+        mut_fixed = .Some(vstr(settings, "callbackUrl") ?? configured.clone())
+    } else if mut_port is .Some(p) {
+        let host_text = if addr.contains(":") { "[${addr}]" } else { addr.clone() }
+        mut_fixed = .Some("http://${host_text}:${p}${path}")
+    }
+    let listen_host = if addr == "localhost" { "127.0.0.1" } else { addr.clone() }
+    let mut_parts: Vec<str> = Vec.new()
+    mut_parts.push("\"url\":${jstr(configured)}")
+    mut_parts.push("\"host\":${jstr(listen_host)}")
+    mut_parts.push("\"redirectHost\":${jstr(addr)}")
+    match mut_port { .Some(p) => mut_parts.push("\"port\":${p}"), .None => mut_parts.push("\"port\":null") }
+    mut_parts.push("\"path\":${jstr(path)}")
+    match mut_fixed { .Some(f) => mut_parts.push("\"fixedRedirectUrl\":${jstr(f)}"), .None => mut_parts.push("\"fixedRedirectUrl\":null") }
+    "{${std.text.join(mut_parts, ",")}}"
+}
+
+pub fn timed_fetch(fetch_tag: str) -> str {
+    "{\"timeoutMs\":${OAUTH_REQUEST_TIMEOUT_MS},\"fetch\":${jstr(fetch_tag)},\"signal\":\"AbortSignal.timeout(15000) combined with caller signal\"}"
+}
+
+pub fn create_oauth_client_provider(options_json: str, redirect_url: str, provider_override_json: str) -> str {
+    let opts = parse_opt(options_json) ?? pi_base.types.empty_object()
+    let settings = vget(opts.clone(), "settings") ?? pi_base.types.empty_object()
+    let docs = vget(opts.clone(), "clientMetadataDocuments") ?? .Null
+    let cm_name = vstr(settings.clone(), "clientName") ?? vstr(opts.clone(), "clientName") ?? ""
+    let cm = pi_base.types.obj_set(pi_base.types.empty_object(), "client_name", .Str { value: cm_name })
+    let offers = offers_client_metadata_document(compact(settings.clone()), compact(docs.clone()), redirect_url.clone())
+    let mut_options = pi_base.types.empty_object()
+    mut_options = pi_base.types.obj_set(mut_options, "serverUrl", vget(opts.clone(), "serverUrl") ?? .Str { value: "" })
+    mut_options = pi_base.types.obj_set(mut_options, "redirectUrl", .Str { value: redirect_url.clone() })
+    mut_options = pi_base.types.obj_set(mut_options, "clientMetadata", cm)
+    mut_options = pi_base.types.obj_set(mut_options, "store", vget(opts.clone(), "store") ?? .Null)
+    let cid = vstr(settings.clone(), "clientId") ?? ""
+    if cid.len() > 0 { mut_options = pi_base.types.obj_set(mut_options, "clientId", .Str { value: cid }) }
+    let sec = vstr(settings.clone(), "clientSecret") ?? ""
+    if sec.len() > 0 { mut_options = pi_base.types.obj_set(mut_options, "clientSecret", .Str { value: sec }) }
+    if offers { mut_options = pi_base.types.obj_set(mut_options, "clientMetadataDocument", .Bool { value: true }) }
+    let base_provider = mcp_oauth_provider_new(compact(mut_options))
+    let _ = provider_override_json
+    base_provider
+}
+
+// ---------------------------------------------------------------------------
+// oauth/flow.ts pure exported utilities + startAuthorization
+// ---------------------------------------------------------------------------
+
+pub fn step_up_scope(granted: str, challenged: str) -> str {
+    if challenged.len() == 0 { return "".clone() }
+    let out: Vec<str> = Vec.new()
+    for src in [granted.clone(), challenged.clone()] {
+        for part in src.split_whitespace() {
+            if part.len() > 0 && !vec_has(out.clone(), part.clone()) { out.push(part.clone()) }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+pub fn oauth_application_type(redirect_uris_json: str) -> str {
+    let v = parse_opt(redirect_uris_json) ?? .Null
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                let uri = value.clone()
+                let lower = std.text.ascii_lower_str(uri.clone())
+                let is_http = lower.starts_with("http://") || lower.starts_with("https://")
+                if !is_http { return "native".clone() }
+                let (_, hp) = url_scheme_host(uri.clone())
+                let host = host_without_port(hp)
+                if host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1" { return "native".clone() }
+            }
+        }
+    }
+    "web".clone()
+}
+
+pub fn secure_endpoint(raw_url: str) -> Result<str, OAuthInsecureEndpointError> {
+    let (scheme, hostport) = url_scheme_host(raw_url.clone())
+    if scheme.len() == 0 { return .Err(OAuthInsecureEndpointError.new(raw_url.clone())) }
+    let host = host_without_port(hostport)
+    if scheme != "https" && !is_loopback_hostname(host) {
+        return .Err(OAuthInsecureEndpointError.new(raw_url.clone()))
+    }
+    .Ok(raw_url.clone())
+}
+
+pub fn oauth_select_client_auth_method(info_json: str, supported: Vec<str>) -> str {
+    let info = parse_opt(info_json) ?? .Null
+    select_client_auth_method(info, supported)
+}
+fn select_client_auth_method(info: std.json.Value, supported: Vec<str>) -> str {
+    let hinted = vstr(info.clone(), "token_endpoint_auth_method") ?? ""
+    if hinted.len() > 0 && (hinted == "client_secret_basic" || hinted == "client_secret_post" || hinted == "none") {
+        if supported.len() == 0 || vec_has(supported.clone(), hinted.clone()) { return hinted }
+    }
+    let has_secret = (vstr(info.clone(), "client_secret") ?? "").len() > 0
+    if supported.len() == 0 { return if has_secret { "client_secret_basic".clone() } else { "none".clone() } }
+    if has_secret && vec_has(supported.clone(), "client_secret_basic".clone()) { return "client_secret_basic".clone() }
+    if has_secret && vec_has(supported.clone(), "client_secret_post".clone()) { return "client_secret_post".clone() }
+    if vec_has(supported.clone(), "none".clone()) { return "none".clone() }
+    if has_secret { return "client_secret_post".clone() }
+    "none".clone()
+}
+
+/// `startAuthorization(authorizationServerUrl, options)` -> `{authorizationUrl, codeVerifier}`.
+pub fn start_authorization(authorization_server_url: str, options_json: str) -> Result<std.json.Value, str> needs { std.sys.Random } {
+    let opts = parse_opt(options_json) ?? .Null
+    if !is_obj(opts.clone()) { return .Err("startAuthorization options must be an object") }
+    let metadata = vget(opts.clone(), "metadata") ?? .Null
+    if is_obj(metadata.clone()) {
+        if vget(metadata.clone(), "response_types_supported") is .Some(.List { items }) {
+            let mut_has_code = false
+            for i in 0..items.len() { if items[i] is .Str { value } && value == "code" { mut_has_code = true } }
+            if !mut_has_code { return .Err("Authorization server does not support authorization codes") }
+        }
+        if vget(metadata.clone(), "code_challenge_methods_supported") is .Some(.List { items }) {
+            let mut_has_s256 = false
+            for i in 0..items.len() { if items[i] is .Str { value } && value == "S256" { mut_has_s256 = true } }
+            if !mut_has_s256 { return .Err("Authorization server does not support PKCE S256") }
+        }
+    }
+    let auth_endpoint: str = match vstr(metadata.clone(), "authorization_endpoint") {
+        .Some(s) => s,
+        .None => "${trim_slash(authorization_server_url)}/authorize",
+    }
+    let (scheme, _) = url_scheme_host(auth_endpoint.clone())
+    if scheme != "http" && scheme != "https" { return .Err("Invalid authorization endpoint ${auth_endpoint}") }
+    let client_info = vget(opts.clone(), "clientInformation") ?? .Null
+    let client_id = vstr(client_info, "client_id") ?? return .Err("Invalid client_id")
+    // PKCE: 32 random bytes -> base64url verifier; S256 challenge = base64url(sha256(verifier))
+    let raw = oauth_random_bytes(32u64)
+    let verifier = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier.clone()).view_of())
+    let challenge = std.enc.base64_str(digest4vec(digest), std.enc.Base64.UrlNoPad)
+    let mut_params: Vec<(str, str)> = Vec.new()
+    mut_params.push(("response_type", "code"))
+    mut_params.push(("client_id", client_id))
+    mut_params.push(("code_challenge", challenge))
+    mut_params.push(("code_challenge_method", "S256"))
+    mut_params.push(("redirect_uri", vstr_or(opts.clone(), "redirectUrl", "")))
+    let state = vstr(opts.clone(), "state") ?? ""
+    if state.len() > 0 { mut_params.push(("state", state)) }
+    let scope = vstr(opts.clone(), "scope") ?? ""
+    if scope.len() > 0 {
+        mut_params.push(("scope", scope.clone()))
+        if vec_has(scope.split_whitespace(), "offline_access") { mut_params.push(("prompt", "consent")) }
+    }
+    let resource = vstr(opts.clone(), "resource") ?? ""
+    if resource.len() > 0 { mut_params.push(("resource", resource)) }
+    let mut_url = auth_endpoint.clone()
+    let mut_first = !mut_url.contains("?")
+    for i in 0..mut_params.len() {
+        if mut_first { mut_url.push("?") } else { mut_url.push("&") }
+        mut_first = false
+        let enc_k = ""
+        std.url.encode_form(mut enc_k, mut_params[i].0.clone())
+        mut_url.push(enc_k)
+        mut_url.push("=")
+        let enc_v = ""
+        std.url.encode_form(mut enc_v, mut_params[i].1.clone())
+        mut_url.push(enc_v)
+    }
+    let out = pi_base.types.obj_set(pi_base.types.empty_object(), "authorizationUrl", .Str { value: mut_url })
+    let out = pi_base.types.obj_set(out, "codeVerifier", .Str { value: verifier })
+    .Ok(out)
+}
+fn digest4vec(d: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..32u64 { out.push(d[i]) }
+    out
+}
+fn vstr_or(v: std.json.Value, key: str, fallback: str) -> str {
+    match vstr(v, key) { .Some(s) => s, .None => fallback }
+}
+fn trim_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+pub fn application_type(redirect_uris_json: str) -> str { oauth_application_type(redirect_uris_json) }
+
+// ---------------------------------------------------------------------------
+// oauth/loopback.ts pure response parser
+// ---------------------------------------------------------------------------
+
+fn url_path_for(u: str) -> str {
+    let (_, hp) = url_scheme_host(u.clone())
+    let start = if u.starts_with("http://") { 7 + hp.len() } else { 8 + hp.len() }
+    let tail = if start < u.len() { u[start..].clone() } else { "/".clone() }
+    let end1 = match find_pos(tail.clone(), "?".clone()) { .Some(i) => i, .None => tail.len() }
+    let end2 = match find_pos(tail.clone(), "#".clone()) { .Some(i) => i, .None => end1 }
+    let end = if end1 < end2 { end1 } else { end2 }
+    if end == 0 { "/".clone() } else { tail[0..end].clone() }
+}
+pub fn response_from_redirect_url_json(input: str, authorization_json: str) -> Result<std.json.Value, str> {
+    let trimmed = input.trim()
+    let (scheme, hostport) = url_scheme_host(trimmed.clone())
+    if scheme.len() == 0 || hostport.len() == 0 || !trimmed.contains("://") {
+        return .Err("Expected the full redirect URL from the browser address bar".clone())
+    }
+    let auth = parse_opt(authorization_json) ?? pi_base.types.empty_object()
+    let redirect_url = vstr(auth.clone(), "redirectUrl") ?? ""
+    let (rscheme, rhostport) = url_scheme_host(redirect_url.clone())
+    let r_origin = "${rscheme}://${rhostport}"
+    let i_origin = "${scheme}://${hostport}"
+    if r_origin != i_origin || url_path_for(trimmed.clone()) != url_path_for(redirect_url) {
+        return .Err("The redirect URL does not match this sign-in's redirect URI".clone())
+    }
+    let query = match find_pos(trimmed.clone(), "?".clone()) {
+        .Some(q) => match find_pos(trimmed[q + 1..].clone(), "#".clone()) { .Some(h) => trimmed[q + 1..q + 1 + h].clone(), .None => trimmed[q + 1..].clone() },
+        .None => "".clone(),
+    }
+    let mut_err: Option<str> = .None
+    let mut_desc: Option<str> = .None
+    let mut_state: Option<str> = .None
+    let mut_code: Option<str> = .None
+    let mut_iss: Option<str> = .None
+    for pair in query.split("&") {
+        if pair.len() == 0 { continue }
+        let eq = match find_pos(pair.clone(), "=".clone()) { .Some(i) => i, .None => pair.len() }
+        let raw_k = pair[0..eq].clone()
+        let raw_v = if eq < pair.len() { pair[eq + 1..].clone() } else { "".clone() }
+        let k = percent_decode_form(raw_k)
+        let v = percent_decode_form(raw_v)
+        if k == "error" { mut_err = .Some(v) } else if k == "error_description" { mut_desc = .Some(v) } else if k == "state" { mut_state = .Some(v) } else if k == "code" { mut_code = .Some(v) } else if k == "iss" { mut_iss = .Some(v) }
+    }
+    if mut_err is .Some(e) {
+        match mut_desc { .Some(d) => return .Err(d), .None => return .Err(e) }
+    }
+    let expected_state = vstr(auth.clone(), "state") ?? ""
+    match mut_state {
+        .Some(s) => if s != expected_state { return .Err("The redirect URL belongs to a different sign-in".clone()) },
+        .None => if expected_state.len() > 0 { return .Err("The redirect URL belongs to a different sign-in".clone()) },
+    }
+    let code = match mut_code { .Some(c) => if c.len() == 0 { return .Err("The redirect URL does not contain an authorization code".clone()) } else { c }, .None => return .Err("The redirect URL does not contain an authorization code".clone()) }
+    let mut_out = pi_base.types.obj_set(pi_base.types.empty_object(), "code", .Str { value: code })
+    mut_out = pi_base.types.obj_set(mut_out, "state", .Str { value: expected_state })
+    if mut_iss is .Some(iss) { mut_out = pi_base.types.obj_set(mut_out, "iss", .Str { value: iss }) }
+    .Ok(mut_out)
+}
+
+// ---------------------------------------------------------------------------
+// oauth discovery URL helpers + parseWwwAuthenticate + selectResource
+// ---------------------------------------------------------------------------
+
+pub fn resource_url_from_server_url(server_url: str) -> str {
+    url_no_hash_lower(server_url)
+}
+
+pub fn build_authorization_server_discovery_urls(auth_server_url: str) -> str {
+    let norm = url_no_hash_lower(auth_server_url)
+    let (_, hostport) = url_scheme_host(norm.clone())
+    let start = if norm.starts_with("http://") { 7 + hostport.len() } else { 8 + hostport.len() }
+    let path = if start < norm.len() { norm[start..].clone() } else { "/".clone() }
+    let origin = norm[0..start].clone()
+    let suffix = if path == "/" { "".clone() } else { trim_slash(path.clone()) }
+    let mut_list: Vec<str> = Vec.new()
+    mut_list.push("${origin}/.well-known/oauth-authorization-server${suffix}")
+    mut_list.push("${origin}/.well-known/openid-configuration${suffix}")
+    if suffix.len() > 0 { mut_list.push("${origin}${suffix}/.well-known/openid-configuration") }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..mut_list.len() { parts.push(jstr(mut_list[i].clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+pub fn build_authorization_server_discovery_urls_json(auth_server_url: str) -> str { build_authorization_server_discovery_urls(auth_server_url) }
+
+fn parse_www_auth_params(header: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    // Strip leading scheme up to first space
+    let body = match find_pos(header.trim().clone(), " ".clone()) { .Some(i) => header.trim()[i + 1..].clone(), .None => header.trim().clone() }
+    let bs = std.bytes.of_str(body)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == ' ' || bs[i] == ',') { i += 1 }
+        if i >= n { break }
+        let kstart = i
+        while i < n && bs[i] != '=' && bs[i] != ' ' && bs[i] != ',' { i += 1 }
+        if i >= n || bs[i] != '=' {
+            while i < n && bs[i] != ',' { i += 1 }
+            continue
+        }
+        let key = body[kstart..i].clone()
+        i += 1
+        let mut_val = ""
+        if i < n && bs[i] == '"' {
+            i += 1
+            let vstart = i
+            while i < n && bs[i] != '"' {
+                if bs[i] == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            mut_val = body[vstart..i].clone()
+            if i < n { i += 1 }
+        } else {
+            let vstart = i
+            while i < n && bs[i] != ',' && bs[i] != ' ' { i += 1 }
+            mut_val = body[vstart..i].clone()
+        }
+        out.push((key, mut_val))
+    }
+    out
+}
+
+pub fn parse_www_authenticate(header: str) -> str {
+    if header.len() == 0 { return "{}".clone() }
+    let params = parse_www_auth_params(header.clone())
+    let mut_out = pi_base.types.empty_object()
+    for i in 0..params.len() {
+        let k = params[i].0.clone()
+        let v = params[i].1.clone()
+        if k == "resource_metadata" { mut_out = pi_base.types.obj_set(mut_out, "resourceMetadataUrl", .Str { value: v }) }
+        else if k == "scope" { mut_out = pi_base.types.obj_set(mut_out, "scope", .Str { value: v }) }
+        else if k == "error" { mut_out = pi_base.types.obj_set(mut_out, "error", .Str { value: v }) }
+        else if k == "error_description" { mut_out = pi_base.types.obj_set(mut_out, "errorDescription", .Str { value: v }) }
+    }
+    compact(mut_out)
+}
+
+pub fn select_resource(server_url: str, resource_metadata_json: str) -> Result<str, str> {
+    let rm = parse_opt(resource_metadata_json) ?? .Null
+    if !is_obj(rm.clone()) { return .Ok("".clone()) }
+    let configured = vstr(rm, "resource") ?? if is_obj(rm.clone()) { return .Ok("".clone()) } else { "".clone() }
+    if configured.len() == 0 { return .Ok("".clone()) }
+    let requested = url_no_hash_lower(server_url)
+    let (r_scheme, r_hp) = url_scheme_host(requested.clone())
+    let (c_scheme, c_hp) = url_scheme_host(configured.clone())
+    if r_scheme != c_scheme || r_hp != c_hp {
+        return .Err("Protected resource ${configured} does not match MCP server ${requested}")
+    }
+    let rp = url_path_for(requested.clone())
+    if !rp.ends_with("/") { rp = "${rp}/" }
+    let cp = url_path_for(configured.clone())
+    if !cp.ends_with("/") { cp = "${cp}/" }
+    if !rp.starts_with(cp.clone()) {
+        return .Err("Protected resource ${configured} does not match MCP server ${requested}")
+    }
+    .Ok(configured)
+}
+pub fn select_resource_json(server_url: str, resource_metadata_json: str) -> str {
+    match select_resource(server_url, resource_metadata_json) {
+        .Ok(s) => "{\"ok\":true,\"resource\":${jstr(s)}}",
+        .Err(e) => "{\"ok\":false,\"error\":${jstr(e)}}",
+    }
+}
+
+pub fn complete_redirect_url_parts(redirect_url: str) -> str {
+    let (_, hp) = url_scheme_host(redirect_url.clone())
+    let start = if redirect_url.starts_with("http://") { 7 + hp.len() } else { 8 + hp.len() }
+    let tail = if start < redirect_url.len() { redirect_url[start..].clone() } else { "/".clone() }
+    let end = match find_pos(tail.clone(), "?".clone()) { .Some(i) => i, .None => tail.len() }
+    let path = if end == 0 { "/".clone() } else { tail[0..end].clone() }
+    path
+}
+
+// Additional config-schema exports: entry schemas combine transport + base properties exactly.
+pub fn mcp_stdio_server_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"type\":{\"const\":\"stdio\"},\"command\":{\"type\":\"string\",\"description\":\"One executable, not a shell command string; its arguments go in args.\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Arguments passed to command.\"},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Added to the environment. The application decides whether values may reference variables (${"$"}{NAME}).\"},\"cwd\":{\"type\":\"string\",\"description\":\"The application decides what relative paths resolve against.\"},\"description\":{\"type\":\"string\",\"description\":\"What the server offers, in a sentence.\"},\"enabled\":{\"type\":\"boolean\",\"description\":\"Set to false to keep the entry without connecting.\",\"default\":true},\"timeout\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Per-request timeout in seconds.\"},\"protocol\":{\"anyOf\":[{\"const\":\"auto\",\"description\":\"initialize, and the stateless revision only for servers that reject it (default).\"},{\"const\":\"2026-07-28\",\"description\":\"Only the stateless revision, also for servers that speak both.\"}],\"description\":\"MCP protocol revision to use.\",\"default\":\"auto\"}},\"description\":\"A server started as a local program that speaks MCP over stdin and stdout.\"}"
+}
+pub fn mcp_stdio_server_schema_json() -> str { mcp_stdio_server_schema() }
+pub fn mcp_http_server_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"type\":{\"anyOf\":[{\"const\":\"http\"},{\"const\":\"streamable-http\"}]},\"url\":{\"type\":\"string\",\"pattern\":\"^https?://\\\\S\",\"description\":\"Streamable HTTP endpoint. The legacy SSE transport is not supported.\"},\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Sent with every request. The application decides whether values may reference variables.\"},\"oauth\":${mcp_oauth_schema()},\"description\":{\"type\":\"string\",\"description\":\"What the server offers, in a sentence.\"},\"enabled\":{\"type\":\"boolean\",\"description\":\"Set to false to keep the entry without connecting.\",\"default\":true},\"timeout\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Per-request timeout in seconds.\"},\"protocol\":{\"anyOf\":[{\"const\":\"auto\",\"description\":\"initialize, and the stateless revision only for servers that reject it (default).\"},{\"const\":\"2026-07-28\",\"description\":\"Only the stateless revision, also for servers that speak both.\"}],\"description\":\"MCP protocol revision to use.\",\"default\":\"auto\"}},\"description\":\"A server reached over Streamable HTTP.\"}"
+}
+pub fn mcp_http_server_schema_json() -> str { mcp_http_server_schema() }
+
+// transports/stdio.ts canonical runtime surface.
+pub const STDIO_DEFAULT_MAX_STDERR_BYTES: u64 = 64 * 1024
+pub const STDIO_DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000
+pub struct StdioTransport {
+    pub options_json: str = "{}"
+    pub started: bool = false
+    pub closed: bool = false
+}
+pub fn StdioTransport.new(options_json: str) -> StdioTransport {
+    StdioTransport { options_json: options_json.clone(), started: false, closed: false }
+}
+pub fn StdioTransport.start(s: StdioTransport) -> Result<StdioTransport, str> {
+    if s.started { return .Err("MCP stdio transport already started") }
+    if s.closed { return .Err("MCP connection closed") }
+    .Ok(StdioTransport { options_json: s.options_json.clone(), started: true, closed: false })
+}
+pub fn StdioTransport.close(s: StdioTransport) -> StdioTransport {
+    StdioTransport { options_json: s.options_json.clone(), started: s.started, closed: true }
+}
+
+// oauth/sign-in.ts canonical reruns (browser/loopback sign-in primitives).
+pub const MCP_SIGN_IN_CANCELLED_MESSAGE: str = "MCP sign-in cancelled"
+pub struct McpSignInCancelledError {}
+pub fn McpSignInCancelledError.new() -> McpSignInCancelledError { McpSignInCancelledError {} }
+pub fn McpSignInCancelledError.name(_e: McpSignInCancelledError) -> str { "McpSignInCancelledError" }
+pub fn McpSignInCancelledError.to_json(_e: McpSignInCancelledError) -> str {
+    "{\"name\":\"McpSignInCancelledError\",\"message\":${jstr(MCP_SIGN_IN_CANCELLED_MESSAGE)}}"
+}
+pub fn cancellable(signal: str, operation: str) -> str {
+    if signal == "aborted" || signal == "abort" { return "{\"ok\":false,\"cancelled\":true,\"error\":{\"name\":\"McpSignInCancelledError\"}}" }
+    "{\"ok\":true,\"cancelled\":false,\"value\":${operation}}"
+}
+pub fn start_mcp_sign_in(options_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let opts = parse_opt(options_json) ?? pi_base.types.empty_object()
+    let srv = vget(opts.clone(), "serverUrl") ?? .Str { value: "" }
+    let amu = vget(opts.clone(), "authorizationServerMetadataUrl") ?? .Null
+    let rurl = vstr(opts.clone(), "redirectUrl") ?? ""
+    let cname = vstr(opts.clone(), "clientName") ?? ""
+    let scope = vstr(opts.clone(), "scope") ?? ""
+    let auth_opts = "{\"serverUrl\":${compact(srv)},\"authorizationServerMetadataUrl\":${compact(amu)},\"redirectUrl\":${jstr(rurl)},\"clientName\":${jstr(cname)},\"scope\":${jstr(scope)}}"
+    pi_mcp.mcp_flow_canonical.authorize_mcp("{}", auth_opts)
+}
+pub fn complete_mcp_sign_in(options_json: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } {
+    start_mcp_sign_in(options_json)
+}

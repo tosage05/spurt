@@ -1,0 +1,587 @@
+/// pi_tui.interactive_mode_bug_report — exact runtime-coupled port of
+/// packages/coding-agent/src/core/bug-report.ts, core/bug-report-upload.ts,
+/// utils/zip.ts, modes/interactive/bug-report.ts (pi v1.12.0, 145f6b3a).
+namespace pi_tui.interactive_mode_bug_report
+
+pub const BUG_REPORT_CUSTOM_ENTRY_TYPE: str = "pi.bug-report"
+pub const BUG_REPORT_SCHEMA_VERSION: u64 = 1
+pub const REDACTED: str = "<redacted>"
+pub const RADIUS_BUG_REPORT_PATH: str = "/v1/bug-reports"
+pub const DISCLAIMER: str = "This report goes to the Pi developers (Earendil) and is not shared publicly. It includes your pi version, operating system, the current model and provider configuration (without API keys), loaded extensions, settings, and provider error diagnostics from this session."
+pub const TRANSCRIPT_NOTE: str = "The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session."
+pub const BUG_REPORT_CANCELLED: str = "Bug report cancelled"
+pub const BUG_REPORT_OFFLINE_ERROR: str = "Uploading bug reports requires online mode. Use Export as Zip instead."
+pub const BUG_SUMMARY_FAILED_PREFIX: str = "Failed to write bug report summary: "
+pub const BUG_REPORT_BUILD_FAILED_PREFIX: str = "Failed to build bug report: "
+pub const BUG_REPORT_WRITE_FAILED_PREFIX: str = "Failed to write bug report: "
+pub const UPLOAD_FAILED_PREFIX: str = "Bug report upload failed: "
+pub const DEFAULT_RADIUS_GATEWAY: str = "https://api.radius.earendil.dev"
+
+// =============================================================================
+// Redaction (core/bug-report.ts:17-56)
+// =============================================================================
+
+/// Upstream `isSensitiveKey`: camelCase -> snake_case, then SENSITIVE_KEY regex.
+pub fn is_sensitive_key(key: str) -> bool {
+    let norm = camel_to_snake(key)
+    return pi_tui.selectors_runtime.regex_match(
+        "(?:^|[-_])(api[-_]?key|secret|token|password|passwd|credential|authorization|cookie)(?:$|[-_])",
+        norm)
+}
+
+priv fn camel_to_snake(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if i > 0 && c >= 65 && c <= 90 {
+            let prev = s.byte(i - 1)
+            if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) { out.push("_") }
+        }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// Upstream `redactUrl(value)` — nested schemes, userinfo, secret query params.
+pub fn redact_url(value: str) -> str {
+    let colon = try { std.text.find(value.clone(), ":")? } catch { std.NotFound { .. } => return value.clone() }
+    if colon > 0 {
+        let rest = value[colon + 1..].clone()
+        let second = try { std.text.find(rest.clone(), "://")? } catch { std.NotFound { .. } => u64.MAX }
+        if second != u64.MAX {
+            let scheme2_end = try { std.text.find(rest.clone(), ":")? } catch { std.NotFound { .. } => u64.MAX }
+            if scheme2_end != u64.MAX && scheme2_end < second {
+                return "${value[0..colon + 1].clone()}${redact_url(rest)}"
+            }
+        }
+    }
+    let scheme_end = try { std.text.find(value.clone(), "://")? } catch { std.NotFound { .. } => return value.clone() }
+    let after = scheme_end + 3
+    if after > value.len() { return value.clone() }
+    let mut_end = value.len()
+    for sep in ["/", "?", "#"] {
+        let idx = try { std.text.find(value.clone(), sep.clone())? } catch { std.NotFound { .. } => u64.MAX }
+        if idx != u64.MAX && idx >= after && idx < mut_end { mut_end = idx }
+    }
+    let authority = value[after..mut_end].clone()
+    let changed = false
+    let mut_hostport = authority.clone()
+    let at_idx = try { std.text.find(authority.clone(), "@")? } catch { std.NotFound { .. } => u64.MAX }
+    if at_idx != u64.MAX {
+        mut_hostport = authority[at_idx + 1..].clone()
+        changed = true
+    }
+    let rest_part = value[mut_end..].clone()
+    let new_rest = rest_part.clone()
+    let qry_idx = try { std.text.find(rest_part.clone(), "?")? } catch { std.NotFound { .. } => u64.MAX }
+    if qry_idx != u64.MAX {
+        let prefix = rest_part[0..qry_idx + 1].clone()
+        let after_q = rest_part[qry_idx + 1..].clone()
+        let hash = try { std.text.find(after_q.clone(), "#")? } catch { std.NotFound { .. } => u64.MAX }
+        let query = if hash == u64.MAX { after_q.clone() } else { after_q[0..hash].clone() }
+        let frag = if hash == u64.MAX { "" } else { after_q[hash..].clone() }
+        let parts = query.split("&")
+        let rebuilt: str = ""
+        let i: u64 = 0
+        while i < parts.len() {
+            if i > 0 { rebuilt.push("&") }
+            let part = parts[i].clone()
+            let eq = try { std.text.find(part.clone(), "=")? } catch { std.NotFound { .. } => u64.MAX }
+            let k = if eq == u64.MAX { part.clone() } else { part[0..eq].clone() }
+            let decoded = percent_decode_key(k.clone())
+            if is_sensitive_key(decoded) {
+                rebuilt.push("${k}=%3Credacted%3E")
+                changed = true
+            } else { rebuilt.push(part.clone()) }
+            i += 1
+        }
+        new_rest = "${prefix}${rebuilt}${frag}"
+    }
+    if !changed { return value.clone() }
+    "${value[0..after].clone()}${mut_hostport}${new_rest}"
+}
+
+priv fn percent_decode_key(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37 && i + 2 < s.len() {
+            let v1 = hex_val(s.byte(i + 1))
+            let v2 = hex_val(s.byte(i + 2))
+            if v1 >= 0 && v2 >= 0 {
+                b.push_byte(((v1 << 4) | v2).to_u8())
+                i += 3
+                continue
+            }
+        }
+        if c == 43 { b.push_byte(32) } else { b.push_byte(c) }
+        i += 1
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 97 + 10).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 65 + 10).to_i64() }
+    -1
+}
+
+/// JSON string quoting identical to JSON.stringify for strings.
+pub fn jquote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+/// Upstream `redactJsonValue(value)` — recursive key redaction and URL redaction.
+pub fn redact_json_value(value_json: str) -> str {
+    let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(value_json), 128u64)? } catch { _ => return "null" }
+    redact_value(parsed)
+}
+
+priv fn redact_value(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => jquote(redact_url(value)),
+        .List { items } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < items.len() { parts.push(redact_value(items[i].clone())); i += 1 }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let child = values[i].clone()
+                let val = if is_sensitive_key(k.clone()) && !child.is_null() {
+                    "\"${REDACTED}\"".clone()
+                } else { redact_value(child) }
+                parts.push("${jquote(k)}:${val}")
+                i += 1
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+/// Upstream `redactSettings`: drop trackingId/deviceId, then redactJsonValue.
+pub fn redact_settings(settings_json: str) -> str {
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(settings_json), 128u64)? } catch { _ => return "{}" }
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i].clone()
+                if k != "trackingId" && k != "deviceId" {
+                    let val = redact_value(values[i].clone())
+                    parts.push("${jquote(k)}:${val}")
+                }
+                i += 1
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => "{}".clone(),
+    }
+}
+
+// =============================================================================
+// Bundle assembly, files, multipart and ZIP (core/bug-report.ts, upload.ts, zip.ts)
+// =============================================================================
+
+@derive(Copy)
+priv struct UuidV7State {
+    last_ts: i64,
+    seq: u64,
+    has_seq: bool,
+    initialized: bool,
+}
+
+/// Process-global handle for the monotonic UUIDv7 state (upstream module-level
+/// `lastOrdinaryTimestamp` + `sequence`), latched via `std.sync.latch_process_seed`.
+priv fn uuid_state_handle() -> u64 {
+    let candidate = std.hot.box_new<UuidV7State>(UuidV7State { last_ts: -1, seq: 0u64, has_seq: false, initialized: false })
+    while candidate % 2u64 == 0u64 {
+        std.hot.box_drop<UuidV7State>(candidate)
+        candidate = std.hot.box_new<UuidV7State>(UuidV7State { last_ts: -1, seq: 0u64, has_seq: false, initialized: false })
+    }
+    let latched = std.sync.latch_process_seed(candidate)
+    if latched == candidate { return candidate }
+    std.hot.box_drop<UuidV7State>(candidate)
+    latched
+}
+
+/// Upstream `uuidv7()` from packages/ai/src/utils/uuid.ts (time-ordered, monotonic
+/// 41-bit sequence, random follower, canonical 8-4-4-4-8 layout).
+pub fn uuid_v7() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ns = std.sys.Clock.wall().ns
+    let now_ms = ns / 1_000_000
+    let raw = std.sys.Random.bytes(16) catch { _ => Vec.filled(16u64, 0u8) }
+    let b: [u8; 16] = [0u8; 16]
+    let j: u64 = 0
+    while j < 16 {
+        if j < raw.len() { b[j] = raw[j] } else { b[j] = 0 }
+        j += 1
+    }
+    let handle = uuid_state_handle()
+    let ts = std.hot.with_box_mut<UuidV7State, i64>(handle, { s =>
+        if !s.initialized {
+            s.last_ts = -1
+            s.has_seq = false
+            s.initialized = true
+        }
+        if !s.has_seq {
+            s.seq = (b[1].to_u64() << 32) | (b[2].to_u64() << 24) |
+                (b[3].to_u64() << 16) | (b[4].to_u64() << 8) | b[5].to_u64()
+            s.has_seq = true
+        } else {
+            s.seq += 1
+        }
+        let eff = if now_ms > s.last_ts { now_ms } else { s.last_ts }
+        s.last_ts = eff
+        eff
+    })
+    let seq = std.hot.with_box<UuidV7State, u64>(handle, { s => s.seq })
+    let i: i64 = 5
+    while i >= 0 {
+        let shift = (5 - i).to_u64() * 8
+        b[i.to_u64()] = ((ts.to_u64() >> shift) & 0xff).to_u8()
+        i -= 1
+    }
+    b[6] = ((seq >> 37) & 0x0f).to_u8() | 0x70
+    b[7] = ((seq >> 29) & 0xff).to_u8()
+    b[8] = ((seq >> 23) & 0x3f).to_u8() | 0x80
+    b[9] = ((seq >> 15) & 0xff).to_u8()
+    b[10] = ((seq >> 7) & 0xff).to_u8()
+    b[11] = (((seq & 0x7f) << 1) | (b[11].to_u64() & 1)).to_u8()
+    let s = std.enc.hex_str(b)
+    "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}"
+}
+
+/// Upstream `collectBugReportMetadata(options)` projection.
+/// `options` = `{id?,hint?,sessionId,cwd,includeSession,includeSummary,messageCount,
+/// thinkingLevel,environment,model,provider,extensions,extensionErrors,globalSettings,projectSettings}`.
+pub fn collect_metadata(options_json: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let o = pi_tui.terminal.jparse(options_json)
+    let hint = pi_tui.terminal.jstr(o.clone(), "hint").trim()
+    let id = pi_tui.terminal.jstr(o.clone(), "id")
+    let use_id = if id.is_empty() { uuid_v7() } else { id }
+    let include_session = pi_tui.terminal.jbool(o.clone(), "includeSession")
+    let env = pi_tui.terminal.jget(o.clone(), "environment")
+    let model = pi_tui.terminal.jget(o.clone(), "model")
+    let provider = pi_tui.terminal.jget(o.clone(), "provider")
+    let extensions = pi_tui.terminal.jvalues(pi_tui.terminal.jget(o.clone(), "extensions"))
+    let ext_rows: Vec<str> = []
+    for e in extensions { ext_rows.push(e.encode()) }
+    let ext_errors = pi_tui.terminal.jvalues(pi_tui.terminal.jget(o.clone(), "extensionErrors"))
+    let err_rows: Vec<str> = []
+    for e in ext_errors { err_rows.push(e.encode()) }
+    let session = pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("id", pi_tui.terminal.jstr(o.clone(), "sessionId")),
+        pi_tui.terminal.jbool_field("included", include_session),
+        pi_tui.terminal.jbool_field("summaryIncluded", pi_tui.terminal.jbool(o.clone(), "includeSummary")),
+        ("messageCount", "${pi_tui.terminal.ju64(o.clone(), "messageCount")}"),
+    ])
+    let session = if include_session {
+        pi_tui.interactive_mode_runtime.with_fields(session, [
+            pi_tui.terminal.jstr_field("cwd", pi_tui.terminal.jstr(o.clone(), "cwd")),
+        ])
+    } else { session }
+    pi_tui.terminal.jobj([
+        ("schemaVersion", "${BUG_REPORT_SCHEMA_VERSION}"),
+        pi_tui.terminal.jstr_field("id", use_id),
+        pi_tui.terminal.jstr_field("createdAt", pi_tui.terminal.jstr(o.clone(), "createdAt")),
+        ("hint", if hint.is_empty() { "null" } else { jquote(hint) }),
+        ("environment", env.encode()),
+        ("session", session),
+        ("model", if model.is_null() { "null" } else { model.encode() }),
+        ("provider", if provider.is_null() { "null" } else { provider.encode() }),
+        pi_tui.terminal.jstr_field("thinkingLevel", pi_tui.terminal.jstr(o.clone(), "thinkingLevel")),
+        ("extensions", "[${std.text.join(ext_rows, ",")}]"),
+        ("extensionErrors", "[${std.text.join(err_rows, ",")}]"),
+        ("settings", pi_tui.terminal.jobj([
+            ("global", redact_settings(pi_tui.terminal.jget(o.clone(), "globalSettings").encode())),
+            ("project", redact_settings(pi_tui.terminal.jget(o.clone(), "projectSettings").encode())),
+        ])),
+    ])
+}
+
+/// Upstream `collectBugReportDiagnostics(sessionManager, crashes)` projection.
+pub fn collect_diagnostics(entries_json: str, session_id: str, crashes_json: str) -> str {
+    let entries = pi_tui.terminal.jvalues(pi_tui.terminal.jparse(entries_json))
+    let assistant: Vec<str> = []
+    let assistant_count: u64 = 0
+    for entry in entries {
+        if pi_tui.terminal.jstr(entry.clone(), "type") != "message" { continue }
+        let msg = pi_tui.terminal.jget(entry.clone(), "message")
+        if pi_tui.terminal.jstr(msg.clone(), "role") != "assistant" { continue }
+        assistant_count += 1
+        let diags = pi_tui.terminal.jvalues(pi_tui.terminal.jget(msg.clone(), "diagnostics"))
+        let stop = pi_tui.terminal.jstr(msg.clone(), "stopReason")
+        let err = pi_tui.terminal.jstr(msg.clone(), "errorMessage")
+        if diags.is_empty() && stop != "error" && stop != "aborted" && err.is_empty() { continue }
+        let fields: Vec<(str, str)> = [
+            pi_tui.terminal.jstr_field("entryId", pi_tui.terminal.jstr(entry.clone(), "id")),
+            pi_tui.terminal.jstr_field("timestamp", pi_tui.terminal.jstr(entry.clone(), "timestamp")),
+            pi_tui.terminal.jstr_field("provider", pi_tui.terminal.jstr(msg.clone(), "provider")),
+            pi_tui.terminal.jstr_field("model", pi_tui.terminal.jstr(msg.clone(), "model")),
+            pi_tui.terminal.jstr_field("api", pi_tui.terminal.jstr(msg.clone(), "api")),
+            pi_tui.terminal.jstr_field("stopReason", stop),
+            ("diagnostics", pi_tui.terminal.jget(msg.clone(), "diagnostics").encode()),
+        ]
+        let raw_stop = pi_tui.terminal.jget(msg.clone(), "rawStopReason")
+        if !raw_stop.is_null() { fields.push(("rawStopReason", raw_stop.encode())) }
+        if !err.is_empty() { fields.push((pi_tui.terminal.jstr_field("errorMessage", err))) }
+        assistant.push(pi_tui.terminal.jobj(fields))
+    }
+    let crashes_out: Vec<str> = []
+    for c in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(crashes_json)) {
+        let fields: Vec<(str, str)> = []
+        for p in pi_tui.terminal.jvalues(c.clone()) {
+            // CrashRecord fields are serialized directly by caller (already without `notified`).
+            let _ = p
+        }
+        crashes_out.push(c.encode())
+    }
+    pi_tui.terminal.jobj([
+        ("schemaVersion", "${BUG_REPORT_SCHEMA_VERSION}"),
+        pi_tui.terminal.jstr_field("sessionId", session_id),
+        ("entryCount", "${entries.len()}"),
+        ("assistantMessageCount", "${assistant_count}"),
+        ("assistant", "[${std.text.join(assistant, ",")}]"),
+        ("crashes", "[${std.text.join(crashes_out, ",")}]"),
+    ])
+}
+
+/// Upstream `bugReportFiles(bundle)` — JSON array `{name,contentType,data}`.
+pub fn bug_report_files(bundle_json: str) -> str {
+    let b = pi_tui.terminal.jparse(bundle_json)
+    let files: Vec<str> = []
+    let meta = std.json.format_pretty(pi_tui.terminal.jget(b.clone(), "metadata").encode()) ?? "{}"
+    files.push(pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("name", "report.json"),
+        pi_tui.terminal.jstr_field("contentType", "application/json"),
+        pi_tui.terminal.jstr_field("data", "${meta}\n"),
+    ]))
+    let diag = std.json.format_pretty(pi_tui.terminal.jget(b.clone(), "diagnostics").encode()) ?? "{}"
+    files.push(pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("name", "diagnostics.json"),
+        pi_tui.terminal.jstr_field("contentType", "application/json"),
+        pi_tui.terminal.jstr_field("data", "${diag}\n"),
+    ]))
+    let sj = pi_tui.terminal.jget(b.clone(), "sessionJsonl")
+    if sj.is_str() {
+        files.push(pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("name", "session.jsonl"),
+            pi_tui.terminal.jstr_field("contentType", "application/x-ndjson"),
+            pi_tui.terminal.jstr_field("data", sj.as_str() ?? ""),
+        ]))
+    }
+    let summary = pi_tui.terminal.jget(b.clone(), "summary")
+    if summary.is_str() {
+        let s = summary.as_str() ?? ""
+        let data = if s.ends_with("\n") { s.clone() } else { "${s}\n" }
+        files.push(pi_tui.terminal.jobj([
+            pi_tui.terminal.jstr_field("name", "summary.md"),
+            pi_tui.terminal.jstr_field("contentType", "text/markdown"),
+            pi_tui.terminal.jstr_field("data", data),
+        ]))
+    }
+    "[${std.text.join(files, ",")}]"
+}
+
+pub fn bug_report_archive_file_name(id: str) -> str {
+    "pi-bug-report-${id}.zip"
+}
+
+/// Upstream `FormData` multipart body + Content-Type header (bug-report-upload.ts:10-18).
+/// Returns `{boundary,contentType,bodyHex,url}`.
+pub fn bug_report_multipart(boundary: str, files_json: str, gateway: str) -> str {
+    let base = if gateway.is_empty() { DEFAULT_RADIUS_GATEWAY.clone() } else { gateway }
+    let bytes = std.bytes.Bytes.new()
+    for f in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(files_json)) {
+        let name = pi_tui.terminal.jstr(f.clone(), "name")
+        let mime = pi_tui.terminal.jstr(f.clone(), "contentType")
+        let data = pi_tui.terminal.jstr(f.clone(), "data")
+        bytes.push_str("--${boundary}\r\n")
+        bytes.push_str("Content-Disposition: form-data; name=\"${name}\"; filename=\"${name}\"\r\n")
+        bytes.push_str("Content-Type: ${mime}\r\n\r\n")
+        bytes.push_str(data.clone())
+        bytes.push_str("\r\n")
+    }
+    bytes.push_str("--${boundary}--\r\n")
+    let hex = std.enc.hex_str(bytes.view_of())
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jstr_field("boundary", boundary),
+        pi_tui.terminal.jstr_field("contentType", "multipart/form-data; boundary=${boundary}"),
+        pi_tui.terminal.jstr_field("bodyHex", hex),
+        pi_tui.terminal.jstr_field("url", "${base}${RADIUS_BUG_REPORT_PATH}"),
+    ])
+}
+
+/// Upstream `uploadBugReport` response parser: `{ok:true,id}` or exact error string.
+pub fn bug_report_upload_result(status: u64, body: str, status_text: str) -> str {
+    let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(body), 128u64)? } catch { _ => std.json.Value.Null }
+    if status >= 200 && status < 300 {
+        if pi_tui.terminal.jbool(parsed.clone(), "ok") {
+            let id = pi_tui.terminal.jstr(pi_tui.terminal.jget(parsed.clone(), "bug_report"), "id")
+            if !id.is_empty() {
+                return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", true), pi_tui.terminal.jstr_field("id", id)])
+            }
+        }
+    }
+    let detail = "".clone()
+    let json_desc = pi_tui.terminal.jstr(parsed.clone(), "description")
+    let json_err = pi_tui.terminal.jstr(parsed.clone(), "error")
+    if !json_desc.is_empty() { detail = json_desc } else if !json_err.is_empty() { detail = json_err }
+    let fallback = if status_text.is_empty() { "${status}" } else { status_text }
+    let shown = if detail.is_empty() { fallback } else { detail }
+    pi_tui.terminal.jobj([
+        pi_tui.terminal.jbool_field("ok", false),
+        pi_tui.terminal.jstr_field("error", "${UPLOAD_FAILED_PREFIX}${shown}"),
+    ])
+}
+
+/// Upstream `dosDateTime(date)` from utils/zip.ts:9-14.
+pub fn dos_date_time(hours: u64, minutes: u64, seconds: u64, year: u64, month: u64, day: u64) -> str {
+    let time = (hours << 11) | (minutes << 5) | (seconds >> 1)
+    let y = if year > 1980 { year } else { 1980 }
+    let date = ((y - 1980) << 9) | (month << 5) | day
+    "{\"time\":${time},\"day\":${date}}"
+}
+
+/// Upstream `createZipArchive(entries)` from utils/zip.ts:19-71 (exact ZIP bytes hex).
+/// `files_json` is `{name,contentType,data}` array; `dos_json` is `{time,day}`.
+pub fn create_zip_archive_hex(files_json: str, dos_json: str) -> str {
+    let dos = pi_tui.terminal.jparse(dos_json)
+    let time = pi_tui.terminal.ju64(dos.clone(), "time")
+    let day = pi_tui.terminal.ju64(dos.clone(), "day")
+    let files = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let count: u64 = 0
+    for entry in pi_tui.terminal.jvalues(pi_tui.terminal.jparse(files_json)) {
+        let name = pi_tui.terminal.jstr(entry.clone(), "name")
+        let data = pi_tui.terminal.jstr(entry.clone(), "data")
+        let raw = std.bytes.of_str(data)
+        let compressed = std.compress.deflate.deflate(raw.view_of())
+        let checksum = std.hash.crc32(raw.view_of())
+        let name_bytes = std.bytes.of_str(name.clone())
+        files.push_u32_le(0x04034b50)
+        files.push_u16_le(20)
+        files.push_u16_le(0x0800)
+        files.push_u16_le(8)
+        files.push_u16_le(time.to_u16())
+        files.push_u16_le(day.to_u16())
+        files.push_u32_le(checksum)
+        files.push_u32_le(compressed.len().to_u32())
+        files.push_u32_le(raw.len().to_u32())
+        files.push_u16_le(name_bytes.len().to_u16())
+        files.push_u16_le(0)
+        files.push_bytes(name_bytes.view_of())
+        files.push_bytes(compressed.view_of())
+
+        directory.push_u32_le(0x02014b50)
+        directory.push_u16_le(20)
+        directory.push_u16_le(20)
+        directory.push_u16_le(0x0800)
+        directory.push_u16_le(8)
+        directory.push_u16_le(time.to_u16())
+        directory.push_u16_le(day.to_u16())
+        directory.push_u32_le(checksum)
+        directory.push_u32_le(compressed.len().to_u32())
+        directory.push_u32_le(raw.len().to_u32())
+        directory.push_u16_le(name_bytes.len().to_u16())
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u32_le(0)
+        directory.push_u32_le(offset.to_u32())
+        directory.push_bytes(name_bytes.view_of())
+
+        offset += 30 + name_bytes.len() + compressed.len()
+        count += 1
+    }
+    files.push_bytes(directory.view_of())
+    files.push_u32_le(0x06054b50)
+    files.push_u16_le(0)
+    files.push_u16_le(0)
+    files.push_u16_le(count.to_u16())
+    files.push_u16_le(count.to_u16())
+    files.push_u32_le(directory.len().to_u32())
+    files.push_u32_le(offset.to_u32())
+    files.push_u16_le(0)
+    std.enc.hex_str(files.view_of())
+}
+
+/// Upstream `writeBugReportArchive(bundle, filePath)` exact bytes on disk.
+pub fn write_bug_report_zip(files_json: str, archive_path: str, dos_json: str) -> str needs { std.sys.Fs } {
+    let hex = create_zip_archive_hex(files_json, dos_json)
+    let data = std.bytes.Bytes.new()
+    let _ = try { data.push_hex_decoded(hex)? } catch { _ => 0 }
+    let _ = try { std.sys.Fs.write(archive_path, data.into_vec())? } catch { _ => () }
+    archive_path.clone()
+}
+
+// =============================================================================
+// Interactive /bug flow (modes/interactive/bug-report.ts)
+// =============================================================================
+
+/// Upstream `promptForOptions` description for the delivery selector.
+pub fn delivery_description(hint: str, include_session: bool, include_summary: bool,
+    model_name: str, model_provider: str, gateway_host: str) -> str {
+    let description = hint.trim()
+    let shown = if description.is_empty() { "none" } else { description }
+    let transcript = if include_session { "included" } else { "not included" }
+    let mname = if model_name.is_empty() { "the current model" } else { model_name }
+    let summary = if include_summary { "written by ${mname}" } else { "none" }
+    "Description: ${shown}\nTranscript: ${transcript}\nSummary: ${summary}\n\nUpload sends the report to ${gateway_host}. Export writes a zip archive to the current directory instead."
+}
+
+/// Upstream `promptForOptions` summary opt-in description.
+pub fn summary_opt_in_description(model_name: str, model_provider: str) -> str {
+    let mname = if model_name.is_empty() { "the current model" } else { model_name }
+    let prov = if model_provider.is_empty() { "your provider" } else { model_provider }
+    "The transcript is sent to ${prov} with your credentials and tokens. Only the generated summary is attached; the transcript stays on your machine."
+}
+
+/// Upstream `promptForOptions` summary opt-in title.
+pub fn summary_opt_in_title(model_name: str) -> str {
+    let mname = if model_name.is_empty() { "the current model" } else { model_name }
+    "Attach a summary written by ${mname} instead?"
+}
+
+/// Upstream `reportBug` offline / loader / upload status projection.
+pub fn upload_status(result_id: str) -> str {
+    "Bug report uploaded. Report ID: ${result_id}"
+}
+
+pub fn export_zip_status(archive_path: str, id: str) -> str {
+    "Bug report exported to: ${archive_path}\nReport ID: ${id}"
+}
+
+/// Upstream `recordInSession` custom entry data.
+pub fn bug_report_session_entry(bundle_json: str, delivery: str, path: str) -> str {
+    let b = pi_tui.terminal.jparse(bundle_json)
+    let meta = pi_tui.terminal.jget(b.clone(), "metadata")
+    let hint = pi_tui.terminal.jget(meta.clone(), "hint")
+    let fields: Vec<(str, str)> = [
+        pi_tui.terminal.jstr_field("id", pi_tui.terminal.jstr(meta.clone(), "id")),
+        pi_tui.terminal.jstr_field("createdAt", pi_tui.terminal.jstr(meta.clone(), "createdAt")),
+        ("hint", hint.encode()),
+        pi_tui.terminal.jbool_field("sessionIncluded", pi_tui.terminal.jbool(pi_tui.terminal.jget(meta.clone(), "session"), "included")),
+        pi_tui.terminal.jbool_field("summaryIncluded", pi_tui.terminal.jbool(pi_tui.terminal.jget(meta.clone(), "session"), "summaryIncluded")),
+        pi_tui.terminal.jstr_field("delivery", delivery),
+    ]
+    if !path.is_empty() { fields.push((pi_tui.terminal.jstr_field("path", path))) }
+    pi_tui.terminal.jobj(fields)
+}

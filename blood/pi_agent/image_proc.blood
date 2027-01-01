@@ -1,0 +1,612 @@
+namespace pi_agent
+
+// ============================================================================
+// Native image processing pipeline (utils/image-resize-core.ts,
+// utils/image-resize.ts, utils/image-process.ts, utils/image-convert.ts,
+// utils/exif-orientation.ts, utils/mime.ts) on the canonical Blood `image` package.
+// ============================================================================
+
+pub const IMAGE_DEFAULT_MAX_WIDTH: u64 = 2000
+pub const IMAGE_DEFAULT_MAX_HEIGHT: u64 = 2000
+pub const IMAGE_DEFAULT_MAX_BYTES: u64 = 4718592 // 4.5 * 1024 * 1024
+pub const IMAGE_DEFAULT_JPEG_QUALITY: u64 = 80
+pub const IMAGE_CONVERSION_HINT_PREFIX: str = "[Image converted from "
+pub const IMAGE_OMIT_CONVERT: str = "[Image omitted: could not be converted to a supported inline image format.]"
+pub const IMAGE_OMIT_RESIZE: str = "[Image omitted: could not be resized below the inline image size limit.]"
+
+pub struct ImageResizeOptions {
+    pub max_width: u64 = IMAGE_DEFAULT_MAX_WIDTH
+    pub max_height: u64 = IMAGE_DEFAULT_MAX_HEIGHT
+    pub max_bytes: u64 = IMAGE_DEFAULT_MAX_BYTES
+    pub jpeg_quality: u64 = IMAGE_DEFAULT_JPEG_QUALITY
+}
+
+pub struct ResizedImageResult {
+    pub ok: bool,
+    pub data_b64: str,
+    pub mime_type: str,
+    pub original_width: u64,
+    pub original_height: u64,
+    pub width: u64,
+    pub height: u64,
+    pub was_resized: bool,
+}
+
+pub struct ProcessedImageResult {
+    pub ok: bool,
+    pub data_b64: str,
+    pub mime_type: str,
+    pub hints: Vec<str>,
+    pub message: str,
+}
+
+fn image_read_u16_le(data: [u8], pos: u64) -> u32 {
+    if pos + 1 >= data.len { return 0 }
+    data[pos].to_u64().to_u32() | (data[pos + 1].to_u64().to_u32() << 8)
+}
+
+fn image_read_u16_be(data: [u8], pos: u64) -> u32 {
+    if pos + 1 >= data.len { return 0 }
+    (data[pos].to_u64().to_u32() << 8) | data[pos + 1].to_u64().to_u32()
+}
+
+fn image_read_u32_le(data: [u8], pos: u64) -> u64 {
+    if pos + 3 >= data.len { return 0 }
+    data[pos].to_u64() | (data[pos + 1].to_u64() << 8) | (data[pos + 2].to_u64() << 16) | (data[pos + 3].to_u64() << 24)
+}
+
+fn image_read_u32_be(data: [u8], pos: u64) -> u64 {
+    if pos + 3 >= data.len { return 0 }
+    (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16) | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+}
+
+fn image_starts_ascii(data: [u8], offset: u64, text: str) -> bool {
+    if offset + text.len > data.len { return false }
+    for i in 0..text.len {
+        if data[offset + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+fn image_is_png(data: [u8]) -> bool {
+    if data.len < 16 { return false }
+    if !(data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) { return false }
+    image_read_u32_be(data, 8) == 13 && image_starts_ascii(data, 12, "IHDR")
+}
+
+fn image_is_animated_png(data: [u8]) -> bool {
+    let offset: u64 = 8
+    while offset + 8 <= data.len {
+        let chunk_len = image_read_u32_be(data, offset)
+        if image_starts_ascii(data, offset + 4, "acTL") { return true }
+        if image_starts_ascii(data, offset + 4, "IDAT") { return false }
+        let next = offset + 8 + chunk_len + 4
+        if next <= offset || next > data.len { return false }
+        offset = next
+    }
+    false
+}
+
+fn image_is_bmp(data: [u8]) -> bool {
+    if data.len < 26 { return false }
+    let declared_size = image_read_u32_le(data, 2)
+    let pixel_offset = image_read_u32_le(data, 10)
+    let dib_size = image_read_u32_le(data, 14)
+    if declared_size != 0 && declared_size < 26 { return false }
+    if pixel_offset < 14 + dib_size { return false }
+    if declared_size != 0 && pixel_offset >= declared_size { return false }
+    let color_planes: u64 = 0
+    let bits: u64 = 0
+    if dib_size == 12 {
+        color_planes = image_read_u16_le(data, 22).to_u64()
+        bits = image_read_u16_le(data, 24).to_u64()
+    } else if dib_size >= 40 && dib_size <= 124 {
+        if data.len < 30 { return false }
+        color_planes = image_read_u16_le(data, 26).to_u64()
+        bits = image_read_u16_le(data, 28).to_u64()
+    } else {
+        return false
+    }
+    if color_planes != 1 { return false }
+    bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32
+}
+
+/// Upstream `detectSupportedImageMimeType`.
+pub fn image_detect_mime_bytes(data: [u8]) -> Option<str> {
+    if data.len >= 4 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        if data[3] == 0xF7 { return .None }
+        return .Some("image/jpeg")
+    }
+    if data.len >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 {
+        if image_is_png(data) && !image_is_animated_png(data) { return .Some("image/png") }
+        return .None
+    }
+    if image_starts_ascii(data, 0, "GIF87a") || image_starts_ascii(data, 0, "GIF89a") { return .Some("image/gif") }
+    if image_starts_ascii(data, 0, "RIFF") && image_starts_ascii(data, 8, "WEBP") { return .Some("image/webp") }
+    if image_starts_ascii(data, 0, "BM") && image_is_bmp(data) { return .Some("image/bmp") }
+    .None
+}
+
+pub fn image_detect_mime_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return "" }
+    if image_detect_mime_bytes(bytes) is .Some(m) { return m }
+    ""
+}
+
+fn image_base_mime(mime: str) -> str {
+    let semi = find_str(mime, ";", 0)
+    let base = if semi is .Some(at) { mime[0..at].clone() } else { mime.clone() }
+    std.text.ascii_lower_str(base.trim())
+}
+
+fn image_normalize_supported_mime(mime: str) -> Option<str> {
+    let base = image_base_mime(mime)
+    if base == "image/png" { return .Some("image/png") }
+    if base == "image/jpeg" || base == "image/jpg" { return .Some("image/jpeg") }
+    if base == "image/gif" { return .Some("image/gif") }
+    if base == "image/webp" { return .Some("image/webp") }
+    .None
+}
+
+fn image_has_exif_header(data: [u8], offset: u64) -> bool {
+    offset + 6 <= data.len
+        && data[offset] == 0x45 && data[offset + 1] == 0x78 && data[offset + 2] == 0x69
+        && data[offset + 3] == 0x66 && data[offset + 4] == 0x00 && data[offset + 5] == 0x00
+}
+
+fn image_find_jpeg_tiff_offset(data: [u8]) -> i64 {
+    if data.len < 2 { return -1 }
+    let offset: u64 = 2
+    while offset + 1 < data.len {
+        if data[offset] != 0xFF { return -1 }
+        let marker = data[offset + 1]
+        if marker == 0xFF { offset = offset + 1; continue }
+        if marker == 0xE1 {
+            if offset + 4 >= data.len { return -1 }
+            let segment_start = offset + 4
+            if segment_start + 6 > data.len { return -1 }
+            if image_has_exif_header(data, segment_start) { return (segment_start + 6).to_i64() }
+        }
+        if offset + 4 > data.len { return -1 }
+        let length = (data[offset + 2].to_u64() << 8) | data[offset + 3].to_u64()
+        offset = offset + 2 + length
+    }
+    -1
+}
+
+fn image_find_webp_tiff_offset(data: [u8]) -> i64 {
+    if data.len < 12 { return -1 }
+    let offset: u64 = 12
+    while offset + 8 <= data.len {
+        let chunk_id = std.text.from_utf8_lossy(data[offset..offset + 4].clone())
+        let chunk_size = image_read_u32_le(data, offset + 4)
+        let data_start = offset + 8
+        if chunk_id == "EXIF" {
+            if data_start + chunk_size > data.len { return -1 }
+            let tiff_start = if chunk_size >= 6 && image_has_exif_header(data, data_start) { data_start + 6 } else { data_start }
+            return tiff_start.to_i64()
+        }
+        offset = data_start + chunk_size + (chunk_size % 2)
+    }
+    -1
+}
+
+fn image_tiff_read16(data: [u8], pos: u64, le: bool) -> u64 {
+    if pos + 1 >= data.len { return 0 }
+    if le { data[pos].to_u64() | (data[pos + 1].to_u64() << 8) }
+    else { (data[pos].to_u64() << 8) | data[pos + 1].to_u64() }
+}
+
+fn image_tiff_read32(data: [u8], pos: u64, le: bool) -> u64 {
+    if pos + 3 >= data.len { return 0 }
+    if le {
+        data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+            | (data[pos + 2].to_u64() << 16) | (data[pos + 3].to_u64() << 24)
+    } else {
+        (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+    }
+}
+
+fn image_read_orientation_tiff(data: [u8], tiff_start_in: i64) -> u64 {
+    if tiff_start_in < 0 { return 1 }
+    let tiff_start = tiff_start_in.to_u64()
+    if tiff_start + 8 > data.len { return 1 }
+    let bo = (data[tiff_start].to_u64() << 8) | data[tiff_start + 1].to_u64()
+    let le = bo == 0x4949
+    let ifd_offset = image_tiff_read32(data, tiff_start + 4, le)
+    let ifd_start = tiff_start + ifd_offset
+    if ifd_start + 2 > data.len { return 1 }
+    let count = image_tiff_read16(data, ifd_start, le)
+    let i: u64 = 0
+    while i < count {
+        let entry_pos = ifd_start + 2 + i * 12
+        if entry_pos + 12 > data.len { return 1 }
+        if image_tiff_read16(data, entry_pos, le) == 0x0112 {
+            let value = image_tiff_read16(data, entry_pos + 8, le)
+            if value >= 1 && value <= 8 { return value }
+            return 1
+        }
+        i = i + 1
+    }
+    1
+}
+
+pub fn image_exif_orientation(data: [u8]) -> u64 {
+    let tiff: i64 = -1
+    if data.len >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        tiff = image_find_jpeg_tiff_offset(data)
+    } else if data.len >= 12 && data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46
+        && data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50 {
+        tiff = image_find_webp_tiff_offset(data)
+    }
+    if tiff == -1 { return 1 }
+    image_read_orientation_tiff(data, tiff)
+}
+
+fn image_rotate_pixels(move img: image.Image, orientation: u64) -> image.Image {
+    if orientation == 1 { return img }
+    let w = img.w
+    let h = img.h
+    let src = move img.pixels
+    if orientation == 2 || orientation == 3 || orientation == 4 {
+        let out: Vec<u8> = std.Vec.filled(src.len(), 0u8)
+        let dst = out.view_of_mut()
+        for y in 0..h {
+            for x in 0..w {
+                let sx = if orientation == 2 || orientation == 3 { w - 1 - x } else { x }
+                let sy = if orientation == 3 || orientation == 4 { h - 1 - y } else { y }
+                let si = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                let di = (sy.to_u64() * w.to_u64() + sx.to_u64()) * 4
+                dst[di] = src[si]
+                dst[di + 1] = src[si + 1]
+                dst[di + 2] = src[si + 2]
+                dst[di + 3] = src[si + 3]
+            }
+        }
+        return image.Image { w, h, pixels: move out }
+    }
+    // Rotations 5..8 swap dimensions.
+    let out: Vec<u8> = std.Vec.filled(src.len(), 0u8)
+    let dst = out.view_of_mut()
+    for y in 0..h {
+        for x in 0..w {
+            let nx: u64 = 0
+            let ny: u64 = 0
+            if orientation == 5 || orientation == 6 {
+                nx = h.to_u64() - 1 - y.to_u64()
+                ny = x.to_u64()
+                if orientation == 5 { nx = h.to_u64() - 1 - nx }
+            } else {
+                nx = y.to_u64()
+                ny = w.to_u64() - 1 - x.to_u64()
+                if orientation == 7 { nx = h.to_u64() - 1 - nx }
+            }
+            let si = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let di = (ny * h.to_u64() + nx) * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+        }
+    }
+    image.Image { w: h, h: w, pixels: move out }
+}
+
+fn image_decode_oriented(data: [u8], orientation: u64) -> Option<image.Image> {
+    let decoded = try { image.decode(data, image.Caps.default())? } catch { _ => return .None }
+    if orientation <= 1 { return .Some(decoded) }
+    .Some(image_rotate_pixels(move decoded, orientation))
+}
+
+fn image_encode_png_bytes(img: view image.Image) -> Option<Vec<u8>> {
+    let copy = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    try { .Some(image.png_encode(copy)?) } catch { _ => .None }
+}
+
+fn image_encode_jpeg_bytes(img: view image.Image, quality: u64) -> Option<Vec<u8>> {
+    let q = if quality < 1 { 1 } else if quality > 100 { 100 } else { quality }
+    let copy = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    try { .Some(image.jpeg_encode(copy, q.to_u32())?) } catch { _ => .None }
+}
+
+fn image_encode_b64_candidate(bytes: Vec<u8>) -> (str, u64) {
+    let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    (b64.clone(), b64.len())
+}
+
+fn image_mime_from_mime_or_bytes(mime: str, data: [u8]) -> str {
+    if mime != "" { return mime.clone() }
+    if image_detect_mime_bytes(data) is .Some(m) { return m }
+    "image/png"
+}
+
+pub fn image_parse_resize_options(opts: std.json.Value) -> ImageResizeOptions {
+    let o = ImageResizeOptions {}
+    if opts.is_object() {
+        if j_opt_u64(opts.clone(), "maxWidth") is .Some(v) { o.max_width = v }
+        if j_opt_u64(opts.clone(), "maxHeight") is .Some(v) { o.max_height = v }
+        if j_opt_u64(opts.clone(), "maxBytes") is .Some(v) { o.max_bytes = v }
+        if j_opt_u64(opts.clone(), "jpegQuality") is .Some(v) { o.jpeg_quality = v }
+    }
+    o
+}
+
+fn image_resize_impl(input_bytes: Vec<u8>, mime: str, opts: ImageResizeOptions) -> ResizedImageResult {
+    let fail_res = ResizedImageResult {
+        ok: false, data_b64: "", mime_type: mime.clone(),
+        original_width: 0, original_height: 0, width: 0, height: 0, was_resized: false,
+    }
+    let orientation = image_exif_orientation(input_bytes.view_of())
+    let decoded_opt = image_decode_oriented(input_bytes.view_of(), orientation)
+    if decoded_opt is .None { return fail_res }
+    let image0 = match decoded_opt { .Some(v) => v, .None => return fail_res }
+    let original_w = image0.w.to_u64()
+    let original_h = image0.h.to_u64()
+    let input_b64_size = (input_bytes.len() + 2) / 3 * 4
+    let format_mime = if mime != "" { mime.clone() } else { image_mime_from_mime_or_bytes("", input_bytes.view_of()) }
+    if original_w <= opts.max_width && original_h <= opts.max_height && input_b64_size < opts.max_bytes {
+        return ResizedImageResult {
+            ok: true,
+            data_b64: std.enc.base64_str(input_bytes.view_of(), std.enc.Base64.Standard),
+            mime_type: format_mime,
+            original_width: original_w,
+            original_height: original_h,
+            width: original_w,
+            height: original_h,
+            was_resized: false,
+        }
+    }
+    let mut_tw = original_w
+    let mut_th = original_h
+    if mut_tw > opts.max_width && mut_tw > 0 {
+        mut_th = (mut_th * opts.max_width + mut_tw / 2) / mut_tw
+        mut_tw = opts.max_width
+    }
+    if mut_th > opts.max_height && mut_th > 0 {
+        mut_tw = (mut_tw * opts.max_height + mut_th / 2) / mut_th
+        mut_th = opts.max_height
+    }
+    if mut_tw < 1 { mut_tw = 1 }
+    if mut_th < 1 { mut_th = 1 }
+    // quality dedup preserving order
+    let q_all = [opts.jpeg_quality, 85u64, 70u64, 55u64, 40u64]
+    let q_steps: Vec<u64> = Vec.new<u64>()
+    for q0 in q_all {
+        if !q_steps.contains(q0) { q_steps.push(q0) }
+    }
+    let cur_w = mut_tw
+    let cur_h = mut_th
+    while true {
+        let resized = try { image.resize(image0, cur_w.to_u32(), cur_h.to_u32())? } catch { _ => return fail_res }
+        // Encode candidates in upstream order.
+        let png_opt = image_encode_png_bytes(resized)
+        let mut_jpeg_first: Option<(str, u64)> = .None
+        let mut_other_jpegs: Vec<(str, u64, u64)> = Vec.new<(str, u64, u64)>()
+        let mut_idx: u64 = 0
+        for q in q_steps {
+            let jb = image_encode_jpeg_bytes(resized, q)
+            if jb is .Some(bytes) {
+                let enc = image_encode_b64_candidate(bytes)
+                if mut_idx == 0 { mut_jpeg_first = .Some(enc) }
+                else { mut_other_jpegs.push((enc.0, enc.1, q)) }
+            }
+            mut_idx = mut_idx + 1
+        }
+        let mut_png: Option<(str, u64)> = if png_opt is .Some(bytes) { Option.Some(image_encode_b64_candidate(bytes)) } else { Option.None }
+        // Prefer smaller of PNG and JPEG at configured quality; lower JPEG qualities only if neither fits.
+        let mut_first_candidates: Vec<(str, str, u64)> = Vec.new<(str, str, u64)>()
+        if mut_png is .Some(pv) && mut_jpeg_first is .Some(jv) {
+            if jv.1 < pv.1 {
+                mut_first_candidates.push((jv.0.clone(), "image/jpeg".clone(), jv.1))
+                mut_first_candidates.push((pv.0.clone(), "image/png".clone(), pv.1))
+            } else {
+                mut_first_candidates.push((pv.0.clone(), "image/png".clone(), pv.1))
+                mut_first_candidates.push((jv.0.clone(), "image/jpeg".clone(), jv.1))
+            }
+        } else if mut_jpeg_first is .Some(jv) {
+            mut_first_candidates.push((jv.0.clone(), "image/jpeg".clone(), jv.1))
+        } else if mut_png is .Some(pv) {
+            mut_first_candidates.push((pv.0.clone(), "image/png".clone(), pv.1))
+        }
+        for c in mut_first_candidates {
+            if c.2 < opts.max_bytes {
+                return ResizedImageResult {
+                    ok: true, data_b64: c.0.clone(), mime_type: c.1.clone(),
+                    original_width: original_w, original_height: original_h,
+                    width: cur_w, height: cur_h, was_resized: true,
+                }
+            }
+        }
+        for c in mut_other_jpegs {
+            if c.1 < opts.max_bytes {
+                return ResizedImageResult {
+                    ok: true, data_b64: c.0.clone(), mime_type: "image/jpeg".clone(),
+                    original_width: original_w, original_height: original_h,
+                    width: cur_w, height: cur_h, was_resized: true,
+                }
+            }
+        }
+        if cur_w == 1 && cur_h == 1 { break }
+        let next_w = if cur_w == 1 { 1 } else { let v = cur_w * 3 / 4; if v < 1 { 1 } else { v } }
+        let next_h = if cur_h == 1 { 1 } else { let v = cur_h * 3 / 4; if v < 1 { 1 } else { v } }
+        if next_w == cur_w && next_h == cur_h { break }
+        cur_w = next_w
+        cur_h = next_h
+    }
+    fail_res
+}
+
+pub fn image_resize_raw(data: [u8], mime: str, opts: ImageResizeOptions) -> ResizedImageResult {
+    image_resize_impl(image_slice_to_vec(data), mime, opts)
+}
+
+// Helper to convert slice to Vec (Blood has slice.to_vec? avoid dependency).
+fn image_slice_to_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len)
+    out.push_bytes(data)
+    out
+}
+
+pub fn image_resize_bytes(data: [u8], mime: str, opts: ImageResizeOptions) -> ResizedImageResult {
+    image_resize_impl(image_slice_to_vec(data), mime, opts)
+}
+
+pub fn image_convert_to_png_bytes(data: [u8]) -> Option<Vec<u8>> {
+    let orientation = image_exif_orientation(data)
+    let decoded_opt = image_decode_oriented(data, orientation)
+    if decoded_opt is .None { return .None }
+    let decoded = match decoded_opt { .Some(v) => v, .None => return .None }
+    image_encode_png_bytes(decoded)
+}
+
+pub fn image_format_dimension_note(original_w: u64, original_h: u64, w: u64, h: u64, was_resized: bool) -> Option<str> {
+    if !was_resized { return .None }
+    let scale = if w > 0 { original_w.to_f64() / w.to_f64() } else { 0.0 }
+    let fixed = std.text.fmt_f64_fixed(scale, 2)
+    let note = "[Image: original ${original_w}x${original_h}, displayed at ${w}x${h}. Multiply coordinates by ${fixed} to map to original image.]"
+    .Some(note)
+}
+
+pub fn image_process_bytes(data: [u8], mime: str, auto_resize: bool, opts: ImageResizeOptions) -> ProcessedImageResult {
+    let fail_convert = ProcessedImageResult { ok: false, data_b64: "", mime_type: "", hints: Vec.new<str>(), message: IMAGE_OMIT_CONVERT.clone() }
+    let supported = image_normalize_supported_mime(mime)
+    let mut_norm_bytes: Vec<u8> = Vec.new<u8>()
+    let mut_norm_mime = ""
+    let mut_converted_from = ""
+    if supported is .Some(nm) {
+        mut_norm_bytes = image_slice_to_vec(data)
+        mut_norm_mime = nm
+    } else {
+        let png_opt = image_convert_to_png_bytes(data)
+        if png_opt is .None { return fail_convert }
+        mut_norm_bytes = match png_opt { .Some(v) => v, .None => return fail_convert }
+        mut_norm_mime = "image/png".clone()
+        mut_converted_from = image_base_mime(mime)
+    }
+    if auto_resize {
+        let resized = image_resize_bytes(mut_norm_bytes.view_of(), mut_norm_mime.clone(), opts)
+        if !resized.ok {
+            return ProcessedImageResult { ok: false, data_b64: "", mime_type: "", hints: Vec.new<str>(), message: IMAGE_OMIT_RESIZE.clone() }
+        }
+        let hints: Vec<str> = Vec.new<str>()
+        if mut_converted_from != "" && mut_converted_from != resized.mime_type {
+            hints.push("[Image converted from ${mut_converted_from} to ${resized.mime_type}.]")
+        }
+        if image_format_dimension_note(resized.original_width, resized.original_height, resized.width, resized.height, resized.was_resized) is .Some(note) {
+            hints.push(note)
+        }
+        return ProcessedImageResult { ok: true, data_b64: resized.data_b64, mime_type: resized.mime_type, hints, message: "" }
+    }
+    let hints: Vec<str> = Vec.new<str>()
+    if mut_converted_from != "" && mut_converted_from != mut_norm_mime {
+        hints.push("[Image converted from ${mut_converted_from} to ${mut_norm_mime}.]")
+    }
+    ProcessedImageResult {
+        ok: true,
+        data_b64: std.enc.base64_str(mut_norm_bytes.view_of(), std.enc.Base64.Standard),
+        mime_type: mut_norm_mime,
+        hints,
+        message: "",
+    }
+}
+
+fn image_b64_decode(s: str) -> Option<Vec<u8>> {
+    let out = try { std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard)? } catch { _ => return .None }
+    .Some(out)
+}
+
+fn image_resized_to_json(r: ResizedImageResult) -> str {
+    if !r.ok { return "null" }
+    let b = std.json.object()
+    b.push("data", j_str(r.data_b64))
+    b.push("mimeType", j_str(r.mime_type))
+    b.push("originalWidth", j_u64(r.original_width))
+    b.push("originalHeight", j_u64(r.original_height))
+    b.push("width", j_u64(r.width))
+    b.push("height", j_u64(r.height))
+    b.push("wasResized", j_bool(r.was_resized))
+    b.finish().encode()
+}
+
+pub fn image_resize_json(data_b64: str, mime: str, options_json: str) -> str {
+    let data = match image_b64_decode(data_b64) { .Some(v) => v, .None => return "null" }
+    let opts_v = try { std.json.Value.parse(options_json)? } catch { _ => std.json.Value.Null }
+    let opts = image_parse_resize_options(opts_v)
+    image_resized_to_json(image_resize_bytes(data.view_of(), mime, opts))
+}
+
+pub fn image_format_dimension_note_json(resized_json: str) -> str {
+    let r = parse_json_or_null(resized_json)
+    if !j_get_bool(r.clone(), "wasResized", false) { return "null" }
+    let ow = j_get_u64(r.clone(), "originalWidth", 0)
+    let oh = j_get_u64(r.clone(), "originalHeight", 0)
+    let w = j_get_u64(r.clone(), "width", 0)
+    let h = j_get_u64(r.clone(), "height", 0)
+    match image_format_dimension_note(ow, oh, w, h, true) {
+        .Some(n) => std.json.encode(n),
+        .None => "null",
+    }
+}
+
+pub fn image_convert_to_png_json(data_b64: str, mime: str) -> str {
+    if mime == "image/png" {
+        let b = std.json.object()
+        b.push("data", j_str(data_b64))
+        b.push("mimeType", j_str("image/png"))
+        return b.finish().encode()
+    }
+    let data = match image_b64_decode(data_b64) { .Some(v) => v, .None => return "null" }
+    match image_convert_to_png_bytes(data.view_of()) {
+        .Some(png) => {
+            let b = std.json.object()
+            b.push("data", j_str(std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)))
+            b.push("mimeType", j_str("image/png"))
+            b.finish().encode()
+        },
+        .None => "null",
+    }
+}
+
+pub fn image_process_raw(data: [u8], mime: str, options_json: str) -> str {
+    let opts_v = try { std.json.Value.parse(options_json)? } catch { _ => std.json.Value.Null }
+    let auto_resize = if opts_v.is_object() {
+        if opts_v.get_view("autoResizeImages") is .Some(av) { av.as_bool() ?? true } else { true }
+    } else { true }
+    let ro_v = if opts_v.is_object() { j_get(opts_v.clone(), "resizeOptions") } else { std.json.Value.Null }
+    let opts = image_parse_resize_options(ro_v)
+    let res = image_process_bytes(data, mime, auto_resize, opts)
+    let b = std.json.object()
+    b.push("ok", j_bool(res.ok))
+    if res.ok {
+        b.push("data", j_str(res.data_b64))
+        b.push("mimeType", j_str(res.mime_type))
+        let hs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for h in res.hints { hs.push(j_str(h)) }
+        b.push("hints", j_arr(hs))
+    } else {
+        b.push("message", j_str(res.message))
+    }
+    b.finish().encode()
+}
+
+pub fn image_process_b64_json(args_json: str) -> str {
+    let args = parse_json_or_null(args_json)
+    let data_b64 = j_get_str(args.clone(), "data", "")
+    let mime = j_get_str(args.clone(), "mimeType", "")
+    let data = match image_b64_decode(data_b64) { .Some(v) => v, .None => return "{\"ok\":false,\"message\":\"[Image omitted: could not be converted to a supported inline image format.]\"}" }
+    image_process_raw(data.view_of(), mime, std.json.encode(args))
+}
+
+pub fn image_load_png_transcoder_json(data_b64: str, mime: str) -> str {
+    let data = match image_b64_decode(data_b64) { .Some(v) => v, .None => return "null" }
+    let orientation = image_exif_orientation(data.view_of())
+    let decoded_opt = image_decode_oriented(data.view_of(), orientation)
+    if decoded_opt is .None { return "null" }
+    let decoded = match decoded_opt { .Some(v) => v, .None => return "null" }
+    match image_encode_png_bytes(decoded) {
+        .Some(png) => std.json.encode(std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)),
+        .None => "null",
+    }
+}
