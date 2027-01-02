@@ -49,7 +49,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode())
 
         emit({"role": "assistant"})
-        if s.case == "coding" and n <= 3:
+        if s.case == "length" and n == 1:
+            # Pi refuses the whole batch even if every argument parses successfully.
+            for i in range(2):
+                args = dict(path=f"probe{i}.txt", content="must not be written")
+                emit(dict(tool_calls=[dict(index=i, id=f"c{i}", type="function",
+                          function=dict(name="write", arguments=json.dumps(args)))]))
+            emit({}, "length")
+        elif s.case == "coding" and n <= 3:
             name, args = [
                 ("read", {"path": f"/tmp/spurt-parity-{os.getpid()}-missing.txt"}),
                 ("write", {"path": "out.txt", "content": "before"}),
@@ -65,7 +72,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if not s.case.startswith("shell"):
                 if not s.gate.wait(12):
                     return
-            if s.case.startswith("shell") or s.case == "steer":
+            if s.case.startswith("error-"):
+                self.wfile.write(b'data: {"error":{"message":"FIXTURE_ERROR"}}\n\n')
+            elif s.case.startswith("shell") or s.case == "steer":
                 name, args = ("bash", {"command": "echo $$ > leader; echo STARTED; cat gate"}) \
                     if s.case.startswith("shell") else ("read", {"path": "note.txt"})
                 if s.case == "shell-quiet":
@@ -251,6 +260,21 @@ def capture(binary, case, cols=80, rows=24, color=False):
             term.send(b"First question")
             term.until("First question")
             term.send(b"\r")
+        if case == "length":
+            term.until("Reply 2", 10)
+            snap("rejected")
+            assert len(srv.requests) == 2
+            results = [e["message"] for e in map(json.loads, saved.read_text().splitlines())
+                       if e.get("message", {}).get("role") == "toolResult"]
+            assert [m["toolCallId"] for m in results] == ["c0", "c1"], results
+            errors = [m for m in srv.requests[1] if m["role"] == "tool"]
+            assert [m["tool_call_id"] for m in errors] == ["c0", "c1"]
+            for i, result in enumerate(results):
+                assert not (saved.parent / f"probe{i}.txt").exists(), "truncated write executed"
+                assert result["isError"] and result["details"] == {} and "durationMs" not in result
+                text = result["content"][0]["text"]
+                assert "output token limit" in text and errors[i]["content"] == text
+            return frames, elapsed
         if case == "coding":
             term.until("Reply 4", 10)
             snap("tools")
@@ -269,6 +293,25 @@ def capture(binary, case, cols=80, rows=24, color=False):
         if shell:
             assert case == "shell-quiet" or "STARTED" in [l.strip() for l in term.lines().values()]
             leader = int((saved.parent / "leader").read_text())
+        if case.startswith("error-"):
+            if case != "error-follow":
+                enqueue("change direction", b"\r", "Steering:")
+            if case != "error-steer":
+                enqueue("later", FOLLOW, "Follow-up:")
+            snap("pending")
+            srv.gate.set()
+            both = case == "error-both"
+            term.until("Reply 3" if both else "Reply 2")
+            snap("continued")
+            assert len(srv.requests) == (3 if both else 2)
+            check_request(2, "system user user", "later" if case == "error-follow" else "change direction")
+            if both:
+                check_request(3, "system user user assistant user", "later")
+            saved_msgs = [e["message"] for e in map(json.loads, saved.read_text().splitlines())
+                          if e.get("type") == "message" and e["message"]["role"] != "system"]
+            assert saved_msgs[1]["stopReason"] == "error"
+            assert saved_msgs[-1]["stopReason"] == "stop"
+            return frames, elapsed
         if case not in ("finish", "headers"):
             enqueue("change direction", b"\r", "Steering:")
             snap("queued")
@@ -362,7 +405,8 @@ if __name__ == "__main__":
     parser.add_argument("pi", type=Path)
     parser.add_argument("--cases", nargs="+", default=["finish", "headers", "abort", "steer",
                                                       "shell", "shell-steer", "restore",
-                                                      "shell-quiet", "coding", "queue-one", "queue-all"])
+                                                      "shell-quiet", "coding", "queue-one", "queue-all",
+                                                      "length", "error-steer", "error-follow", "error-both"])
     parser.add_argument("--sizes", nargs="+", default=["80x24", "60x22", "120x32"])
     args = parser.parse_args()
     count = failures = 0
