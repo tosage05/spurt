@@ -96,7 +96,7 @@ priv fn response_json(handled: bool, exit_code: u64, stdout: str, stderr: str) -
 /// Response JSON: {"handled":bool,"exitCode":u64,"stdout":str,"stderr":str}.
 /// Runtime kinds ("print","json","rpc","interactive") dispatch to
 /// pi_agent / pi_sessions / pi_tui / pi_mcp through the seams in this module.
-pub fn dispatch_json(request_json: str) -> str needs { std.sys.Host, http.Client, std.os.Libc } {
+pub fn dispatch_json(request_json: str) -> str needs { std.tasks.Tasks, std.sys.Host, http.Client, std.os.Libc } {
     let req = try { std.json.Value.parse(request_json)? } catch {
         std.json.Bad { .. } => return response_json(true, 1, "", "Error: Invalid request JSON\n")
     }
@@ -480,7 +480,8 @@ priv struct TurnModel {
     pub max_retry_delay_ms: u64 = 60000
 }
 
-priv struct SessionCtx {
+pub struct SessionCtx {
+    pub system_sections: str = ""
     pub file: str = ""
     pub session_id: str = ""
     pub name: str = ""
@@ -626,6 +627,10 @@ priv fn write_new_session_exclusive(path: str, workspace: str) -> (bool, str, st
     std.sys.Fs.close_quiet(move fd)
     if !wrote { return (false, "", "", false) }
     (true, id, hdr, false)
+}
+
+pub fn new_interactive_session(workspace: str, no_session: bool) -> SessionCtx needs { std.sys.Host } {
+    resolve_session(workspace, jv_obj([("noSession", jv_bool(no_session))]))
 }
 
 priv fn resolve_session(workspace: str, args: std.json.Value) -> SessionCtx needs { std.sys.Host } {
@@ -1405,6 +1410,11 @@ pub fn build_turn_request(sel: TurnModel, system_text: str, convo: Vec<std.json.
         provider_msgs.push(sys_msg)
     }
     for i in 0..convo.len() {
+        // Keep interrupted turns in the session, but omit them from model context.
+        if str_field(convo[i], "role") == .Some("assistant") {
+            let stop = str_field(convo[i], "stopReason") ?? ""
+            if stop == "aborted" || stop == "error" { continue }
+        }
         provider_msgs.push(convo[i].clone())
     }
     let mi_v = parse_or_null(sel.model_json.clone())
@@ -1844,7 +1854,7 @@ priv fn json_obj_diff_sections(prev: std.json.Value, cur: std.json.Value) -> (st
     (o.finish(), mut_n > 0)
 }
 
-priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, json_mode: bool) -> str needs { std.sys.Host, std.sys.Clock, http.Client } {
+priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, json_mode: bool) -> str needs { std.tasks.Tasks, std.sys.Host, std.sys.Clock, std.os.Libc, http.Client } {
     let workspace = str_field(req, "cwd") ?? "."
     let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
     let settings = parse_or_null(pi_base.config.load_settings(ws.clone()))
@@ -1855,6 +1865,19 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
             }
         }
     }
+    let (prompts, images) = match initial_prompts(req, args) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+    let sctx = resolve_session(ws.clone(), args.clone())
+    if sctx.error.len() > 0 {
+        return runtime_fail(1, sctx.error.clone())
+    }
+    let display = pi_cli.interactive_live.TurnDisplay {}
+    run_turns(mut sctx, ws, settings, args, prompts, images, json_mode, mut display)
+}
+
+priv fn initial_prompts(req: std.json.Value, args: std.json.Value) -> Result<(Vec<str>, std.json.Value), str> needs { std.sys.Host } {
     let fa_json = if field_of(args, "fileArgs") is .Some(fav) {
         std.json.Value.encode(fav)
     } else {
@@ -1865,9 +1888,9 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
         let err = str_field(proc, "stderr") ?? "Error: Could not process file arguments"
         let et = err.trim()
         if et.starts_with("Error: ") {
-            return response_json(true, 1, "", "${et}\n")
+            return .Err(response_json(true, 1, "", "${et}\n"))
         }
-        return runtime_fail(1, et)
+        return .Err(runtime_fail(1, et))
     }
     let file_text = str_field(proc, "text") ?? ""
     let file_images = field_of(proc, "images") ?? jv_list(Vec.new())
@@ -1884,10 +1907,28 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
     let mut_prompts: Vec<str> = Vec.new()
     if initial.len() > 0 { mut_prompts.push(initial.clone()) }
     for r in rest { if r.len() > 0 { mut_prompts.push(r.clone()) } }
-    let sctx = resolve_session(ws.clone(), args.clone())
-    if sctx.error.len() > 0 {
-        return runtime_fail(1, sctx.error.clone())
+    .Ok((mut_prompts, file_images))
+}
+
+pub fn operation_preview(value: str, id: str, name: str) -> std.json.Value {
+    if name.is_empty() {
+        return jv_obj([
+            ("role", jv_str("assistant")),
+            ("content", build_content_from_resp(parse_or_null(value))),
+        ])
     }
+    jv_obj([
+        ("role", jv_str("toolResult")), ("toolCallId", jv_str(id)),
+        ("partial", jv_bool(true)),
+        ("content", jv_list(vec_one(jv_obj([("type", jv_str("text")), ("text", jv_str(value))])))),
+    ])
+}
+
+pub fn run_turns(mut sctx: SessionCtx, ws: str, settings: std.json.Value, args: std.json.Value,
+    mut_prompts: Vec<str>, file_images: std.json.Value, json_mode: bool,
+    mut display: pi_cli.interactive_live.TurnDisplay)
+    -> str needs { std.tasks.Tasks, std.sys.Host, std.sys.Clock, std.os.Libc, http.Client } {
+    let live = !display.state.is_empty()
     if mut_prompts.len() == 0 {
         let explicit_model = str_field(args, "model") ?? ""
         let explicit_provider = str_field(args, "provider") ?? ""
@@ -1948,6 +1989,7 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
             mut_prev_sections = field_of(mm, "sections") ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         }
     }
+    if !sctx.system_sections.is_empty() { mut_prev_sections = parse_or_null(sctx.system_sections) }
     let (system_patch_sections, has_system_update) = json_obj_diff_sections(mut_prev_sections, parse_or_null(system_sections_json.clone()))
     let sys_ts = now_ms_u64()
     let system_msg = jv_obj([
@@ -1964,6 +2006,11 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                 pi_base.types.obj_put(mut mut_system_msg, "toolsAdded", tools_added_v.clone())
             }
         }
+    }
+    if live {
+        let context = mut_system_msg.clone()
+        pi_base.types.obj_put(mut context, "sections", parse_or_null(system_sections_json))
+        display.system_tokens = pi_agent.estimate_message_tokens(context)
     }
     if mut_file.len() > 0 {
         if mut_new_session {
@@ -1994,6 +2041,7 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
     }
 
     for pi in 0..mut_prompts.len() {
+        if display.aborted { break }
         let prompt = mut_prompts[pi].clone()
         let content_items: Vec<std.json.Value> = Vec.new()
         content_items.push(jv_obj([
@@ -2039,18 +2087,47 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
         let mut_retried_any = false
         let mut_retry_success_attempt: u64 = 0
         let mut_cur_retry_attempt: u64 = 0
+        let after_tools = false
         while mut_turns < 100 && !mut_done {
+            // Pi checks steering after the complete tool batch. Follow-ups only
+            // run when the agent would otherwise stop.
+            if live && mut_turns > 0 && !display.aborted {
+                let steer = !display.steering.is_empty()
+                let mode = if steer { "steeringMode" } else { "followUpMode" }
+                let all = str_field(settings, mode) == .Some("all")
+                while (steer && !display.steering.is_empty()) || (!steer && !after_tools && !display.follow_up.is_empty()) {
+                    let text = if steer { display.steering.remove(0) ?? "" } else { display.follow_up.remove(0) ?? "" }
+                    let queued = jv_obj([
+                        ("role", jv_str("user")),
+                        ("content", jv_list(vec_one(jv_obj([("type", jv_str("text")), ("text", jv_str(text))])))),
+                        ("timestamp", jv_u64(now_ms_u64())),
+                    ])
+                    if !mut_file.is_empty() {
+                        let (qid, err) = append_msg_entry_typed(mut_file, queued, mut_leaf)
+                        if !err.is_empty() { return runtime_fail(1, err) }
+                        mut_leaf = qid
+                        mut_entries_count += 1
+                    }
+                    convo.push(queued)
+                    if !all { break }
+                }
+            }
             // Auto-retry loop for retryable provider errors.
             let mut_got_assistant = false
             let mut_retry_loop = true
             mut_cur_retry_attempt = 0
             let mut_assistant_msg = std.json.Value.Null
             let mut_tool_results: Vec<std.json.Value> = Vec.new()
+            let retry_delay: u64 = 0
             while mut_retry_loop {
                 let req_json = build_turn_request(sel.clone(), system_text.clone(), convo.clone(), tools_defs.clone(), mut_session_id.clone())
                 let start_ts = now_ms_u64()
-                let resp_text = pi_providers.providers.request_stream_json(req_json)
-                let resp = parse_or_null(resp_text)
+                let resp_text = if live {
+                    pi_cli.interactive_live.run_operation(mut display, convo, "", "", req_json, ws, retry_delay)
+                } else {
+                    pi_providers.providers.request_stream_json(req_json)
+                }
+                let resp = parse_or_null(if display.aborted { display.partial } else { resp_text })
                 let duration_ms = if now_ms_u64() >= start_ts { now_ms_u64() - start_ts } else { 1 }
                 let ok = bool_field(resp.clone(), "ok") ?? false
                 let api = sel.api.clone()
@@ -2063,19 +2140,19 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                     }
                 }
                 let has_stream_events = mut_has_stream_events
-                if !ok {
-                    let err = str_field(resp.clone(), "error") ?? "Request failed"
+                if !ok || display.aborted {
+                    let err = if display.aborted { "Operation aborted" } else { str_field(resp.clone(), "error") ?? "Request failed" }
                     let status = u64_field(resp.clone(), "status") ?? 0
                     let final_err_usage = usage_zero_value()
                     let err_content = build_content_from_resp(resp.clone())
-                    let err_msg = build_assistant_message(sel.clone(), err_content.clone(), final_err_usage.clone(), "error", start_ts, duration_ms, err.clone(), response_id.clone(), "", false, true)
+                    let err_msg = build_assistant_message(sel.clone(), err_content.clone(), final_err_usage.clone(), if display.aborted { "aborted" } else { "error" }, start_ts, duration_ms, err.clone(), response_id.clone(), "", false, true)
                     if !has_stream_events {
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", err_msg.clone())])))
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", err_msg.clone())])))
                     } else {
                         let start_msg = build_start_message(resp.clone(), sel.clone(), start_ts, false, err_msg.clone())
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", start_msg)])))
-                        emit_stream_updates(mut events, resp.clone(), usage_zero_value())
+                        if json_mode { emit_stream_updates(mut events, resp.clone(), usage_zero_value()) }
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", err_msg.clone())])))
                     }
                     if mut_file.len() > 0 {
@@ -2090,7 +2167,7 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                     mut_agent_messages.push(err_msg.clone())
                     events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_end")), ("message", err_msg.clone()), ("toolResults", jv_list(Vec.new()))])))
                     let retryable_this = pi_providers.l5_core_utils.is_retryable_assistant_error(std.json.Value.encode(err_msg.clone()))
-                    if retryable_this && mut_cur_retry_attempt < 3 {
+                    if !display.aborted && retryable_this && mut_cur_retry_attempt < 3 {
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_end")), ("messages", jv_list(mut_agent_messages.clone())), ("willRetry", jv_bool(true))])))
                         mut_agent_messages = Vec.new()
                         mut_cur_retry_attempt += 1
@@ -2127,11 +2204,12 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                             if ce_err.len() > 0 { return runtime_append_fail_with_events(json_mode, mut_header_json.clone(), mut events, sel.clone(), ce_err) }
                         }
                         mut_leaf = ce_id
-                        std.time.sleep(std.time.millis(delay_ms.to_i64()))
+                        if live { retry_delay = delay_ms } else { std.time.sleep(std.time.millis(delay_ms.to_i64())) }
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_start"))])))
                         events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_start"))])))
                         continue
                     }
+                    if live { convo.push(err_msg.clone()) }
                     mut_final_error = err.clone()
                     mut_retry_loop = false
                     mut_got_assistant = true
@@ -2145,7 +2223,7 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                 let final_msg = build_assistant_message(sel.clone(), content_v.clone(), final_usage.clone(), stop.clone(), start_ts, duration_ms, "", response_id.clone(), raw_stop.clone(), false, true)
                 let start_msg = build_start_message(resp.clone(), sel.clone(), start_ts, false, final_msg.clone())
                 events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_start")), ("message", start_msg)])))
-                emit_stream_updates(mut events, resp.clone(), final_usage.clone())
+                if json_mode { emit_stream_updates(mut events, resp.clone(), final_usage.clone()) }
                 events.push(std.json.Value.encode(jv_obj([("type", jv_str("message_end")), ("message", final_msg.clone())])))
                 mut_last_assistant = final_msg.clone()
                 mut_assistant_msg = final_msg.clone()
@@ -2178,7 +2256,8 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                     mut_agent_messages = Vec.new()
                 }
                 mut_agent_messages.push(mut_assistant_msg.clone())
-                if calls.len() == 0 {
+                after_tools = !calls.is_empty()
+                if !after_tools && display.steering.is_empty() && display.follow_up.is_empty() {
                     let tr_list: Vec<std.json.Value> = Vec.new()
                     events.push(std.json.Value.encode(jv_obj([("type", jv_str("turn_end")), ("message", mut_assistant_msg.clone()), ("toolResults", jv_list(tr_list))])))
                     mut_done = true
@@ -2198,7 +2277,11 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                     ])))
                     let t_start = now_ms_u64()
                     let res_json = if contains_str(allowed_tools.clone(), cname.clone()) {
-                        pi_agent.execute_tool(cname.clone(), std.json.Value.encode(cargs.clone()), ws.clone())
+                        if live {
+                            pi_cli.interactive_live.run_operation(mut display, convo, cname, cid, cargs.encode(), ws, 0)
+                        } else {
+                            pi_agent.execute_tool(cname.clone(), std.json.Value.encode(cargs.clone()), ws.clone())
+                        }
                     } else {
                         "{\"content\":[{\"type\":\"text\",\"text\":\"Tool not available\"}],\"isError\":true}"
                     }
@@ -2245,6 +2328,13 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
                         ("durationMs", jv_u64(dur)),
                         ("timestamp", jv_u64(now_ms_u64())),
                     ])
+                    if live {
+                        if field_of(res_val, "details") is .Some(details) {
+                            pi_base.types.obj_put(mut tool_msg, "details", details)
+                        } else if display.aborted {
+                            pi_base.types.obj_put(mut tool_msg, "details", std.json.object().finish())
+                        }
+                    }
                     convo.push(tool_msg.clone())
                     if mut_file.len() > 0 {
                         mut_entries_count += 1
@@ -2308,6 +2398,16 @@ priv fn runtime_turn_response(move req: std.json.Value, args: std.json.Value, js
         events.push(std.json.Value.encode(jv_obj([("type", jv_str("agent_settled")), ("aborted", jv_bool(false))])))
     }
 
+    if live {
+        sctx.messages = convo
+        sctx.leaf_id = mut_leaf
+        sctx.entries_count = mut_entries_count
+        sctx.has_thinking_entry = true
+        sctx.system_sections = system_sections_json
+        sctx.loaded_model_provider = sel.provider.clone()
+        sctx.loaded_model_id = sel.model_id.clone()
+        return response_json(true, 0, "", "")
+    }
     if json_mode {
         let hdr_v = parse_or_null(mut_header_json.clone())
         let b = std.bytes.Bytes.with_capacity(4096)
@@ -2844,21 +2944,25 @@ priv fn runtime_rpc_response(req: std.json.Value) -> str needs { std.sys.Host, h
     response_json(true, 0, out.to_str() ?? "", mut_rpc_err)
 }
 
-priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.sys.Host, http.Client, std.os.Libc } {
+priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Host, http.Client, std.os.Libc } {
     let workspace = str_field(req, "cwd") ?? "."
     let ws = if workspace.len() > 0 { workspace.clone() } else { ".".clone() }
     let args = runtime_args_value(req.clone())
     let settings = parse_or_null(pi_base.config.load_settings(ws.clone()))
+    let sctx_live = resolve_session(ws.clone(), args.clone())
+    if !sctx_live.error.is_empty() { return runtime_fail(1, sctx_live.error) }
     let mut_provider = ""
     let mut_model = ""
     let mut_thinking = str_field(args, "thinking") ?? ""
     if mut_thinking.len() == 0 { mut_thinking = str_field(settings, "defaultThinkingLevel") ?? pi_base.types.DEFAULT_THINKING_LEVEL }
     let mut_ctx_win = 0u64
-    match resolve_turn_model(ws.clone(), settings.clone(), args.clone(), "", "") {
+    match resolve_turn_model(ws.clone(), settings.clone(), args.clone(), sctx_live.loaded_model_provider, sctx_live.loaded_model_id) {
         .Ok(m) => {
             mut_provider = m.provider.clone()
             mut_model = m.model_id.clone()
-            if mut_thinking.len() == 0 { mut_thinking = m.thinking.clone() }
+            if !(bool_field(parse_or_null(m.model_json), "reasoning") ?? true) {
+                mut_thinking = "off"
+            } else if mut_thinking.len() == 0 { mut_thinking = m.thinking.clone() }
             mut_ctx_win = m.context_window
         },
         .Err(_) => {},
@@ -2870,10 +2974,6 @@ priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.sys
     } else {
         "dark".clone()
     }
-    let sctx_live = resolve_session(ws.clone(), args.clone())
-    let live_session_file = if sctx_live.error.is_empty() { sctx_live.file.clone() } else { "".clone() }
-    let live_session_id = if sctx_live.error.is_empty() { sctx_live.session_id.clone() } else { "".clone() }
-    let live_session_name = if sctx_live.error.is_empty() { sctx_live.name.clone() } else { "".clone() }
     let cfg = jv_obj([
         ("workspace", jv_str(ws.clone())),
         ("cwd", jv_str(ws.clone())),
@@ -2889,9 +2989,9 @@ priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.sys
         ("debugRedraw", jv_bool(pi_cli.runtime_flags.debug_redraw_enabled())),
         ("tuiDebug", jv_bool(pi_cli.runtime_flags.tui_debug_enabled())),
         ("crashLogPath", jv_str(pi_cli.runtime_flags.crash_log_path())),
-        ("sessionFile", jv_str(live_session_file)),
-        ("sessionId", jv_str(live_session_id)),
-        ("sessionName", jv_str(live_session_name)),
+        ("sessionFile", jv_str(sctx_live.file.clone())),
+        ("sessionId", jv_str(sctx_live.session_id.clone())),
+        ("sessionName", jv_str(sctx_live.name.clone())),
     ])
     let config_json = std.json.Value.encode(cfg)
     if pi_cli.runtime_flags.debug_redraw_enabled() {
@@ -2901,7 +3001,11 @@ priv fn runtime_interactive_response(req: std.json.Value) -> str needs { std.sys
         let result = pi_cli.interactive_live.transport_loop_json(config_json, std.json.Value.encode(tv))
         return response_json(true, 0, result, "")
     }
-    let r = pi_cli.interactive_live.run_tty(config_json)
+    let (prompts, images) = match initial_prompts(req, args) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+    let r = pi_cli.interactive_live.run_tty(config_json, sctx_live, args, prompts, images)
     let rv = parse_or_null(r)
     if bool_field(rv, "ok") ?? false {
         response_json(true, 0, "", "")
@@ -2988,7 +3092,7 @@ fn startup_settings_diag_text(cwd: str) -> str needs { std.sys.Env, std.sys.Fs }
     pi_cli.model_features.startup_diagnostics_text(cwd)
 }
 
-priv fn run_main() -> u8 needs { std.sys.Host, std.os.Libc, http.Client, EnvSetProc, std.mem.Arena } {
+priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, http.Client, EnvSetProc, std.mem.Arena } {
     let all = std.os.args()
     let raw_args: Vec<str> = all
     let raw_json = argv_json(raw_args)
