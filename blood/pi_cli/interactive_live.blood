@@ -1252,136 +1252,95 @@ priv fn model_dialog_filtered(dialog_json: str, config_json: str) -> Vec<std.jso
     pi_tui.terminal.jvalues(jparse(filtered))
 }
 
-/// Exact upstream error banner / user-message block for live prompt failures
-/// rendered on top of the pi_tui frame (theme-aware truecolor/256 ANSI).
-priv fn live_frame_lines(state_json: str, cols: u64, rows: u64, theme_json: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let lines = pi_tui.tty_render.frame_lines(state_json.clone(), cols, rows, theme_json.clone())
-    let v = jparse(state_json.clone())
-    let head = jstr(v.clone(), "liveErrorHead")
-    let hint = jstr(v.clone(), "liveErrorHint")
-    let user = jstr(v, "liveUserLine")
-    if head.is_empty() && user.is_empty() { return lines }
-    let w = if cols == 0 { 80u64 } else { cols }
-    let h = if rows == 0 { 24u64 } else { rows }
-    let th = if theme_json.is_empty() { pi_tui.interactive.interactive_theme(state_json.clone()) } else { theme_json.clone() }
-    let out = lines
-    if !user.is_empty() {
-        let bg_hex = pi_tui.theme.theme_hex(th.clone(), "userMessageBg")
-        let bg_pre = pi_tui.tty_render.bg_ansi(bg_hex, pi_tui.tty_render.color_mode())
-        let bg_suf = "\x1b[49m"
-        let (txt_pre, txt_suf) = pi_tui.tty_render.token_sgr(th.clone(), "userMessageText")
-        let blank_bg = "${bg_pre}${pi_tui.terminal.repeat(" ", w)}${bg_suf}"
-        let urow = if h > 15 { h - 15 } else { 0 }
-        out[urow] = blank_bg.clone()
-        let used = 1 + pi_tui.terminal.vis_width(user.clone())
-        let rest_w = if w > used { w - used } else { 0 }
-        out[urow + 1] = "${bg_pre} ${txt_pre}${user}${txt_suf}${pi_tui.terminal.repeat(" ", rest_w)}${bg_suf}"
-        if urow + 2 < out.len() { out[urow + 2] = blank_bg.clone() }
+priv fn with_transcript(state: str, history: Vec<std.json.Value>, pending: std.json.Value) -> str {
+    let messages: Vec<str> = Vec.new()
+    for msg in history {
+        let tool = jstr(msg, "toolName")
+        if jstr(msg, "role") == "toolResult" && (tool == "bash" || tool == "powershell") && !jfield(msg, "durationMs").is_null() {
+            let took = pi_agent.format_tool_duration(pi_tui.terminal.ju64(msg, "durationMs"))
+            messages.push(with_state(msg.encode(), [pi_tui.terminal.jstr_field("timing", "Took ${took}")]))
+        } else if jstr(msg, "role") != "system" { messages.push(msg.encode()) }
     }
-    if !head.is_empty() {
-        let (err_pre, err_suf) = pi_tui.tty_render.token_sgr(th.clone(), "error")
-        let (mut_pre, mut_suf) = pi_tui.tty_render.token_sgr(th, "muted")
-        let hrow = if h > 11 { h - 11 } else { 0 }
-        if hrow < out.len() { out[hrow] = " ${err_pre}${head}${err_suf}" }
-        if hrow + 1 < out.len() { out[hrow + 1] = " ${mut_pre}${hint}${mut_suf}" }
+    if !pending.is_null() { messages.push(pending.encode()) }
+    // Dequeue notices stay in the on-screen transcript only.
+    let notices = jarr(jparse(state), "queueNotices")
+    for notice in notices {
+        let at = std.num.min(messages.len(), pi_tui.terminal.ju64(notice, "at"))
+        messages.insert(at, notice.encode()) catch { _ => messages.push(notice.encode()) }
     }
-    out
+    with_state(state, [("messages", pi_tui.terminal.jraw_arr_encode(messages)), ("liveConversation", "true")])
 }
 
-/// Dispatch a real provider prompt request for a non-builtin slash prompt, rendering
-/// the exact upstream authentication/provider error banner on failure.
-priv fn dispatch_live_prompt(move state_json: str, prompt: str) -> str needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client
-} {
-    let minfo = summary_model_info(state_json.clone())
-    let minfo_err = jstr(minfo.clone(), "error")
-    if !minfo_err.is_empty() {
-        let mut_s = with_state(state_json, [
-            pi_tui.terminal.jstr_field("error", minfo_err.clone()),
-        ])
-        mut_s = with_state(mut_s, [
-            ("editor", pi_tui.editor.editor_new("")),
-            ("busy", "false"),
-        ])
-        return result_json(mut_s, ["error".clone()])
+pub struct TurnDisplay {
+    pub aborted: bool = false
+    pub partial: str = ""
+    pub pending: str = ""
+    pub steering: Vec<str> = []
+    pub follow_up: Vec<str> = []
+    pub message_count: u64 = 0
+    pub frame: u64 = 0
+    pub system_tokens: u64 = 0
+    pub state: str = ""
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub previous: Vec<str> = []
+}
+
+priv fn context_tokens(history: Vec<std.json.Value>, system_tokens: u64) -> u64 {
+    let count = pi_agent.estimate_context_tokens(history)
+    for msg in history {
+        if jstr(msg, "role") == "system" { return count }
+        if pi_agent.calculate_context_tokens(jfield(msg, "usage")) > 0 { return count }
     }
-    let messages = raw_arr_field(jparse(state_json.clone()), "messages")
-    let user_msg = pi_tui.terminal.jobj([
-        pi_tui.terminal.jstr_field("role", "user"),
-        ("content", "[{\"type\":\"text\",\"text\":${pi_tui.terminal.jquote(prompt)}}]"),
-        ("timestamp", "${pi_base.util.now_ms()}"),
+    count + system_tokens
+}
+
+/// A preview replaces the unfinished message. It never changes the session or the editor.
+pub fn preview(mut display: TurnDisplay,
+    history: Vec<std.json.Value>, pending: std.json.Value) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let cols = display.cols
+    let rows = display.rows
+    let block = if jbool(pending, "partial") {
+        let elapsed = pi_agent.format_tool_duration((display.frame * 80 / 1000) * 1000)
+        jparse(with_state(pending.encode(), [pi_tui.terminal.jstr_field("timing", "Elapsed ${elapsed}")]))
+    } else { pending }
+    let state = with_state(with_transcript(display.state, history, block), [
+        pi_tui.terminal.jnum_field("contextTokens", context_tokens(history, display.system_tokens)),
+        ("steering", pi_tui.terminal.jstr_arr_encode(display.steering)),
+        ("followUp", pi_tui.terminal.jstr_arr_encode(display.follow_up)),
+        pi_tui.terminal.jnum_field("spinnerFrame", display.frame),
     ])
-    let msgs = messages
-    msgs.push(user_msg.clone())
-    let model_json = jfield(minfo.clone(), "modelJson")
-    let api_kind = jstr(minfo.clone(), "api")
-    let pairs: Vec<(str, str)> = Vec.new()
-    pairs.push(pi_tui.terminal.jstr_field("provider", jstr(minfo.clone(), "provider")))
-    pairs.push(pi_tui.terminal.jstr_field("model", jstr(minfo.clone(), "id")))
-    pairs.push(pi_tui.terminal.jstr_field("apiKey", jstr(minfo.clone(), "apiKey")))
-    pairs.push(pi_tui.terminal.jstr_field("api", api_kind.clone()))
-    pairs.push(pi_tui.terminal.jstr_field("baseUrl", jstr(minfo.clone(), "baseUrl")))
-    pairs.push(pi_tui.terminal.jstr_field("thinking", jstr(minfo.clone(), "thinking")))
-    pairs.push(("maxTokens", "${pi_tui.terminal.ju64(minfo.clone(), "maxTokens")}"))
-    pairs.push(pi_tui.terminal.jbool_field("stream", true))
-    pairs.push(("maxRetries", "0"))
-    pairs.push(("timeoutMs", "300000"))
-    pairs.push(pi_tui.terminal.jstr_field("sessionId", cfg_str(state_json.clone(), "sessionId")))
-    pairs.push(("identity", pi_cli.model_features.get_client_identity_json()))
-    pairs.push(("modelInfo", model_json.encode()))
-    pairs.push(("messages", "[${user_msg}]"))
-    if api_kind == "anthropic-messages" || api_kind == "openai-completions" || api_kind == "openai-responses" ||
-       api_kind == "openai-codex-responses" || api_kind == "azure-openai-responses" {
-        pairs.push(("headers", "{\"x-stainless-timeout\":\"300\"}"))
+    let lines = pi_tui.tty_render.frame_lines(state, cols, rows, "")
+    let diff = pi_tui.tty_render.render_diff(display.previous, lines, false, state, cols, rows)
+    if !diff.is_empty() {
+        display.previous = pi_tui.tty_render.prepare_frame_lines(lines, cols, state)
+        pi_tui.terminal.terminal_write(diff)
     }
-    let resp = jparse(pi_providers.providers.request_json(pi_tui.terminal.jobj(pairs)))
-    let ok = jbool(resp.clone(), "ok")
-    let err = jstr(resp, "error")
-    let mut_s = with_state(state_json, [
-        ("editor", pi_tui.editor.editor_new("")),
+}
+
+priv fn submit_turn(mut session: pi_cli.SessionCtx, mut previous: Vec<str>, state: str, args: std.json.Value, prompts: Vec<str>,
+    images: std.json.Value, cols: u64, rows: u64) -> str needs { std.tasks.Tasks, std.sys.Host, http.Client, std.os.Libc } {
+    let busy = with_state(state, [
         ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
-        ("messages", pi_tui.terminal.jraw_arr_encode(msgs)),
-        pi_tui.terminal.jbool_field("busy", false),
-        pi_tui.terminal.jnum_field("contextPercent", 1),
-        pi_tui.terminal.jstr_field("error", ""),
-        ("status", "{\"text\":\"\"}"),
-        pi_tui.terminal.jstr_field("liveUserLine", prompt.clone()),
-        pi_tui.terminal.jstr_field("liveErrorHead", if ok { "".clone() } else { "Error: ${err}" }),
-        pi_tui.terminal.jstr_field("liveErrorHint", if ok { "".clone() } else { "If this looks like a pi bug, use /bug to send a report to the developers.".clone() }),
+        ("busy", "true"), ("error", "\"\""), ("status", "{\"text\":\"\"}"),
+        ("liveChatChildren", "\"\""), ("scrollY", "0"),
     ])
-    result_json(mut_s, ["prompt:${prompt}"])
-}
-
-priv fn start_spinner_pulse() -> Option<std.sys.IoChild> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "while :; do printf '\\033[?2026h\\033[?2026l'; sleep 0.08; done")
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .Inherit,
-        stderr: .Null,
-        own_group: false,
-        reset_sigpipe: false,
+    let ws = cfg_str(state, "workspace")
+    let settings = jparse(pi_base.config.load_settings(ws))
+    let opts = args.clone()
+    for key in ["model", "provider", "thinkingLevel"] {
+        let value = cfg_str(state, key)
+        if !value.is_empty() {
+            pi_base.types.obj_put(mut opts, if key == "thinkingLevel" { "thinking" } else { key }, std.json.Value.Str { value })
+        }
     }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return .None }
-    .Some(move child)
-}
-
-priv fn live_prompt_line_for_key(state_json: str, key_json: str) -> str {
-    if !pi_tui.terminal.key_matches(key_json.clone(), "enter") { return "" }
-    let dialog_raw = pi_tui.interactive.get_field(state_json.clone(), "dialog")
-    let approval_raw = pi_tui.interactive.get_field(state_json.clone(), "approval")
-    let prompt_raw = raw_field(state_json.clone(), "livePrompt")
-    if dialog_raw != "null" && !dialog_raw.is_empty() { return "" }
-    if approval_raw != "null" && !approval_raw.is_empty() { return "" }
-    if !prompt_raw.is_empty() && prompt_raw != "null" { return "" }
-    let editor = pi_tui.interactive.interactive_editor(state_json.clone())
-    let text = pi_tui.terminal.jstr(jparse(editor), "text")
-    let trimmed = text.trim()
-    if !trimmed.starts_with("/") { return "" }
-    if is_live_command(trimmed.clone(), state_json.clone()) { return "" }
-    if is_builtin_slash_line(trimmed.clone()) { return "" }
-    trimmed
+    let display = TurnDisplay { state: busy.clone(), cols, rows, previous: previous.clone() }
+    let result = jparse(pi_cli.run_turns(mut session, ws, settings, opts, prompts, images, false, mut display))
+    previous = display.previous
+    let next = with_transcript(display.state, session.messages, std.json.Value.Null)
+    with_state(next, [("busy", "false"),
+        pi_tui.terminal.jnum_field("contextTokens", context_tokens(session.messages, display.system_tokens)),
+        pi_tui.terminal.jstr_field("error", jstr(result, "stderr").trim())])
 }
 
 priv fn is_builtin_slash_line(line: str) -> bool {
@@ -1419,7 +1378,8 @@ pub fn handle_key_live(move state_json: str, key_json: str) -> str needs {
             return execute_command_live(state_json, trimmed.clone())
         }
         if trimmed.starts_with("/") && !is_builtin_slash_line(trimmed.clone()) {
-            return dispatch_live_prompt(state_json, trimmed.clone())
+            let hist = pi_tui.editor.editor_history_push(editor, trimmed)
+            return result_json(with_state(state_json, [("editor", hist)]), ["prompt:${trimmed}"])
         }
     }
     if !no_overlay && (dialog_raw != "null" && !dialog_raw.is_empty()) {
@@ -1531,7 +1491,7 @@ priv fn should_show_first_run_setup_tty(workspace: str) -> bool needs { std.sys.
     !ex
 }
 
-/// Persist live rendered state for post-exit main-screen restoration, then write the diff.
+/// Keep message content in memory, including in --no-session mode.
 priv fn live_render(prev: Vec<str>, next: Vec<str>, full: bool, state: str, cols: u64, rows: u64)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let diff = pi_tui.tty_render.render_diff(prev, next, full, state.clone(), cols, rows)
@@ -1543,12 +1503,11 @@ priv fn live_render(prev: Vec<str>, next: Vec<str>, full: bool, state: str, cols
     let col = pi_tui.terminal.vis_width(text[0..cur].clone()) + 1 + extra
     let erow = if rows > 3 { rows - 3 } else { 1 }
     pi_tui.terminal.tty_save_cursor_addr("${erow};${col}")
-    pi_tui.terminal.tty_save_live_state(state)
-    pi_tui.terminal.tty_save_frame_lines(pi_tui.tty_render.prepare_frame_lines(next, cols, state.clone()))
     pi_tui.terminal.terminal_write(diff)
 }
 
-pub fn run_tty(config_json: str) -> str needs {
+pub fn run_tty(config_json: str, move session: pi_cli.SessionCtx, args: std.json.Value,
+    move startup: Vec<str>, images: std.json.Value) -> str needs { std.tasks.Tasks,
     std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Host, std.sys.Signals, http.Client, std.os.Libc
 } {
     if !std.sys.Stdio.is_tty(0) {
@@ -1578,21 +1537,33 @@ pub fn run_tty(config_json: str) -> str needs {
     std.time.sleep(std.time.millis(8))
     let _ = pi_tui.terminal.terminal_read_chunk(4096)
     let state0 = pi_tui.interactive.interactive_state_new(config_json.clone())
-    let mut_state = with_state(state0, [("firstRun", if first_run_tty { "true" } else { "false" })])
+    let mut_state = with_state(state0, [
+        ("firstRun", if first_run_tty { "true" } else { "false" }),
+        pi_tui.terminal.jbool_field("windowsKeys", windows_keys()),
+    ])
+    if !session.messages.is_empty() { mut_state = with_transcript(mut_state, session.messages, std.json.Value.Null) }
     let theme = pi_tui.interactive.get_field(mut_state.clone(), "theme")
     let mut_pending = ""
     let actions: Vec<str> = Vec.new()
     let size = pi_tui.terminal.terminal_size()
     let mut_cols = pi_tui.terminal.ju64(jparse(size.clone()), "cols")
     let mut_rows = pi_tui.terminal.ju64(jparse(size.clone()), "rows")
-    let mut_prev = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+    let mut_prev = pi_tui.tty_render.frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
     live_render(Vec.new(), mut_prev.clone(), true, mut_state.clone(), mut_cols, mut_rows)
     // Upstream issues a second zero-byte synchronized cursor-only frame on startup.
-    pi_tui.terminal.terminal_write("\x1b[?2026h\x1b[${mut_rows - 3};1H\x1b[?25l\x1b[?2026l")
+    pi_tui.terminal.terminal_write("\x1b[?2026h\x1b[${if mut_rows > 3 { mut_rows - 3 } else { 1 }};1H\x1b[?25l\x1b[?2026l")
     loop {
+        if !startup.is_empty() && !jbool(jparse(mut_state), "firstRun") {
+            mut_state = submit_turn(mut session, mut mut_prev, mut_state, args, startup, images, mut_cols, mut_rows)
+            startup = Vec.new()
+            if !pi_tui.interactive.interactive_is_running(mut_state) { break }
+            let next = pi_tui.tty_render.frame_lines(mut_state, mut_cols, mut_rows, theme)
+            live_render(mut_prev, next, false, mut_state, mut_cols, mut_rows)
+            mut_prev = next
+        }
         let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sigs)? } catch { _ => .None }
         if got is .Some(_) {
-            pi_tui.terminal.terminal_exit_with_alt(saved, !first_run_tty)
+            pi_tui.terminal.terminal_exit_with_state(saved, !first_run_tty, false, mut_state, mut_prev)
             let _ = try std.sys.Signals.close(move sigs)
             std.sys.Process.exit(0)
             return pi_tui.terminal.jobj([pi_tui.terminal.jbool_field("ok", true)])
@@ -1603,7 +1574,7 @@ pub fn run_tty(config_json: str) -> str needs {
         if c2 != mut_cols || r2 != mut_rows {
             mut_cols = c2
             mut_rows = r2
-            let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+            let next = pi_tui.tty_render.frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
             live_render(mut_prev.clone(), next.clone(), true, mut_state.clone(), mut_cols, mut_rows)
             mut_prev = next
         }
@@ -1626,9 +1597,9 @@ pub fn run_tty(config_json: str) -> str needs {
                 actions.push(a.clone())
             }
             if !pi_tui.interactive.interactive_is_running(mut_state.clone()) {
-                pi_tui.terminal.tty_save_live_state(with_state(mut_state.clone(), [("editor", pi_tui.editor.editor_new(""))]))
-                pi_tui.terminal.tty_save_cursor_addr("${mut_rows - 3};1")
-                pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
+                let final_state = with_state(mut_state, [("editor", pi_tui.editor.editor_new(""))])
+                pi_tui.terminal.tty_save_cursor_addr("${if mut_rows > 3 { mut_rows - 3 } else { 1 }};1")
+                pi_tui.terminal.terminal_exit_with_state(saved, !first_run_tty, true, final_state, mut_prev)
                 let _ = try std.sys.Signals.close(move sigs)
                 return pi_tui.terminal.jobj([
                     pi_tui.terminal.jbool_field("ok", true),
@@ -1636,7 +1607,7 @@ pub fn run_tty(config_json: str) -> str needs {
                     ("state", mut_state),
                 ])
             }
-            let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+            let next = pi_tui.tty_render.frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
             live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
             mut_prev = next
             continue
@@ -1646,62 +1617,44 @@ pub fn run_tty(config_json: str) -> str needs {
         mut_pending = pi_tui.terminal.jstr(bv.clone(), "pending")
         for seq in pi_tui.terminal.jstr_arr(bv, "sequences") {
             let parsed = if seq.starts_with("{") { seq.clone() } else { pi_tui.terminal.key_parse(seq) }
-            let prompt_line = live_prompt_line_for_key(mut_state.clone(), parsed.clone())
-            if !prompt_line.is_empty() {
-                let busy_state = with_state(mut_state.clone(), [
-                    ("editor", pi_tui.editor.editor_new("")),
-                    ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}"),
-                    pi_tui.terminal.jbool_field("busy", true),
-                    pi_tui.terminal.jnum_field("contextPercent", 1),
-                    pi_tui.terminal.jstr_field("error", ""),
-                    ("status", "{\"text\":\"\"}"),
-                    pi_tui.terminal.jstr_field("liveUserLine", prompt_line.clone()),
-                    pi_tui.terminal.jstr_field("liveErrorHead", ""),
-                    pi_tui.terminal.jstr_field("liveErrorHint", ""),
-                ])
-                let mid = live_frame_lines(busy_state.clone(), mut_cols, mut_rows, theme.clone())
-                live_render(mut_prev.clone(), mid.clone(), false, busy_state.clone(), mut_cols, mut_rows)
-                mut_prev = mid
-                let pulse = start_spinner_pulse()
-                let res = dispatch_live_prompt(busy_state, prompt_line.clone())
-                match pulse {
-                    .Some(c) => std.sys.IoChild.abort(move c),
-                    .None => (),
-                }
-                let rv = jparse(res)
-                mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
-                for a in pi_tui.terminal.jstr_arr(rv, "actions") {
-                    actions.push(a.clone())
-                }
-                let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
-                live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
-                mut_prev = next
-            } else {
-                let res = handle_key_live(mut_state, parsed)
-                let rv = jparse(res)
-                mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
-                for a in pi_tui.terminal.jstr_arr(rv, "actions") {
-                    actions.push(a.clone())
-                }
-                if !pi_tui.interactive.interactive_is_running(mut_state.clone()) {
-                    pi_tui.terminal.tty_save_live_state(with_state(mut_state.clone(), [("editor", pi_tui.editor.editor_new(""))]))
-                    pi_tui.terminal.tty_save_cursor_addr("${mut_rows - 3};1")
-                    pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
-                    let _ = try std.sys.Signals.close(move sigs)
-                    return pi_tui.terminal.jobj([
-                        pi_tui.terminal.jbool_field("ok", true),
-                        ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
-                        ("state", mut_state),
-                    ])
+            let res = handle_key_live(mut_state, parsed)
+            let rv = jparse(res)
+            mut_state = pi_tui.terminal.jstr(rv.clone(), "state")
+            for a in pi_tui.terminal.jstr_arr(rv, "actions") {
+                actions.push(a.clone())
+                if a == "new_session" {
+                    let fresh = pi_cli.new_interactive_session(cfg_str(mut_state, "workspace"), jbool(args, "noSession"))
+                    if fresh.error.is_empty() {
+                        session = fresh
+                        mut_state = with_state(mut_state, [("queueNotices", "[]")])
+                        mut_state = replace_config_field(mut_state, "sessionFile", pi_tui.terminal.jquote(session.file))
+                        mut_state = replace_config_field(mut_state, "sessionId", pi_tui.terminal.jquote(session.session_id))
+                        mut_state = replace_config_field(mut_state, "sessionName", pi_tui.terminal.jquote(session.name))
+                    } else {
+                        mut_state = show_live_error(with_transcript(mut_state, session.messages, std.json.Value.Null), fresh.error)
+                    }
+                } else if a.starts_with("prompt:") {
+                    mut_state = submit_turn(mut session, mut mut_prev, mut_state, args, [a[7..].clone()], std.json.Value.Null, mut_cols, mut_rows)
                 }
             }
+            if !pi_tui.interactive.interactive_is_running(mut_state.clone()) {
+                let final_state = with_state(mut_state, [("editor", pi_tui.editor.editor_new(""))])
+                pi_tui.terminal.tty_save_cursor_addr("${if mut_rows > 3 { mut_rows - 3 } else { 1 }};1")
+                pi_tui.terminal.terminal_exit_with_state(saved, !first_run_tty, true, final_state, mut_prev)
+                let _ = try std.sys.Signals.close(move sigs)
+                return pi_tui.terminal.jobj([
+                    pi_tui.terminal.jbool_field("ok", true),
+                    ("actions", pi_tui.terminal.jstr_arr_encode(actions)),
+                    ("state", mut_state),
+                ])
+            }
         }
-        let next = live_frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
+        let next = pi_tui.tty_render.frame_lines(mut_state.clone(), mut_cols, mut_rows, theme.clone())
         live_render(mut_prev.clone(), next.clone(), false, mut_state.clone(), mut_cols, mut_rows)
         mut_prev = next
     }
     let _ = try std.sys.Signals.close(move sigs)
-    pi_tui.terminal.terminal_exit_with_alt_title(saved, !first_run_tty, true)
+    pi_tui.terminal.terminal_exit_with_state(saved, !first_run_tty, true, mut_state, mut_prev)
     pi_tui.terminal.jobj([
         pi_tui.terminal.jbool_field("ok", true),
         ("actions", pi_tui.terminal.jstr_arr_encode(actions)),

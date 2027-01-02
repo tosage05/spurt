@@ -1,0 +1,178 @@
+namespace pi_cli.interactive_live
+
+/// The terminal owns the editor, history and both queues. Workers publish
+/// replaceable previews and a final result. Only the owner commits a turn.
+priv struct Update {
+    done: bool
+    value: str
+}
+
+priv fn publish(sink: std.sync.Sink<Update>, value: str) {
+    let _ = sink.send(Update { done: false, value: value.clone() })
+}
+
+priv fn work(sink: std.sync.Sink<Update>, name: str, input: str, ws: str, env: str, delay_ms: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    if delay_ms > 0 {
+        std.tasks.sleep(std.time.millis(delay_ms.to_i64())) catch { _ => return }
+    }
+    let value = if name.is_empty() {
+        pi_providers.providers.request_stream_live(input, true, { snapshot => publish(sink, snapshot) })
+    } else {
+        provide { pi_agent.ToolEnvSnapshot(env) } {
+            pi_agent.execute_tool_with_progress(name, input, ws, true, { output => publish(sink, output) })
+        }
+    }
+    let _ = sink.send(Update { done: true, value })
+}
+
+priv fn restore_queue(mut d: TurnDisplay) {
+    let messages = d.steering.clone()
+    for msg in d.follow_up { messages.push(msg.clone()) }
+    if messages.is_empty() { return }
+    let draft = pi_tui.editor.editor_text(pi_tui.interactive.interactive_editor(d.state))
+    if !draft.trim().is_empty() { messages.push(draft) }
+    d.steering.clear()
+    d.follow_up.clear()
+    d.state = with_state(d.state, [("editor", pi_tui.editor.editor_new(std.text.join(messages, "\n\n")))])
+}
+
+priv fn windows_keys() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    for key in ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"] {
+        if !(std.sys.Env.var(key) ?? "").is_empty() { return true }
+    }
+    let version = std.text.ascii_lower_str(std.sys.Fs.read_text("/proc/version") ?? "")
+    version.contains("microsoft") || version.contains("wsl")
+}
+
+priv fn busy_key(mut d: TurnDisplay, seq: str) needs { std.sys.Env, std.sys.Fs } {
+    let key = if seq.starts_with("{") { seq.clone() } else { pi_tui.terminal.key_parse(seq) }
+    let win = jbool(jparse(d.state), "windowsKeys")
+    let dequeue = pi_tui.terminal.key_matches(key, if win { "alt+q" } else { "alt+up" })
+    if dequeue || pi_tui.terminal.key_matches(key, "escape") {
+        if dequeue {
+            let count = d.steering.len() + d.follow_up.len()
+            let label = if count == 1 { "message" } else { "messages" }
+            let status = if count == 0 { "No queued messages to restore" } else { "Restored ${count} queued ${label} to editor" }
+            let state = jparse(d.state)
+            let notices: Vec<str> = []
+            for item in jarr(state, "queueNotices") { notices.push(item.encode()) }
+            let at = d.message_count + notices.len()
+            notices.push(pi_tui.terminal.jobj([
+                pi_tui.terminal.jstr_field("role", "queueStatus"),
+                pi_tui.terminal.jstr_field("text", status),
+                pi_tui.terminal.jnum_field("at", at),
+            ]))
+            d.state = with_state(d.state, [("queueNotices", pi_tui.terminal.jraw_arr_encode(notices))])
+        }
+        restore_queue(mut d)
+        d.aborted = !dequeue
+        return
+    }
+    let follow = pi_tui.terminal.key_matches(key, if win { "ctrl+q" } else { "alt+enter" })
+    if follow || pi_tui.terminal.key_matches(key, "enter") {
+        let editor = pi_tui.interactive.interactive_editor(d.state)
+        let text = pi_tui.editor.editor_text(editor).trim()
+        if !text.is_empty() {
+            if follow { d.follow_up.push(text.clone()) } else { d.steering.push(text.clone()) }
+            d.state = with_state(d.state, [("editor", pi_tui.editor.editor_history_push(editor, text)),
+                ("autocomplete", "{\"visible\":false,\"items\":[],\"selected\":0,\"query\":\"\"}")])
+        }
+        return
+    }
+    let res = pi_tui.interactive.interactive_handle_key(d.state.clone(), key)
+    d.state = pi_tui.terminal.jstr(jparse(res), "state")
+    if !pi_tui.interactive.interactive_is_running(d.state) { d.aborted = true }
+}
+
+priv fn on_input(mut d: TurnDisplay, chunk: str) needs { std.sys.Env, std.sys.Fs } {
+    let buf = jparse(pi_tui.terminal.stdin_buffer_process(chunk, d.pending))
+    d.pending = jstr(buf, "pending")
+    for seq in pi_tui.terminal.jstr_arr(buf, "sequences") {
+        busy_key(mut d, seq)
+        if d.aborted { break }
+    }
+}
+
+priv fn receive(mut d: TurnDisplay, rx: std.sync.Receiver<Update>, history: Vec<std.json.Value>,
+    id: str, name: str) -> str needs { std.sys.Host, std.os.Libc } {
+    let slot = std.sync.IoSlot.new()
+    let fd = std.os.from_raw(0)
+    let input = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { _ => std.sync.WaitSource.none() }
+    let updates = slot.chan(rx)
+    let result = ""
+    let pending = if name == "bash" || name == "powershell" { pi_cli.operation_preview("", id, name) } else { std.json.Value.Null }
+    let started = std.sync.wait_clock_ns()
+    if !input.is_valid() { d.aborted = true }
+    let escape_at: u64 = 0
+    while !d.aborted {
+        let is_esc = d.pending == "\x1b"
+        // Incoming deltas must not keep postponing a standalone Escape.
+        let now = std.sync.wait_clock_ns()
+        if !is_esc { escape_at = 0 }
+        if is_esc && escape_at == 0 { escape_at = now + pi_tui.terminal.escape_timeout_ms() * 1000000 }
+        if is_esc && now >= escape_at {
+            d.pending = ""
+            busy_key(mut d, "\x1b")
+            break
+        }
+        let deadline = if is_esc { escape_at } else { now + 80000000 }
+        let ready = std.sync.wait_any(mut slot, [input, updates.source()],
+            .Some(deadline)) catch { _ => { d.aborted = true; .None } }
+        if ready is .Some(index) {
+            if index == 0 {
+                on_input(mut d, pi_tui.terminal.terminal_read_chunk(4096))
+            } else {
+                if slot.chan_recv(updates) is .Ok(update) {
+                    if update.done { result = update.value; break }
+                    d.partial = update.value
+                    pending = pi_cli.operation_preview(d.partial, id, name)
+                }
+            }
+        } else if is_esc {
+            d.pending = ""
+            busy_key(mut d, "\x1b")
+        } else {
+            let size = jparse(pi_tui.terminal.terminal_size())
+            d.cols = pi_tui.terminal.ju64(size, "cols")
+            d.rows = pi_tui.terminal.ju64(size, "rows")
+        }
+        if !d.aborted {
+            d.frame = (std.sync.wait_clock_ns() - started) / 80000000
+            preview(mut d, history, pending)
+        }
+    }
+    let _ = slot.remove_chan(move updates)
+    let _ = slot.close() catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+pub fn run_operation(mut display: TurnDisplay, history: Vec<std.json.Value>, name: str, id: str, input: str, ws: str, delay_ms: u64)
+    -> str needs { std.sys.Host, std.os.Libc, http.Client, std.tasks.Tasks } {
+    display.partial = ""
+    if display.aborted { return "" }
+    display.message_count = history.len() + 1
+    preview(mut display, history, std.json.Value.Null)
+    let channel = std.sync.Channel.new<Update>(8)
+    let sink = channel.sink()
+    let env = if name.is_empty() { "" } else { pi_agent.tool_env_capture_json() }
+    let reply = scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork { work(sink, name, input, ws, env, delay_ms) }
+        let response = channel.with_receiver({ rx => receive(mut display, rx, history, id, name) })
+        if display.aborted {
+            std.tasks.Task.cancel(move job)
+        } else {
+            std.tasks.Task.join_ok(move job)
+        }
+        response
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move channel)
+    if display.aborted && !name.is_empty() {
+        let prefix = if display.partial.is_empty() { "" } else { "${display.partial}\n\n" }
+        return pi_agent.json_result_err("${prefix}Command aborted")
+    }
+    reply
+}

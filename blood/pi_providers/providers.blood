@@ -1151,9 +1151,19 @@ priv fn parse_retry_after_headers(headers: http.ClientHeaders) -> i64 {
     -1
 }
 
+/// Repair unfinished arguments only for display. Execution consumes the final response.
+priv fn preview_response(source: Completion, update: |str| -> ()) {
+    if source.text.is_empty() && source.thinking.is_empty() && source.tool_calls.is_empty() { return }
+    let comp = Completion { response_id: source.response_id.clone(), text: source.text.clone(), thinking: source.thinking.clone(), tool_calls: source.tool_calls.clone() }
+    for i in 0..comp.tool_calls.len() {
+        comp.tool_calls[i].arguments = pi_providers.utils.parse_streaming_json(comp.tool_calls[i].arguments.clone())
+    }
+    update(completion_to_json(comp, ModelInfo {}))
+}
+
 /// Execute an HTTP request while preserving response read-chunk boundaries,
-/// with the same retry semantics as `http_do`.
-priv fn http_do_stream(url: str, headers: Vec<Hdr>, body: str, timeout_ms: u64, max_retries: u64, aborted: bool, max_retry_delay_ms: u64) -> HttpStreamResult needs { http.Client, std.sys.Clock } {
+/// with the same retry semantics as http_do.
+priv fn http_do_stream(api: str, provider: str, url: str, headers: Vec<Hdr>, body: str, timeout_ms: u64, max_retries: u64, aborted: bool, max_retry_delay_ms: u64, live: bool, update: |str| -> ()) -> HttpStreamResult needs { http.Client, std.sys.Clock } {
     let result = HttpStreamResult {}
     let attempt_max = max_retries
     let attempt: u64 = 0
@@ -1185,6 +1195,10 @@ priv fn http_do_stream(url: str, headers: Vec<Hdr>, body: str, timeout_ms: u64, 
                 result.chunked_framing = std.text.ascii_lower_str(te_val).contains("chunked")
                 retry_after_ms = parse_retry_after_headers(resp_headers)
                 if resp_headers.get("x-should-retry") is .Some(v) { should_retry = v.trim().clone() }
+                let preview = status_u >= 200 && status_u < 300 && live
+                let chat = ChatStream {}
+                let partial = Completion {}
+                let consumed: u64 = 0
                 let raw: Vec<u8> = Vec.new()
                 let chunk_count: u64 = 0
                 let chunk_lens: Vec<u64> = Vec.new()
@@ -1198,10 +1212,30 @@ priv fn http_do_stream(url: str, headers: Vec<Hdr>, body: str, timeout_ms: u64, 
                             if data.len() > 0u64 {
                                 chunk_count += 1u64
                                 chunk_lens.push(data.len())
+                                let complete: u64 = 0
                                 let bi: u64 = 0
                                 while bi < data.len() {
                                     raw.push(data.byte(bi))
+                                    if preview && data.byte(bi) == '\n' {
+                                        let end = raw.len()
+                                        if (end >= 2 && raw[end - 2] == '\n') ||
+                                           (end >= 3 && raw[end - 2] == '\r' && raw[end - 3] == '\n') {
+                                            complete = end
+                                        }
+                                    }
                                     bi += 1u64
+                                }
+                                // Only consume complete SSE records, including across split UTF-8 bytes.
+                                if complete > consumed {
+                                    if api == "openai-completions" {
+                                        let batch = std.text.from_utf8_lossy(raw.view_of()[consumed..complete])
+                                        apply_chat_events(mut chat, mut partial, batch, provider)
+                                        preview_response(partial, update)
+                                    } else {
+                                        let prefix = std.text.from_utf8_lossy(raw.view_of()[0..complete])
+                                        preview_response(parse_provider_response(api, provider, true, prefix), update)
+                                    }
+                                    consumed = complete
                                 }
                             }
                             if chunk.done { done = true }
@@ -2810,17 +2844,34 @@ priv fn parse_openai_chat_json(body: str, provider: str) -> Completion {
     comp
 }
 
+priv struct ChatStream {
+    tool_pos: Vec<u64> = []
+    tool_ci: Vec<u64> = []
+    think_idx: u64 = 0xFFFFFFFFFFFFFFFF
+    text_idx: u64 = 0xFFFFFFFFFFFFFFFF
+    next_idx: u64 = 0
+    saw_finish: bool = false
+    closed: bool = false
+}
+
 priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
     let comp = Completion {}
+    let stream = ChatStream {}
+    apply_chat_events(mut stream, mut comp, body, provider)
+    if comp.error.len() == 0 && !stream.saw_finish {
+        comp.error = "Stream ended without finish_reason"
+        comp.stop_reason = "error"
+    }
+    comp.ok = comp.error.len() == 0
+    comp
+}
+
+priv fn apply_chat_events(mut stream: ChatStream, mut comp: Completion, body: str, provider: str) {
+    if stream.tool_pos.is_empty() {
+        stream.tool_pos = Vec.filled<u64>(128, std.u64.MAX)
+        stream.tool_ci = Vec.filled<u64>(128, std.u64.MAX)
+    }
     let events = pi_providers.sse.sse_data_only(body)
-    let tool_pos = Vec.filled<u64>(128, std.u64.MAX)
-    let tool_ci = Vec.filled<u64>(128, std.u64.MAX)
-    let tool_done = Vec.filled<bool>(128, false)
-    let mut_think_idx: u64 = 0xFFFFFFFFFFFFFFFF
-    let mut_text_idx: u64 = 0xFFFFFFFFFFFFFFFF
-    let mut_next_idx: u64 = 0
-    let saw_finish = false
-    let mut_closed = false
     for data in events {
         let trimmed = data.trim()
         if trimmed.len() == 0 { continue }
@@ -2850,7 +2901,7 @@ priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
                         let native = v_str(choice.clone(), "native_finish_reason")
                         let emsg = openai_finish_error(fr, native, provider)
                         if emsg.len() > 0 { comp.error = emsg; comp.stop_reason = "error" }
-                        saw_finish = true
+                        stream.saw_finish = true
                     }
                     if choice.get_view("delta") is .Some(d) {
                         let mut_rc = ""
@@ -2865,23 +2916,23 @@ priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
                                 let found_field = if d.get_view("reasoning_content") is .Some(_) { "reasoning_content".clone() } else { "reasoning".clone() }
                                 comp.thinking_signature = if provider == "opencode-go" && found_field == "reasoning" { "reasoning_content".clone() } else { found_field }
                             }
-                            if mut_think_idx == 0xFFFFFFFFFFFFFFFF {
-                                mut_think_idx = mut_next_idx
-                                mut_next_idx += 1
-                                push_ev(mut comp, "thinking_start", mut_think_idx, "", "", "", "", "")
+                            if stream.think_idx == 0xFFFFFFFFFFFFFFFF {
+                                stream.think_idx = stream.next_idx
+                                stream.next_idx += 1
+                                push_ev(mut comp, "thinking_start", stream.think_idx, "", "", "", "", "")
                             }
-                            push_ev(mut comp, "thinking_delta", mut_think_idx, mut_rc.clone(), "", "", "", "")
+                            push_ev(mut comp, "thinking_delta", stream.think_idx, mut_rc.clone(), "", "", "", "")
                             comp.thinking.push(mut_rc)
                         }
                         if d.get_view("content") is .Some(c) {
                             if c.as_str() is .Some(s) {
                                 if s.len() > 0 {
-                                    if mut_text_idx == 0xFFFFFFFFFFFFFFFF {
-                                        mut_text_idx = mut_next_idx
-                                        mut_next_idx += 1
-                                        push_ev(mut comp, "text_start", mut_text_idx, "", "", "", "", "")
+                                    if stream.text_idx == 0xFFFFFFFFFFFFFFFF {
+                                        stream.text_idx = stream.next_idx
+                                        stream.next_idx += 1
+                                        push_ev(mut comp, "text_start", stream.text_idx, "", "", "", "", "")
                                     }
-                                    push_ev(mut comp, "text_delta", mut_text_idx, s.clone(), "", "", "", "")
+                                    push_ev(mut comp, "text_delta", stream.text_idx, s.clone(), "", "", "", "")
                                     comp.text.push(s)
                                 }
                             }
@@ -2895,15 +2946,15 @@ priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
                                         let fnv = v_owned(tc.clone(), "function")
                                         let nm = v_str(fnv.clone(), "name")
                                         let mut_pos = idx
-                                        if idx < 128 && tool_pos[idx] != std.u64.MAX {
-                                            mut_pos = tool_pos[idx]
+                                        if idx < 128 && stream.tool_pos[idx] != std.u64.MAX {
+                                            mut_pos = stream.tool_pos[idx]
                                         } else {
                                             mut_pos = comp.tool_calls.len()
                                             comp.tool_calls.push(ToolCallRec { id: id2.clone(), name: nm.clone(), arguments: "" })
-                                            if idx < 128 { tool_pos[idx] = mut_pos }
-                                            let ci = if idx < 128 && tool_ci[idx] != std.u64.MAX { tool_ci[idx] } else { mut_next_idx }
-                                            if idx < 128 { tool_ci[idx] = ci }
-                                            if ci == mut_next_idx { mut_next_idx += 1 }
+                                            if idx < 128 { stream.tool_pos[idx] = mut_pos }
+                                            let ci = if idx < 128 && stream.tool_ci[idx] != std.u64.MAX { stream.tool_ci[idx] } else { stream.next_idx }
+                                            if idx < 128 { stream.tool_ci[idx] = ci }
+                                            if ci == stream.next_idx { stream.next_idx += 1 }
                                             push_ev(mut comp, "toolcall_start", ci, "", "", id2.clone(), nm.clone(), "")
                                         }
                                         if mut_pos < comp.tool_calls.len() {
@@ -2912,7 +2963,7 @@ priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
                                             if fnv.get_view("arguments") is .Some(av) {
                                                 let arg_delta = av.as_str() ?? ""
                                                 if arg_delta.len() > 0 { comp.tool_calls[mut_pos].arguments.push(arg_delta) }
-                                                let ci = if idx < 128 { tool_ci[idx] } else { 0 }
+                                                let ci = if idx < 128 { stream.tool_ci[idx] } else { 0 }
                                                 push_ev(mut comp, "toolcall_delta", ci, arg_delta, "", "", "", "")
                                             }
                                         }
@@ -2921,38 +2972,31 @@ priv fn parse_openai_chat_stream(body: str, provider: str) -> Completion {
                             }
                         }
                     }
-                    if fr.len() > 0 && !mut_closed {
-                        mut_closed = true
+                    if fr.len() > 0 && !stream.closed {
+                        stream.closed = true
                         let mut_closed_tool = Vec.filled<bool>(128, false)
-                        for oci in 0..mut_next_idx {
-                            if mut_think_idx != 0xFFFFFFFFFFFFFFFF && mut_think_idx == oci {
-                                push_ev(mut comp, "thinking_end", mut_think_idx, "", comp.thinking.clone(), "", "", "")
+                        for oci in 0..stream.next_idx {
+                            if stream.think_idx != 0xFFFFFFFFFFFFFFFF && stream.think_idx == oci {
+                                push_ev(mut comp, "thinking_end", stream.think_idx, "", comp.thinking.clone(), "", "", "")
                             }
-                            if mut_text_idx != 0xFFFFFFFFFFFFFFFF && mut_text_idx == oci {
-                                push_ev(mut comp, "text_end", mut_text_idx, "", comp.text.clone(), "", "", "")
+                            if stream.text_idx != 0xFFFFFFFFFFFFFFFF && stream.text_idx == oci {
+                                push_ev(mut comp, "text_end", stream.text_idx, "", comp.text.clone(), "", "", "")
                             }
                             for ti in 0..128u64 {
-                                if tool_ci[ti] == oci && !mut_closed_tool[ti] && tool_pos[ti] != std.u64.MAX {
+                                if stream.tool_ci[ti] == oci && !mut_closed_tool[ti] && stream.tool_pos[ti] != std.u64.MAX {
                                     mut_closed_tool[ti] = true
-                                    let pos = tool_pos[ti]
+                                    let pos = stream.tool_pos[ti]
                                     if pos < comp.tool_calls.len() {
                                         push_ev(mut comp, "toolcall_end", oci, "", "", comp.tool_calls[pos].id.clone(), comp.tool_calls[pos].name.clone(), comp.tool_calls[pos].arguments.clone())
                                     }
                                 }
                             }
                         }
-                        let _ = tool_done
                     }
                 }
             }
         }
     }
-    if comp.error.len() == 0 && !saw_finish {
-        comp.error = "Stream ended without finish_reason"
-        comp.stop_reason = "error"
-    }
-    comp.ok = comp.error.len() == 0
-    comp
 }
 
 priv fn v_str_opt(v: std.json.Value) -> str {
@@ -6912,6 +6956,10 @@ priv fn incremental_stream_event_usages(info: ModelInfo, api: str, provider: str
 
 /// JSON-in/JSON-out completion request across pi provider APIs.
 pub fn request_stream_json(request: str) -> str needs { http.Client, std.sys.Clock } {
+    request_stream_live(request, false, { _ => () })
+}
+
+pub fn request_stream_live(request: str, live: bool, update: |str| -> ()) -> str needs { http.Client, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
     let req = try { std.json.Value.parse(request)? } catch { std.json.Bad { .. } => return error_completion("invalid JSON request", 0) }
     let ctx = parse_ctx(req)
@@ -6951,7 +6999,7 @@ pub fn request_stream_json(request: str) -> str needs { http.Client, std.sys.Clo
         return request_google_interactions(ctx, api_req)
     }
     let retries = if ctx.api == "pi-messages" { 0u64 } else { ctx.max_retries }
-    let http_res = http_do_stream(api_req.url, api_req.headers, api_req.body, ctx.timeout_ms, retries, ctx.aborted, ctx.max_retry_delay_ms)
+    let http_res = http_do_stream(ctx.api, ctx.provider, api_req.url, api_req.headers, api_req.body, ctx.timeout_ms, retries, ctx.aborted, ctx.max_retry_delay_ms, live, update)
     if http_res.error.len() > 0 {
         return attach_provider_telemetry(req, error_completion(http_res.error, http_res.status), (std.sys.Clock.now() - started_ns).to_f64() / 1_000_000.0)
     }
@@ -6970,7 +7018,8 @@ pub fn request_stream_json(request: str) -> str needs { http.Client, std.sys.Clo
     }
     comp.status = http_res.status
     if comp.error.len() > 0 || comp.stop_reason == "error" || comp.stop_reason == "aborted" { comp.ok = false }
-    if (http_res.chunks > 1u64 || http_res.chunked_framing) && is_incremental_stream_api(ctx.api) && ctx.stream {
+    // Live previews already consumed the stream. Only JSON event replay needs per-chunk usage.
+    if !live && (http_res.chunks > 1u64 || http_res.chunked_framing) && is_incremental_stream_api(ctx.api) && ctx.stream {
         comp.stream_incremental = true
         let mut_used_incremental = false
         if (http_res.chunks > 1u64 || http_res.chunked_framing) && http_res.chunk_lens.len() == http_res.chunks {

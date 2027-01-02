@@ -114,17 +114,69 @@ fn shell_command_tool(script: str) -> std.sys.Command needs { ToolEnv } {
 }
 
 pub fn execute_shell(command: str, cwd: str, timeout_ms: u64, env_json: str) -> BashExecResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    execute_shell_live(command, cwd, timeout_ms, env_json, false, { _ => () })
+}
+
+priv fn execute_shell_live(command: str, cwd: str, timeout_ms: u64, env_json: str, live: bool, update: |str| -> ()) -> BashExecResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
     let cmd = shell_command_tool(command)
     let workdir = if cwd == "" { "." } else { cwd }
     std.sys.in_dir(mut cmd, workdir)
     if build_shell_env(env_json) is .Some(entries) { cmd.env = .Some(entries) }
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .MergeStdout
+    if live { opts.own_group = true }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return BashExecResult { output: "Working directory does not exist: $workdir", full_output: "", exit_code: 1, cancelled: false, timed_out: false, truncated: false } }
     let raw_out = ""
     let code: i64 = 0
     let timed_out = false
-    if timeout_ms > 0 {
+    if live {
+        let started = std.sys.Clock.now()
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let last_preview: u64 = 0
+        let failure = ""
+        child.close_stdin()
+        loop {
+            let elapsed = std.sys.Clock.now() - started
+            if timeout_ms > 0 && elapsed >= timeout_ms * 1000000 { timed_out = true; break }
+            let n = if timeout_ms == 0 {
+                try { child.read_stdout_some(mut buf)? } catch { _ => { failure = "Failed to read command output"; 0u64 } }
+            } else {
+                try { child.read_stdout_within(mut buf, timeout_ms * 1000000 - elapsed)? } catch { _ => { failure = "Failed to read command output"; 0u64 } }
+            }
+            if n == 0 { break }
+            // Pi throttles bash previews to 100ms. Always publish the first output.
+            let now = std.sys.Clock.now()
+            if last_preview != 0 && now - last_preview < 100000000 { continue }
+            last_preview = now
+            let bytes = buf.view_of()
+            let start = if bytes.len() > DEFAULT_MAX_BYTES { bytes.len() - DEFAULT_MAX_BYTES } else { 0 }
+            update(std.text.from_utf8_lossy(bytes[start..]))
+        }
+        raw_out = std.text.from_utf8_lossy(buf.view_of())
+        if std.tasks.scope_cancelled() {
+            abort_child(move child)
+            return BashExecResult { output: raw_out.clone(), full_output: raw_out, exit_code: -1, cancelled: true, timed_out: false, truncated: false }
+        }
+        if timeout_ms > 0 && !timed_out && failure.is_empty() {
+            let elapsed = std.sys.Clock.now() - started
+            let left = if elapsed < timeout_ms * 1000000 { timeout_ms * 1000000 - elapsed } else { 1 }
+            let exit = try { child.wait_within(left)? } catch { _ => { failure = "Failed to wait for command"; .None } }
+            timed_out = exit is .None
+        }
+        if !failure.is_empty() {
+            abort_child(move child)
+            raw_out.push("\n${failure}")
+            code = 1
+            timed_out = false
+        } else if timed_out {
+            code = -1
+            abort_child(move child)
+        } else {
+            let out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "Failed to close command", stderr: "", timed_out: false, elapsed_ms: 0 } }
+            raw_out.push(out.stdout)
+            code = exit_code_of(out.status)
+        }
+    } else if timeout_ms > 0 {
         let wr = try { child.wait_within(timeout_ms * 1000000)? } catch { _ => .None }
         if wr is .Some(exit) {
             let out = try { child.close()? } catch { _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 } }
@@ -255,6 +307,10 @@ fn build_bash_structured(full_output: str, exit_code: i64, truncated_model: bool
 }
 
 pub fn run_bash(args: std.json.Value, workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
+    run_bash_live(args, workspace, false, { _ => () })
+}
+
+pub fn run_bash_live(args: std.json.Value, workspace: str, live: bool, update: |str| -> ()) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ToolEnv } {
     let command = j_get_str(args.clone(), "command", "")
     if command == "" { return json_result_err("command is required") }
     let timeout_ms: u64 = 0
@@ -277,7 +333,7 @@ pub fn run_bash(args: std.json.Value, workspace: str) -> str needs { std.sys.Fs,
     }
     let _ = timeout_secs_valid
     let started = now_ms()
-    let res = execute_shell(command, workspace, timeout_ms, "")
+    let res = execute_shell_live(command, workspace, timeout_ms, "", live, update)
     let ended = now_ms()
     let wall_tenths = if ended >= started { (ended - started) / 100 } else { 0 }
     let out_text = if res.output == "" { "(no output)" } else { res.output.clone() }
